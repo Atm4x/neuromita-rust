@@ -32,7 +32,6 @@ path = "src/lib.rs"
 version = "~30.0.1"
 features = [
     "std",
-    "parking_lot",
     "wgsl",
 ]
 default-features = false
@@ -56,12 +55,9 @@ default-features = false
 version = "0.62"
 features = ["Win32_Graphics_Direct3D12"]
 
-[target.'cfg(target_vendor = "apple")'.dependencies.wgpu]
+[target.'cfg(target_vendor = "apple")'.dev-dependencies.wgpu]
 version = "~30.0.1"
-features = [
-    "metal",
-    "custom",
-]
+features = ["metal"]
 default-features = false
 
 [lints.clippy]

@@ -23,6 +23,10 @@ description = "Single and rich text-field editing, undo history, IME composition
 readme = false
 license = "MIT"
 
+[features]
+default = ["json"]
+json = ["dep:serde_json"]
+
 [lib]
 name = "rune_edit"
 path = "src/lib.rs"
@@ -42,9 +46,7 @@ default-features = false
 
 [dependencies.serde_json]
 version = "1"
-
-[dependencies.unicode-segmentation]
-version = "1.13"
+optional = true
 
 [dependencies.zeroize]
 version = "1.8"

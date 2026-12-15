@@ -36,15 +36,26 @@ impl<S: 'static> Runtime<S> {
     /// Returns [`Err(ClickError)`](ClickError) without sending pointer events when `key` matches
     /// no live (mounted, non-exiting) target, has zero or non-finite drawn size, or is completely
     /// clipped outside its ancestors' clips and the viewport.
-    pub fn try_click(&mut self, key: &str) -> Result<(), ClickError> {
-        const DT: f64 = 1.0 / 60.0;
+    const SYNTHETIC_ACTION_DT: f64 = 1.0 / 60.0;
+
+    #[inline]
+    fn settle_and_frame(&mut self) {
         self.settle_all();
-        self.frame(DT);
-        let (x, y) = self.core().find_click_point(key)?;
+        self.frame(Self::SYNTHETIC_ACTION_DT);
+    }
+
+    #[inline]
+    fn click_point(&mut self, x: f32, y: f32) {
         self.pointer_move(x, y);
         self.pointer_down(x, y);
         self.pointer_up(x, y);
-        self.frame(DT);
+        self.frame(Self::SYNTHETIC_ACTION_DT);
+    }
+
+    pub fn try_click(&mut self, key: &str) -> Result<(), ClickError> {
+        self.settle_and_frame();
+        let (x, y) = self.core().find_click_point(key)?;
+        self.click_point(x, y);
         Ok(())
     }
 
@@ -114,14 +125,9 @@ impl<S: 'static> Runtime<S> {
         role: &str,
         name: &str,
     ) -> Result<(), ClickError> {
-        const DT: f64 = 1.0 / 60.0;
-        self.settle_all();
-        self.frame(DT);
+        self.settle_and_frame();
         let (x, y) = self.core().find_click_point_by_role(within, role, name)?;
-        self.pointer_move(x, y);
-        self.pointer_down(x, y);
-        self.pointer_up(x, y);
-        self.frame(DT);
+        self.click_point(x, y);
         Ok(())
     }
 
@@ -170,11 +176,9 @@ impl<S: 'static> Runtime<S> {
         role: &str,
         name: &str,
     ) -> Result<(), RoleQueryError> {
-        const DT: f64 = 1.0 / 60.0;
-        self.settle_all();
-        self.frame(DT);
+        self.settle_and_frame();
         self.core_mut().queue_focus_by_role(within, role, name)?;
-        self.frame(DT);
+        self.frame(Self::SYNTHETIC_ACTION_DT);
         Ok(())
     }
 
@@ -392,6 +396,24 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn presented_focus_key(&self) -> Option<&str> { self.core().presented_focus_key() }
+
+    /// On-demand horizontal layout overflow inspection over the live committed element tree.
+    ///
+    /// Reports [`OverflowKind::Escape`] (outermost element extending more than `1.0` pt past its
+    /// parent, skipping scroll/clip/overlay/portal/zero-width/mark exemptions),
+    /// [`OverflowKind::UnwrappedText`] (unwrapped, untruncated, unclamped text wider than its
+    /// content box), and [`OverflowKind::UnbreakableWord`] (wrapped text or multi-line input with
+    /// a line wider than its box; single-line inputs are exempt). The same warning messages are
+    /// appended to headless `--tree` `"warnings"`.
+    #[inline(always)]
+    pub fn overflow_warnings(&self) -> Vec<OverflowWarning> { self.core().overflow_warnings() }
+
+    /// Opt-in check for editable text fields left at the 280 pt default width inside an explicit
+    /// `role="group"` field container (such as `Field`) whose content width differs from 280 pt,
+    /// or inside a vertical flex column at least 560 pt wide. Kept separate from
+    /// [`Self::overflow_warnings`] and default `--tree` `"warnings"`.
+    #[inline(always)]
+    pub fn default_width_warnings(&self) -> Vec<String> { self.core().default_width_warnings() }
 
     #[inline(always)]
     pub(crate) fn backdrop_dark(&self) -> Option<bool> { self.core().backdrop_dark() }

@@ -24,18 +24,20 @@ readme = false
 license = "MIT"
 
 [features]
-baseline-taffy = []
+baseline-taffy = ["taffy/taffy_tree"]
 default = []
 
 [lib]
 name = "rune_taffy"
 path = "src/lib.rs"
 
+[dependencies.procwatch]
+path = '..\procwatch'
+
 [dependencies.taffy]
 version = "0.15"
 features = [
     "std",
-    "taffy_tree",
     "flexbox",
     "grid",
     "block_layout",
@@ -43,8 +45,13 @@ features = [
 ]
 default-features = false
 
-[target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
-stacker = "0.1"
+[dev-dependencies.taffy]
+version = "0.15"
+features = ["taffy_tree"]
+default-features = false
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies.libc]
+version = "0.2.190"
 
 [lints.clippy]
 assertions_on_constants = "allow"

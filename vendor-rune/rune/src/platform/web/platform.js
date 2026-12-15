@@ -370,6 +370,17 @@ export async function encodePngAsync(width, height, bytes, premul, maxBytes) {
 // CompressionStream('deflate') on Chrome 80+, Firefox 113+, Safari 16.4+; time-sliced
 // CompressionStream when CSP blocks blob: workers; legacy main-thread Rust encoder where
 // CompressionStream is absent).
+const activeClipboardCancels = new Set();
+
+// Cancels any deferred `writeClipboardImage` encode timers and mutes in-flight async PNG encodes
+// during fatal panic teardown or `rune::web::shutdown()` so Rust closures never fire after release.
+export function disposeAllClipboardWrites() {
+    for (const cancel of Array.from(activeClipboardCancels)) {
+        try { cancel(); } catch {}
+    }
+    activeClipboardCancels.clear();
+}
+
 export function writeClipboardImage(extract, checkOutcome, maxBytes) {
     const clipboard = navigator.clipboard;
     if (!clipboard || typeof clipboard.write !== 'function') {
@@ -433,9 +444,11 @@ export function writeClipboardImage(extract, checkOutcome, maxBytes) {
     });
     const cancel = () => {
         settled = true;
+        activeClipboardCancels.delete(cancel);
         if (timerId !== null) { clearTimeout(timerId); timerId = null; }
         blobPromise.catch(() => {});
     };
+    activeClipboardCancels.add(cancel);
     try {
         const writePromise = clipboard.write([new ClipboardItem({ 'image/png': blobPromise })]);
         return writePromise.then(
@@ -950,6 +963,11 @@ export function systemHourCycle() {
 
 const activeViewportDisposers = new Set();
 
+export function visualViewportScale() {
+    const s = globalThis.window?.visualViewport?.scale;
+    return typeof s === 'number' && Number.isFinite(s) && s > 0 ? s : 1;
+}
+
 export function disposeAllViewports() {
     for (const dispose of Array.from(activeViewportDisposers)) {
         try {
@@ -1006,15 +1024,17 @@ export function viewport(canvas, callback, embedded) {
         const scale = v && typeof v.scale === 'number' && Number.isFinite(v.scale) && v.scale > 0 ? v.scale : 1;
         let visual = null;
         if (!embedded && v && layoutH > 0) {
-            const top = typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) ? Math.max(0, v.offsetTop) : 0;
+            const rawTop = typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) ? v.offsetTop : 0;
             const vh = typeof v.height === 'number' && Number.isFinite(v.height) && v.height > 0 ? v.height : layoutH;
             if (scale > 1.01) {
                 // Report unclamped `top + vh` so `(bottom - top) * scale == vh * scale` stays exact
                 // even during iOS bottom rubber-band overscroll where `top + vh > layoutH`.
+                const top = Math.max(0, rawTop);
                 visual = [top, top + vh, layoutH, scale];
-            } else {
-                const bottom = Math.min(layoutH, top + vh);
-                if (bottom > top) visual = [top, bottom, layoutH];
+            } else if (vh > 0) {
+                // Emit signed `rawTop` and unclamped `rawTop + vh` so Rust reads exact
+                // `vh = bottom - top` and distinguishes stuck closed-keyboard pan from an open keyboard.
+                visual = [rawTop, rawTop + vh, layoutH];
             }
         }
         return {

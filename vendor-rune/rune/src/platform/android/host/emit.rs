@@ -234,6 +234,7 @@ pub(super) fn dispatch_with_target(
         }
         if let Some(hz) = refresh_hz {
             host.perf_hint.set_target_hz(hz);
+            host.stack.set_refresh_hz(hz);
         }
         if is_suspend {
             host.perf_hint.on_suspend();
@@ -258,31 +259,18 @@ pub(super) fn dispatch_with_target(
                         guard.host.native_window = incoming;
                     }
                     if !guard.host.native_window.is_null() {
-                        let srgb_blend = guard.host.stack.top_srgb_blend();
-                        let transparent = guard.host.stack.top_transparent();
+                        let (srgb_blend, transparent, present_mode) = (guard.host.stack.top_srgb_blend(), guard.host.stack.top_transparent(), guard.host.stack.top_present_mode());
                         let (res, gpu_replaced) = if let Some(surface) = &mut guard.host.surface {
                             let prev_gpu_gen = surface.gpu_generation();
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
                             let res = unsafe {
-                                surface.attach_native_window(
-                                    guard.host.native_window.cast::<c_void>(),
-                                    viewport,
-                                    scale,
-                                    srgb_blend,
-                                    transparent,
-                                )
+                                surface.attach_native_window(guard.host.native_window.cast::<c_void>(), viewport, scale, srgb_blend, transparent, present_mode)
                             };
                             (res, surface.gpu_generation() != prev_gpu_gen)
                         } else {
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
                             let res = unsafe {
-                                AndroidSurface::from_native_window(
-                                    guard.host.native_window.cast::<c_void>(),
-                                    viewport,
-                                    scale,
-                                    srgb_blend,
-                                    transparent,
-                                )
+                                AndroidSurface::from_native_window(guard.host.native_window.cast::<c_void>(), viewport, scale, srgb_blend, transparent, present_mode)
                             }
                             .map(|(surface, size, applied_scale)| {
                                 guard.host.surface = Some(surface);
@@ -468,7 +456,10 @@ pub(super) fn dispatch_with_target(
                     let frame_started = crate::time::now();
                     let present_tid = host.present_worker_tid();
                     host.perf_hint.on_frame_start(frame_started, present_tid);
-                    let wants_gpu_timing = host.perf_hint.supports_work_duration_v2();
+                    let wants_gpu_timing = super::super::surface::telemetry::should_arm_gpu_timing(
+                        host.perf_hint.supports_work_duration_v2(),
+                        host.stack.top_wants_gpu_timing(),
+                    );
                     let frame_result = if let Some(surface) = host.surface.as_mut() {
                         surface.set_wants_gpu_timing(wants_gpu_timing);
                         let res = host.stack.draw_top(surface, frame_target);

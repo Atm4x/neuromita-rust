@@ -43,7 +43,7 @@ thread_local! {
 }
 
 fn sfnt_digest(sfnt: &[u8]) -> (usize, [u8; 32]) {
-    (sfnt.len(), *blake3::hash(sfnt).as_bytes())
+    (sfnt.len(), *rune_core::blake3::hash(sfnt).as_bytes())
 }
 
 /// Starts a fresh per-startup eager-font registration batch, discarding any leftover entries from
@@ -167,23 +167,26 @@ pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>, window: Option<&str
 /// fallback runs pick up host-page CSS `@font-face` fonts as soon as they finish loading.
 pub(super) struct FontWatch {
     dispose: js_sys::Function,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     _cb: Closure<dyn FnMut()>,
 }
 
 impl FontWatch {
     pub(super) fn start(wake: impl Fn() + 'static) -> Self {
         let cb = Closure::<dyn FnMut()>::new(move || {
+            if super::panic_hook::is_panicked() {
+                return;
+            }
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             crate::text::fonts::platform_face::bump_generation();
             wake();
         });
         let dispose = super::platform::watch_document_fonts(cb.as_ref().unchecked_ref());
-        Self { dispose, _cb: cb }
-    }
-
-    /// Clones the JS dispose function for panic-time teardown without borrowing `Running`.
-    pub(super) fn panic_dispose(&self) -> js_sys::Function {
-        self.dispose.clone()
+        let cleanup_dispose = dispose.clone();
+        let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+            cleanup_dispose.call0(&JsValue::UNDEFINED).ok();
+        });
+        Self { dispose, _panic_cleanup, _cb: cb }
     }
 }
 
@@ -207,6 +210,7 @@ pub(super) async fn load_eager_fonts(
     share: bool,
     generation: u64,
     quitting: &AtomicBool,
+    window_key: Option<&str>,
 ) -> Option<Vec<Vec<u8>>> {
     let total = fonts.len();
     let mut loaded = Vec::with_capacity(total);
@@ -229,7 +233,7 @@ pub(super) async fn load_eager_fonts(
         match fetched {
             Ok(bytes) => {
                 let raw = js_sys::Uint8Array::new(&bytes).to_vec();
-                if let Some(decoded) = decode_fetched_font_keep_wire(&url, raw, None) {
+                if let Some(decoded) = decode_fetched_font_keep_wire(&url, raw, window_key) {
                     if quitting.load(Ordering::Acquire) {
                         clear_eager_batch(generation);
                         return None;
@@ -255,7 +259,7 @@ pub(super) async fn load_eager_fonts(
                     rune_core::diagnostic::DiagnosticSubsystem::Image,
                     rune_core::diagnostic::DiagnosticSeverity::Degraded,
                     rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
-                    None,
+                    window_key,
                     format!("font {url} did not load: {e:?}"),
                 );
             }

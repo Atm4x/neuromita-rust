@@ -94,6 +94,37 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn relaunch(&self) { self.shared.core.relaunch(); }
 
+    /// Request an application quit routed through every live window's
+    /// [`App::on_quit_request`](crate::App::on_quit_request) hook with
+    /// [`QuitReason::User`](crate::QuitReason::User).
+    #[inline]
+    pub fn request_quit(&self) { self.shared.core.request_quit(); }
+
+    /// Request an application quit followed by a relaunch, routed through every live window's
+    /// [`App::on_quit_request`](crate::App::on_quit_request) hook with
+    /// [`QuitReason::User`](crate::QuitReason::User).
+    #[inline]
+    pub fn request_relaunch(&self) { self.shared.core.request_relaunch(); }
+
+    /// Request application quit consent for `reason` (for example
+    /// [`QuitReason::Update`](crate::QuitReason::Update)) and invoke `on_decision` once with
+    /// `true` when all live windows allow (keeping windows live until the caller invokes
+    /// [`AppHandle::quit`] or [`Tx::quit`]), or `false` on cancellation, OS session end, or a
+    /// superseding request.
+    pub fn request_quit_then(
+        &self,
+        reason: crate::QuitReason,
+        on_decision: impl FnOnce(bool) + Send + 'static,
+    ) {
+        self.shared.core.request_quit_then(reason, Box::new(on_decision));
+    }
+
+    /// Cancel a pending deferred quit/relaunch/update-handoff request or an approved handoff,
+    /// returning quit consent to idle and firing any pending [`Self::request_quit_then`] callback
+    /// with `false`.
+    #[inline]
+    pub fn cancel_quit(&self) { self.shared.core.cancel_quit(); }
+
     /// macOS: show or hide the app's Dock icon (and app menu) while it runs, switching between
     /// the regular and accessory activation policies. Does nothing elsewhere.
     #[inline]
@@ -151,6 +182,18 @@ impl<S: 'static> AppHandle<S> {
         handle
     }
 
+    /// Samples this app's primary web canvas memory footprint on demand (GPU resources,
+    /// configured canvas surface, per-island CPU runtime estimate, sharing flags, and app-wide
+    /// shared resources reported once).
+    ///
+    /// Returns `None` on native targets, before the primary web canvas starts, or after it closes
+    /// or unmounts. Costs nothing on frames where it is not called. If called re-entrantly while a
+    /// frame is actively drawing, falls back to the last published snapshot (if any).
+    #[inline]
+    pub fn memory(&self) -> Option<super::IslandMemory> {
+        sample_primary_memory_core(&self.shared.core)
+    }
+
     /// Change the state from this thread: `f` runs on the UI thread, in call order, even while no
     /// window shows, and the next frame commits it with the motion its `Tx` asks for.
     pub fn update(&self, f: impl FnOnce(&mut S, &mut Tx) + Send + 'static) {
@@ -200,24 +243,12 @@ impl<S: 'static> AppHandle<S> {
     /// (fail-closed). On platforms without Wayland `ext_session_lock_v1` (Windows, macOS, X11,
     /// Android, `wasm32`) or compositors without `ext_session_lock_manager_v1`, `on_event`
     /// receives [`SessionLockEvent::Unsupported`](crate::SessionLockEvent::Unsupported).
+    #[inline]
     pub fn lock_session(
         &self,
         on_event: impl FnMut(crate::SessionLockEvent) + Send + 'static,
     ) -> crate::SessionLockHandle {
-        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
-        {
-            let mut on_event = on_event;
-            on_event(crate::SessionLockEvent::Unsupported(
-                "session lock requires Wayland (ext_session_lock_v1)".into(),
-            ));
-            crate::SessionLockHandle::disconnected()
-        }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-        {
-            let handle = crate::session_lock::hub().push_lock(Box::new(on_event));
-            self.shared.core.wake();
-            handle
-        }
+        lock_session_core(&self.shared.core, Box::new(on_event))
     }
 
     /// Unlocks the currently held Wayland session lock (`ext_session_lock_v1.unlock_and_destroy`)
@@ -226,12 +257,9 @@ impl<S: 'static> AppHandle<S> {
     ///
     /// Has effect only while the session is confirmed `Locked`; calling it before `Locked` or
     /// when no lock is active is a no-op.
+    #[inline]
     pub fn unlock_session(&self) {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-        {
-            crate::session_lock::hub().push_unlock(None);
-            self.shared.core.wake();
-        }
+        unlock_session_core(&self.shared.core);
     }
 
     /// Opens a secondary native window sharing this app's state `S` from any thread and returns
@@ -247,7 +275,7 @@ impl<S: 'static> AppHandle<S> {
         let handle = crate::WindowHandle::new(&spec.key);
         #[cfg(not(target_arch = "wasm32"))]
         if !self.shared.push_shared_window(spec, handle.clone()) {
-            handle.mark_closed(Some("parent window is closed".into()));
+            mark_parent_closed_core(&handle);
         }
         #[cfg(target_arch = "wasm32")]
         let _ = spec;
@@ -261,13 +289,80 @@ impl<S: 'static> AppHandle<S> {
     /// app has not started yet or has already closed. See
     /// [`observe_desktop_pointer`](crate::observe_desktop_pointer) for coordinate, threading, and
     /// platform details.
+    #[inline]
     pub fn observe_desktop_pointer(
         &self,
         on_event: impl FnMut(crate::DesktopPointerEvent) + Send + 'static,
     ) -> Result<crate::DesktopPointerSubscription, crate::DesktopPointerError> {
-        if !self.shared.core.is_running() {
-            return Err(crate::DesktopPointerError::NotRunning);
-        }
+        check_running_for_desktop_pointer(&self.shared.core)?;
         crate::desktop_pointer::observe_desktop_pointer(on_event)
     }
+}
+
+#[inline(never)]
+fn sample_primary_memory_core(core: &super::SharedCore) -> Option<super::IslandMemory> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if core.is_closed() {
+            return None;
+        }
+        crate::platform::web::sample_primary_memory(core.id())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = core;
+        None
+    }
+}
+
+#[inline(never)]
+fn lock_session_core(
+    core: &super::SharedCore,
+    on_event: Box<dyn FnMut(crate::SessionLockEvent) + Send>,
+) -> crate::SessionLockHandle {
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+    {
+        let _ = core;
+        let mut on_event = on_event;
+        on_event(crate::SessionLockEvent::Unsupported(
+            "session lock requires Wayland (ext_session_lock_v1)".into(),
+        ));
+        crate::SessionLockHandle::disconnected()
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    {
+        let handle = crate::session_lock::hub().push_lock(on_event);
+        core.wake();
+        handle
+    }
+}
+
+#[inline(never)]
+fn unlock_session_core(core: &super::SharedCore) {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    {
+        crate::session_lock::hub().push_unlock(None);
+        core.wake();
+    }
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+    {
+        let _ = core;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn mark_parent_closed_core(handle: &crate::WindowHandle) {
+    handle.mark_closed(Some("parent window is closed".into()));
+}
+
+#[inline(never)]
+fn check_running_for_desktop_pointer(
+    core: &super::SharedCore,
+) -> Result<(), crate::DesktopPointerError> {
+    if !core.is_running() {
+        return Err(crate::DesktopPointerError::NotRunning);
+    }
+    Ok(())
 }

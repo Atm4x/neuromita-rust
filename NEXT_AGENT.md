@@ -1735,3 +1735,7 @@ See the [Windows strip verification](RUNE_CUTOVER_HANDOFF.md#api-voice-portrait-
 ## Worker updates (2026-12-13)
 
 See [Worker updates](RUNE_CUTOVER_HANDOFF.md#worker-updates-2026-12-13). Verify the disabled checking state visually on the next live update. Keep archive selection inside the installer.
+
+## Rune refresh (2026-12-15)
+
+See [Rune refresh](RUNE_CUTOVER_HANDOFF.md#rune-refresh-2026-12-15). Keep upstream PaintKeep unmodified. Debug EXE and scroll tests linked without PDBs. Recheck both on the next pin.

@@ -29,9 +29,10 @@ struct LaunchConfig {
     open_inactive: bool,
     single_instance_dbus: bool,
     prewarm: bool,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     opens_at_launch: bool,
     cpu_first: crate::CpuFirst,
+    #[cfg(not(target_arch = "wasm32"))]
+    fonts: &'static [&'static [u8]],
     #[cfg(not(target_arch = "wasm32"))]
     service_messages: Vec<String>,
 }
@@ -48,6 +49,7 @@ impl LaunchConfig {
             prewarm: app.gpu.is_none() && opens_at_launch,
             opens_at_launch,
             cpu_first: app.cpu_first,
+            fonts: app.spec.fonts,
             service_messages: app.collect_service_messages(),
         }
     }
@@ -62,6 +64,8 @@ impl LaunchConfig {
             prewarm: opens_at_launch,
             opens_at_launch,
             cpu_first,
+            #[cfg(not(target_arch = "wasm32"))]
+            fonts: &[],
             #[cfg(not(target_arch = "wasm32"))]
             service_messages: Vec::new(),
         }
@@ -78,18 +82,25 @@ impl LaunchConfig {
 #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
     let config = LaunchConfig::for_app(&app);
-    run_configured(Box::new(move |_| vec![WindowSpec::from_app("main", app).into()]), args, config)
+    let start_prewarm_init = app.prewarm_init_starter();
+    let key = app.primary_window_key().to_owned();
+    run_configured(
+        Box::new(move |_| vec![WindowSpec::from_app(key, app).into()]),
+        args,
+        config,
+        start_prewarm_init,
+    )
 }
 
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
         let inspect = args.inspect_socket.map(|p| p.to_string_lossy().into_owned());
-        drop((options, cpu_first));
+        let _ = (options, cpu_first);
         return crate::platform::android::run_windows(factory, inspect);
     }
     #[cfg(not(target_os = "android"))]
-    run_configured(factory, args, LaunchConfig::for_windows(options, cpu_first))
+    run_configured(factory, args, LaunchConfig::for_windows(options, cpu_first), None)
 }
 
 /// Without a display (no `WAYLAND_DISPLAY` or `DISPLAY`, a refused X11 connection) the event
@@ -144,19 +155,24 @@ impl<F: FnOnce(usize)> Drop for DisplayCloseGuard<F> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn run_configured(_: Factory, _: Args, _: LaunchConfig) -> Result<(), String> {
+fn run_configured(_: Factory, _: Args, _: LaunchConfig, _: Option<Box<dyn FnOnce()>>) -> Result<(), String> {
     Err("native window factories are unsupported on web; use App::run for one canvas".into())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
-fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<(), String> {
+fn run_configured(
+    factory: Factory,
+    args: Args,
+    config: LaunchConfig,
+    start_prewarm_init: Option<Box<dyn FnOnce()>>,
+) -> Result<(), String> {
     let _ = (config.accessory, config.open_inactive, config.single_instance_dbus);
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     if args.inspect_socket.is_some() {
         crate::tooling::inspect_socket::check_launch_support(crate::tooling::dev_tooling_enabled())?;
     }
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     {
         if args.inspect_socket.is_some() {
             return Err(crate::tooling::inspect_socket::TOOLING_DISABLED_ERROR.to_owned());
@@ -165,9 +181,12 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
             return Err(crate::tooling::WITHOUT_TOOLING.to_owned());
         }
     }
+    // Enter lazy update-handoff (`'M'` + Linux `'G'` gate) before waiting on `RUNE_RELAUNCH_AFTER`.
+    rune_core::handoff::enter_if_not_yet();
     // A relaunch goes on once the app it restarts has exited.
     crate::render::reopen_prewarm();
     crate::relaunch::wait_for_previous();
+    crate::handoff::drain_prev_pid_asn();
     super::displays::reset();
     super::display_queue::reset_closed();
     crate::tooling::perf_warn::launch::run_starts();
@@ -203,6 +222,25 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     let prewarm = config.prewarm;
     if prewarm {
         crate::render::prewarm_gpu_for(config.cpu_first);
+    }
+    // Overlap any `App::init_send` prewarm stage on `"rune-app-init"` (P-cores on macOS) with
+    // `EventLoop::build()`'s platform initialization.
+    if let Some(start) = start_prewarm_init {
+        start();
+    }
+    // Warm the app's custom font collection (or the shared default Inter collection when
+    // `AppSpec::fonts` is empty) in parallel with `EventLoop::build()` so the first window's
+    // `TextSystem::for_window` hits an already-initialized `OnceLock` without parsing unused
+    // bundled default fonts.
+    if config.opens_at_launch {
+        let fonts = config.fonts;
+        static FONT_PREWARM: std::sync::Once = std::sync::Once::new();
+        FONT_PREWARM.call_once(|| {
+            std::thread::Builder::new()
+                .name("rune-font-prewarm".into())
+                .spawn(move || rune_text::fonts::face_weights::warm_fonts(fonts))
+                .ok();
+        });
     }
     #[allow(unused_mut)]
     let mut builder = EventLoop::<WakeEvent>::with_user_event();
@@ -275,7 +313,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
             TURN_QUEUED.store(false, std::sync::atomic::Ordering::Release);
         }
     }));
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     let inspect = if let Some(path) = args.inspect_socket.as_deref() {
         let wake_proxy = proxy.clone();
         let wake: crate::runtime::Waker = std::sync::Arc::new(move || {
@@ -327,7 +365,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         deferred_flash_quit: Default::default(),
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         dev_state: None,
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         inspect,
     };
     crate::open_url::incoming::prepare();
@@ -375,7 +413,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         windows.session_lock.forget_wayland();
         crate::platform::wayland::teardown::shutdown_globals();
         #[cfg(x11)]
-        crate::platform::x11::drag_source::shutdown();
+        crate::drag_out::shutdown_x11();
     }
     // The windows' interaction timing queued its last rollups as they closed.
     crate::tooling::interaction::flush();

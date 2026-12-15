@@ -27,9 +27,6 @@ license = "MIT"
 name = "rune_preview"
 path = "src/lib.rs"
 
-[dependencies.blake3]
-version = "1"
-
 [dependencies.serde_json]
 version = "1"
 

@@ -8,60 +8,197 @@
 //! `load_with_limits` (full size) and `load_scaled_with_limits` (fitted to the display box)
 //! animate: animations up to `threshold` stay eager in memory, while larger ones retain frame 0,
 //! the encoded bytes, and at most two decoded frames driven by the shared `rune-anim` thread.
+//!
+//! When every animated codec feature is disabled (`gif`, `webp`, and `png` on native; `png` and
+//! `web-browser` on `wasm32-unknown-unknown`), the internal multi-frame streaming, timing, and
+//! transport submodules are compiled out and replaced with lightweight uninhabited/stateful stubs.
 
 use std::sync::Arc;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png", test)
+))]
 use std::sync::Weak;
 
+use super::{Decoded, ImageError, ImageLimits, Mip, MipChain};
+
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
 pub(crate) mod clock;
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
 pub(crate) mod control;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif"))]
 mod control_tests;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+))]
 mod decode;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+))]
+mod frames;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 mod pause_tests;
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
 pub(crate) mod scan;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png", test)
+))]
 pub(crate) mod stream;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(any(
+    test,
+    not(any(
+        feature = "png",
+        all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    ))
+))]
+mod stub;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif"))]
 mod tests;
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
 pub(crate) mod web;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png", test)
+))]
 mod worker;
 
-pub use control::AnimationControl;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
-pub(super) use decode::{AnimatedFirstFrame, decode_first_frame_rgba, decode_with_limits};
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(super) use decode::{CodecFrames, Kind, decode_frame_mips, open_frames};
+#[cfg(not(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+)))]
+pub(crate) use stub::{Motion, clock, control};
+#[cfg(not(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+)))]
+#[allow(unused_imports)]
+pub(crate) use stub::web;
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    not(any(feature = "gif", feature = "webp", feature = "png", test))
+))]
+pub(crate) use stub::StreamMotion;
 
-use super::{Decoded, ImageError, ImageLimits, Mip, MipChain};
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub use control::AnimationControl;
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+))]
+pub(super) use decode::{AnimatedFirstFrame, decode_first_frame_rgba, decode_with_limits};
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png")
+))]
+pub(super) use decode::{decode_frame_mips, open_frames};
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png")
+))]
+pub(super) use frames::{CodecFrames, RawAnimFrame};
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png", test)
+))]
 pub(crate) use stream::StreamMotion;
+
+/// Which animated format `bytes` sniff as for Rust decoding. A web build hands GIF and WebP to
+/// the browser (WebCodecs `ImageDecoder` when available, falling back to `createImageBitmap`).
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum Kind {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    Gif,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    WebP,
+    Png,
+}
 
 /// Decoded pixels the frames of one eager animation may take, mips included; above this an
 /// eager load shows its first frame still.
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
 pub(crate) const BUDGET: u64 = 256 << 20;
 
 /// Approximate CPU bytes retained by one animation frame's mip chain (`w * h * 4 * 4/3`).
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
 pub(crate) fn eager_frame_bytes(width: u32, height: u32) -> u64 {
     (u64::from(width) * u64::from(height) * 16 / 3).max(1)
 }
 
 /// Maximum total bytes an eager animation may retain under `limits`.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(crate) fn eager_animation_budget(limits: ImageLimits) -> u64 {
     let cap = BUDGET.min(limits.max_alloc());
     limits.stream_animations_over().map_or(cap, |t| t.min(cap))
 }
 
 /// Whether `frame_count` frames of `per_frame` bytes fit within `eager_budget`.
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
 pub(crate) fn fits_eager_budget(frame_count: usize, per_frame: u64, eager_budget: u64) -> bool {
     (frame_count as u64).saturating_mul(per_frame) <= eager_budget
 }
 
 /// Eagerly decoded frames after frame 0 (which lives in `Decoded::mips`) and frame timing.
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
 pub(crate) struct EagerMotion {
     /// Frames 1.. as lazy mip chains (mip 0 eager, sub-mips built on first downscaled draw).
     pub frames: Vec<MipChain>,
@@ -73,13 +210,29 @@ pub(crate) struct EagerMotion {
 }
 
 /// Animation playback data attached to a [`Decoded`] image.
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
 pub(crate) enum Motion {
     Eager(EagerMotion),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png")), allow(dead_code))]
     Stream(Arc<StreamMotion>),
 }
 
 /// Result of reconstructing a slot's pixels in `Backing::Gpu` mode.
+#[cfg_attr(
+    not(any(
+        feature = "png",
+        all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+        test
+    )),
+    allow(dead_code)
+)]
 pub(crate) enum ReconstructedFrame<'a> {
     Borrowed(&'a MipChain),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -93,6 +246,12 @@ pub(crate) enum ReconstructedFrame<'a> {
 
 /// Frame index at `t` seconds after playback started, and when (on the same clock) the next
 /// frame shows; `None` once the last play has ended.
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
 pub(crate) fn at_ends(ends: &[f64], plays: Option<u32>, t: f64) -> (usize, Option<f64>) {
     let last = ends.len() - 1;
     let period = ends[last];
@@ -105,6 +264,12 @@ pub(crate) fn at_ends(ends: &[f64], plays: Option<u32>, t: f64) -> (usize, Optio
     (i, Some(play * period + ends[i]))
 }
 
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+))]
 impl Motion {
     pub(crate) fn eager(frames: Vec<MipChain>, ends: Vec<f64>, plays: Option<u32>) -> Self {
         Self::Eager(EagerMotion { frames, ends, plays })
@@ -296,6 +461,7 @@ impl Motion {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn is_stream(&self) -> bool {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         { matches!(self, Motion::Stream(_)) }
@@ -304,6 +470,7 @@ impl Motion {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn eager_frames(&self) -> Option<&[MipChain]> {
         match self {
             Motion::Eager(m) => Some(&m.frames),
@@ -313,6 +480,26 @@ impl Motion {
     }
 }
 
+#[cfg(not(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+)))]
+#[allow(dead_code)]
+pub(crate) enum AnimatedFirstFrame {
+    NotAnimated,
+    Done(Result<(u32, u32, Vec<u8>, crate::ColorGamut), ImageError>),
+}
+
+#[cfg(not(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+)))]
+#[allow(dead_code)]
+#[inline]
+pub(super) fn decode_first_frame_rgba(_bytes: &[u8], _limits: ImageLimits) -> AnimatedFirstFrame {
+    AnimatedFirstFrame::NotAnimated
+}
+
 /// Outcome of attempting an animated decode.
 pub(crate) enum AnimatedDecode {
     /// Bytes are not an animated format (or have only one frame in the header); decode as still.
@@ -320,13 +507,22 @@ pub(crate) enum AnimatedDecode {
     /// Nobody holds the image handle anymore; stop without falling back or waking.
     Cancelled,
     /// Animation decoding finished (either animated or fell back to frame 0 still, or failed).
-    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            feature = "png",
+            all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+        )),
+        allow(dead_code)
+    )]
     Done(Result<Decoded, ImageError>),
 }
 
-/// Without the `png` feature on `wasm32`, animated formats decode in the browser (WebCodecs
-/// `ImageDecoder` where available, falling back to `createImageBitmap`'s first frame).
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")))]
+/// Without any Rust animated codec enabled (`gif`, `webp`, or `png` on native; `png` on
+/// `wasm32`), animated decoding defers to the still/disabled-codec path (or the browser on web).
+#[cfg(not(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+)))]
 pub(super) fn decode_with_limits(
     _bytes: &Arc<[u8]>,
     _max_px: Option<u32>,

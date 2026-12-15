@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::{Effect, Event, SYNC_INTERVAL, State, step};
+use super::{Effect, Event, MOTION_MAX_DEFER, SYNC_INTERVAL, State, step};
 use crate::a11y::AccessibilityLink;
 use crate::a11y::tests_support::ak_node;
 use crate::{Cx, El, Env, LiveRegion, Runtime, Tx, col, el, text};
@@ -228,6 +228,7 @@ fn paced_link_coalesces_back_to_back_poll_commits_without_reveal_and_flushes_urg
                     .role("dialog")
                     .label("Alert")
                     .size(200.0, 100.0)
+                    .transition(crate::Transition::none())
                     .modal(true, |s: &mut PollStreamApp| s.modal_open = false),
             );
         }
@@ -520,6 +521,7 @@ fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_moti
                     .role("dialog")
                     .label("Proxy Modal")
                     .a11y_modal()
+                    .transition(crate::Transition::none())
                     .size(200.0, 80.0),
             );
         }
@@ -631,25 +633,35 @@ fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_moti
     );
     assert_eq!(throttle, State::Rest);
 
-    rt.touch(1, TouchPhase::Started, 140.0, 200.0, 0.0);
+    let sc_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("scroller"))
+        .expect("scroller")
+        .rect;
+    let (sx, sy) = (
+        sc_rect[0] + sc_rect[2] * 0.5,
+        sc_rect[1] + sc_rect[3] * 0.8,
+    );
+    rt.touch(1, TouchPhase::Started, sx, sy, 0.0);
     rt.frame(1.0 / 60.0);
-    rt.touch(1, TouchPhase::Moved, 140.0, 160.0, 0.016);
+    rt.touch(1, TouchPhase::Moved, sx, sy - 40.0, 0.016);
     rt.frame(1.0 / 60.0);
     assert!(rt.core().a11y_scroll_active());
     assert!(
         link.update_paced(rt.core_mut(), &mut throttle, t_scroll)
-            .is_some()
+            .is_none()
     );
     assert_eq!(
         throttle,
-        State::Cooldown {
-            last_sync: t_scroll
+        State::Defer {
+            cap_due: t_scroll + MOTION_MAX_DEFER
         }
     );
 
-    // Hold a scroll update inside 80 ms, then end scroll and let motion settle while a poll commit
-    // also lands.
-    rt.touch(1, TouchPhase::Moved, 140.0, 130.0, 0.032);
+    // Hold scroll updates in Defer with only the 1000 ms safety cap, then end scroll and let
+    // motion settle while a poll commit also lands.
+    rt.touch(1, TouchPhase::Moved, sx, sy - 70.0, 0.032);
     rt.frame(1.0 / 60.0);
     assert!(
         link.update_paced(
@@ -661,12 +673,13 @@ fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_moti
     );
     assert_eq!(
         throttle,
-        State::Holding {
-            due: t_scroll + SYNC_INTERVAL
+        State::Defer {
+            cap_due: t_scroll + MOTION_MAX_DEFER
         }
     );
+    assert_eq!(throttle.deadline(), Some(t_scroll + MOTION_MAX_DEFER));
 
-    rt.touch(1, TouchPhase::Ended, 140.0, 130.0, 0.048);
+    rt.touch(1, TouchPhase::Ended, sx, sy - 70.0, 0.048);
     for _ in 0..360 {
         rt.frame(1.0 / 60.0);
         if !rt.core().a11y_motion_active() {
@@ -722,7 +735,7 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
             .child(
                 el().key("tag-btn")
                     .role("button")
-                    .label(format!("Tag {}", s.tag))
+                    .label(format!("Tag {} ({})", s.tag, s.clicks))
                     .size(120.0, 30.0)
                     .focusable(true)
                     .on_press(|s: &mut MotionApp| s.clicks += 1),
@@ -807,7 +820,7 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
         "non-animated click must flush immediately"
     );
 
-    // 2. Layout spring animation arms `a11y_motion_active` and paces non-urgent commits.
+    // 2. Layout spring animation arms `a11y_motion_active` and defers non-urgent commits.
     rt.update(|s, tx| {
         s.width = 220.0;
         tx.motion(Spring::new(0.35, 0.0));
@@ -815,8 +828,9 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
     rt.frame(1.0 / 60.0);
     assert!(rt.core().animating, "spring transition must be animating");
     assert!(rt.core().a11y_motion_active(), "spring animation must set motion_active");
-    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_some());
-    assert_eq!(throttle, State::Cooldown { last_sync: t0 });
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_none());
+    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
     rt.update(|s, _| s.tag += 1);
     rt.frame(1.0 / 60.0);
@@ -824,9 +838,33 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
     assert!(
         link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(16))
             .is_none(),
-        "non-urgent commit during active spring animation must be paced"
+        "non-urgent commit during active spring animation must stay deferred"
     );
-    assert_eq!(throttle.deadline(), Some(t0 + SYNC_INTERVAL));
+    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
+
+    // 2b. User pointer input (CommitWhy::INPUT) during active spring animation flushes at 0 ms,
+    //     while the next geometry-only spring tick stays deferred in State::Defer.
+    rt.pointer_move(bx, by);
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 2);
+    assert!(rt.core().a11y_motion_active());
+    assert!(crate::a11y::tree::dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    let t_input = t0 + Duration::from_millis(20);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_input).is_some(),
+        "CommitWhy::INPUT button press must flush at 0 ms during active spring animation"
+    );
+    assert_eq!(throttle, State::Defer { cap_due: t_input + MOTION_MAX_DEFER });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().a11y_motion_active());
+    assert!(!crate::a11y::tree::dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_input + Duration::from_millis(2))
+            .is_none(),
+        "geometry-only spring tick after CommitWhy::INPUT must remain deferred"
+    );
 
     // 3. Urgent accessibility events flush at 0 ms even during active spring animation:
     //    focus move, editable-field typing & caret/selection move, live-text update, live-region

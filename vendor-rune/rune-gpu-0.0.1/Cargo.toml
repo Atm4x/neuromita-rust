@@ -24,20 +24,37 @@ readme = false
 license = "MIT"
 
 [features]
-default = ["metal-backend"]
+default = [
+    "gles",
+    "metal-backend",
+    "metal-ray-query",
+    "metal-wgsl-compiler",
+    "wgpu-metal-fallback",
+]
+gles = ["dep:wgpu-core"]
 metal-backend = [
-    "dep:blake3",
     "dep:libc",
     "dep:objc2-core-foundation",
     "dep:objc2-core-graphics",
     "dep:objc2-foundation",
     "dep:objc2-metal",
     "dep:objc2-quartz-core",
-    "dep:parking_lot",
-    "dep:raw-window-metal",
+]
+metal-ray-query = [
+    "objc2-metal?/MTLAccelerationStructure",
+    "objc2-metal?/MTLAccelerationStructureCommandEncoder",
+    "objc2-metal?/MTLAccelerationStructureTypes",
+    "objc2-metal?/MTLResidencySet",
+]
+metal-wgsl-compiler = [
+    "dep:naga",
     "dep:wgpu-naga-bridge",
 ]
 test-gpu-counters = ["wgpu/counters"]
+wgpu-metal-fallback = [
+    "wgpu/metal",
+    "metal-wgsl-compiler",
+]
 
 [lib]
 name = "rune_gpu"
@@ -61,7 +78,6 @@ path = '..\rune-staging'
 version = "~30.0.1"
 features = [
     "std",
-    "parking_lot",
     "wgsl",
 ]
 default-features = false
@@ -75,9 +91,6 @@ default-features = false
 version = "~30.0.1"
 features = ["webgpu"]
 default-features = false
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.pollster]
-version = "1"
 
 [target.'cfg(target_os = "android")'.dependencies.wgpu]
 version = "~30.0.1"
@@ -94,9 +107,10 @@ features = [
     "staging",
 ]
 
-[target.'cfg(target_os = "linux")'.dependencies.wgpu]
+[target.'cfg(target_os = "linux")'.dependencies.wgpu-core]
 version = "~30.0.1"
 features = ["gles"]
+optional = true
 default-features = false
 
 [target.'cfg(target_os = "windows")'.dependencies.wgpu]
@@ -121,13 +135,18 @@ features = [
 version = "0.61"
 features = ["Win32_Graphics_Gdi"]
 
-[target.'cfg(target_vendor = "apple")'.dependencies.blake3]
-version = "1"
-optional = true
-
 [target.'cfg(target_vendor = "apple")'.dependencies.libc]
 version = "0.2.190"
 optional = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies.naga]
+version = "~30.0.1"
+features = [
+    "msl-out",
+    "wgsl-in",
+]
+optional = true
+default-features = false
 
 [target.'cfg(target_vendor = "apple")'.dependencies.objc2]
 version = "0.6"
@@ -158,12 +177,19 @@ features = [
     "std",
     "NSArray",
     "NSData",
+    "NSDictionary",
     "NSError",
+    "NSGeometry",
+    "NSKeyValueObserving",
+    "NSObjCRuntime",
     "NSObject",
     "NSProcessInfo",
     "NSRange",
     "NSString",
+    "NSThread",
     "NSURL",
+    "NSValue",
+    "objc2-core-foundation",
 ]
 optional = true
 default-features = false
@@ -172,10 +198,6 @@ default-features = false
 version = "0.3"
 features = [
     "std",
-    "MTLAccelerationStructure",
-    "MTLAccelerationStructureCommandEncoder",
-    "MTLAccelerationStructureTypes",
-    "MTLAllocation",
     "MTLArgument",
     "MTLBinaryArchive",
     "MTLBlitCommandEncoder",
@@ -197,7 +219,6 @@ features = [
     "MTLRenderCommandEncoder",
     "MTLRenderPass",
     "MTLRenderPipeline",
-    "MTLResidencySet",
     "MTLResource",
     "MTLSampler",
     "MTLStageInputOutputDescriptor",
@@ -223,20 +244,9 @@ features = [
 optional = true
 default-features = false
 
-[target.'cfg(target_vendor = "apple")'.dependencies.parking_lot]
-version = "0.12"
-optional = true
-
-[target.'cfg(target_vendor = "apple")'.dependencies.raw-window-metal]
-version = "1.1"
-optional = true
-
 [target.'cfg(target_vendor = "apple")'.dependencies.wgpu]
 version = "~30.0.1"
-features = [
-    "metal",
-    "custom",
-]
+features = ["custom"]
 default-features = false
 
 [target.'cfg(target_vendor = "apple")'.dependencies.wgpu-naga-bridge]

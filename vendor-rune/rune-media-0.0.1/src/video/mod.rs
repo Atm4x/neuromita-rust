@@ -59,12 +59,12 @@ use self::linux as backend;
 mod macos;
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
 use macos as backend;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
 pub(crate) mod nv12;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
 mod pcm;
-#[cfg(any(target_os = "windows", test))]
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+#[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(dead_code))]
 mod playout;
 #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
 mod phases;
@@ -77,9 +77,21 @@ mod thumbnails;
 mod turn;
 #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
 mod virtual_plan;
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", target_os = "android", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(not(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux",
+    target_os = "android",
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
+)))]
 mod unsupported;
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", target_os = "android", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(not(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux",
+    target_os = "android",
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
+)))]
 use unsupported as backend;
 mod waker;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
@@ -87,10 +99,48 @@ mod waker;
 mod web;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use self::web as backend;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod windows;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 use self::windows as backend;
+#[cfg(all(target_os = "windows", not(feature = "windows-media")))]
+mod windows {
+    use super::Shared;
+    use crate::native_surface::NativeSurface;
+    use std::sync::Arc;
+
+    /// Stub handle exposed on Windows when `windows-media` is disabled so `rune`'s Win32 video
+    /// layer bridge compiles without Media Foundation or WASAPI bindings.
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LayerSurface {
+        /// Unique among the process's layers, never 0.
+        pub id: u64,
+        pub handle: usize,
+    }
+
+    /// Stub layer status returned on Windows when `windows-media` is disabled.
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct LayerStatus {
+        pub surface: Option<LayerSurface>,
+        pub showing: bool,
+        pub running: bool,
+        pub refused: bool,
+    }
+
+    pub(crate) fn release_removed_device() {}
+
+    pub(crate) fn layer(_: &Arc<Shared>, _: Option<(u32, u32)>) -> LayerStatus {
+        LayerStatus { refused: true, ..LayerStatus::default() }
+    }
+
+    pub(crate) fn layer_showing(_: &Arc<Shared>, _: (u32, u32)) -> bool {
+        false
+    }
+
+    pub(crate) fn unlayer(_: &Arc<Shared>, _: &NativeSurface) {}
+}
 
 pub(crate) use control::Control;
 pub use control::fold;
@@ -131,7 +181,7 @@ pub(crate) use macos::test_frames;
 use crate::native_surface::{ByteFrame, NativeSurface};
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 /// Fallback seconds per frame for internal snapping when a stream reports no positive rate.
 pub(crate) const DEFAULT_FRAME: f64 = 1.0 / 30.0;
@@ -157,7 +207,7 @@ pub(crate) struct VirtualFrameRequest {
 #[cfg_attr(
     not(any(
         all(target_os = "macos", feature = "macos-media"),
-        target_os = "windows",
+        all(target_os = "windows", feature = "windows-media"),
         target_os = "linux",
         target_os = "android"
     )),
@@ -227,11 +277,11 @@ static BACKEND: Backend = Backend {
     pull: backend::pull,
     due: backend::due,
     #[cfg(target_os = "windows")]
-    layer: backend::layer,
+    layer: windows::layer,
     #[cfg(target_os = "windows")]
-    layer_showing: backend::layer_showing,
+    layer_showing: windows::layer_showing,
     #[cfg(target_os = "windows")]
-    unlayer: backend::unlayer,
+    unlayer: windows::unlayer,
 };
 
 /// Windows: shows shared's video in a compositor layer, or (None) asks for none.
@@ -250,19 +300,88 @@ pub fn layer_showing(shared: &Arc<Shared>, size: (u32, u32)) -> bool { (shared.b
 #[doc(hidden)]
 pub fn unlayer(shared: &Arc<Shared>, surface: &NativeSurface) { (shared.backend.unlayer)(shared, surface) }
 
+/// Coordinates one-shot live playback activation (`enable_playback`) with lazy backend hook
+/// registration (`register_enable_hook`) so:
+/// 1. Binaries that never construct a [`Player`] never statically reference `backend::enable()`.
+/// 2. Regardless of call order or concurrent races between `enable_playback()` and the first
+///    `Player::create`, the registered backend hook runs **strictly once** once both have happened.
+struct PlaybackGate {
+    enabled: AtomicBool,
+    ran: AtomicBool,
+    hook: OnceLock<fn()>,
+}
+
+impl PlaybackGate {
+    const fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            ran: AtomicBool::new(false),
+            hook: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn register(&self, hook: fn()) {
+        if self.hook.get().is_some() {
+            return;
+        }
+        self.register_cold(hook);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn register_cold(&self, hook: fn()) {
+        let _ = self.hook.get_or_init(|| hook);
+        // Pairs with the `SeqCst` fence in `enable()` so at least one side observes both
+        // `enabled == true` and `hook == Some(...)` under concurrent execution.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.try_run();
+    }
+
+    fn enable(&self) {
+        self.enabled.store(true, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.try_run();
+    }
+
+    fn try_run(&self) {
+        if !self.ran.load(Ordering::Acquire)
+            && self.enabled.load(Ordering::Acquire)
+            && let Some(&hook) = self.hook.get()
+            && !self.ran.swap(true, Ordering::AcqRel)
+        {
+            hook();
+        }
+    }
+}
+
 /// Set once a window event loop runs. Until then (headless runs, tests) no player is created.
-static PLAYBACK: AtomicBool = AtomicBool::new(false);
+static PLAYBACK_GATE: PlaybackGate = PlaybackGate::new();
+
+#[inline]
+pub(super) fn register_enable_hook() {
+    PLAYBACK_GATE.register(backend::enable);
+}
 
 /// Called by the windowed shell before its event loop starts.
 #[doc(hidden)]
 pub fn enable_playback() {
-    if !PLAYBACK.swap(true, Ordering::AcqRel) {
-        backend::enable();
-    }
+    PLAYBACK_GATE.enable();
 }
 
-pub(crate) fn playback_enabled() -> bool {
-    PLAYBACK.load(Ordering::Acquire)
+#[doc(hidden)]
+pub fn playback_enabled() -> bool {
+    PLAYBACK_GATE.is_enabled()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn note_surface_submitted(shared: &Shared, frame_id: u64) {
+    linux::note_surface_submitted(shared, frame_id);
 }
 
 /// Headless: the clock of the runtime stepping on this thread, and the audio clips made here.
@@ -323,12 +442,103 @@ mod mac_pip_state;
 #[allow(dead_code)]
 mod mac_playback;
 #[cfg(test)]
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(all(target_os = "windows", feature = "windows-media")))]
 #[path = "windows/machine.rs"]
 #[allow(dead_code)]
 mod win_machine;
 #[cfg(test)]
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(all(target_os = "windows", feature = "windows-media")))]
 #[path = "windows/audio/endpoint.rs"]
 #[allow(dead_code)]
 mod win_audio_endpoint;
+
+#[cfg(test)]
+mod playback_gate_tests {
+    use super::PlaybackGate;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn register_before_enable_runs_hook_strictly_once() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn hook() {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        CALLS.store(0, Ordering::SeqCst);
+
+        let gate = PlaybackGate::new();
+        assert!(!gate.is_enabled());
+        gate.register(hook);
+        gate.register(hook);
+        assert!(!gate.is_enabled());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+
+        gate.enable();
+        assert!(gate.is_enabled());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        gate.enable();
+        gate.register(hook);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn enable_before_register_runs_hook_strictly_once() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn hook() {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        CALLS.store(0, Ordering::SeqCst);
+
+        let gate = PlaybackGate::new();
+        gate.enable();
+        gate.enable();
+        assert!(gate.is_enabled());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+
+        gate.register(hook);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        gate.register(hook);
+        gate.enable();
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn concurrent_register_and_enable_runs_hook_strictly_once() {
+        use std::sync::{Arc, Barrier};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn hook() {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        for iter in 0..200 {
+            CALLS.store(0, Ordering::SeqCst);
+            let gate = Arc::new(PlaybackGate::new());
+            let barrier = Arc::new(Barrier::new(4));
+            let mut handles = Vec::with_capacity(4);
+            for role in 0..4 {
+                let g = Arc::clone(&gate);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    if role % 2 == 0 {
+                        g.register(hook);
+                    } else {
+                        g.enable();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("gate race thread");
+            }
+            assert!(gate.is_enabled(), "iter {iter}: gate must be enabled");
+            assert_eq!(
+                CALLS.load(Ordering::SeqCst),
+                1,
+                "iter {iter}: enable hook must run strictly once across concurrent callers",
+            );
+        }
+    }
+}

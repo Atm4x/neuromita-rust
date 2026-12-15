@@ -529,6 +529,19 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
         return;
     }
 
+    // Deferred overscan fill above can already prime `remount_clean_scrollport`; run one regular
+    // commit so the first scroll remount performs a full interior scan before the second skips it.
+    rt_cand.update(|s, tx| {
+        s.tick += 1;
+        tx.instant();
+    });
+    rt_ref.update(|s, tx| {
+        s.tick += 1;
+        tx.instant();
+    });
+    rt_cand.frame(DT);
+    rt_ref.frame(DT);
+
     // Scroll until the first bounded remount runs (full interior scan) and then a consecutive
     // second bounded remount runs (skips clean staying `ReusedSpan` subtrees).
     let mut first_visited = None;
@@ -700,8 +713,20 @@ fn retry_aborted_remount_never_publishes_clean_scrollport_and_revalidates_cleanl
         let outcome = m.remount_virtuals(
             text,
             crate::runtime::commit::remount::RemountBoundaryEnv::default(),
+            false,
         );
         if matches!(outcome, crate::runtime::commit::remount::RemountOutcome::Retry) {
+            let (ref_core, ref_app) = rt_ref.split_mut();
+            let (ref_m, ref_text) = ref_core.measurement(&ref_app, true);
+            let ref_outcome = ref_m.remount_virtuals(
+                ref_text,
+                crate::runtime::commit::remount::RemountBoundaryEnv::default(),
+                false,
+            );
+            assert!(matches!(
+                ref_outcome,
+                crate::runtime::commit::remount::RemountOutcome::Retry
+            ));
             saw_retry = true;
             assert!(
                 rt_cand.core().commit.memo.remount_clean_scrollport.is_none(),
@@ -721,4 +746,132 @@ fn retry_aborted_remount_never_publishes_clean_scrollport_and_revalidates_cleanl
     rt_ref.frame(DT);
     while rt_cand.frame(DT) | rt_ref.frame(DT) {}
     assert_bit_exact_parity(&rt_cand, &rt_ref, (320.0, 240.0), 1.0, "post-retry parity");
+}
+
+#[test]
+fn contained_pin_inside_unclipped_relative_row_admits_bounded_remount_and_escaping_rejects() {
+    use rune_taffy::prelude::{CompactStyle, Position, Style};
+
+    fn pinned_view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                300,
+                32.0,
+                |_: &(), i| Cow::Owned(format!("r-{i}")),
+                |_: &(), i| {
+                    // Unclipped default `Position::Relative` row with `.pin(...)` badges.
+                    row()
+                        .w_full()
+                        .h(32.0)
+                        .child(text(format!("Row {i}")).font(TextStyle::new(13.0, 400.0)))
+                        .child(
+                            el().key("badge")
+                                .pin(None, Some(4.0), Some(8.0), None)
+                                .size(16.0, 16.0),
+                        )
+                        .child(
+                            el().key("overhang")
+                                .pin(None, None, Some(0.0), Some(-6.0))
+                                .size(24.0, 10.0),
+                        )
+                },
+            );
+        col().size(400.0, 300.0).child(
+            col()
+                .key("vp")
+                .size(400.0, 300.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        )
+    }
+
+    let mut rt_cand = Runtime::new((), pinned_view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new((), pinned_view, (400.0, 300.0), Env::new(true, 1.0));
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    rt_cand.stats.bounded_remounts = 0;
+    rt_cand.stats.remount_blocked_interior_hazard = 0;
+    for step in 0..16 {
+        rt_cand.wheel(200.0, 150.0, -110.0);
+        rt_ref.wheel(200.0, 150.0, -110.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (400.0, 300.0),
+            1.0,
+            &format!("unclipped-relative-pin step {step}"),
+        );
+    }
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.bounded_remounts > 0,
+            "contained .pin() inside unclipped Position::Relative row must admit bounded remount: {:?}",
+            rt_cand.stats
+        );
+        assert_eq!(rt_cand.stats.remount_blocked_interior_hazard, 0);
+    }
+
+    // Conversely, when every ancestor up to and including `new_scroll_idx` is `Position::Static`,
+    // the containing block escapes above `new_scroll_idx` and `validate_interior_node` must reject.
+    fn make_static(mut e: El) -> El {
+        let mut st = Style::from(&e.style);
+        st.position = Position::Static;
+        e.style = CompactStyle::from(st);
+        e
+    }
+    fn escaping_view(_: &(), _: &mut Cx<()>) -> El {
+        let inner_row = make_static(
+            row().key("static-row").w_full().h(32.0).child(
+                el().key("escaping-pin")
+                    .pin(Some(4.0), Some(4.0), None, None)
+                    .size(16.0, 16.0),
+            ),
+        );
+        let vp = make_static(
+            col()
+                .key("vp")
+                .size(400.0, 300.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(inner_row),
+        );
+        col().size(400.0, 300.0).child(vp)
+    }
+
+    let mut rt_esc = Runtime::new((), escaping_view, (400.0, 300.0), Env::new(true, 1.0));
+    rt_esc.frame(0.0);
+    let core = rt_esc.core();
+    let vp_idx = core
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("vp"))
+        .expect("vp");
+    let pin_idx = core
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("escaping-pin"))
+        .expect("escaping-pin");
+    assert_eq!(
+        super::validate_interior_node(
+            &core.commit.layout,
+            &core.tree.nodes,
+            vp_idx,
+            &core.tree.nodes[pin_idx],
+        ),
+        Err(super::RemountBoundaryBlocker::InteriorHazard),
+        "Position::Absolute escaping above static scrollport must still be rejected"
+    );
 }

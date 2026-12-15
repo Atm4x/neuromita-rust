@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use parley::fontique::{Blob, Collection, FamilyId};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::{blobs, register_blob, system_fonts_enabled};
 use crate::fonts::aliases::FamilyAliases;
@@ -86,6 +86,20 @@ impl LoadedFiles {
         match &self.inner {
             LoadedFilesInner::Private(map) => loaded_map_heap_bytes(map),
             LoadedFilesInner::Shared(_) => 0,
+        }
+    }
+
+    /// Heap bytes owned by the shared loaded-files table (`0` when private).
+    pub(crate) fn shared_heap_bytes(&self) -> usize {
+        match &self.inner {
+            LoadedFilesInner::Private(_) => 0,
+            LoadedFilesInner::Shared(shared) => {
+                if shared.count.load(Ordering::Acquire) == 0 {
+                    return 0;
+                }
+                let guard = shared.table.lock().unwrap_or_else(|e| e.into_inner());
+                loaded_map_heap_bytes(&guard.files)
+            }
         }
     }
 

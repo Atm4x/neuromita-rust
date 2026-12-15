@@ -231,17 +231,29 @@ impl Measurement<'_> {
         }
         for plan in plans {
             for i in (plan.new_idx + 1)..plan.new_subtree_end {
-                layout_spliced_node_text(taffy, text, nodes, self.tables, i, false, scale);
+                layout_spliced_node_text(taffy, text, nodes, self.tables, i, false, false, scale);
             }
         }
         for &new_idx in &scan.relayout_text {
-            layout_spliced_node_text(taffy, text, nodes, self.tables, new_idx, true, scale);
+            let reflow_relaid = self
+                .reflow_widths
+                .filter(|m| !m.is_empty())
+                .is_some_and(|m| m.contains_key(&nodes[new_idx].id));
+            layout_spliced_node_text(taffy, text, nodes, self.tables, new_idx, true, reflow_relaid, scale);
+        }
+        if let Some(rw) = self.reflow_widths.filter(|m| !m.is_empty()) {
+            for (&id, r) in rw {
+                if let Some(&i) = self.node_index.get(&id)
+                    && (r.live || r.width != nodes[i].local.w)
+                    && !plans.iter().any(|p| i > p.new_idx && i < p.new_subtree_end)
+                    && !scan.relayout_text.contains(&i)
+                {
+                    layout_spliced_node_text(taffy, text, nodes, self.tables, i, true, true, scale);
+                }
+            }
         }
         if text.text_epoch() != text_epoch {
             return false;
-        }
-        if scan.any_kept_text && self.committing {
-            text.touch_kept_layouts();
         }
         true
     }
@@ -282,6 +294,7 @@ fn place_spliced_subtree(
 
 /// Lays out text and inline children for one node on the subtree-layout splice path, matching
 /// `relayout::solve`.
+#[allow(clippy::too_many_arguments)]
 fn layout_spliced_node_text(
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
@@ -289,6 +302,7 @@ fn layout_spliced_node_text(
     tables: &mut types::NodeTables,
     i: usize,
     is_reused: bool,
+    reflow_relaid: bool,
     scale: f32,
 ) {
     let Some(spec) = nodes[i].text_spec() else {
@@ -306,6 +320,9 @@ fn layout_spliced_node_text(
             nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
             if has_inline {
                 inline::place_inline_children(taffy, text, nodes, tables, i, scale);
+                if reflow_relaid {
+                    inline::bump_inline_descendant_epochs(nodes, i);
+                }
             }
             return;
         }
@@ -317,11 +334,14 @@ fn layout_spliced_node_text(
         text_layout::release_non_paragraph_layout(&mut nodes[i]);
     }
     relayout::lay_out_text(text, &mut nodes[i], tables, w, scale);
-    if !epoch_bumped && nodes[i].text_epoch() != prev_text_epoch {
+    if !epoch_bumped && (reflow_relaid || nodes[i].text_epoch() != prev_text_epoch) {
         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
     }
     if has_inline {
         inline::place_inline_children(taffy, text, nodes, tables, i, scale);
+        if reflow_relaid {
+            inline::bump_inline_descendant_epochs(nodes, i);
+        }
     }
 }
 
@@ -331,7 +351,6 @@ pub(super) struct UntouchedScan {
     text_epoch: u64,
     scale_bits: u32,
     pub(super) has_external_dep: bool,
-    pub(super) any_kept_text: bool,
     pub(super) relayout_text: Vec<usize>,
 }
 
@@ -341,7 +360,6 @@ impl UntouchedScan {
             text_epoch,
             scale_bits,
             has_external_dep: false,
-            any_kept_text: false,
             relayout_text: Vec::new(),
         }
     }
@@ -350,6 +368,9 @@ impl UntouchedScan {
     pub(super) fn record(&mut self, n: &Node, new_idx: usize) {
         if node_has_external_layout_dep(n) {
             self.has_external_dep = true;
+        }
+        if n.deferred_offscreen() {
+            return;
         }
         if let Some(spec) = n.text_spec() {
             if n.text_epoch() != self.text_epoch {
@@ -365,9 +386,7 @@ impl UntouchedScan {
                         && spec.cold.advance_in.is_none()
                         && spec.shape().is_some_and(|(sb, _)| sb == self.scale_bits)
                 };
-                if can_keep {
-                    self.any_kept_text = true;
-                } else {
+                if !can_keep {
                     self.relayout_text.push(new_idx);
                 }
             }

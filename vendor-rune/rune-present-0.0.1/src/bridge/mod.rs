@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::composite::CompositeShifts;
 use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
@@ -38,6 +38,7 @@ mod pool;
 #[cfg(test)]
 mod pool_tests;
 mod pose;
+pub use pose::{ArmAttemptEvent, ArmAttemptState, step_arm_attempt};
 
 /// Maximum in-flight host drawable-to-[`FrameId`] correlations retained per window.
 const MAX_PENDING_HOST_FRAMES: usize = 64;
@@ -277,11 +278,16 @@ pub struct PresentBridge {
     pending_pose_wheel: bool,
     /// Set lazily when a wheel/trackpad gesture targets an unarmed pose-eligible retained viewport.
     lazy_pose_arm: pose::LazyPoseArmRequest,
+    /// Tracks consecutive arm-then-reject cycles with zero admitted `PoseOnly` frames.
+    pose_arm_yield: pose::PoseArmYield,
     /// Monotonic revision bumped whenever `base_instances` is saved on a normal commit.
     base_stream_rev: u64,
-    /// Last `base_stream_rev` for which host arming was already attempted (prevents re-arming on
-    /// repeated non-pose frames that did not rebuild the retained scene).
-    last_arm_attempted_rev: u64,
+    /// Whether the most recent `commit_captures` emitted a snapshot or non-empty patch.
+    last_commit_had_ops: bool,
+    /// Fingerprint of the previous frame's base stream captured in `begin_paint` before swap.
+    prev_base_fingerprint: Option<host_hit::BaseStreamFingerprint>,
+    /// Explicit state machine tracking host arming outcomes against `base_stream_rev`.
+    arm_attempt: pose::ArmAttemptState,
     /// Set when at least one pose-only frame ran in the current gesture burst so gesture end
     /// triggers a trailing hover refresh.
     pose_burst_needs_hover_refresh: bool,
@@ -390,8 +396,11 @@ impl PresentBridge {
             pose_telemetry: PoseTelemetry::default(),
             pending_pose_wheel: false,
             lazy_pose_arm: pose::LazyPoseArmRequest::Idle,
+            pose_arm_yield: pose::PoseArmYield::Healthy,
             base_stream_rev: 0,
-            last_arm_attempted_rev: 0,
+            last_commit_had_ops: true,
+            prev_base_fingerprint: None,
+            arm_attempt: pose::ArmAttemptState::Untried,
             pose_burst_needs_hover_refresh: false,
             chrome_pose_dirty: false,
             last_applied_chrome: None,
@@ -444,6 +453,29 @@ impl PresentBridge {
         !self.has_base_stream
             || self.last_composited_frame_id.is_none()
             || self.is_animating()
+            || self.has_uncomposited_frame()
+    }
+
+    /// Returns `true` when retained presentation state prevents certifying an `UploadPrefixProof`
+    /// over stationary non-retained chrome prefixes, suffixes, or interior clean spans.
+    ///
+    /// Unlike [`Self::has_busy_layers`], active presenter animation (`is_animating()`) alone does
+    /// not invalidate stationary base-stream prefixes, suffixes, or interior clean spans:
+    /// `single_retained_sig_for_frame` records moving retained layers with
+    /// `stationary_direct = false` so `compute_retained_certified_upload_prefix` leaves the moving
+    /// retained slice itself uncertified while still certifying stationary chrome before and after
+    /// it, and GPU `PoseOnly` bursts clear the renderer's `shadow_stamp` fail-closed in
+    /// `arm_pose_ui` / `disarm_pose`.
+    #[inline]
+    pub fn has_upload_prefix_blocker(&self) -> bool {
+        if self.manual_active || self.open_capture.is_some() || self.needs_snapshot {
+            return true;
+        }
+        if self.contents.is_empty() {
+            return false;
+        }
+        !self.has_base_stream
+            || self.last_composited_frame_id.is_none()
             || self.has_uncomposited_frame()
     }
 
@@ -533,12 +565,15 @@ impl PresentBridge {
         self.built_this_frame = false;
         self.reset_pose_to_full_quiet();
         if self.has_base_stream {
+            self.prev_base_fingerprint = Some(self.compute_base_fingerprint());
             core::mem::swap(instances, &mut self.base_instances);
             if let Some(base_marks) = self.base_marks.as_mut() {
                 core::mem::swap(marks, base_marks);
             }
             core::mem::swap(overlay_hits, &mut self.base_overlay_hits);
             self.has_base_stream = false;
+        } else {
+            self.prev_base_fingerprint = None;
         }
     }
 
@@ -566,6 +601,7 @@ impl PresentBridge {
     #[inline]
     pub fn clear_base_stream(&mut self) {
         self.has_base_stream = false;
+        self.prev_base_fingerprint = None;
         self.base_instances.clear();
         self.base_marks = None;
         self.base_overlay_hits.clear();

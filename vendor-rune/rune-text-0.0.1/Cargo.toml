@@ -21,19 +21,27 @@ autotests = false
 autobenches = false
 description = "GPU-free text shaping, layout, font discovery, glyph rasterization, outline filling, and icon rendering for Rune."
 readme = false
-license = "MIT"
+license = "MIT AND OFL-1.1"
 
 [features]
+autohint-shaping = ["skrifa/autohint_shaping"]
 default = [
     "embedded-fonts",
     "png",
     "svg",
+    "web-browser",
     "rune-image/default",
 ]
 embedded-fonts = []
 png = ["rune-image/png"]
 segmenter-dictionaries = ["parley/complex-scripts"]
 svg = ["rune-image/svg"]
+web-browser = [
+    "rune-image/web-browser",
+    "dep:js-sys",
+    "dep:wasm-bindgen",
+    "dep:web-sys",
+]
 woff2 = ["dep:brotli-decompressor"]
 
 [lib]
@@ -100,9 +108,6 @@ path = '..\rune-justify'
 [dependencies.rune-motion]
 path = '..\rune-motion'
 
-[dependencies.rustc-hash]
-version = "2"
-
 [dependencies.skrifa]
 version = "0.44"
 features = ["std"]
@@ -111,9 +116,6 @@ default-features = false
 [dependencies.tiny-skia-path]
 path = "../../vendor/tiny-skia-path"
 package = "rune-tiny-skia-path"
-
-[dependencies.unicode-segmentation]
-version = "1.13"
 
 [dependencies.zeno]
 version = "0.3.3"
@@ -124,7 +126,10 @@ version = "1.8"
 [dev-dependencies.serde_json]
 version = "1"
 
-[target.'cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(target_os = "windows"), not(target_os = "macos")))'.dependencies.parley]
+[dev-dependencies.unicode-segmentation]
+version = "1.13"
+
+[target.'cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(target_os = "windows"), not(target_vendor = "apple"), not(target_os = "linux")))'.dependencies.parley]
 version = "0.12"
 features = [
     "std",
@@ -139,6 +144,7 @@ default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"
+optional = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.parley_engine]
 version = "0.12"
@@ -146,6 +152,7 @@ default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
 version = "0.2"
+optional = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
 version = "0.3"
@@ -162,6 +169,7 @@ features = [
     "Path2d",
     "Window",
 ]
+optional = true
 
 [target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies.libc]
 version = "0.2.190"
@@ -170,14 +178,6 @@ version = "0.2.190"
 version = "5"
 features = ["std"]
 optional = true
-default-features = false
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.skrifa]
-version = "0.44"
-features = [
-    "std",
-    "autohint_shaping",
-]
 default-features = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.fontique]
@@ -202,11 +202,6 @@ default-features = false
 
 [target.'cfg(target_os = "macos")'.dev-dependencies.objc2]
 version = "0.6"
-
-[target.'cfg(target_os = "windows")'.dependencies.parley_engine]
-version = "0.12"
-features = ["line-dictionaries"]
-default-features = false
 
 [target.'cfg(target_os = "windows")'.dependencies.windows]
 version = "0.62"

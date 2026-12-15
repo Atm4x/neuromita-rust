@@ -32,7 +32,7 @@ frame-profile = ["rune/frame-profile"]
 markdown = ["dep:pulldown-cmark"]
 math = [
     "markdown",
-    "dep:miniz_oxide",
+    "dep:rune-core",
     "dep:skrifa",
     "dep:tiny-skia",
     "dep:wasmi",
@@ -48,7 +48,10 @@ mermaid = [
     "markdown",
     "dep:rune-mermaid",
 ]
-node-graph = ["zoom-pan"]
+node-graph = [
+    "zoom-pan",
+    "rune-headless/node-graph",
+]
 number-pad = []
 serde = ["rune-headless/serde"]
 sortable = []
@@ -80,12 +83,6 @@ version = "2"
 features = ["compiled_data"]
 default-features = false
 
-[dependencies.miniz_oxide]
-version = "0.9"
-features = ["with-alloc"]
-optional = true
-default-features = false
-
 [dependencies.procwatch]
 path = '..\procwatch'
 
@@ -96,6 +93,11 @@ default-features = false
 
 [dependencies.rune]
 path = '..\rune'
+default-features = false
+
+[dependencies.rune-core]
+path = '..\rune-core'
+optional = true
 default-features = false
 
 [dependencies.rune-headless]
@@ -117,9 +119,6 @@ version = "0.44"
 features = ["std"]
 optional = true
 default-features = false
-
-[dependencies.unicode-segmentation]
-version = "1.13"
 
 [dev-dependencies.rune]
 path = '..\rune'

@@ -30,83 +30,122 @@ avif = [
     "dep:rav1d",
     "dep:yuv",
 ]
+bmp = []
 default = [
+    "bmp",
+    "gif",
+    "icc",
+    "ico",
+    "jpeg",
+    "json",
     "pdf-preview",
     "png",
     "svg",
+    "svg-raster",
+    "web-browser",
+    "webp",
 ]
-exr = ["image?/exr"]
+exr = [
+    "dep:image",
+    "image?/exr",
+]
+gif = ["dep:gif"]
 heif = ["dep:libc"]
+icc = ["dep:moxcms"]
+ico = ["png"]
+jpeg = [
+    "dep:zune-core",
+    "dep:zune-jpeg",
+]
+json = ["rune-core/json"]
 jxl = ["dep:jxl-oxide"]
 pdf-preview = []
-png = [
-    "dep:image",
-    "dep:moxcms",
-    "dep:png",
-]
+png = ["dep:png"]
 svg = ["dep:resvg"]
+svg-raster = [
+    "svg",
+    "resvg/raster-images",
+]
+svg-text = [
+    "svg",
+    "resvg/text",
+]
 test-hooks = []
+web-browser = [
+    "dep:js-sys",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+]
+webp = ["dep:image-webp"]
 
 [lib]
 name = "rune_image"
 path = "src/lib.rs"
 
-[dependencies.blake3]
-version = "1"
+[dependencies.image]
+version = "0.25"
+optional = true
+default-features = false
+
+[dependencies.image-webp]
+version = "0.2"
+optional = true
+
+[dependencies.moxcms]
+version = "0.8"
+features = [
+    "lut",
+    "sse_shaper_paths",
+    "neon_shaper_paths",
+]
+optional = true
+default-features = false
+
+[dependencies.png]
+version = "0.18"
+optional = true
 
 [dependencies.procwatch]
 path = '..\procwatch'
 
 [dependencies.resvg]
-version = "0.50"
+path = '..\..\vendor\resvg'
 optional = true
 default-features = false
+package = "rune-resvg"
 
 [dependencies.rune-core]
 path = '..\rune-core'
 default-features = false
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.image]
+[dev-dependencies.image]
 version = "0.25"
-features = ["png"]
-optional = true
+features = [
+    "bmp",
+    "gif",
+    "ico",
+    "jpeg",
+    "png",
+    "webp",
+]
 default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.moxcms]
-version = "0.8"
-optional = true
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.png]
-version = "0.18"
 optional = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
 version = "0.2"
+optional = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen-futures]
 version = "0.4"
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.avif-parse]
-version = "2.1"
 optional = true
 
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.image]
-version = "0.25"
-features = [
-    "png",
-    "jpeg",
-    "gif",
-    "webp",
-    "bmp",
-    "ico",
-]
-default-features = false
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.jpeg-decoder]
-version = "0.3"
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.gif]
+version = "0.14"
+features = ["std"]
+optional = true
 default-features = false
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.jxl-oxide]
@@ -119,13 +158,27 @@ default-features = false
 version = "0.2.190"
 optional = true
 
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.moxcms]
-version = "0.8"
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.zune-core]
+version = "0.5"
+features = ["std"]
+optional = true
+default-features = false
 
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.png]
-version = "0.18"
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.zune-jpeg]
+version = "0.5"
+features = [
+    "std",
+    "x86",
+    "neon",
+]
+optional = true
+default-features = false
 
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.rav1d]
+[target.'cfg(not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies.avif-parse]
+version = "2.1"
+optional = true
+
+[target.'cfg(not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies.rav1d]
 version = "1.1"
 features = [
     "bitdepth_8",
@@ -134,7 +187,7 @@ features = [
 optional = true
 default-features = false
 
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.yuv]
+[target.'cfg(not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies.yuv]
 version = "0.8"
 optional = true
 

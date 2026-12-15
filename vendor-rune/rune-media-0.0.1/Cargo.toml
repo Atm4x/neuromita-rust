@@ -42,6 +42,8 @@ default = [
     "macos-media",
     "metal-backend",
     "web-video",
+    "wgpu-metal-fallback",
+    "windows-media",
     "rune-gpu/default",
 ]
 macos-media = [
@@ -60,6 +62,14 @@ web-video = [
     "dep:wasm-bindgen",
     "dep:wasm-bindgen-futures",
     "dep:web-sys",
+]
+wgpu-metal-fallback = [
+    "wgpu/metal",
+    "rune-gpu/wgpu-metal-fallback",
+]
+windows-media = [
+    "windows/Win32_Media_Audio",
+    "windows/Win32_Media_MediaFoundation",
 ]
 
 [lib]
@@ -84,6 +94,7 @@ required-features = ["macos-media"]
 name = "media_stream_windows"
 path = "tests/media_stream_windows.rs"
 harness = false
+required-features = ["windows-media"]
 
 [[test]]
 name = "native_surface_external_texture"
@@ -98,6 +109,10 @@ name = "native_surface_orient"
 path = "tests/native_surface_orient.rs"
 
 [[test]]
+name = "playback_gate"
+path = "tests/playback_gate.rs"
+
+[[test]]
 name = "step_after_seek_macos"
 path = "tests/step_after_seek_macos.rs"
 harness = false
@@ -106,6 +121,7 @@ required-features = ["macos-media"]
 [[test]]
 name = "step_after_seek_windows"
 path = "tests/step_after_seek_windows.rs"
+required-features = ["windows-media"]
 
 [[test]]
 name = "two_players_macos"
@@ -150,7 +166,6 @@ default-features = false
 version = "~30.0.1"
 features = [
     "std",
-    "parking_lot",
     "wgsl",
 ]
 default-features = false
@@ -206,8 +221,7 @@ ash = "0.38"
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.libc]
 version = "0.2.190"
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.pollster]
-version = "1"
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 
 [target.'cfg(target_os = "ios")'.dependencies.block2]
 version = "0.6"
@@ -361,12 +375,6 @@ features = [
 ]
 default-features = false
 
-[target.'cfg(target_os = "windows")'.dependencies.blake3]
-version = "1"
-
-[target.'cfg(target_os = "windows")'.dependencies.pollster]
-version = "1"
-
 [target.'cfg(target_os = "windows")'.dependencies.wgpu]
 version = "~30.0.1"
 features = ["dx12"]
@@ -381,8 +389,6 @@ features = [
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
-    "Win32_Media_Audio",
-    "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -401,11 +407,6 @@ features = [
     "Win32_Graphics_Dwm",
     "Win32_System_Performance",
 ]
-
-[target.'cfg(target_vendor = "apple")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["metal"]
-default-features = false
 
 [lints.clippy]
 assertions_on_constants = "allow"

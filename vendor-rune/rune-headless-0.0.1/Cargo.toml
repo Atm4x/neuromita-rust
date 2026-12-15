@@ -25,6 +25,7 @@ license = "MIT"
 
 [features]
 default = []
+node-graph = []
 serde = ["dep:serde"]
 
 [lib]

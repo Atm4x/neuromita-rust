@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::painted::marked;
 use super::raster::{CELL, Grid};
@@ -192,8 +192,8 @@ fn overlaps(a: &[f32; 4], b: &[f32; 4]) -> bool {
 /// An element's own finding of the same nature covers this region around frame `k`.
 fn explained(rec: &Recording, found: &[Finding], kind: &str, k: usize, rect: &[f32; 4]) -> bool {
     let kinds: &[&str] = match kind {
-        "flash" => &["flash", "flicker"],
-        "snap" => &["snap", "fade-snap", "pop-in", "pop-out", "cut-exit", "jump", "step-snap", "offset-jump", "appear-then-jump", "text-swap"],
+        "flash" => &["flash", "flicker", "ink-gap", "exit-resurrection"],
+        "snap" => &["snap", "fade-snap", "alpha-kick", "ink-gap", "raster-seam", "anchor-break", "lost-visible-anchor", "pop-in", "pop-out", "cut-exit", "jump", "step-snap", "offset-jump", "appear-then-jump", "text-swap"],
         _ => &["changes-twice", "stop-start"],
     };
     found.iter().filter(|f| kinds.contains(&f.kind) && f.frame + 1 >= k && f.frame <= k + 1).any(|f| {

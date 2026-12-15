@@ -74,6 +74,7 @@ fn input_handler_mask(n: &Node) -> u32 {
         if h.keymap.as_deref().is_some_and(|k| k.is_active()) { mask |= 1 << 21; }
         if h.has_modified_press() { mask |= 1 << 22; }
         if h.system_context_menu.is_some() { mask |= 1 << 23; }
+        if h.selection_menu.is_some() { mask |= 1 << 24; }
     }
     mask
 }
@@ -271,11 +272,29 @@ pub(super) fn check_unkeyed_shifts_release(
     new_unkeyed: &mut Vec<u32>,
     snap: &mut Vec<bool>,
 ) {
+    check_unkeyed_shifts_release_with_abs(
+        old_nodes, nodes, reused, node_index, taffy, old_unkeyed, new_unkeyed, snap, true,
+    );
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_unkeyed_shifts_release_with_abs(
+    old_nodes: &[Node],
+    nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
+    node_index: &NodeIndex,
+    taffy: &LayoutEngine,
+    old_unkeyed: &mut Vec<u32>,
+    new_unkeyed: &mut Vec<u32>,
+    snap: &mut Vec<bool>,
+    has_unkeyed_abs: bool,
+) {
     let mut touched = Vec::new();
     let mut no_warnings = None;
     check_unkeyed_shifts_inner(
         old_nodes, nodes, reused, node_index, taffy, &mut no_warnings, old_unkeyed, new_unkeyed,
-        &mut touched, snap, false,
+        &mut touched, snap, false, has_unkeyed_abs,
     );
 }
 
@@ -313,6 +332,21 @@ thread_local! {
         std::cell::RefCell::new(UnkeyedScratch::default());
 }
 
+/// Whether `summary` recorded any unkeyed `Position::Absolute` node in `nodes`.
+/// Runs in O(1) when `summary.unkeyed_out_of_flow` is empty (typical for in-flow trees).
+#[inline]
+pub(super) fn has_unkeyed_abs(
+    summary: &scan::TreeScanSummary,
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+) -> bool {
+    summary
+        .unkeyed_out_of_flow
+        .iter()
+        .any(|&i| taffy.style(nodes[i].taffy).position() == Position::Absolute)
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_unkeyed_shifts_into(
     old_nodes: &[Node],
@@ -326,10 +360,30 @@ pub(super) fn check_unkeyed_shifts_into(
     touched: &mut Vec<usize>,
     snap: &mut Vec<bool>,
 ) {
+    check_unkeyed_shifts_with_abs(
+        old_nodes, nodes, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,
+        touched, snap, true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_unkeyed_shifts_with_abs(
+    old_nodes: &[Node],
+    nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
+    node_index: &NodeIndex,
+    taffy: &LayoutEngine,
+    key_warnings: &mut Option<Vec<String>>,
+    old_unkeyed: &mut Vec<u32>,
+    new_unkeyed: &mut Vec<u32>,
+    touched: &mut Vec<usize>,
+    snap: &mut Vec<bool>,
+    has_unkeyed_abs: bool,
+) {
     let check_warn = cfg!(debug_assertions) || key_warnings.is_some();
     check_unkeyed_shifts_inner(
         old_nodes, nodes, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,
-        touched, snap, check_warn,
+        touched, snap, check_warn, has_unkeyed_abs,
     );
 }
 
@@ -346,9 +400,10 @@ fn check_unkeyed_shifts_inner(
     touched: &mut Vec<usize>,
     snap: &mut Vec<bool>,
     check_warn: bool,
+    has_unkeyed_abs: bool,
 ) {
     snap.clear();
-    if old_nodes.is_empty() || nodes.is_empty() {
+    if old_nodes.is_empty() || nodes.is_empty() || (!check_warn && !has_unkeyed_abs) {
         return;
     }
 
@@ -363,7 +418,6 @@ fn check_unkeyed_shifts_inner(
     touched.clear();
 
     let old_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), true);
-    let new_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), false);
 
     old_skip.for_each_index(old_nodes.len(), |o| {
         let old = &old_nodes[o];
@@ -382,6 +436,14 @@ fn check_unkeyed_shifts_inner(
         }
     });
 
+    // If zero surviving parents had unkeyed children in `old_nodes`, neither debug warnings
+    // (`o > 0 && n > 0`) nor release `Position::Absolute` snaps (`old_unkeyed[p] > 0`) can fire.
+    if touched.is_empty() {
+        return;
+    }
+
+    let new_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), false);
+
     UNKEYED_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
         sc.abs_candidates.clear();
@@ -390,27 +452,20 @@ fn check_unkeyed_shifts_inner(
             new_skip.for_each_index(nodes.len(), |i| {
                 let n = &nodes[i];
                 let Some(p) = n.parent() else { return };
-                if n.key.is_none() && p < nodes.len() {
-                    if new_unkeyed[p] == 0 && old_unkeyed[p] == 0 {
-                        touched.push(p);
-                    }
+                if n.key.is_none() && p < nodes.len() && old_unkeyed[p] > 0 {
                     new_unkeyed[p] = new_unkeyed[p].saturating_add(1);
                 }
             });
         } else {
-            // Release fast path: only `Position::Absolute` unkeyed children under parents whose
-            // unkeyed count changed can snap. Track candidates during the count pass so commits
-            // with no absolute unkeyed children under changed parents skip every map probe and
-            // second pass.
+            // Release fast path: only `Position::Absolute` unkeyed children under surviving
+            // parents with `old_unkeyed[p] > 0` can snap. Guarding both the count increment and
+            // `taffy.style(n.taffy)` behind `old_unkeyed[p] > 0` skips newly mounted parents.
             new_skip.for_each_index(nodes.len(), |i| {
                 let n = &nodes[i];
                 let Some(p) = n.parent() else { return };
-                if n.key.is_none() && p < nodes.len() {
-                    if new_unkeyed[p] == 0 && old_unkeyed[p] == 0 {
-                        touched.push(p);
-                    }
+                if n.key.is_none() && p < nodes.len() && old_unkeyed[p] > 0 {
                     new_unkeyed[p] = new_unkeyed[p].saturating_add(1);
-                    if old_unkeyed[p] > 0 && taffy.style(n.taffy).position() == Position::Absolute {
+                    if !n.in_flow() && taffy.style(n.taffy).position() == Position::Absolute {
                         sc.abs_candidates.push(i);
                     }
                 }

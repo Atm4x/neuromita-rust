@@ -38,10 +38,6 @@ const MAX_LAYER_DEPTH: usize = 8;
 const SYNC_WINDOW: usize = 32;
 /// Total probe budget per frame for unequal-length interior resync so worst-case work stays O(N).
 pub(super) const SYNC_PROBE_BUDGET: usize = 4_096;
-/// Maximum share of `ctx.max_area` (`MOST`) admitted for tight glyph-only (`other_count > geom * 8`)
-/// clustered updates before delegating to the fallback union path.
-const GLYPH_CLUSTER_MAX_SHARE: f32 = 0.45;
-
 /// Direction and offset to advance one side to lock onto an unchanged interior run.
 #[derive(Clone, Copy)]
 pub(super) enum SyncShift {
@@ -191,7 +187,7 @@ impl ClipStack {
 struct BinCtx {
     w2: u64,
     h2: u64,
-    max_area: f32,
+    max_area: u64,
     check_max: bool,
 }
 
@@ -277,7 +273,7 @@ fn bin_rect(
         .min((GRID - 1) as u64) as usize;
     let slot = &mut buckets[by * GRID + bx];
     let next = slot.map_or(r, |b| join(b, r));
-    if bin.check_max && area_u64(next) as f32 > bin.max_area {
+    if bin.check_max && area_u64(next) > bin.max_area {
         return false;
     }
     *slot = Some(next);
@@ -375,7 +371,7 @@ pub(super) struct ClusterCtx {
     pub size: (u32, u32),
     pub prefix_clip: Option<[u32; 4]>,
     pub prefix_depth: usize,
-    pub max_area: f32,
+    pub max_area: u64,
     pub is_reordered: bool,
 }
 
@@ -680,7 +676,7 @@ pub(super) fn try_cluster_middle(
             rects = super::super::occlude::subtract_occluders(rects, suffix_occluders, sub_scratch);
         }
         let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
-        if total as f32 > ctx.max_area {
+        if total > ctx.max_area {
             return ClusterOutcome::Many;
         }
         rects.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
@@ -707,8 +703,6 @@ pub(super) fn try_cluster_middle(
     if !admit_geom && !tight_glyph_only {
         return ClusterOutcome::Fallback;
     }
-    let area_limit = if admit_geom { ctx.max_area } else { GLYPH_CLUSTER_MAX_SHARE * ctx.max_area };
-
     let mut rects = Vec::with_capacity(RECTS.max(8));
     for b in w.buckets.into_iter().flatten() {
         push_near(&mut rects, b);
@@ -717,7 +711,7 @@ pub(super) fn try_cluster_middle(
     while rects.len() > RECTS {
         if check_max {
             let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
-            if total as f32 > area_limit {
+            if total > ctx.max_area {
                 return if admit_geom { ClusterOutcome::Many } else { ClusterOutcome::Fallback };
             }
         }
@@ -748,7 +742,7 @@ pub(super) fn try_cluster_middle(
     }
 
     let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
-    if total as f32 > area_limit || total as f32 > ctx.max_area {
+    if total > ctx.max_area {
         return if admit_geom { ClusterOutcome::Many } else { ClusterOutcome::Fallback };
     }
     rects.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));

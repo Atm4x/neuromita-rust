@@ -341,7 +341,8 @@ impl RuntimeCore {
         let r = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
         if let Some(clip) = n.vis.clip && self.clip_fade_active(i) {
             let masked = n.clip_axes().unwrap_or(crate::el::ClipAxes::Both).mask_fade(clip);
-            inherit_fade(&mut widths, &mut origins, active_clip, r, masked.map(|v| (v * inh.scale * self.env.scale).clamp(-65504.0, 65504.0)));
+            let inh_scale = self.paint.inh_mod_of(inh).scale;
+            inherit_fade(&mut widths, &mut origins, active_clip, r, masked.map(|v| (v * inh_scale * self.env.scale).clamp(-65504.0, 65504.0)));
         }
         if self.paint.row_mask_at(i) >= 0.0 {
             inherit_fade(&mut widths, &mut origins, active_clip, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
@@ -434,12 +435,17 @@ impl RuntimeCore {
                 // their parent's final box ejects them above the viewport on the press frame.
                 if growth_parent {
                     if nd.growth.is_none()
-                        && self.motion.grows.get(&nd.id).is_some_and(|g| g.shutting_fold())
                         && let Some(p) = n.parent()
+                        && let Some(g) = self.motion.grows.get(&nd.id)
+                        && (g.shutting_fold()
+                            || (nd.glide.is_some()
+                                && self.scroll.fold_sections.contains_key(&(nd.id, self.tree.nodes[p].id))))
                     {
                         let lost = self.scroll.fold_sections.get(&(nd.id, self.tree.nodes[p].id)).copied().unwrap_or(0.0);
                         let remaining = (row_h - (nd.target[3] - nd.target[1])).max(0.0);
-                        frame[3] += lost.min(remaining);
+                        if remaining > 0.0 {
+                            frame[3] += lost.min(remaining);
+                        }
                     }
                     // A stack owns its section bounds too; never borrow an outer fold's
                     // remaining height after reaching a virtual list or growth stack.
@@ -564,7 +570,9 @@ impl RuntimeCore {
 
     /// Whether descendant `node_idx` inside `viewport_idx` is a Phase-A vertical `.sticky_top`
     /// candidate (vertical-only scrollport, `StickyEdge::Top` only, and no `sticky_x`,
-    /// `stuck_shadow`, `stuck_fade`, or `stuck_reveal`).
+    /// `stuck_fade`, or `stuck_reveal`). `stuck_shadow` is admitted because its shadow alpha is
+    /// constantly `0.0` while `Unstuck` and constant while `Pushed`, and fails closed once
+    /// `Clamped` with `ScrollThresholdBounds` clamping travel strictly before `y_stick`.
     #[inline]
     pub(in crate::runtime) fn is_phase_a_sticky_top_candidate(
         &self,
@@ -585,7 +593,6 @@ impl RuntimeCore {
         };
         matches!(sticky.vertical(), Some((StickyEdge::Top, _, _)))
             && sticky.x.is_none()
-            && sticky.shadows.is_empty()
             && sticky.fade.is_none()
             && sticky.reveal.is_none()
     }

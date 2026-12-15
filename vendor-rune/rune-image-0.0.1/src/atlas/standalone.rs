@@ -8,7 +8,7 @@ use crate::gpu_upload::{GpuImageHandle, StandalonePageMeta};
 use crate::pixels::{FrameData, Pixels};
 use crate::place::ImageFilter;
 use crate::shelf::{PendingData, PendingWrite};
-use crate::slots::Slot;
+use crate::slots::{Slot, SlotExposure};
 use crate::{ColorGamut, Decoded, GpuOnlyImage};
 
 /// Snapshot of a standalone RGBA8 still image's CPU mip chain handed to the renderer when no
@@ -79,25 +79,29 @@ impl ImageAtlas {
 
     /// Defers a non-resident standalone image upload to a live off-UI-thread worker when possible.
     pub(super) fn defer_standalone_upload(
-        &self,
+        &mut self,
         pixels: &Pixels,
         generation: u64,
         pre_uploaded: &mut bool,
     ) -> bool {
-        if *pre_uploaded
-            || self.backing != Backing::Gpu
-            || self.has_uploaded_standalone_sibling(pixels.id, generation)
-        {
+        if *pre_uploaded || self.backing != Backing::Gpu {
             return false;
         }
         let Some(device_key) = self.gpu_device_key else {
             return false;
         };
-        if !crate::gpu_upload::has_live_uploader(device_key)
-            || !crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key)
+        if !crate::gpu_upload::has_live_uploader(device_key) {
+            return false;
+        }
+        if pixels.image_state().is_none()
+            && self.has_uploaded_standalone_sibling(pixels.id, generation)
         {
             return false;
         }
+        if !crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key) {
+            return false;
+        }
+        self.drop_head_slots_for_source(pixels.id);
         if pixels
             .gpu_slot()
             .is_some_and(|g| g.get_handle(device_key, generation).is_some())
@@ -149,7 +153,7 @@ impl ImageAtlas {
                     .is_some_and(ImagePage::is_standalone_rgba)
         }) && let Some(old) = self.remove_indexed_slot(&key)
         {
-            if old.touched {
+            if old.exposure.is_touched() {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
@@ -173,8 +177,7 @@ impl ImageAtlas {
                     upload_rev: 0,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
-                    shown: false,
-                    touched: false,
+                    exposure: SlotExposure::Cold,
                     last_frame: self.frame,
                     relocate: false,
                     gamut,
@@ -198,10 +201,7 @@ impl ImageAtlas {
             slot.frame = 0;
             slot.gamut = gamut;
             slot.static_rgba = false;
-            #[cfg(debug_assertions)]
-            {
-                self.copies += 1;
-            }
+            self.copies += 1;
             let page = &mut self.pages[page_idx];
             if !page.data().is_empty() {
                 page.drop_cpu_data();
@@ -319,10 +319,9 @@ impl ImageAtlas {
         let page = self.pages.get(index)?;
         let generation = if let Some(meta) = page.standalone_meta() {
             meta.generation
-        } else if let Some(meta) = page.block_meta() {
-            meta.generation
         } else {
-            return None;
+            let meta = page.block_meta()?;
+            meta.generation
         };
         let inner = page.source_live.as_ref()?.upgrade()?;
         inner.gpu_slot()?.get_handle(device_key, generation)

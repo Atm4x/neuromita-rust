@@ -30,7 +30,6 @@ default = [
 ]
 png = [
     "rune-image/png",
-    "dep:image",
     "dep:png",
 ]
 x11 = [
@@ -42,36 +41,33 @@ x11 = [
 name = "rune_transfer"
 path = "src/lib.rs"
 
+[dependencies.png]
+version = "0.18"
+optional = true
+
 [dependencies.rune-core]
 path = '..\rune-core'
 default-features = false
 
 [dependencies.rune-edit]
 path = '..\rune-edit'
+default-features = false
 
 [dependencies.rune-image]
 path = '..\rune-image'
 default-features = false
 
-[dependencies.rustc-hash]
-version = "2"
-
-[dependencies.serde_json]
-version = "1"
-
 [dependencies.zeroize]
 version = "1.8"
 
+[dev-dependencies.serde_json]
+version = "1"
+
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
 wayland-client = "0.31"
-wl-clipboard-rs = "0.9"
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies.arboard]
 version = "3.6"
-features = [
-    "wayland-data-control",
-    "image-data",
-]
 optional = true
 default-features = false
 
@@ -96,26 +92,11 @@ features = [
 ]
 optional = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.image]
-version = "0.25"
-features = ["png"]
-default-features = false
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.png]
-version = "0.18"
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.image]
-version = "0.25"
-features = ["png"]
-optional = true
-default-features = false
-
 [target.'cfg(target_arch = "wasm32")'.dependencies.js-sys]
 version = "0.3"
 
-[target.'cfg(target_arch = "wasm32")'.dependencies.png]
-version = "0.18"
-optional = true
+[target.'cfg(target_arch = "wasm32")'.dependencies.serde_json]
+version = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.wasm-bindgen]
 version = "0.2"
@@ -146,10 +127,6 @@ features = [
     "NSURL",
     "NSValue",
 ]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.arboard]
-version = "3.6"
 default-features = false
 
 [target.'cfg(target_os = "macos")'.dependencies.block2]
@@ -217,11 +194,6 @@ features = [
     "block2",
     "objc2-core-foundation",
 ]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.arboard]
-version = "3.6"
-features = ["image-data"]
 default-features = false
 
 [target.'cfg(target_os = "windows")'.dependencies.windows]

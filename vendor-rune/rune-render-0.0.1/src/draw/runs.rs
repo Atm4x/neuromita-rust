@@ -1,5 +1,13 @@
-//! Per-instance pipeline classification, short-triangle island coalescing, and run splitting for
-//! frame-pass draw dispatch.
+//! Per-instance pipeline classification, short-triangle island coalescing, run splitting, and
+//! disjoint `Rect`/`Glyph` draw-run hoisting for frame-pass draw dispatch.
+
+pub mod hoist;
+
+pub use hoist::{
+    BoundsSource, DisjointHoistScheduler, HOIST_AA_APRON_PX, HOIST_LOOKAHEAD, HoistKey, RunBound,
+    ScheduledDraw, ScheduledDrawPayload, boxes_strictly_disjoint, build_run_bounds,
+    hoist_instance_bounds,
+};
 
 use super::super::variant;
 use super::super::{Instance, Kind, shader_consts, unpack_clip_radii};
@@ -547,6 +555,7 @@ const fn rect_opaque_coalesce_target(pinned: [bool; variant::PINNED_SLOTS]) -> R
 /// - short contiguous small `RunPipeline::PinnedRectOpaque` islands (`len < MIN_OPAQUE_RECT_RUN`
 ///   with no `RunKind::RectOpaqueFlatLarge`) coalesce into the blended fast-rect fallback
 ///   (`PinnedRectFast` / `PinnedRect` / `General`),
+///
 /// and adjacent runs with identical slots merge before run counting or draw emission.
 pub fn coalesced_pipeline_runs(
     kinds: &[RunKind],

@@ -96,7 +96,7 @@ impl RuntimeCore {
         &mut self,
         viewport_id: NodeId,
     ) {
-        if self.reduced_motion || self.settled || self.time_scale <= 0.0 {
+        if self.has_continuous_pose_blocker_for(Some(viewport_id)) {
             return;
         }
         let Some(bridge) = self.paint.present.as_deref() else {
@@ -161,20 +161,26 @@ impl RuntimeCore {
         &self,
         armed: &ArmedPoseLayer,
     ) -> Result<(), PoseRejectReason> {
-        let Some(TouchScroll::Coasting { id, horizontal, touch_origin }) = self.pointer.touch_scroll() else {
+        let Some(TouchScroll::Coasting { id, horizontal, touch_origin, curve }) = self.pointer.touch_scroll() else {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         };
+        if curve == crate::runtime::scroll_touch::StretchCurve::HostTrackpad {
+            return Err(PoseRejectReason::UnsupportedSubtree);
+        }
         if id != armed.root_node {
             return Err(PoseRejectReason::ScrollChainHandoff);
         }
         if self.reduced_motion || self.settled || self.time_scale <= 0.0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
-        if self.motion.anim_sources() != AnimSource::SCROLL {
+        let now_clock = self.now_clock();
+        let sources = self.motion.anim_sources();
+        if (sources & AnimSource::SCROLL) == 0
+            || (sources & !self.pose_frame_allowed_anim_sources(now_clock)) != 0
+        {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
-        if self.motion.rewind().is_some()
-            || !self.scroll.requests.is_empty()
+        if !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active()
             || self.autoscroll_cursor().is_some()
         {
@@ -325,11 +331,11 @@ impl RuntimeCore {
             .present
             .as_deref()
             .filter(|b| b.has_base_stream() && b.contents.len() == 1)
-            .and_then(|b| b.armed_pose_layer().copied())
+            .and_then(|b| b.armed_pose_layer().cloned())
         else {
             return Ok(None);
         };
-        let Some(TouchScroll::Coasting { id, horizontal, touch_origin }) = self.pointer.touch_scroll() else {
+        let Some(TouchScroll::Coasting { id, horizontal, touch_origin, .. }) = self.pointer.touch_scroll() else {
             return Ok(None);
         };
         self.can_pose_only_touch_coast(&armed)?;

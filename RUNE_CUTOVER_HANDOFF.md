@@ -583,3 +583,7 @@ Arrow navigation moves the clipped row and selected contour from a shared 180 ms
 ## Worker updates (2026-12-13)
 
 Core exposes one worker per package ID and an update flag. The installer resolves the download and owns staging. Rune keeps the action disabled with a loader until catalog refresh. 10 Core and 21 desktop tests passed. Windows debug build passed with warnings. No live release was installed.
+
+## Rune refresh (2026-12-15)
+
+Pinned upstream dev ea34e641df703271db152fd57aa3d8f016a74680 after 0795787a. Cargo regenerated 35 Rune packages and verified all 8,083 file hashes. No local PaintKeep exception. Strict stroke reproduction, repeated wheel copies (1,024 frames) and exact-offset roundtrips passed at 1.0 and 1.25 scale. No differing fields or count mismatches, maximum deviation 0 device px across all phases, no drift. Offline Windows debug EXE built without an application PDB. Dev and test disable debug info, with /DEBUG:NONE for MSVC package targets. Cargo build helpers can still emit symbols. Strict Clippy stops at duplicate localization/id.rs inclusion. Workspace fmt check reports existing differences starting in cozy-chess.

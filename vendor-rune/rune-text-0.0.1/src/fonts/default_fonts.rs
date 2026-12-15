@@ -1,22 +1,99 @@
 //! The fonts text falls back to when the app registers none, with the `embedded-fonts` feature:
-//! Inter on native, Inter and IBM Plex Mono on web. An app that registers its own fonts
-//! (`AppSpec::fonts`) builds without the feature and carries none of these bytes.
+//! Inter on native (pre-packed as raw DEFLATE streams and inflated lazily per face), Inter and IBM
+//! Plex Mono on web. An app that registers its own fonts (`AppSpec::fonts`) builds without the
+//! feature and carries none of these bytes — or, even with the feature enabled, pays zero
+//! decompression and zero heap RAM when custom fonts are supplied.
 
-#[cfg(any(
-    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
-    test,
-))]
+#[cfg(any(test, feature = "embedded-fonts"))]
 use std::sync::{Arc, OnceLock};
 
-#[cfg(any(
-    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
-    test,
-))]
+#[cfg(any(test, feature = "embedded-fonts"))]
 use parley::fontique::Blob;
 use parley::fontique::{Collection, FamilyId};
 
 use super::aliases::FamilyAliases;
 use super::face_weights;
+
+/// Canonical family name of the bundled default Inter faces (Regular 400, Medium 500, SemiBold 600).
+#[cfg(any(test, feature = "embedded-fonts"))]
+pub(crate) const BUNDLED_INTER_FAMILY: &str = "Inter";
+
+/// Canonical OS/2 weights of the three bundled default Inter faces, in bundled order.
+#[cfg(any(test, feature = "embedded-fonts"))]
+pub(crate) const BUNDLED_INTER_WEIGHTS: [f32; 3] = [400.0, 500.0, 600.0];
+
+/// Explicit bitmask of native bundled Inter weights (`Regular400`, `Medium500`, `SemiBold600`)
+/// registered into a shared default collection.
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BundledInterMask(u8);
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+impl BundledInterMask {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const REGULAR_400: Self = Self(1 << 0);
+    pub(crate) const MEDIUM_500: Self = Self(1 << 1);
+    pub(crate) const SEMIBOLD_600: Self = Self(1 << 2);
+    pub(crate) const ALL: Self =
+        Self(Self::REGULAR_400.0 | Self::MEDIUM_500.0 | Self::SEMIBOLD_600.0);
+
+    #[inline]
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub(crate) const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub(crate) const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Returns the bundled Inter face mask needed to match CSS Fonts Level 4 weight selection
+    /// identically to a fully-warmed `[400, 500, 600]` collection (zero timing variance):
+    /// - `<= 400.0` (and non-finite) always selects `Regular400`;
+    /// - `400.0 < w <= 500.0` searches ascending to `500` and selects `Medium500`;
+    /// - `500.0 < w < 550.0` loads both `Medium500` and `SemiBold600` for exact parity;
+    /// - `>= 550.0` selects `SemiBold600`.
+    #[inline]
+    pub(crate) const fn for_weight(weight: f32, has_face_weight_overrides: bool) -> Self {
+        if !weight.is_finite() || weight <= 400.0 {
+            Self::NONE
+        } else if has_face_weight_overrides {
+            Self(Self::MEDIUM_500.0 | Self::SEMIBOLD_600.0)
+        } else if weight <= 500.0 {
+            Self::MEDIUM_500
+        } else if weight < 550.0 {
+            Self(Self::MEDIUM_500.0 | Self::SEMIBOLD_600.0)
+        } else {
+            Self::SEMIBOLD_600
+        }
+    }
+}
 
 /// Number of bundled cut-Inter faces at the start of web's [`DEFAULT_FONTS`] (Regular, Medium,
 /// SemiBold).
@@ -26,12 +103,39 @@ use super::face_weights;
 ))]
 pub(crate) const EMBEDDED_INTER_COUNT: usize = 3;
 
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(test, feature = "embedded-fonts")))]
-pub(crate) const DEFAULT_FONTS: &[&[u8]] = &[
-    include_bytes!("../../../rune/assets/Inter-Regular.ttf"),
-    include_bytes!("../../../rune/assets/Inter-Medium.ttf"),
-    include_bytes!("../../../rune/assets/Inter-SemiBold.ttf"),
+/// Number of bundled default faces registered when the caller passes no custom fonts.
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+const DEFAULT_FONTS_CAPACITY: usize = 3;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", any(test, feature = "embedded-fonts")))]
+const DEFAULT_FONTS_CAPACITY: usize = 4;
+#[cfg(not(any(test, feature = "embedded-fonts")))]
+const DEFAULT_FONTS_CAPACITY: usize = 0;
+
+/// Pre-packed raw RFC 1951 DEFLATE level-9 payloads of the three native bundled Inter faces
+/// (Regular, Medium, SemiBold).
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "embedded-fonts",
+))]
+pub(crate) const PACKED_NATIVE_INTER: [&[u8]; 3] = [
+    include_bytes!("../../assets/Inter-Regular.ttf.deflate"),
+    include_bytes!("../../assets/Inter-Medium.ttf.deflate"),
+    include_bytes!("../../assets/Inter-SemiBold.ttf.deflate"),
 ];
+
+/// Raw uncompressed native Inter bytes for unit tests that pass `&'static [u8]` font slices
+/// directly (`measure/tests.rs`, `layout/shaper_tests.rs`, `default_fonts_tests.rs`). Never
+/// compiled into non-test binaries.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) const DEFAULT_FONTS: &[&[u8]] = &[
+    include_bytes!("../../assets/Inter-Regular.ttf"),
+    include_bytes!("../../assets/Inter-Medium.ttf"),
+    include_bytes!("../../assets/Inter-SemiBold.ttf"),
+];
+
 // Inter without TrueType hinting or glyph names (`scripts/web-fonts.sh`): the web rasterizes
 // with Rune's own pipeline, which reads neither. Cut to Latin, Greek and Cyrillic text, under
 // half the full faces, which the app fetches on demand once shaped text actually uses them
@@ -41,22 +145,73 @@ pub(crate) const DEFAULT_FONTS: &[&[u8]] = &[
     test,
 ))]
 const EMBEDDED_INTER_BYTES: [&[u8]; 3] = [
-    include_bytes!("../../../rune/assets/web/first/Inter-Regular.ttf"),
-    include_bytes!("../../../rune/assets/web/first/Inter-Medium.ttf"),
-    include_bytes!("../../../rune/assets/web/first/Inter-SemiBold.ttf"),
+    include_bytes!("../../assets/web/first/Inter-Regular.ttf"),
+    include_bytes!("../../assets/web/first/Inter-Medium.ttf"),
+    include_bytes!("../../assets/web/first/Inter-SemiBold.ttf"),
 ];
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", any(test, feature = "embedded-fonts")))]
 pub(crate) const DEFAULT_FONTS: &[&[u8]] = &[
     EMBEDDED_INTER_BYTES[0],
     EMBEDDED_INTER_BYTES[1],
     EMBEDDED_INTER_BYTES[2],
-    include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf"),
+    include_bytes!("../../assets/IBMPlexMono-Regular.ttf"),
 ];
 /// Each of [`DEFAULT_FONTS`]' families, in order.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
 pub(crate) const DEFAULT_FAMILIES: [&str; 4] = ["Inter", "Inter", "Inter", "IBM Plex Mono"];
-#[cfg(not(any(test, feature = "embedded-fonts")))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "embedded-fonts"))))]
 pub(crate) const DEFAULT_FONTS: &[&[u8]] = &[];
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "embedded-fonts",
+))]
+static NATIVE_INTER_BYTES: [OnceLock<Arc<[u8]>>; 3] =
+    [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+
+/// Lazily inflates native bundled Inter face `index` (`0..3`: Regular, Medium, SemiBold) once on
+/// first demand into a shared `Arc<[u8]>`, so apps supplying custom `AppSpec::fonts` pay zero
+/// decompression and zero heap RAM.
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "embedded-fonts",
+))]
+pub(crate) fn native_inter_bytes(index: usize) -> &'static Arc<[u8]> {
+    NATIVE_INTER_BYTES[index].get_or_init(|| {
+        let packed = PACKED_NATIVE_INTER[index];
+        let mut raw = Vec::with_capacity(packed.len().saturating_mul(2));
+        let consumed = rune_core::deflate::inflate_raw_stream(packed, 0, &mut raw, 1_048_576)
+            .expect("bundled Inter font deflate payload must be valid");
+        debug_assert_eq!(consumed, packed.len());
+        Arc::from(raw)
+    })
+}
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+static NATIVE_INTER_BLOBS: [OnceLock<Blob<u8>>; 3] =
+    [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+
+/// Returns the cached `fontique::Blob` handle for native bundled Inter face `index` (`0..3`:
+/// Regular, Medium, SemiBold), inflating that face lazily on first load.
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+pub(crate) fn native_inter_blob(index: usize) -> &'static Blob<u8> {
+    NATIVE_INTER_BLOBS[index].get_or_init(|| {
+        #[cfg(feature = "embedded-fonts")]
+        {
+            Blob::new(Arc::new(Arc::clone(native_inter_bytes(index))))
+        }
+        #[cfg(not(feature = "embedded-fonts"))]
+        {
+            Blob::new(Arc::new(DEFAULT_FONTS[index]))
+        }
+    })
+}
 
 #[cfg(any(
     all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
@@ -90,7 +245,96 @@ pub(crate) fn is_embedded_inter_font(font: &parley::FontData) -> bool {
         .is_some_and(|blobs| blobs.iter().any(|b| b.id() == id))
 }
 
-/// Registers boot-time fonts (`fonts`, or [`DEFAULT_FONTS`] when empty) into `collection` and
+/// Pre-inflates the raw DEFLATE payloads for every native bundled Inter face in `mask` into the
+/// process-wide `OnceLock` cache so callers can decompress outside collection locks.
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+pub(crate) fn preinflate_bundled_inter_mask(mask: BundledInterMask) {
+    for i in 0..BUNDLED_INTER_WEIGHTS.len() {
+        if (mask.bits() & (1u8 << i)) != 0 {
+            let _ = native_inter_blob(i);
+        }
+    }
+}
+
+/// Registers only the native bundled Inter faces selected by `mask` into `collection`, applying
+/// `faces` weight overrides in O(1) without scanning OpenType `name` records.
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+pub(crate) fn register_bundled_inter_mask(
+    collection: &mut Collection,
+    mask: BundledInterMask,
+    faces: &[face_weights::FaceWeights],
+) -> Vec<FamilyId> {
+    let mut registered = Vec::with_capacity(mask.bits().count_ones() as usize);
+    for (i, &weight) in BUNDLED_INTER_WEIGHTS.iter().enumerate() {
+        if (mask.bits() & (1u8 << i)) == 0 {
+            continue;
+        }
+        let mut added = face_weights::register_canonical_blob_with(
+            collection,
+            native_inter_blob(i).clone(),
+            BUNDLED_INTER_FAMILY,
+            weight,
+            faces,
+        );
+        added.sort_unstable();
+        registered.extend(added);
+    }
+    registered
+}
+
+/// Registers the bundled default faces into `collection` for isolated `FontConfig` construction.
+pub(crate) fn register_bundled_fonts(
+    collection: &mut Collection,
+    family_aliases: &mut FamilyAliases,
+) -> Vec<FamilyId> {
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-fonts"),
+    ))]
+    {
+        let _ = family_aliases;
+        let mut registered = Vec::with_capacity(DEFAULT_FONTS_CAPACITY);
+        let faces = face_weights::declared_snapshot();
+        for (i, &weight) in BUNDLED_INTER_WEIGHTS.iter().enumerate() {
+            let mut added = face_weights::register_canonical_blob_with(
+                collection,
+                native_inter_blob(i).clone(),
+                BUNDLED_INTER_FAMILY,
+                weight,
+                faces,
+            );
+            added.sort_unstable();
+            registered.extend(added);
+        }
+        registered
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        let mut registered = Vec::with_capacity(DEFAULT_FONTS_CAPACITY);
+        for data in DEFAULT_FONTS {
+            let mut added = face_weights::register(collection, family_aliases, data);
+            added.sort_unstable();
+            registered.extend(added);
+        }
+        registered
+    }
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        not(any(test, feature = "embedded-fonts")),
+    ))]
+    {
+        let _ = (collection, family_aliases);
+        Vec::new()
+    }
+}
+
+/// Registers boot-time fonts (`fonts`, or bundled defaults when empty) into `collection` and
 /// `family_aliases`. On web with `embedded-fonts`, registers the bundled cut-Inter faces through
 /// [`embedded_inter_blob`] whenever `fonts` omits `"Inter"` and returns `true` in the second
 /// tuple element so the owning `TextSystem` tracks cut-Inter demand during shaping.
@@ -99,20 +343,39 @@ pub(crate) fn register_boot_fonts(
     family_aliases: &mut FamilyAliases,
     fonts: &[&'static [u8]],
 ) -> (Vec<FamilyId>, bool) {
+    register_boot_fonts_with(
+        collection,
+        family_aliases,
+        fonts,
+        face_weights::declared_snapshot(),
+    )
+}
+
+/// Registers boot-time fonts using a single consistent [`face_weights::FaceWeights`] snapshot so
+/// every face in the store observes the same declared overrides even if [`face_weights::set_face_weights`]
+/// runs concurrently during startup prewarming.
+pub(crate) fn register_boot_fonts_with(
+    collection: &mut Collection,
+    family_aliases: &mut FamilyAliases,
+    fonts: &[&'static [u8]],
+    faces: &[face_weights::FaceWeights],
+) -> (Vec<FamilyId>, bool) {
     let mut registered =
-        Vec::with_capacity(if fonts.is_empty() { DEFAULT_FONTS.len() } else { fonts.len() });
+        Vec::with_capacity(if fonts.is_empty() { DEFAULT_FONTS_CAPACITY } else { fonts.len() });
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
     {
         let has_embedded_inter = if fonts.is_empty() {
             for (i, data) in DEFAULT_FONTS.iter().enumerate() {
                 let mut added = if i < EMBEDDED_INTER_COUNT {
-                    face_weights::register_blob_normalized(
+                    face_weights::register_canonical_blob_with(
                         collection,
-                        family_aliases,
                         embedded_inter_blob(i).clone(),
+                        BUNDLED_INTER_FAMILY,
+                        BUNDLED_INTER_WEIGHTS[i],
+                        faces,
                     )
                 } else {
-                    face_weights::register(collection, family_aliases, data)
+                    face_weights::register_with(collection, family_aliases, data, faces)
                 };
                 added.sort_unstable();
                 registered.extend(added);
@@ -120,7 +383,7 @@ pub(crate) fn register_boot_fonts(
             true
         } else {
             for data in fonts {
-                let mut added = face_weights::register(collection, family_aliases, data);
+                let mut added = face_weights::register_with(collection, family_aliases, data, faces);
                 added.sort_unstable();
                 registered.extend(added);
             }
@@ -136,13 +399,15 @@ pub(crate) fn register_boot_fonts(
                     continue;
                 }
                 if i < EMBEDDED_INTER_COUNT {
-                    face_weights::register_blob_normalized(
+                    face_weights::register_canonical_blob_with(
                         collection,
-                        family_aliases,
                         embedded_inter_blob(i).clone(),
+                        BUNDLED_INTER_FAMILY,
+                        BUNDLED_INTER_WEIGHTS[i],
+                        faces,
                     );
                 } else {
-                    face_weights::register(collection, family_aliases, data);
+                    face_weights::register_with(collection, family_aliases, data, faces);
                 }
             }
             fill[0]
@@ -151,11 +416,34 @@ pub(crate) fn register_boot_fonts(
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts")))]
     {
-        let list: &[&'static [u8]] = if fonts.is_empty() { DEFAULT_FONTS } else { fonts };
-        for data in list {
-            let mut added = face_weights::register(collection, family_aliases, data);
-            added.sort_unstable();
-            registered.extend(added);
+        if fonts.is_empty() {
+            #[cfg(all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(test, feature = "embedded-fonts"),
+            ))]
+            for (i, &weight) in BUNDLED_INTER_WEIGHTS.iter().enumerate() {
+                let mut added = face_weights::register_canonical_blob_with(
+                    collection,
+                    native_inter_blob(i).clone(),
+                    BUNDLED_INTER_FAMILY,
+                    weight,
+                    faces,
+                );
+                added.sort_unstable();
+                registered.extend(added);
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            for data in DEFAULT_FONTS {
+                let mut added = face_weights::register_with(collection, family_aliases, data, faces);
+                added.sort_unstable();
+                registered.extend(added);
+            }
+        } else {
+            for data in fonts {
+                let mut added = face_weights::register_with(collection, family_aliases, data, faces);
+                added.sort_unstable();
+                registered.extend(added);
+            }
         }
         (registered, false)
     }

@@ -31,9 +31,6 @@ path = "src/lib.rs"
 version = "1.25"
 features = ["derive"]
 
-[dependencies.half]
-version = "2"
-
 [dependencies.rune-core]
 path = '..\rune-core'
 default-features = false

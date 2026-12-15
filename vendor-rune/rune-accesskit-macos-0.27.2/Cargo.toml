@@ -51,11 +51,13 @@ features = ["default-hasher"]
 default-features = false
 
 [dependencies.objc2]
-version = "0.5.1"
+version = "0.6"
 
 [dependencies.objc2-app-kit]
-version = "0.2.0"
+version = "0.3"
 features = [
+    "std",
+    "objc2-core-foundation",
     "NSAccessibility",
     "NSAccessibilityConstants",
     "NSAccessibilityCustomAction",
@@ -67,12 +69,21 @@ features = [
     "NSView",
     "NSWindow",
 ]
+default-features = false
 
 [dependencies.objc2-foundation]
-version = "0.2.0"
+version = "0.3"
 features = [
+    "std",
+    "objc2-core-foundation",
     "NSArray",
+    "NSAttributedString",
     "NSDictionary",
+    "NSGeometry",
+    "NSObject",
+    "NSRange",
+    "NSString",
+    "NSURL",
     "NSValue",
-    "NSThread",
 ]
+default-features = false

@@ -16,7 +16,7 @@ pub(in crate::window) mod full_screen;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(in crate::window) mod linux_wm_state;
 #[cfg(target_os = "macos")]
-pub(in crate::window) mod mac;
+pub(crate) mod mac;
 pub(in crate::window) mod platform_sync;
 #[cfg(test)]
 mod tests;
@@ -421,7 +421,7 @@ fn is_wayland_window(window: &Window) -> bool {
 #[cfg_attr(
     all(
         target_os = "macos",
-        not(any(feature = "tooling", feature = "hot", debug_assertions, test)),
+        not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)),
     ),
     allow(dead_code)
 )]

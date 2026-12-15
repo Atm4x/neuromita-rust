@@ -30,6 +30,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
+mod compact;
 pub mod disk;
 mod element_shaders;
 mod gauge;
@@ -240,9 +241,7 @@ struct Store {
     damage_clear: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
     surface_alpha_base: BoundedList<bool, SurfaceAlphaBase>,
     surface_alpha: BoundedList<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
-    compact_glyph_base: BoundedList<UberKey, CompactGlyphBase>,
-    compact_glyph_pipelines: BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
-    compact_glyph_lcd_pipelines: BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
+    compact: compact::CompactStore,
     element_shader_base: Option<ElementShaderBase>,
     element_shader_pipelines: BoundedLru<ElementShaderPipelineKey, wgpu::RenderPipeline, MAX_SHADER_PIPELINES>,
     element_shader_failed: BoundedLru<ElementShaderPipelineKey, (), MAX_SHADER_PIPELINES>,
@@ -318,7 +317,7 @@ macro_rules! cached_pipelines {
                     $(#[$one_meta])*
                     let n = n + usize::from(self.$single.is_some());
                 )*
-                n + self.element_shader_pipelines.len()
+                n + self.compact.total_entries() + self.element_shader_pipelines.len()
             }
         }
     };
@@ -344,9 +343,6 @@ cached_pipelines! {
     damage_clear: get_damage_clear / put_damage_clear (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     surface_alpha_base: get_surface_alpha_base / put_surface_alpha_base (precompiled: bool) -> SurfaceAlphaBase;
     surface_alpha: get_surface_alpha / put_surface_alpha (format: wgpu::TextureFormat, precompiled: bool) -> wgpu::RenderPipeline;
-    compact_glyph_base: get_compact_glyph_base / put_compact_glyph_base (uber: UberKey) -> CompactGlyphBase;
-    compact_glyph_pipelines: get_compact_glyph_pipeline / put_compact_glyph_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
-    compact_glyph_lcd_pipelines: get_compact_glyph_lcd_pipeline / put_compact_glyph_lcd_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     =>
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> dxbc::TrackedShader;
@@ -374,8 +370,10 @@ pub struct DevicePipelineCache {
     #[cfg(target_os = "windows")]
     shader_builds: std::sync::RwLock<()>,
     pinned_coordinator: Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     save_coordinator: std::sync::OnceLock<Arc<super::vulkan_cache::SaveCoordinator>>,
+    #[cfg(target_os = "macos")]
+    metal_disk_cache: Mutex<Option<super::vulkan_cache::DeviceDiskCache>>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -422,8 +420,10 @@ impl DevicePipelineCache {
                 #[cfg(target_os = "windows")]
                 shader_builds: std::sync::RwLock::new(()),
                 pinned_coordinator,
-                #[cfg(any(target_os = "android", target_os = "linux"))]
+                #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
                 save_coordinator: std::sync::OnceLock::new(),
+                #[cfg(target_os = "macos")]
+                metal_disk_cache: Mutex::new(None),
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -477,7 +477,7 @@ impl DevicePipelineCache {
         self.evicted.store(true, Ordering::Release);
         #[cfg(not(target_arch = "wasm32"))]
         self.pinned_coordinator.mark_shutdown();
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         if let Some(coord) = self.save_coordinator.get() {
             coord.mark_shutdown();
         }
@@ -503,6 +503,11 @@ impl DevicePipelineCache {
             }
         };
         drop(dropped);
+        #[cfg(target_os = "macos")]
+        {
+            let dropped_metal = self.metal_disk_cache.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(dropped_metal);
+        }
     }
 
     /// Returns the per-device coordinator that deduplicates and serializes background pinned-
@@ -594,16 +599,7 @@ impl DevicePipelineCache {
                     dropped_shaders.push(sh);
                 }
             }
-            for (_, b) in &mut s.compact_glyph_base.entries {
-                if let Some(sh) = b.shaders.take() {
-                    dropped_shaders.push(sh);
-                }
-                b.shaders_precompiled = false;
-                if let Some(sh) = b.lcd_shaders.take() {
-                    dropped_shaders.push(sh);
-                }
-                b.lcd_shaders_precompiled = false;
-            }
+            s.compact.purge_shaders(&mut dropped_shaders);
             if let Some(b) = &mut s.backdrop_blit_base
                 && let Some(m) = b.module.take()
             {
@@ -682,7 +678,7 @@ pub struct DevicePipelineGuard {
 
 impl DevicePipelineGuard {
     pub fn register(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
-        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
         let _ = adapter;
         let Some(id) = DeviceId::of(device) else {
             return Self { cache: CacheHandle::new(DevicePipelineCache::new(None)) };
@@ -700,7 +696,7 @@ impl DevicePipelineGuard {
         }
         // Open the persisted Vulkan `wgpu::PipelineCache` outside `REGISTRY` so disk I/O and
         // `vkCreatePipelineCache` never contend with the global device-cache lock.
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         let mut disk_cache = super::vulkan_cache::DeviceDiskCache::open(adapter, device);
         let cache = with_registry(|reg| {
             reg.retain(|(_, w)| w.strong_count() > 0);
@@ -712,15 +708,15 @@ impl DevicePipelineGuard {
                 return existing;
             }
             let fresh = CacheHandle::new(DevicePipelineCache::new(Some(id)));
-            #[cfg(any(target_os = "android", target_os = "linux"))]
+            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
             if let Some(dc) = disk_cache.take() {
                 fresh.save_coordinator.set(dc.coordinator()).ok();
-                drop(fresh.write(|s| s.disk_cache.replace(dc)));
+                fresh.install_disk_cache(dc);
             }
             reg.push((id, CacheHandle::downgrade(&fresh)));
             fresh
         });
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         drop(disk_cache);
         Self { cache }
     }
@@ -748,7 +744,7 @@ impl Drop for DevicePipelineGuard {
             crate::upload::on_wasm_device_teardown(with_registry(|r| r.iter().any(|(_, w)| w.upgrade().is_some_and(|c| !c.is_evicted()))));
             #[cfg(not(target_arch = "wasm32"))]
             self.cache.pinned_coordinator.shutdown_and_join();
-            #[cfg(any(target_os = "android", target_os = "linux"))]
+            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
             if let Some(coord) = self.cache.save_coordinator.get() {
                 coord.shutdown_and_join();
             }

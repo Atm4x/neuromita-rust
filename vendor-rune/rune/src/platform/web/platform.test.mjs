@@ -209,6 +209,24 @@ test('viewport keeps GPU and CPU canvases at layout-viewport CSS bounds while re
     visualViewport.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.map(e => e.visual), [[24, 386, 699, 1.02]]);
 
+    // Unzoomed stuck pan after flicking the keyboard down (offsetTop = 337, height = 699) emits
+    // unclamped [337, 1036, 699] so Rust distinguishes it from an open keyboard at [337, 699, 699],
+    // while negative top rubber-band overscroll preserves signed offsetTop [-40, 659, 699].
+    events.length = 0;
+    visualViewport.scale = 1;
+    visualViewport.offsetTop = 337;
+    visualViewport.height = 362;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    visualViewport.height = 699;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    visualViewport.offsetTop = -40;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.deepEqual(events.map(e => e.visual), [
+        [337, 699, 699],
+        [337, 1036, 699],
+        [-40, 659, 699],
+    ]);
+
     // Unzoomed retraction restores full layout height band.
     events.length = 0;
     visualViewport.scale = 1;
@@ -2996,4 +3014,81 @@ test('disposeAllViewports detaches active viewport listeners idempotently', () =
     win.dispatchEvent({ type: 'focus' });
     doc.dispatchEvent({ type: 'visibilitychange' });
     assert.equal(events.length, 0);
+});
+
+test('disposeAllClipboardWrites cancels deferred writeClipboardImage timers before extract runs', async () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const origClipItem = Object.getOwnPropertyDescriptor(globalThis, 'ClipboardItem');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const pendingTimers = new Map();
+    let nextTimerId = 1;
+    let cleared = 0;
+    let extractCalls = 0;
+    let checkCalls = 0;
+
+    globalThis.setTimeout = (fn) => {
+        const id = nextTimerId++;
+        pendingTimers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        if (pendingTimers.delete(id)) cleared += 1;
+    };
+    Object.defineProperty(globalThis, 'ClipboardItem', {
+        value: class FakeClipboardItem { constructor(items) { this.items = items; } },
+        configurable: true,
+        writable: true,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+        value: {
+            clipboard: {
+                write() { return new Promise(() => {}); },
+            },
+        },
+        configurable: true,
+        writable: true,
+    });
+
+    try {
+        void platform.writeClipboardImage(
+            () => { extractCalls += 1; return { png: new Uint8Array([1, 2, 3]) }; },
+            () => { checkCalls += 1; return true; },
+            1024,
+        );
+        assert.equal(pendingTimers.size, 1);
+
+        platform.disposeAllClipboardWrites();
+        assert.equal(cleared, 1, 'deferred clipboard encode timer must be cancelled');
+        assert.equal(pendingTimers.size, 0);
+        // Repeated disposal is idempotent.
+        platform.disposeAllClipboardWrites();
+        assert.equal(extractCalls, 0);
+        assert.equal(checkCalls, 0);
+    } finally {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+        else delete globalThis.navigator;
+        if (origClipItem) Object.defineProperty(globalThis, 'ClipboardItem', origClipItem);
+        else delete globalThis.ClipboardItem;
+    }
+});
+
+test('visualViewportScale reads live finite positive scale and defaults to 1', () => {
+    const { win } = installDom({ width: 800, height: 600 });
+    win.visualViewport = { scale: 2.25 };
+    assert.equal(platform.visualViewportScale(), 2.25);
+
+    win.visualViewport = { scale: 0 };
+    assert.equal(platform.visualViewportScale(), 1);
+
+    win.visualViewport = { scale: -1.5 };
+    assert.equal(platform.visualViewportScale(), 1);
+
+    win.visualViewport = { scale: Number.NaN };
+    assert.equal(platform.visualViewportScale(), 1);
+
+    win.visualViewport = null;
+    assert.equal(platform.visualViewportScale(), 1);
 });

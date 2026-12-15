@@ -126,9 +126,39 @@ pub(crate) fn resolve_acc_description<'a>(
 /// Node `i`'s role in the tree, or `None` when it joins its parent.
 pub(crate) fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
     let n = &view.nodes()[i];
+    let text_spec = n.text_spec().filter(|_| n.input.is_none());
+    let has_text = text_spec.is_some_and(|t| !text::spoken_text(t).trim().is_empty() || t.redacted);
+    role_with_text(view, i, has_text, None)
+}
+
+/// `O(1)` role resolution without reading text content: agrees identically with [`role`] for
+/// every non-text container and for every `roles::leaf_control` check.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(super) fn role_without_text(view: SemanticView<'_>, i: usize) -> Option<Role> {
+    role_with_text(view, i, false, None)
+}
+
+/// Like [`role_without_text`], using a caller-supplied `can_focus_here` precomputed top-down
+/// during Step 1 to avoid walking ancestors via `view.can_focus(i)`.
+#[inline]
+pub(super) fn role_without_text_s1(
+    view: SemanticView<'_>,
+    i: usize,
+    can_focus_here: bool,
+) -> Option<Role> {
+    role_with_text(view, i, false, Some(can_focus_here))
+}
+
+fn role_with_text(
+    view: SemanticView<'_>,
+    i: usize,
+    has_text: bool,
+    can_focus_override: Option<bool>,
+) -> Option<Role> {
+    let n = &view.nodes()[i];
     let handlers = n.handlers.get();
     let input = n.input.as_deref();
-    let text_spec = n.text_spec().filter(|_| input.is_none());
     // A group that takes its own keys and no press (a game's surface: arrows, Space) is
     // no button even when it steers by drag: Return or Space doesn't press it. As the web
     // mirror has it, a labelled one stays a group.
@@ -144,7 +174,7 @@ pub(crate) fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
         default_button: n.focus.default,
         labelled: n.label.as_deref().is_some_and(|l| !l.trim().is_empty()),
         keyed: n.key.is_some(),
-        has_text: text_spec.is_some_and(|t| !text::spoken_text(t).trim().is_empty() || t.redacted),
+        has_text,
         image: n.vis.pixels.is_some() || n.vis.has_surface(),
     };
     // A control the keyboard reaches, declares custom accessibility actions, is an explicit
@@ -157,7 +187,8 @@ pub(crate) fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
             && n.a11y.explicit_group
             && more.and_then(|m| m.role_description.as_deref()).is_some_and(|s| !s.trim().is_empty());
         let viewport = n.role() == "group" && more.is_some_and(|m| m.proxy.clip || m.proxy.scroll_y.is_some());
-        (input.is_some() || view.can_focus(i) || explicit_group_rd || has_custom_actions || viewport || n.native_view.is_some()).then_some(Role::Group)
+        let can_focus = can_focus_override.unwrap_or_else(|| view.can_focus(i));
+        (input.is_some() || can_focus || explicit_group_rd || has_custom_actions || viewport || n.native_view.is_some()).then_some(Role::Group)
     })
 }
 
@@ -182,12 +213,19 @@ pub(crate) fn role_description<'a>(view: SemanticView<'a>, i: usize) -> Option<&
     has_role.then_some(desc)
 }
 
-/// A hash of everything [`build_node`] and its text's lines and links read of node
-/// `i`, besides its children and the text inside it ([`content_prints`]).
-pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &Walk, rels: &Relations<'_>) -> u64 {
+/// Hashes a terminal grid's row pointers and caret cell for accessibility node change tracking.
+pub(crate) fn hash_grid_node(g: &crate::el::grid::Grid, h: &mut rune_core::fx::FxHasher) {
+    g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(h));
+    g.caret.hash(h);
+}
+
+/// Hashes everything [`build_node`] and its text/grid sub-nodes read of node `i` (besides its
+/// children and [`content_prints`]), paired with a narrower `text_sub_print` covering only the
+/// inputs read by [`text::text_nodes`] (`0` when `i` has no reusable non-`lines_box` sub-nodes).
+pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &Walk, rels: &Relations<'_>) -> (u64, u64) {
     let nodes = view.nodes();
     let n = &nodes[i];
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     (resolved_role as u8, n.role(), &n.key, &n.label, &n.help, n.help_cut, view.node_help_text(i)).hash(&mut h);
     (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.has_image_menu(i),
         n.a11y.live, n.a11y.explicit_group).hash(&mut h);
@@ -216,6 +254,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
         n.text_spec().and_then(|t| t.shape().map(|(_, k)| k))
             .or_else(|| n.text_layout().and_then(crate::text::TextLayout::content_key))
     }).flatten();
+    let mut text_content_hash = 0u64;
     if let Some(t) = n.text_spec() {
         if !secure {
             if let Some(pt) = t.positioned() {
@@ -228,8 +267,11 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
                 match long_key {
                     Some(k) => (k, t.display_str(n.input.as_deref()).len()).hash(&mut h),
                     None => {
-                        t.display_str(n.input.as_deref()).hash(&mut h);
-                        if t.cold.source.is_some() { t.source_text_for(n.input.as_deref()).hash(&mut h); }
+                        let mut ch = rune_core::fx::FxHasher::default();
+                        t.display_str(n.input.as_deref()).hash(&mut ch);
+                        if t.cold.source.is_some() { t.source_text_for(n.input.as_deref()).hash(&mut ch); }
+                        text_content_hash = ch.finish();
+                        text_content_hash.hash(&mut h);
                     }
                 }
             }
@@ -265,38 +307,16 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
         n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)).hash(&mut h);
     }
     if let Some(input) = n.input.as_deref() {
-        let e = &input.edit;
-        if !secure {
-            if long_key.is_none() || e.preedit().is_some() {
-                if long_field {
-                    // During IME composition on a long field, `t.display_str` owns the spliced text and
-                    // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
-                    e.text.len().hash(&mut h);
-                } else {
-                    e.text.hash(&mut h);
-                }
-            }
-            (e.anchor, e.focus, e.preedit().map(|p| (p.0.len(), p.1))).hash(&mut h);
-            if e.has_concealed() { e.concealed().hash(&mut h); }
-            if e.has_replacements() { e.replacements().hash(&mut h); }
-            if !long_field {
-                view.input_scroll(&n.path).map(f32::to_bits).hash(&mut h);
-            }
-            input.spellcheck.hash(&mut h);
-            if input.spellcheck && !long_field {
-                input.spellcheck_skip.hash(&mut h);
-                crate::spell::revision().hash(&mut h);
-                if e.focused {
-                    view.spell_pause_caret(&n.path, e.range()).hash(&mut h);
-                }
-                if !e.is_plain() {
-                    for (r, _) in e.pills() {
-                        (r.start, r.end).hash(&mut h);
-                    }
-                }
-            }
-        }
-        (e.focused, &input.placeholder, input.single_line, input.access.is_some(), view.is_node_read_only(i)).hash(&mut h);
+        crate::runtime::hooks::a11y_hash_input_node_print(
+            view,
+            i,
+            input,
+            secure,
+            long_field,
+            long_key.is_some(),
+            &mut h,
+            &mut text_content_hash,
+        );
     }
     let handlers = n.handlers.get();
     (handlers.is_some_and(|h| h.on_press.is_some()), handlers.is_some_and(|h| h.on_secondary_press.is_some()),
@@ -327,9 +347,18 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
             view.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]).map(f64::to_bits).hash(&mut h);
         }
     }
-    // Its box in its viewport's content space, which scrolling leaves alone.
-    let r = rect(view.drawn()[i], w.shift);
+    // Its box in its container/viewport's local space, which scrolling and ancestor container
+    // translations leave alone. Transform containers also hash their exact parent-space origin.
+    let d = view.drawn()[i];
+    let r = rect(d, w.shift);
     [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits).hash(&mut h);
+    let is_tf = tree::is_transform_container(view, i, resolved_role, w);
+    is_tf.hash(&mut h);
+    if is_tf {
+        [f64::from(d[0]) + w.shift[0], f64::from(d[1]) + w.shift[1]]
+            .map(f64::to_bits)
+            .hash(&mut h);
+    }
     w.hash_clip(&mut h);
     w.scrolled.hash(&mut h);
     view.scale().to_bits().hash(&mut h);
@@ -337,10 +366,64 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
     (n.vis.pixels.is_some(), n.vis.has_surface()).hash(&mut h);
     // A grid's rows, each kept while unchanged.
     if let Some(g) = n.vis.grid.as_deref() {
-        g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(&mut h));
-        g.caret.hash(&mut h);
+        crate::runtime::hooks::a11y_hash_grid_node(g, &mut h);
     }
-    h.finish()
+    let sub_print = text::text_sub_print(view, i, w, long_field, text_content_hash);
+    (h.finish(), sub_print)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hash_input_node_print_impl(
+    view: SemanticView<'_>,
+    i: usize,
+    input: &crate::el::InputSpec,
+    secure: bool,
+    long_field: bool,
+    has_long_key: bool,
+    h: &mut rune_core::fx::FxHasher,
+    text_content_hash: &mut u64,
+) {
+    let n = &view.nodes()[i];
+    let e = &input.edit;
+    if !secure {
+        if !has_long_key || e.preedit().is_some() {
+            if long_field {
+                // During IME composition on a long field, `t.display_str` owns the spliced text and
+                // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
+                e.text.len().hash(h);
+            } else {
+                let mut eh = rune_core::fx::FxHasher::default();
+                e.text.hash(&mut eh);
+                let e_hash = eh.finish();
+                e_hash.hash(h);
+                *text_content_hash = mix(*text_content_hash, e_hash);
+            }
+        }
+        (e.anchor, e.focus, e.preedit().map(|p| (p.0.len(), p.1))).hash(h);
+        if e.has_concealed() { e.concealed().hash(h); }
+        if e.has_replacements() { e.replacements().hash(h); }
+        if !long_field {
+            view.input_scroll(&n.path).map(f32::to_bits).hash(h);
+        }
+        input.spellcheck.hash(h);
+        if input.spellcheck && !long_field {
+            input.spellcheck_skip.hash(h);
+            crate::runtime::hooks::spell_revision().hash(h);
+            if e.focused {
+                view.spell_pause_caret(&n.path, e.range()).hash(h);
+            }
+            if !e.is_plain() {
+                for (r, _) in e.pills() {
+                    (r.start, r.end).hash(h);
+                }
+            }
+        }
+    }
+    (e.focused, &input.placeholder, input.single_line, input.access.is_some(), view.is_node_read_only(i)).hash(h);
+}
+
+pub(crate) fn hash_input_text_impl(input: &crate::el::InputSpec, h: &mut rune_core::fx::FxHasher) {
+    input.edit.text.hash(h);
 }
 
 /// Signature of a live region's spoken content and politeness (`Polite` or `Assertive`),
@@ -349,7 +432,7 @@ pub(super) fn live_sig(view: SemanticView<'_>, i: usize, content_print: u64, rel
     let n = &view.nodes()[i];
     let live = n.a11y.live.or_else(|| roles::default_live(n.role()))?;
     if live == crate::LiveRegion::Off { return None; }
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     live.hash(&mut h);
     let secure = n.is_secure();
     secure.hash(&mut h);
@@ -361,7 +444,7 @@ pub(super) fn live_sig(view: SemanticView<'_>, i: usize, content_print: u64, rel
     }
     if !secure {
         if let Some(input) = n.input.as_deref() {
-            input.edit.text.hash(&mut h);
+            crate::runtime::hooks::a11y_hash_input_text(input, &mut h);
         } else if let Some(t) = n.text_spec() {
             text::spoken_text(t).hash(&mut h);
         }
@@ -519,17 +602,33 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
         node.set_modal();
     }
     if !enabled { node.set_disabled(); }
-    // Bounds: a scroll viewport's own box sits in the space its offset moves.
+    // Bounds: a transform-origin container emits `Affine::translate((origin_x, origin_y))`
+    // (combined with `(-scroll_x, -scroll_y)` on scroll viewports) so rigid pane slides update
+    // only the container node without invalidating descendant bounds or `Role::TextRun` leaves.
     let mut shift = w.shift;
+    let origin = if tree::is_transform_container(view, i, resolved_role, w) {
+        let d = view.drawn()[i];
+        let ox = f64::from(d[0]) + shift[0];
+        let oy = f64::from(d[1]) + shift[1];
+        shift = [-f64::from(d[0]), -f64::from(d[1])];
+        Some([ox, oy])
+    } else {
+        None
+    };
     if let Some(st) = scroll {
         let [x, y] = view.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]);
         shift = [shift[0] + x, shift[1] + y];
-        node.set_transform(Affine::translate((-x, -y)));
+        let [ox, oy] = origin.unwrap_or([0.0, 0.0]);
+        node.set_transform(Affine::translate((ox - x, oy - y)));
         if st.x.max > 0.0 {
             node.set_scroll_x(st.x.offset);
             node.set_scroll_x_min(0.0);
             node.set_scroll_x_max(st.x.max);
         }
+    } else if let Some([ox, oy]) = origin
+        && (ox != 0.0 || oy != 0.0)
+    {
+        node.set_transform(Affine::translate((ox, oy)));
     }
     if scroll.is_some() || more.is_some_and(|m| m.proxy.clip) { node.set_clips_children(); }
     if let Some([offset, min, max]) = scroll.map(|st| [st.offset, 0.0, st.max.max(0.0)])

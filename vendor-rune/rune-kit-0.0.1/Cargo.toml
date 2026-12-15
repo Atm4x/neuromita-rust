@@ -27,7 +27,10 @@ license = "MIT"
 ansi-log = ["rune-kit-core/ansi-log"]
 chart = ["rune-kit-core/chart"]
 code-editor = ["rune-kit-core/code-editor"]
-default = ["syntax"]
+default = [
+    "syntax",
+    "studio",
+]
 frame-profile = ["rune-kit-core/frame-profile"]
 markdown = ["rune-kit-core/markdown"]
 math = [
@@ -140,14 +143,17 @@ path = "examples/tree.rs"
 [[test]]
 name = "a11y"
 path = "tests/a11y/main.rs"
+required-features = ["studio"]
 
 [[test]]
 name = "integration"
 path = "tests/integration/main.rs"
+required-features = ["studio"]
 
 [[test]]
 name = "labels"
 path = "tests/labels.rs"
+required-features = ["studio"]
 
 [[test]]
 name = "markdown"
@@ -174,15 +180,15 @@ required-features = ["markdown"]
 
 [dependencies.rune-kit-core]
 path = '..\rune-kit-core'
-features = ["studio"]
 default-features = false
 
 [dev-dependencies.procwatch]
 path = '..\procwatch'
 
 [dev-dependencies.resvg]
-version = "0.50"
+path = '..\..\vendor\resvg'
 default-features = false
+package = "rune-resvg"
 
 [dev-dependencies.rune]
 path = '..\rune'

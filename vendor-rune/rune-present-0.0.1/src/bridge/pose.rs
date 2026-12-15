@@ -7,8 +7,8 @@ use super::PresentBridge;
 use crate::geom::PresentRect;
 use crate::pose::{
     ArmedPoseLayer, POSE_MAX_ARMED_LAYERS, PoseFastPathEffect, PoseFastPathEvent,
-    PoseFastPathState, PoseFrameInput, PosePlan, PoseRejectReason, PoseSubmit, PoseTelemetry,
-    step_pose_fast_path,
+    PoseFastPathState, PoseFrameInput, PoseNoArmedReason, PosePlan, PoseRejectReason, PoseSubmit,
+    PoseTelemetry, step_pose_fast_path,
 };
 use crate::types::{FrameId, sanitize_scale};
 use crate::virtual_window::POSE_MAX_REARM_COMMITS;
@@ -16,6 +16,50 @@ use crate::virtual_window::POSE_MAX_REARM_COMMITS;
 mod chrome;
 mod plan;
 mod unpainted;
+
+/// Explicit state machine tracking GPU pose-arming attempts against
+/// [`PresentBridge::base_stream_rev`].
+///
+/// `Deferred { rev }` never blocks a subsequent settled arming attempt at the same
+/// `base_stream_rev`, whereas `Failed { rev }` and `Armed { rev }` suppress redundant retries
+/// on an unchanged static stream until `base_stream_rev` advances or the pose layer disarms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArmAttemptState {
+    #[default]
+    Untried,
+    Deferred {
+        rev: u64,
+    },
+    Failed {
+        rev: u64,
+    },
+    Armed {
+        rev: u64,
+    },
+}
+
+/// Events driving [`step_arm_attempt`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmAttemptEvent {
+    Armed { rev: u64 },
+    Deferred { rev: u64 },
+    Failed { rev: u64 },
+    Reset,
+}
+
+/// Pure transition function for [`ArmAttemptState`].
+#[inline]
+pub fn step_arm_attempt(state: &mut ArmAttemptState, event: ArmAttemptEvent) {
+    *state = match event {
+        ArmAttemptEvent::Armed { rev } if rev > 0 => ArmAttemptState::Armed { rev },
+        ArmAttemptEvent::Deferred { rev } if rev > 0 => ArmAttemptState::Deferred { rev },
+        ArmAttemptEvent::Failed { rev } if rev > 0 => ArmAttemptState::Failed { rev },
+        ArmAttemptEvent::Armed { .. }
+        | ArmAttemptEvent::Deferred { .. }
+        | ArmAttemptEvent::Failed { .. }
+        | ArmAttemptEvent::Reset => ArmAttemptState::Untried,
+    };
+}
 
 /// Explicit bounded lazy/same-gesture arming request state machine on [`PresentBridge`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,7 +72,31 @@ pub(super) enum LazyPoseArmRequest {
     },
 }
 
+/// Explicit tracking of consecutive arm-then-reject cycles with zero admitted `PoseOnly` frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PoseArmYield {
+    /// No unproven armed layer or at least one `PoseOnly` frame succeeded since the most recent arm.
+    #[default]
+    Healthy,
+    /// Armed layer has not yet delivered a successful `PoseOnly` frame; carries prior consecutive
+    /// zero-yield arm count and whether the single zero-yield transient-wake grace exemption in
+    /// this gesture has already been spent.
+    ArmedUnproven {
+        prior_zero_yield_arms: u8,
+        transient_wake_exempt_used: bool,
+    },
+    /// Disarmed after consecutive zero-yield arm cycles without an admitted `PoseOnly` frame
+    /// (or after spending the single zero-yield transient-wake grace exemption).
+    ZeroYieldStreak {
+        consecutive_zero_pose_arms: u8,
+        transient_wake_exempt_used: bool,
+    },
+}
+
 impl PresentBridge {
+    /// Cap on consecutive arm-then-reject cycles with zero admitted `PoseOnly` frames before
+    /// suppressing same-gesture re-arming so persistent blockers never thrash `ArmAndDraw -> Disarm`.
+    pub const MAX_ZERO_YIELD_REARMS: u8 = 2;
     /// Current explicit pose fast-path state (`Full`, `Armed`, `PosePending`, or `Reconcile`).
     #[inline]
     pub fn pose_state(&self) -> &PoseFastPathState {
@@ -59,16 +127,140 @@ impl PresentBridge {
         self.base_stream_rev
     }
 
-    /// Returns `true` when host arming was already attempted for the current `base_stream_rev`.
+    /// Current explicit arm-attempt state for [`Self::base_stream_rev`].
+    #[inline]
+    pub fn arm_attempt_state(&self) -> ArmAttemptState {
+        self.arm_attempt
+    }
+
+    /// Returns `true` when host arming already succeeded or structurally failed for the current
+    /// `base_stream_rev`. Transient [`ArmAttemptState::Deferred`] never blocks a subsequent
+    /// settled attempt at the same revision.
     #[inline]
     pub fn already_attempted_arm_for_current_rev(&self) -> bool {
-        self.base_stream_rev == 0 || self.last_arm_attempted_rev == self.base_stream_rev
+        if self.base_stream_rev == 0 {
+            return true;
+        }
+        match self.arm_attempt {
+            ArmAttemptState::Armed { rev } | ArmAttemptState::Failed { rev } => {
+                rev == self.base_stream_rev
+            }
+            ArmAttemptState::Untried | ArmAttemptState::Deferred { .. } => false,
+        }
+    }
+
+    /// Slides the armed layer's certified [`VirtualWindowCertificate`] `observed_visible_*` range
+    /// and `O(1)` bounds in-place after a verified read-only `on_visible_rows` callback.
+    #[inline]
+    pub fn slide_armed_visible_rows(&mut self, first_vis: usize, end_vis: usize) -> bool {
+        self.pose_state
+            .armed_mut()
+            .and_then(|armed| armed.virtual_window.as_mut())
+            .is_some_and(|cert| cert.slide_observed_visible(first_vis, end_vis))
+    }
+
+    /// Like [`Self::slide_armed_visible_rows`], anchoring guard bounds against the live raw and
+    /// snapped list offsets.
+    #[inline]
+    pub fn slide_armed_visible_rows_at(
+        &mut self,
+        first_vis: usize,
+        end_vis: usize,
+        raw_list_offset: f64,
+        snapped_list_offset: f64,
+    ) -> bool {
+        self.pose_state
+            .armed_mut()
+            .and_then(|armed| armed.virtual_window.as_mut())
+            .is_some_and(|cert| {
+                cert.slide_observed_visible_at(
+                    first_vis,
+                    end_vis,
+                    raw_list_offset,
+                    snapped_list_offset,
+                )
+            })
+    }
+
+    /// Consecutive arm-then-reject cycles in the current gesture that delivered zero `PoseOnly`
+    /// frames. Resets to `0` on any successful `PoseOnly` frame or new lazy-arm gesture.
+    #[inline]
+    pub fn consecutive_zero_pose_arms(&self) -> u8 {
+        match self.pose_arm_yield {
+            PoseArmYield::Healthy => 0,
+            PoseArmYield::ArmedUnproven {
+                prior_zero_yield_arms,
+                ..
+            } => prior_zero_yield_arms,
+            PoseArmYield::ZeroYieldStreak {
+                consecutive_zero_pose_arms,
+                ..
+            } => consecutive_zero_pose_arms,
+        }
+    }
+
+    #[inline]
+    fn note_zero_yield_arm_disarmed(&mut self) {
+        if let PoseArmYield::ArmedUnproven {
+            prior_zero_yield_arms,
+            transient_wake_exempt_used,
+        } = self.pose_arm_yield
+        {
+            let next = prior_zero_yield_arms.saturating_add(1);
+            self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
+                consecutive_zero_pose_arms: next,
+                transient_wake_exempt_used,
+            };
+            if next >= Self::MAX_ZERO_YIELD_REARMS {
+                self.clear_lazy_pose_arm();
+            }
+        }
+    }
+
+    #[inline]
+    fn note_transient_wake_arm_disarmed(&mut self) {
+        if let PoseArmYield::ArmedUnproven {
+            prior_zero_yield_arms,
+            transient_wake_exempt_used,
+        } = self.pose_arm_yield
+        {
+            if !transient_wake_exempt_used {
+                self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
+                    consecutive_zero_pose_arms: prior_zero_yield_arms,
+                    transient_wake_exempt_used: true,
+                };
+            } else {
+                let next = prior_zero_yield_arms.saturating_add(1);
+                self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
+                    consecutive_zero_pose_arms: next,
+                    transient_wake_exempt_used: true,
+                };
+                if next >= Self::MAX_ZERO_YIELD_REARMS {
+                    self.clear_lazy_pose_arm();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn on_pose_disarmed(&mut self, count_zero_yield: bool) {
+        if count_zero_yield {
+            self.note_zero_yield_arm_disarmed();
+        } else {
+            self.note_transient_wake_arm_disarmed();
+        }
+        if self.pose_state.armed_or_pending().is_none()
+            && self.consecutive_zero_pose_arms() < Self::MAX_ZERO_YIELD_REARMS
+        {
+            step_arm_attempt(&mut self.arm_attempt, ArmAttemptEvent::Reset);
+        }
     }
 
     /// Requests lazy GPU pose arming on the next commit because an actual wheel/trackpad scroll
     /// gesture targeted an eligible unarmed retained viewport.
     #[inline]
     pub fn request_lazy_pose_arm(&mut self) {
+        self.pose_arm_yield = PoseArmYield::Healthy;
         self.lazy_pose_arm = LazyPoseArmRequest::Pending {
             remaining_commits: POSE_MAX_REARM_COMMITS,
             requested_at_rev: self.base_stream_rev,
@@ -76,10 +268,19 @@ impl PresentBridge {
     }
 
     /// Carries a bounded same-gesture re-arm request across up to [`POSE_MAX_REARM_COMMITS`]
-    /// full/refill commits after an in-gesture painted-coverage or virtual-window handoff.
+    /// full/refill commits after an in-gesture painted-coverage, virtual-window, transient gate,
+    /// or post-submit handoff. Suppressed once [`Self::consecutive_zero_pose_arms`] reaches
+    /// [`Self::MAX_ZERO_YIELD_REARMS`].
     #[inline]
     pub fn request_same_gesture_rearm(&mut self) {
-        self.request_lazy_pose_arm();
+        if self.consecutive_zero_pose_arms() >= Self::MAX_ZERO_YIELD_REARMS {
+            self.clear_lazy_pose_arm();
+            return;
+        }
+        self.lazy_pose_arm = LazyPoseArmRequest::Pending {
+            remaining_commits: POSE_MAX_REARM_COMMITS,
+            requested_at_rev: self.base_stream_rev,
+        };
     }
 
     /// Clears any pending lazy or same-gesture pose arming request.
@@ -123,16 +324,38 @@ impl PresentBridge {
     /// Records that host arming succeeded/staged for the current `base_stream_rev`.
     #[inline]
     pub fn mark_arm_attempted_for_current_rev(&mut self) {
-        self.last_arm_attempted_rev = self.base_stream_rev;
+        step_arm_attempt(
+            &mut self.arm_attempt,
+            ArmAttemptEvent::Armed {
+                rev: self.base_stream_rev,
+            },
+        );
         self.lazy_pose_arm = LazyPoseArmRequest::Idle;
     }
 
-    /// Records that `plan_arm_single_layer` deferred arming on the current `base_stream_rev`
-    /// (e.g. while budgeted virtual overscan fill is still in flight) without dropping the
-    /// bounded same-gesture re-arm request for subsequent refill commits.
+    /// Records that `plan_arm_single_layer` deferred arming transiently on the current
+    /// `base_stream_rev` without blocking a subsequent settled attempt at the same revision or
+    /// dropping the bounded same-gesture re-arm request.
     #[inline]
     pub fn note_arm_deferred_for_current_rev(&mut self) {
-        self.last_arm_attempted_rev = self.base_stream_rev;
+        step_arm_attempt(
+            &mut self.arm_attempt,
+            ArmAttemptEvent::Deferred {
+                rev: self.base_stream_rev,
+            },
+        );
+    }
+
+    /// Records that host arming structurally failed on the current `base_stream_rev`, preventing
+    /// redundant retries on an unchanged ineligible stream until `base_stream_rev` advances.
+    #[inline]
+    pub fn note_arm_failed_for_current_rev(&mut self) {
+        step_arm_attempt(
+            &mut self.arm_attempt,
+            ArmAttemptEvent::Failed {
+                rev: self.base_stream_rev,
+            },
+        );
     }
 
     /// Consumes whether a completed pose-only scroll burst needs a trailing hover refresh.
@@ -151,6 +374,15 @@ impl PresentBridge {
     #[inline]
     pub fn record_pose_rejection(&mut self, reason: PoseRejectReason) {
         self.pose_telemetry.record_rejected(reason);
+    }
+
+    /// Atomically records a `PoseRejectReason::NoArmedLayer` rejection together with its exact
+    /// granular [`PoseNoArmedReason`] sub-reason so rejection totals and sub-reasons never diverge.
+    #[inline]
+    pub fn record_pose_no_armed_rejection(&mut self, subreason: PoseNoArmedReason) {
+        self.pose_telemetry
+            .record_rejected(PoseRejectReason::NoArmedLayer);
+        self.pose_telemetry.record_no_armed_subreason(subreason);
     }
 
     /// Marks whether a pose-eligible wheel delta arrived since the last frame.
@@ -180,11 +412,35 @@ impl PresentBridge {
     pub fn commit_armed_pose(&mut self, armed: ArmedPoseLayer) -> PoseFastPathEffect {
         self.pending_pose_wheel = false;
         self.lazy_pose_arm = LazyPoseArmRequest::Idle;
-        step_pose_fast_path(
+        let (prior, exempt_used) = match self.pose_arm_yield {
+            PoseArmYield::Healthy => (0, false),
+            PoseArmYield::ArmedUnproven {
+                prior_zero_yield_arms,
+                transient_wake_exempt_used,
+            } => (prior_zero_yield_arms, transient_wake_exempt_used),
+            PoseArmYield::ZeroYieldStreak {
+                consecutive_zero_pose_arms,
+                transient_wake_exempt_used,
+            } => (consecutive_zero_pose_arms, transient_wake_exempt_used),
+        };
+        let effect = step_pose_fast_path(
             &mut self.pose_state,
             PoseFastPathEvent::Arm(armed),
             &mut self.pose_telemetry,
-        )
+        );
+        if matches!(self.pose_state, PoseFastPathState::Armed(_)) {
+            self.pose_telemetry.record_arm_committed();
+            self.pose_arm_yield = PoseArmYield::ArmedUnproven {
+                prior_zero_yield_arms: prior,
+                transient_wake_exempt_used: exempt_used,
+            };
+        } else {
+            self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
+                consecutive_zero_pose_arms: prior.saturating_add(1),
+                transient_wake_exempt_used: exempt_used,
+            };
+        }
+        effect
     }
 
     /// Latches exactly one [`PresentedFrame`](crate::frame::PresentedFrame), validates generations/epochs/coverage, and produces
@@ -207,11 +463,21 @@ impl PresentBridge {
             } else {
                 PoseRejectReason::MultipleRetainedLayers
             };
+            let sub = if !self.has_base_stream {
+                PoseNoArmedReason::NoDirectSurface
+            } else {
+                PoseNoArmedReason::NotCaptured
+            };
             self.invalidate_pose(reason, None, Vec2::ZERO);
+            if reason == PoseRejectReason::NoArmedLayer {
+                self.pose_telemetry.record_no_armed_subreason(sub);
+            }
             return Err(reason);
         }
         let Some(frame) = self.sample_or_latest(now_s) else {
             self.invalidate_pose(PoseRejectReason::NoArmedLayer, None, Vec2::ZERO);
+            self.pose_telemetry
+                .record_no_armed_subreason(PoseNoArmedReason::NotYetCommitted);
             return Err(PoseRejectReason::NoArmedLayer);
         };
         if frame.layers.len() != POSE_MAX_ARMED_LAYERS {
@@ -235,6 +501,7 @@ impl PresentBridge {
             binding_epoch,
             sample: frame.layers[0],
         };
+        let was_armed_or_pending = self.pose_state.armed_or_pending().is_some();
         match step_pose_fast_path(
             &mut self.pose_state,
             PoseFastPathEvent::BeginPose(input),
@@ -256,6 +523,16 @@ impl PresentBridge {
                 Ok(plan)
             }
             PoseFastPathEffect::RequestFullCommit { reason, .. } => {
+                if reason == PoseRejectReason::NoArmedLayer {
+                    let sub = match self.pose_state {
+                        PoseFastPathState::Reconcile { .. } => PoseNoArmedReason::Reconciling,
+                        _ => PoseNoArmedReason::NotYetCommitted,
+                    };
+                    self.pose_telemetry.record_no_armed_subreason(sub);
+                }
+                if was_armed_or_pending {
+                    self.on_pose_disarmed(true);
+                }
                 if reason == PoseRejectReason::OutsidePaintedCoverage {
                     self.request_same_gesture_rearm();
                 }
@@ -264,6 +541,9 @@ impl PresentBridge {
             PoseFastPathEffect::RetireEncodedPose {
                 encoded_frame_id, ..
             } => {
+                if was_armed_or_pending {
+                    self.on_pose_disarmed(true);
+                }
                 let _ = self.mark_discarded(encoded_frame_id);
                 self.retire_gpu_frame(encoded_frame_id);
                 Err(PoseRejectReason::SubmitFailed)
@@ -300,15 +580,20 @@ impl PresentBridge {
     }
 
     fn finish_pose_submit_event(&mut self, event: PoseFastPathEvent, encoded_frame_id: FrameId) {
+        let was_armed_or_pending = self.pose_state.armed_or_pending().is_some();
         let effect = step_pose_fast_path(&mut self.pose_state, event, &mut self.pose_telemetry);
         match effect {
             PoseFastPathEffect::None => {
+                self.pose_arm_yield = PoseArmYield::Healthy;
                 self.last_composited_frame_id = Some(encoded_frame_id);
             }
             PoseFastPathEffect::RetireEncodedPose {
                 encoded_frame_id: stale,
                 ..
             } => {
+                if was_armed_or_pending {
+                    self.on_pose_disarmed(true);
+                }
                 let _ = self.mark_discarded(stale);
                 self.retire_gpu_frame(stale);
             }
@@ -319,6 +604,7 @@ impl PresentBridge {
     /// Retires `encoded_frame_id` when GPU encoding, acquire, or submission failed so the failed
     /// pose frame is never correlated or settled.
     pub fn note_pose_submit_failed(&mut self, encoded_frame_id: FrameId, reason: PoseRejectReason) {
+        let was_armed_or_pending = self.pose_state.armed_or_pending().is_some();
         let effect = step_pose_fast_path(
             &mut self.pose_state,
             PoseFastPathEvent::SubmitFailed {
@@ -327,6 +613,9 @@ impl PresentBridge {
             },
             &mut self.pose_telemetry,
         );
+        if was_armed_or_pending {
+            self.on_pose_disarmed(true);
+        }
         let retire_id = match effect {
             PoseFastPathEffect::RetireEncodedPose {
                 encoded_frame_id: id,
@@ -345,7 +634,30 @@ impl PresentBridge {
         authoritative_offset: Option<Vec2>,
         residual_delta: Vec2,
     ) -> PoseFastPathEffect {
+        self.invalidate_pose_inner(reason, authoritative_offset, residual_delta, true)
+    }
+
+    /// Like [`Self::invalidate_pose`], without incrementing [`Self::consecutive_zero_pose_arms`]
+    /// or clearing `lazy_pose_arm` when a transient paced wake (such as a non-mutating 30 Hz
+    /// `loop_wake` tick) legitimately preempted an armed frame.
+    pub fn invalidate_pose_transient_wake(
+        &mut self,
+        reason: PoseRejectReason,
+        authoritative_offset: Option<Vec2>,
+        residual_delta: Vec2,
+    ) -> PoseFastPathEffect {
+        self.invalidate_pose_inner(reason, authoritative_offset, residual_delta, false)
+    }
+
+    fn invalidate_pose_inner(
+        &mut self,
+        reason: PoseRejectReason,
+        authoritative_offset: Option<Vec2>,
+        residual_delta: Vec2,
+        count_zero_yield: bool,
+    ) -> PoseFastPathEffect {
         self.pending_pose_wheel = false;
+        let was_armed_or_pending = self.pose_state.armed_or_pending().is_some();
         let effect = step_pose_fast_path(
             &mut self.pose_state,
             PoseFastPathEvent::Invalidate {
@@ -355,6 +667,9 @@ impl PresentBridge {
             },
             &mut self.pose_telemetry,
         );
+        if was_armed_or_pending {
+            self.on_pose_disarmed(count_zero_yield);
+        }
         if let PoseFastPathEffect::RetireEncodedPose {
             encoded_frame_id, ..
         } = effect
@@ -368,10 +683,18 @@ impl PresentBridge {
     /// Clears `Reconcile` / `Armed` back to `Full` on a normal full commit or rest/shutdown
     /// without double-counting rejection telemetry.
     pub(super) fn reset_pose_to_full_quiet(&mut self) {
+        let was_armed_or_pending = self.pose_state.armed_or_pending().is_some();
+        let under_cap = self.consecutive_zero_pose_arms() < Self::MAX_ZERO_YIELD_REARMS;
         self.pending_pose_wheel = false;
         self.pose_burst_needs_hover_refresh = false;
         self.last_applied_chrome = None;
-        if let PoseFastPathState::PosePending { plan, .. } = self.pose_state {
+        if !self.wants_lazy_pose_arm() {
+            self.pose_arm_yield = PoseArmYield::Healthy;
+        }
+        if was_armed_or_pending && under_cap {
+            step_arm_attempt(&mut self.arm_attempt, ArmAttemptEvent::Reset);
+        }
+        if let Some(plan) = self.pose_state.pending_plan() {
             let _ = self.mark_discarded(plan.encoded_frame_id);
             self.retire_gpu_frame(plan.encoded_frame_id);
         }

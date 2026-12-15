@@ -30,8 +30,11 @@ path = "src/lib.rs"
 [dependencies]
 unicode-ident = "1"
 
+[dependencies.procwatch]
+path = '..\procwatch'
+
 [build-dependencies.wasmparser]
-version = "0.245"
+version = "0.239"
 features = [
     "std",
     "simd",
@@ -41,8 +44,9 @@ default-features = false
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.rustc-hash]
-version = "2"
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.rune-core]
+path = '..\rune-core'
+default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
 version = "0.2"

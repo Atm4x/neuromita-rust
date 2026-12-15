@@ -86,14 +86,20 @@ pub(super) fn resize(
     check_event_budget(out.len(), steps.saturating_add(1), max_events)?;
     let d = |k: &str| e[k].as_f64().unwrap_or(0.0) as f32;
     for s in 0..=steps {
-        let f = s as f32 / steps as f32;
-        let f = f * f * (3.0 - 2.0 * f);
-        out.push(Ev { t: t + dur * s as f64 / steps as f64, kind: Kind::Resize(d("dw") * f, d("dh") * f), pos: Pos::Rel(0.0, 0.0) });
+        let (dw, dh) = if s == 0 {
+            (0.0, 0.0)
+        } else {
+            let f = s as f32 / steps as f32;
+            let f = f * f * (3.0 - 2.0 * f);
+            (d("dw") * f, d("dh") * f)
+        };
+        out.push(Ev { t: t + dur * s as f64 / steps as f64, kind: Kind::Resize(dw, dh), pos: Pos::Rel(0.0, 0.0) });
     }
     Ok(())
 }
 
 /// One step of a scripted resize: (0, 0) marks where it starts, and content follows at once.
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 pub(crate) fn step_resize(rt: &mut RuntimeCore, from: &mut (f32, f32), (dw, dh): (f32, f32), scale: f32) {
     if (dw, dh) == (0.0, 0.0) { *from = rt.window_viewport(); }
     rt.set_viewport(((from.0 + dw).max(1.0), (from.1 + dh).max(1.0)), scale);
@@ -152,14 +158,16 @@ mod tests {
         let dur: f64 = crate::env::var(GESTURE_DUR_ENV).and_then(|s| s.parse().ok()).unwrap_or(601.0);
         let e = json!({ "dur": dur, "dx": 40.0, "dy": 120.0, "dw": 40.0, "dh": 120.0 });
         let mut out = Vec::new();
-        if gesture == "scroll" {
-            swipe(&mut out, &e, 0.0, Pos::Rel(0.0, 0.0), None).unwrap_or_else(|why| super::super::args::die(&why));
-        } else if gesture == "resize" {
-            resize(&mut out, &e, 0.0, None).unwrap_or_else(|why| super::super::args::die(&why));
-        } else {
-            out = super::super::script::try_parse_script(json!([{ "type": "drag", "at": [10.0, 10.0], "dx": 40.0, "dur": dur }]))
-                .unwrap_or_else(|why| super::super::args::die(&why));
-        }
+        super::super::args::with_process_exit_allowed(|| {
+            if gesture == "scroll" {
+                swipe(&mut out, &e, 0.0, Pos::Rel(0.0, 0.0), None).unwrap_or_else(|why| super::super::args::die(&why));
+            } else if gesture == "resize" {
+                resize(&mut out, &e, 0.0, None).unwrap_or_else(|why| super::super::args::die(&why));
+            } else {
+                out = super::super::script::try_parse_script(json!([{ "type": "drag", "at": [10.0, 10.0], "dx": 40.0, "dur": dur }]))
+                    .unwrap_or_else(|why| super::super::args::die(&why));
+            }
+        });
         println!("a {gesture} with a {dur} s dur pushed {} events", out.len());
     }
 }

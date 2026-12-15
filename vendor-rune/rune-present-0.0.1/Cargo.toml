@@ -44,9 +44,6 @@ path = '..\rune-motion'
 [dependencies.rune-paint]
 path = '..\rune-paint'
 
-[dependencies.rustc-hash]
-version = "2"
-
 [lints.clippy]
 assertions_on_constants = "allow"
 await_holding_lock = "deny"

@@ -4,7 +4,7 @@
 //! Kept free of D-Bus handles so layout, nesting depth bounds, disabled-submenu propagation, and
 //! shortcut formatting compile and run under unit tests on every platform.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::{MAX_SUBMENU_DEPTH, ResolvedTrayItem, TrayItem};
 use crate::{PhysicalKeyCode, Shortcut};
@@ -28,7 +28,7 @@ pub(super) fn dbusmenu_label(label: &str) -> String {
 /// Formats `shortcut` as a `com.canonical.dbusmenu` v3 `shortcut` property value (`aas`): one
 /// keystroke array listing standard modifier tokens (`"Control"`, `"Alt"`, `"Shift"`, `"Super"`)
 /// followed by the X11 keysym name (for example `[["Control", "q"]]`).
-pub(super) fn dbusmenu_shortcut(shortcut: &Shortcut) -> Vec<Vec<String>> {
+pub(crate) fn dbusmenu_shortcut(shortcut: &Shortcut) -> Vec<Vec<String>> {
     let mods = shortcut.modifiers();
     let mut chord = Vec::with_capacity(5);
     if mods.ctrl {

@@ -24,27 +24,35 @@ readme = false
 license = "MIT"
 
 [features]
-default = ["jspi"]
+default = [
+    "jspi",
+    "json",
+]
+json = [
+    "dep:serde",
+    "dep:serde_json",
+]
 jspi = []
 
 [lib]
 name = "rune_core"
 path = "src/lib.rs"
 
-[dependencies]
-portable-atomic = "1"
+[[test]]
+name = "handoff_scrub"
+path = "tests/handoff_scrub.rs"
+harness = false
 
 [dependencies.rune-motion]
 path = '..\rune-motion'
 
-[dependencies.rustc-hash]
-version = "2"
-
 [dependencies.serde]
 version = "1"
+optional = true
 
 [dependencies.serde_json]
 version = "1"
+optional = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 web-time = "1"

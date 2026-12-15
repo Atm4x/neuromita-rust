@@ -45,9 +45,6 @@ path = '..\procwatch'
 path = '..\rune-core'
 default-features = false
 
-[dependencies.rustc-hash]
-version = "2"
-
 [dev-dependencies]
 spellbook = "0.4"
 
