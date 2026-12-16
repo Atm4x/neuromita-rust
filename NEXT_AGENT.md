@@ -2648,3 +2648,9 @@ Applied the supplied patch on 1104db9d. Updated Rune to 9899d08d02c92ea590542088
 RUN-01 resize cases pass on this pin. RUN-02 landing diagnostics found both runtimes animating, 1842 differing pixels and maximum channel delta 10. The default notch also showed one side still active. The headless comparison now advances both clocks together until neither runtime is animating, bounded at 120 frames. One extra frame sufficed. Exact RGBA comparisons passed, including the independent zero-time control. Releases suite 10 passed, one Gallery diagnostic ignored. No production timing changes. No upstream report filed.
 
 Separate Sandbox cancellation fixture still fails on TCP EOF. Three character export failures on Windows in the earlier full run were not retested on this pin. Full suite, fmt and clippy are not certified green.
+
+## 2026-12-16 Windows merge verification
+
+Removed 14 unused Slint vendor packages. No tracked .slint files remain. Locked offline metadata and the default debug build succeeded. Windows exports sync the staged file and publish with MoveFileExW write-through without replacement. A race test confirms that a competing destination survives. The Sandbox cancellation fixture waits for the server to accept the retry before cancellation. All four prior failures passed in the full sequential run.
+
+Core 954 passed / 18 ignored, desktop 421 passed / 11 ignored, 28 integration targets 177 passed, architecture audit 10 passed. No live GUI or device checks in this pass. Earlier project-wide fmt and Clippy findings remain outside this verification.

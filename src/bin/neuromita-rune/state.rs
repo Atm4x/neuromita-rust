@@ -2756,6 +2756,7 @@ mod api_acceptance {
         let address=listener.local_addr().unwrap().to_string();
         listener.set_nonblocking(true).unwrap();
         let (advance,gate)=mpsc::channel::<()>();
+        let (stream_started,stream_ready)=mpsc::channel::<()>();
         let server=std::thread::spawn(move||{
             for step in 0..if fail_first || media_retry {3}else if group{2}else{1} {
             let deadline=Instant::now()+Duration::from_secs(180);
@@ -2780,6 +2781,7 @@ mod api_acceptance {
             }
             if fail_first && step==1 {
                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();socket.flush().unwrap();
+                stream_started.send(()).unwrap();
                 gate.recv_timeout(Duration::from_secs(180)).unwrap();continue;
             }
             let chunks=[r#"{"segments":[{"text":"Привет!"#, " Я рада тебя видеть.", r#" Расскажи, как прошёл твой день?"}]}"#];
@@ -2892,6 +2894,7 @@ mod api_acceptance {
             let (x,y)=rt.find("chat-send").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
             pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.metadata.id!=first&&matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText))));
             let second=latest(&rt.state).unwrap().metadata.id;
+            stream_ready.recv_timeout(Duration::from_secs(10)).expect("fixture must receive the retry before cancellation");
             for _ in 0..20 {frame(&mut rt,&mut video);}
             assert!(rt.presented("sandbox-request-error").is_none());
             assert_eq!(rt.state.chat.conversation().snapshot().unwrap().messages.len(),2);

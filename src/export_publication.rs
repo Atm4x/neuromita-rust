@@ -7,6 +7,18 @@ pub enum ExportPublication {
     PublishedDurabilityUnconfirmed(String),
 }
 
+#[test]
+fn export_preserves_a_destination_created_during_preflight() {
+    let dir = std::env::temp_dir().join(format!("export-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("export.json");
+    let result = publish_with_preflight(&path, b"ours", 64, || std::fs::write(&path, b"theirs"));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 pub fn publish(
     path: &std::path::Path,
     bytes: &[u8],
@@ -16,7 +28,7 @@ pub fn publish(
 }
 
 /// Publishes only fully written and synced bytes, never replacing an existing path.
-/// Hard-link publication is intentionally required; unsupported filesystems fail closed.
+/// Uses a write-through move on Windows and hard-link publication elsewhere.
 pub fn publish_with_preflight(
     path: &std::path::Path,
     bytes: &[u8],
@@ -69,18 +81,48 @@ pub fn publish_with_preflight(
         .and_then(|_| file.sync_all())
         .and_then(|_| before_publish());
     drop(file);
-    let publication = prepublish.and_then(|_| std::fs::hard_link(&temp, path));
-    if let Err(error) = publication {
-        return match std::fs::remove_file(&temp) {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(io::Error::other(format!(
-                "export not published ({error}); private staging cleanup failed at {}: {cleanup}",
-                temp.display()
-            ))),
-        };
+    let publication = prepublish.and_then(|_| publish_staged(&temp, path));
+    publication.or_else(|error| match std::fs::remove_file(&temp) {
+        Ok(()) => Err(error),
+        Err(cleanup) => Err(io::Error::other(format!(
+            "export not published ({error}); private staging cleanup failed at {}: {cleanup}",
+            temp.display()
+        ))),
+    })
+}
+
+#[cfg(windows)]
+fn publish_staged(temp: &std::path::Path, path: &std::path::Path) -> io::Result<ExportPublication> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    fn wide(path: &std::path::Path) -> io::Result<Vec<u16>> {
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "NUL in export path",
+            ));
+        }
+        units.push(0);
+        Ok(units)
     }
+
+    let from = wide(temp)?;
+    let to = wide(path)?;
+    // Both buffers are live and NUL-terminated. No replace or cross-volume copy flags.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ExportPublication::Durable)
+}
+
+#[cfg(not(windows))]
+fn publish_staged(temp: &std::path::Path, path: &std::path::Path) -> io::Result<ExportPublication> {
+    let parent = temp.parent().expect("staging file has a parent");
+    std::fs::hard_link(temp, path)?;
     let mut warnings = Vec::new();
-    if let Err(error) = std::fs::remove_file(&temp) {
+    if let Err(error) = std::fs::remove_file(temp) {
         warnings.push(format!(
             "private staging cleanup failed at {}: {error}",
             temp.display()
@@ -89,11 +131,9 @@ pub fn publish_with_preflight(
     if let Err(error) = std::fs::File::open(parent).and_then(|directory| directory.sync_all()) {
         warnings.push(format!("directory sync unavailable: {error}"));
     }
-    if warnings.is_empty() {
-        Ok(ExportPublication::Durable)
+    Ok(if warnings.is_empty() {
+        ExportPublication::Durable
     } else {
-        Ok(ExportPublication::PublishedDurabilityUnconfirmed(
-            warnings.join("; "),
-        ))
-    }
+        ExportPublication::PublishedDurabilityUnconfirmed(warnings.join("; "))
+    })
 }
