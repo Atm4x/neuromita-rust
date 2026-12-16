@@ -621,7 +621,13 @@ struct CatalogState {
     revision: u64,
 }
 
+struct PresetUsage {
+    gate: Arc<std::sync::Mutex<()>>,
+    assigned: Box<dyn Fn(PresetId) -> bool + Send + Sync>,
+}
+
 pub struct PresetCatalog {
+    usage: Option<PresetUsage>,
     state: RwLock<CatalogState>,
     repository: Option<Arc<dyn PresetRepository>>,
     credentials: Arc<dyn PresetCredentials>,
@@ -649,6 +655,7 @@ impl PresetCatalog {
             order: stored.effective_order(),
         }));
         Self {
+            usage: None,
             state: RwLock::new(CatalogState {
                 runtime: entries,
                 stored,
@@ -694,6 +701,7 @@ impl PresetCatalog {
             order: stored.effective_order(),
         }));
         Ok(Self {
+            usage: None,
             state: RwLock::new(CatalogState {
                 runtime,
                 stored,
@@ -805,6 +813,20 @@ impl PresetCatalog {
         Ok(())
     }
 
+    pub(crate) fn with_usage(mut self, gate: Arc<std::sync::Mutex<()>>, assigned: impl Fn(PresetId) -> bool + Send + Sync + 'static) -> Self {
+        self.usage = Some(PresetUsage { gate, assigned: Box::new(assigned) });
+        self
+    }
+
+    fn protect_assigned(&self, id: PresetId) -> Result<Option<std::sync::MutexGuard<'_, ()>>, PresetCatalogError> {
+        let Some(usage) = &self.usage else { return Ok(None) };
+        let guard = usage.gate.lock().expect("preset gate poisoned");
+        if (usage.assigned)(id) {
+            return Err(PresetCatalogError::Invalid(format!("preset {} is active or assigned to a character", id.0)));
+        }
+        Ok(Some(guard))
+    }
+
     pub fn configured(&self, id: PresetId) -> Result<bool, PresetCatalogError> {
         let state = self.state.read().expect("preset catalog poisoned");
         if state.runtime.contains_key(&id) {
@@ -862,6 +884,9 @@ impl PresetCatalog {
 
     pub fn update(&self, id: PresetId, record: PresetRecord) -> Result<(), PresetCatalogError> {
         record.validate()?;
+        let _guard = if matches!(record.definition, PresetDefinition::Unconfigured) {
+            self.protect_assigned(id)?
+        } else { None };
         let mut state = self.state.write().expect("preset catalog poisoned");
         if state.runtime.contains_key(&id) {
             return Err(PresetCatalogError::RuntimeOnly(id));
@@ -877,6 +902,7 @@ impl PresetCatalog {
     }
 
     pub fn delete(&self, id: PresetId) -> Result<(), PresetCatalogError> {
+        let _guard = self.protect_assigned(id)?;
         let mut state = self.state.write().expect("preset catalog poisoned");
         if state.runtime.contains_key(&id) {
             return Err(PresetCatalogError::RuntimeOnly(id));
@@ -907,6 +933,7 @@ impl PresetCatalog {
         expected_revision: Option<u64>,
         edit: PresetConnectionEdit,
     ) -> Result<(), PresetCatalogError> {
+        let _guard = if edit.connection.is_none() { self.protect_assigned(id)? } else { None };
         let mut state = self.state.write().expect("preset catalog poisoned");
         if let Some(expected) = expected_revision
             && state.revision != expected

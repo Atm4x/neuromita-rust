@@ -976,7 +976,7 @@ async fn client(
                 }
                 Command::SetActivePreset { preset_id, expected_revision } => {
                     let id = PresetId(preset_id);
-                    let response = if !api.presets.contains_id(id) {
+                    let response = if !matches!(api.presets.configured(id), Ok(true)) {
                         error_response(Some(envelope.command_id), ErrorCode::InvalidValue, "preset ID not found in catalog")
                     } else {
                         let changed = match expected_revision {

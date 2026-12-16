@@ -33,6 +33,8 @@ pub(crate) enum PresenterRead {
     ChatSelection {},
     SpeechDraft {
         #[serde(default)]
+        authorization: String,
+        #[serde(default)]
         include_content: bool,
     },
     ConversationRefresh {
@@ -331,6 +333,13 @@ pub(crate) enum PresenterWrite {
     PromptFolderOpen {
         character: CharacterId,
     },
+    SpeechReview {
+        expected_character: CharacterId,
+        expected_revision: u64,
+        review_revision: u64,
+        edited: Option<String>,
+        authorization: String,
+    },
     SpeechDraft {
         expected_character: CharacterId,
         expected_revision: u64,
@@ -473,11 +482,25 @@ fn messages_json(
 }
 
 impl PresenterProbe {
+    fn embedded_content(&self, authorization: &str) -> bool {
+        #[cfg(feature = "mcp")]
+        {
+            use subtle::ConstantTimeEq;
+            let key = self.diagnostic_key.simple().to_string();
+            bool::from(authorization.as_bytes().ct_eq(key.as_bytes()))
+        }
+        #[cfg(not(feature = "mcp"))]
+        {
+            let _ = authorization;
+            false
+        }
+    }
+
     pub(crate) async fn admin_read(&self, query: PresenterRead) -> Result<Value, String> {
         match query {
             PresenterRead::ChatSelection {} => Ok(json!({"source":"chat_selection_presenter",
                     "selection":self.selection.snapshot(),"gui_session_required":false})),
-            PresenterRead::SpeechDraft { include_content } => {
+            PresenterRead::SpeechDraft { include_content, authorization } => {
                 let snapshot = self.speech_chat.snapshot();
                 let mut result = json!({
                     "source":"speech_chat_presenter",
@@ -488,6 +511,12 @@ impl PresenterProbe {
                 });
                 if include_content {
                     result["draft"] = json!(snapshot.draft);
+                    if self.embedded_content(&authorization) {
+                        let review = self.speech_chat.observe_review().borrow().clone();
+                        if let Some(review) = review.filter(|r| r.selection == snapshot.selection) {
+                            result["review"] = json!({"revision":review.revision, "text":review.text});
+                        }
+                    }
                 }
                 Ok(result)
             }
@@ -495,7 +524,9 @@ impl PresenterProbe {
                 character,
                 authorization,
             } => {
-                authorize_diagnostic_export(&authorization)?;
+                if !self.embedded_content(&authorization) {
+                    authorize_diagnostic_export(&authorization)?;
+                }
                 let trace = self
                     .chat
                     .latest_diagnostics(character)
@@ -1347,6 +1378,18 @@ impl PresenterProbe {
 
     pub(crate) async fn admin_write(&self, change: PresenterWrite) -> Result<Value, String> {
         match change {
+            PresenterWrite::SpeechReview {
+                expected_character, expected_revision, review_revision, edited, authorization,
+            } => {
+                if !self.embedded_content(&authorization) {
+                    return Err("speech review requires embedded MCP access".into());
+                }
+                let selection = super::ChatSelection {
+                    character: expected_character, revision: expected_revision,
+                };
+                self.speech_chat.resolve_review(selection, review_revision, edited).await?;
+                Ok(json!({"source":"speech_chat_presenter","resolved":true,"content_included":false}))
+            }
             PresenterWrite::SpeechDraft {
                 expected_character,
                 expected_revision,

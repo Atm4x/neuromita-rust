@@ -351,7 +351,7 @@ impl SpeechChatPresenter {
             return;
         }
         let preferences = self.settings.asr.preferences.get();
-        if cfg!(feature = "rune-ui") && event.streamed && preferences.confirm_streamed_text {
+        if event.streamed && preferences.confirm_streamed_text {
             let result = self.selection.run_fenced(expected, || {
                 let mut state = self.state.lock().expect("speech draft mutex poisoned");
                 state.reviews.retain(|review| review.selection == expected);
@@ -385,19 +385,22 @@ impl SpeechChatPresenter {
             tokio::spawn(async move {
                 tokio::select! {
                     _ = owner.stop.cancelled() => {},
-                    _ = tokio::time::sleep(delay) => owner.send_if_unchanged(expected, revision, combined).await,
+                    _ = tokio::time::sleep(delay) => owner.send_if_unchanged(expected, revision, combined, preferences).await,
                 }
             });
         }
     }
 
-    async fn send_if_unchanged(&self, expected: ChatSelection, revision: u64, text: String) {
+    async fn send_if_unchanged(&self, expected: ChatSelection, revision: u64, text: String, scheduled: crate::settings::AsrPreferences) {
         let outcome = self
             .selection
             .run_fenced(expected, || {
                 let mut state = self.state.lock().expect("speech draft mutex poisoned");
                 let scope = self.selection.scope();
-                if state.revision != revision
+                let current = self.settings.asr.preferences.get();
+                if !current.instant_send
+                    || current != scheduled
+                    || state.revision != revision
                     || state.per_roster.get(&scope.roster) != Some(&text)
                     || self.group.snapshot().is_some_and(|turn| turn.busy())
                     || self.chat.snapshot().requests.iter().rev().any(|row| {
@@ -609,7 +612,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "sqlite-system", feature = "rune-ui"))]
+    #[cfg(feature = "sqlite-system")]
     #[tokio::test]
     async fn streamed_review_adds_edited_text_to_the_draft_without_sending() {
         use crate::{
@@ -705,7 +708,13 @@ mod tests {
         gui.speech_chat.ingest(transcript(previous,"stale private transcript")).await;
         gui.speech_chat.ingest(transcript(scope.selection,"group voice")).await;
         let draft=gui.speech_chat.snapshot();assert_eq!(draft.draft,"group voice");
-        gui.speech_chat.send_if_unchanged(scope.selection,draft.revision,draft.draft.clone()).await;
+        let mut scheduled = gui.settings.asr.preferences.get();
+        scheduled.instant_send = true;
+        gui.speech_chat.send_if_unchanged(scope.selection,draft.revision,draft.draft.clone(),scheduled.clone()).await;
+        assert_eq!(gui.speech_chat.snapshot().draft, "group voice");
+        assert!(gui.speech_chat.observe_group().borrow().is_none());
+        gui.settings.asr.preferences.set(scheduled.clone()).unwrap();
+        gui.speech_chat.send_if_unchanged(scope.selection,draft.revision,draft.draft.clone(),scheduled).await;
         let mut watch=gui.speech_chat.observe_group();
         let turn=tokio::time::timeout(Duration::from_secs(15),async{loop{if let Some(turn)=watch.borrow_and_update().clone(){if !turn.busy(){break turn;}}watch.changed().await.unwrap();}}).await.unwrap();
         assert!(matches!(turn.phase,GroupPhase::Failed(_)),"unconfigured provider should not generate a reply");

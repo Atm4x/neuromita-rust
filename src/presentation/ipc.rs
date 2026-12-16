@@ -304,6 +304,8 @@ pub(crate) enum PresenterSurface {
 
 #[derive(Clone)]
 pub(crate) struct PresenterProbe {
+    #[cfg(feature = "mcp")]
+    pub(crate) diagnostic_key: uuid::Uuid,
     pub(super) chat: ChatPresenter,
     pub(super) selection: std::sync::Arc<super::ChatSelectionPresenter>,
     pub(super) speech_chat: super::SpeechChatPresenter,
@@ -385,6 +387,8 @@ impl PresenterProbe {
         speech_capture: super::speech_capture::SharedSpeechCapture,
     ) -> Self {
         Self {
+            #[cfg(feature = "mcp")]
+            diagnostic_key: uuid::Uuid::new_v4(),
             chat: presenter.chat.clone(),
             selection: presenter.selection.clone(),
             speech_chat: presenter.speech_chat.clone(),
@@ -600,7 +604,7 @@ impl PresenterProbe {
             }
             PresetSelect { preset_id } => {
                 let id = crate::generation::PresetId(preset_id);
-                self.presets.require(id).map_err(|e| e.to_string())?;
+                self.presets.require_configured(id).map_err(|e| e.to_string())?;
                 self.preset_selection
                     .active
                     .set(id)

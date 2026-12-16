@@ -29,8 +29,9 @@ pub struct McpRuntime {
 }
 
 impl McpRuntime {
-    pub fn start(
+    pub(crate) fn start(
         core: std::net::SocketAddr,
+        diagnostic_key: uuid::Uuid,
         mut settings: watch::Receiver<Arc<crate::settings::SettingsSnapshot>>,
         stop: CancellationToken,
     ) -> Self {
@@ -66,6 +67,7 @@ impl McpRuntime {
                                             listener,
                                             path,
                                             core,
+                                            diagnostic_key,
                                             configured.clone(),
                                             worker_stop,
                                         )),
@@ -136,6 +138,7 @@ async fn serve(
     listener: TcpListener,
     path: String,
     core: std::net::SocketAddr,
+    diagnostic_key: uuid::Uuid,
     settings: crate::settings::McpSettings,
     stop: CancellationToken,
 ) -> std::io::Result<()> {
@@ -148,6 +151,7 @@ async fn serve(
                 core,
                 allow_write: settings.allow_write,
                 allow_content: settings.allow_content,
+                diagnostic_key: settings.allow_content.then_some(diagnostic_key),
                 core_debug: true,
                 timeout: Duration::from_secs(60),
             })

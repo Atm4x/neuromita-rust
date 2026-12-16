@@ -101,13 +101,21 @@ struct State {
     closed: bool,
     save_generation: u64,
 }
+type PresetLookup = Box<dyn Fn(PresetId) -> bool + Send + Sync>;
+
 pub(crate) struct SettingsOwner {
+    preset_lookup: std::sync::OnceLock<PresetLookup>,
+    pub(crate) preset_gate: Arc<Mutex<()>>,
     state: Mutex<State>,
     updates: watch::Sender<Arc<SettingsSnapshot>>,
     save: Notify,
 }
 
 impl SettingsOwner {
+    pub(crate) fn bind_preset_lookup(&self, lookup: PresetLookup) {
+        assert!(self.preset_lookup.set(lookup).is_ok());
+    }
+
     pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<SettingsSnapshot>> {
         self.updates.subscribe()
     }
@@ -412,6 +420,21 @@ impl SettingsOwner {
             ));
         }
         values.validate()?;
+        let mut assignments = values.changed_preset_ids(&state.snapshot.values).peekable();
+        let _preset_guard = if let Some(configured) = self.preset_lookup.get()
+            && assignments.peek().is_some()
+        {
+            let guard = self.preset_gate.lock().expect("preset gate poisoned");
+            for id in assignments.by_ref() {
+                if !configured(id) {
+                    return Err(SettingsError::Validation(format!("preset {} is missing or unconfigured", id.0)));
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        drop(assignments);
         if values == state.snapshot.values {
             return Ok(Arc::clone(&state.snapshot));
         }
@@ -480,6 +503,8 @@ impl SettingsLifecycle {
         let (updates, _) = watch::channel(Arc::clone(&snapshot));
         Ok(Self {
             owner: Arc::new(SettingsOwner {
+                preset_lookup: Default::default(),
+                preset_gate: Default::default(),
                 state: Mutex::new(State {
                     snapshot,
                     closed: false,

@@ -65,7 +65,26 @@ impl StructuredResponse {
     }
 
     pub fn parse(raw: &str) -> Result<Self, GenerationError> {
-        let result: Self = serde_json::from_str(raw).map_err(|error| {
+        let raw = raw.trim();
+        let body = raw.split_once('\n').and_then(|(header, rest)| {
+            let tag = header.trim_end().strip_prefix("```")?;
+            if !tag.is_empty() && !tag.eq_ignore_ascii_case("json") {
+                return None;
+            }
+            let (body, end) = rest.rsplit_once('\n')?;
+            (end.trim() == "```").then_some(body)
+        }).unwrap_or(raw);
+        let result: Self = serde_json::from_str(body).map_err(|error| {
+            let format = match body.trim_start().chars().next() {
+                None => "empty",
+                Some('`') => "markdown",
+                Some('<') => "markup",
+                Some('{') => "object",
+                _ => "non-object",
+            };
+            tracing::warn!(target: "neuromita::diagnostics::generation",
+                format, category = ?error.classify(), line = error.line(), column = error.column(),
+                "invalid structured response v3");
             GenerationError::Response(format!("invalid structured response v3: {error}"))
         })?;
         result.validate()?;
@@ -512,6 +531,27 @@ pub(crate) fn gemini_message_schema() -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn accepts_one_complete_json_fence_and_keeps_schema_validation() {
+        let body = r#"{"segments":[{"text":"ok","emotions":["smile"]}],"attitude_change":0.5,"boredom_change":-0.2,"stress_change":0}"#;
+        for tag in ["json", "JSON", ""] {
+            let fenced = format!("```{tag}\r\n{body}\r\n```\n");
+            let parsed = StructuredResponse::parse(&fenced).unwrap();
+            assert_eq!(parsed.full_text().as_ref(), "ok");
+            assert_eq!(parsed.segments[0].emotions, ["smile"]);
+            assert_eq!(parsed.attitude_change, 0.5);
+        }
+        for invalid in [
+            format!("prefix\n```json\n{body}\n```"),
+            format!("```json\n{body}\n```\nsuffix"),
+            format!("```json\n{body}"),
+            format!("```json\n{body}\n```\n```json\n{body}\n```"),
+            "```json\n{\"unexpected\":true}\n```".to_owned(),
+        ] {
+            assert!(StructuredResponse::parse(&invalid).is_err());
+        }
+    }
 
     #[test]
     fn parse_python_v3_text_and_preserve_order() {

@@ -678,6 +678,26 @@ impl AppSettings {
             tools: ToolSettings::default(),
         }
     }
+    pub(crate) fn references_preset(&self, id: PresetId) -> bool {
+        self.presets.active == id || crate::identity::CharacterId::ALL.iter().any(|&character| {
+            let p = self.characters.for_character(character).presets;
+            [p.reply, p.react, p.initiate].contains(&PresetSelection::Specific(id))
+        })
+    }
+
+    pub(crate) fn changed_preset_ids<'a>(&'a self, old: &'a Self) -> impl Iterator<Item = PresetId> + 'a {
+        let active = (self.presets.active != old.presets.active).then_some(self.presets.active);
+        active.into_iter().chain(crate::identity::CharacterId::ALL.iter().flat_map(move |&character| {
+            let p = self.characters.for_character(character).presets;
+            let previous = old.characters.for_character(character).presets;
+            [(p.reply, previous.reply), (p.react, previous.react), (p.initiate, previous.initiate)]
+                .into_iter().filter_map(|(next, prior)| match next {
+                    PresetSelection::Specific(id) if next != prior => Some(id),
+                    _ => None,
+                })
+        }))
+    }
+
     pub fn selected_preset(
         &self,
         character: crate::identity::CharacterId,

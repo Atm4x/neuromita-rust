@@ -187,45 +187,47 @@ pub(crate) async fn send_json(
 #[derive(Default)]
 struct SseDecoder {
     pending: Vec<u8>,
-    data: Vec<String>,
+    data: Option<String>,
 }
 
 impl SseDecoder {
     fn feed(&mut self, chunk: &[u8]) -> Result<Vec<String>, GenerationError> {
-        self.pending.extend_from_slice(chunk);
-        if self.pending.len() > MAX_SSE_EVENT_BYTES {
-            return Err(GenerationError::Response("SSE line exceeds 1 MiB".into()));
-        }
         let mut events = Vec::new();
-        while let Some(newline) = self.pending.iter().position(|b| *b == b'\n') {
-            let mut line = self.pending.drain(..=newline).collect::<Vec<_>>();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
+        for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+            let fragment = part.strip_suffix(b"\n").unwrap_or(part);
+            if fragment.len() > MAX_SSE_EVENT_BYTES - self.pending.len() {
+                return Err(GenerationError::Response("SSE line exceeds 1 MiB".into()));
             }
+            self.pending.extend_from_slice(fragment);
+            if part.len() == fragment.len() {
+                break;
+            }
+            let line = self.pending.strip_suffix(b"\r").unwrap_or(&self.pending);
             if line.is_empty() {
-                if !self.data.is_empty() {
-                    events.push(self.data.join("\n"));
-                    self.data.clear();
+                if let Some(data) = self.data.take() {
+                    events.push(data);
                 }
-                continue;
-            }
-            if let Some(data) = line.strip_prefix(b"data:") {
+            } else if let Some(data) = line.strip_prefix(b"data:") {
                 let data = data.strip_prefix(b" ").unwrap_or(data);
-                self.data.push(
-                    String::from_utf8(data.to_vec())
-                        .map_err(|_| GenerationError::Response("invalid SSE UTF-8".into()))?,
-                );
-                if self.data.iter().map(String::len).sum::<usize>() > MAX_SSE_EVENT_BYTES {
+                let text = std::str::from_utf8(data)
+                    .map_err(|_| GenerationError::Response("invalid SSE UTF-8".into()))?;
+                let prefix = self.data.as_ref().map_or(0, |s| s.len() + 1);
+                if prefix + text.len() > MAX_SSE_EVENT_BYTES {
                     return Err(GenerationError::Response("SSE event exceeds 1 MiB".into()));
                 }
+                let event = self.data.get_or_insert_with(String::new);
+                if prefix > 0 {
+                    event.push('\n');
+                }
+                event.push_str(text);
             }
+            self.pending.clear();
         }
         Ok(events)
     }
 
     fn complete(&self) -> bool {
-        self.pending.is_empty() && self.data.is_empty()
+        self.pending.is_empty() && self.data.is_none()
     }
 }
 
@@ -456,6 +458,19 @@ mod tests {
         );
         assert_eq!(parser.feed(b"data: world\n\n").unwrap(), ["hello\nworld"]);
         assert!(parser.complete());
+    }
+
+    #[test]
+    fn sse_limits_individual_events_independently_of_chunk_boundaries() {
+        let payload = "x".repeat(MAX_SSE_EVENT_BYTES / 2);
+        let wire = format!("data: {payload}\r\n\r\ndata: {payload}\r\n\r\n");
+        let mut decoder = SseDecoder::default();
+        assert_eq!(decoder.feed(wire.as_bytes()).unwrap(), [payload.as_str(), payload.as_str()]);
+        assert!(decoder.complete());
+        for chunk in format!("data:{payload}\ndata:{payload}").as_bytes().chunks(31) {
+            assert!(decoder.feed(chunk).unwrap().is_empty());
+        }
+        assert!(decoder.feed(b"\n").is_err());
     }
 
     #[test]

@@ -1279,6 +1279,33 @@ async fn invalid_frames_close_connections_and_shutdown_interrupts_partial_reads(
 }
 
 #[cfg(feature = "mcp")]
+async fn embedded_session(http: &reqwest::Client, endpoint: &str) -> reqwest::header::HeaderValue {
+    let response = http.post(endpoint)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"qa","version":"1"}
+        }})).send().await.unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let session = response.headers().get("mcp-session-id").unwrap().clone();
+    let initialized = response.text().await.unwrap();
+    assert!(initialized.contains("neuromita"), "{initialized}");
+    let client = http
+        .post(endpoint)
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", session.clone());
+    assert!(
+        client
+            .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    session
+}
+
+#[cfg(feature = "mcp")]
 #[tokio::test]
 async fn embedded_mcp_http_follows_settings_and_uses_the_same_core() {
     use neuromita::settings::McpSettings;
@@ -1308,28 +1335,7 @@ async fn embedded_mcp_http_follows_settings_and_uses_the_same_core() {
     })
     .await;
     let http = reqwest::Client::new();
-    let response = http.post(&endpoint)
-        .header("Accept", "application/json, text/event-stream")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"qa","version":"1"}
-        }})).send().await.unwrap();
-    assert!(response.status().is_success(), "{}", response.status());
-    let session = response.headers().get("mcp-session-id").unwrap().clone();
-    let initialized = response.text().await.unwrap();
-    assert!(initialized.contains("neuromita"), "{initialized}");
-    let client = http
-        .post(&endpoint)
-        .header("Accept", "application/json, text/event-stream")
-        .header("mcp-session-id", session.clone());
-    assert!(
-        client
-            .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .is_success()
-    );
+    let session = embedded_session(&http, &endpoint).await;
     let result = http.post(&endpoint).header("Accept", "application/json, text/event-stream")
         .header("mcp-session-id", session)
         .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect_presenter","arguments":{"surface":"voice"}}}))
@@ -4920,6 +4926,41 @@ async fn full_chat_trace_uses_presenter_and_denies_unprivileged_core_reads() {
         .unwrap()
         .expect("latest retained GUI trace");
     assert_eq!(published.0.0, request_id);
+    #[cfg(feature = "mcp")]
+    {
+        let http = reqwest::Client::new();
+        let mut status = fixture.app.mcp_status();
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/qa-mcp", reserved.local_addr().unwrap());
+        drop(reserved);
+        for allow_content in [false, true, false] {
+            status.borrow_and_update();
+            fixture.app.presenter().settings.set_mcp(neuromita::settings::McpSettings {
+                enabled: true, endpoint: endpoint.clone(), allow_content, ..Default::default()
+            }).unwrap();
+            bounded(async { status.changed().await.unwrap() }).await;
+            assert!(status.borrow().active);
+            let session = embedded_session(&http, &endpoint).await;
+            let response = http.post(&endpoint)
+                .header("Accept", "application/json, text/event-stream")
+                .header("mcp-session-id", session)
+                .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                    "name":"presenter_diagnostic_export","arguments":{"character":"Crazy"}
+                }})).send().await.unwrap().text().await.unwrap();
+            if allow_content {
+                assert!(response.contains(&request_id.to_string()));
+                let envelope: Value = serde_json::from_str(&response).unwrap_or_else(|_| {
+                    response.lines().filter_map(|line| line.strip_prefix("data:"))
+                        .find_map(|data| serde_json::from_str(data.trim()).ok()).unwrap()
+                });
+                let trace = &envelope["result"]["structuredContent"]["snapshot"]["trace"];
+                assert_eq!(trace, &serde_json::from_str::<Value>(&published.1).unwrap());
+                assert!(!response.contains("unused-fixture-key"));
+            } else {
+                assert!(response.contains("requires") && !response.contains("PRIVATE_FULL_TRACE"));
+            }
+        }
+    }
     let full: Value = serde_json::from_str(&published.1).unwrap();
     assert!(
         full.is_object(),

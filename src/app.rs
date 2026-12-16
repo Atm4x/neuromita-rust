@@ -1063,7 +1063,14 @@ impl ApplicationLifecycle {
         }
         let generator = Arc::new(generator);
         let knowledge = Arc::new(knowledge);
-        let presets = Arc::new(presets);
+        let assignments = settings_owner.subscribe();
+        let presets = Arc::new(presets.with_usage(Arc::clone(&settings_owner.preset_gate), move |id| {
+            assignments.borrow().values.references_preset(id)
+        }));
+        let lookup = Arc::downgrade(&presets);
+        settings_owner.bind_preset_lookup(Box::new(move |id| {
+            lookup.upgrade().is_some_and(|catalog| matches!(catalog.configured(id), Ok(true)))
+        }));
         for id in CharacterId::ALL {
             let (memory_updates, context_updates) = {
                 let timeline = timeline.lock().expect("timeline lock poisoned");
@@ -1330,17 +1337,18 @@ impl ApplicationLifecycle {
             telegram: telegram_presenter,
             remote_voice: remote_voice_presenter,
         };
+        let probe = crate::presentation::PresenterProbe::new(&presenter, speech_capture.clone());
+        #[cfg(feature = "mcp")]
+        let diagnostic_key = probe.diagnostic_key;
         owner.server_task = Some(tokio::spawn(server_lifecycle.run_with_presenter(
             owner.server_stop.clone(),
             Arc::clone(&bindings),
-            Some(crate::presentation::PresenterProbe::new(
-                &presenter,
-                speech_capture.clone(),
-            )),
+            Some(probe),
         )));
         #[cfg(feature = "mcp")]
         let mcp = crate::mcp::McpRuntime::start(
             server.address(),
+            diagnostic_key,
             presenter.settings.observe()?,
             stop.clone(),
         );

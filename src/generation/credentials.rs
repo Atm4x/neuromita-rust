@@ -88,7 +88,6 @@ impl ApplicationPresetCredentials {
 }
 impl PresetCredentials for ApplicationPresetCredentials {
     fn store(&self, key: &SecretKey) -> Result<CredentialReference, PresetCatalogError> {
-        use std::io::Write;
         let value = key.expose();
         if value.is_empty()
             || value.len() > 16_384
@@ -122,22 +121,7 @@ impl PresetCredentials for ApplicationPresetCredentials {
                 "credential store exceeds bounds".into(),
             ));
         }
-        let temporary = self
-            .path
-            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&temporary, &self.path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(temporary);
-        }
-        result.map_err(|_| {
+        crate::portable::file_publication::atomic_replace(&self.path, &bytes).map_err(|_| {
             PresetCatalogError::Storage("cannot save local credential store".into())
         })?;
         Ok(CredentialReference::Local(name))
@@ -193,6 +177,13 @@ mod tests {
             serde_json::to_value(reference).unwrap(),
             serde_json::json!({"source":"local","name":"imported_18"})
         );
+        let new_key = provider.store(&SecretKey::new("second-secret")).unwrap();
+        assert_eq!(provider.resolve(&new_key).unwrap(), "second-secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         std::fs::remove_file(path).unwrap();
     }
 }

@@ -3506,18 +3506,11 @@ async fn preset_is_frozen_at_admission_and_missing_preset_is_rejected_before_que
         RequestState::Finished(RequestOutcome::Success(_))
     ));
 
-    SettingsApi::edit::<CharactersSettings>(|settings| {
+    let before = SettingsApi::snapshot_all().unwrap();
+    assert!(SettingsApi::edit::<CharactersSettings>(|settings| {
         settings.crazy.presets.reply = PresetSelection::Specific(PresetId(999));
-    })
-    .unwrap();
-    assert!(matches!(
-        app.presenter()
-            .chat
-            .reply(CharacterId::Crazy, "missing".into()),
-        Err(neuromita::presentation::PresenterError::Submit(
-            SubmitError::PresetUnavailable
-        ))
-    ));
+    }).is_err());
+    assert_eq!(SettingsApi::snapshot_all().unwrap().revision, before.revision);
     assert!(server.calls.try_recv().is_err());
 
     app.shutdown().await.unwrap();
@@ -3877,10 +3870,11 @@ async fn persistent_bootstrap_and_preset_presenter_survive_restart() {
             .get(),
         PresetSelection::Specific(id)
     );
-    app.presenter().presets.delete(id).unwrap();
+    assert!(app.presenter().presets.delete(id).is_err());
+    assert!(neuromita::api::PresetApi::delete(id).is_err());
     app.shutdown().await.unwrap();
     let app = ApplicationLifecycle::start(setup()).await.unwrap();
-    assert!(app.presenter().presets.list().is_empty());
+    app.presenter().presets.require_configured(id).unwrap();
     assert_eq!(app.presenter().settings.presets.active.get(), id);
     app.shutdown().await.unwrap();
     server.shutdown().await;
@@ -3986,11 +3980,13 @@ async fn unconfigured_core_administers_settings_and_reloads_without_fallback() {
             .get(),
         PresetSelection::Specific(id)
     );
-    app.presenter().presets.delete(id).unwrap();
+    let (draft, _) = app.presenter().presets.create_unconfigured().unwrap();
+    assert!(app.presenter().settings.presets.active.set(draft).is_err());
+    app.presenter().presets.delete(draft).unwrap();
+    assert!(app.presenter().presets.delete(id).is_err());
     assert_eq!(app.presenter().settings.presets.active.get(), id);
-    assert!(
-        matches!(app.presenter().conversation.snapshot(CharacterId::Crazy).await.unwrap().model, Err(PresetCatalogError::NotFound(value)) if value == id)
-    );
+    assert!(matches!(app.presenter().conversation.snapshot(CharacterId::Crazy).await.unwrap().model,
+        Err(PresetCatalogError::MissingCredential(_))));
     app.shutdown().await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
