@@ -289,8 +289,8 @@ impl NativeHubApi {
         self.owner.remove_worker(id, digest, model).await
     }
 
-    pub async fn stop_service_worker(&self, service: crate::ai_runtime::AiService, model: &crate::settings::InstalledWorkerReference) -> Result<(), String> {
-        self.owner.stop_service_worker(service, model).await
+    pub async fn stop_service_worker(&self, service: crate::ai_runtime::AiService, model: &crate::settings::InstalledWorkerReference, generation: uuid::Uuid) -> Result<(), String> {
+        self.owner.stop_service_worker(service, model, generation).await
     }
 
     pub async fn discover_recipe_rvc(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
@@ -446,6 +446,10 @@ impl NativeHubApi {
 
     pub async fn cancel_download(&self) -> bool {
         self.owner.cancel_download().await
+    }
+
+    pub async fn cancel_download_at(&self, id: uuid::Uuid) -> bool {
+        self.owner.cancel_download_at(id).await
     }
 
     pub fn download_snapshot(&self) -> crate::ai_runtime::native_service::NativeDownloadStatus {

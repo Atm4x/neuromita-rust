@@ -1,13 +1,11 @@
-//! ASR settings, preserving the Slint AsrSettingsPage structure and Core ownership.
+//! ASR settings, with responsive layout and Core ownership.
 use super::super::{
-    asr_state::{AsrUi, AudioChoices, Number, device_key},
+    features::speech::{AudioChoices, InputPicker as Select, Number, SettingToggle, device_key},
     settings_kit as sk,
-    settings_state::Edit,
-    state::{Page, State},
+    state::State,
     strings as tr,
     theme::*,
 };
-use crate::desktop_common::contracts::Command;
 use neuromita::{
     ai_runtime::{
         AiService, runtime_status::RuntimePhase, speech_languages::asr_language_capability,
@@ -16,73 +14,11 @@ use neuromita::{
     localization::LocalizedText,
     settings::{AppSettings, AsrPreferences, AsrRecognitionMode},
 };
-use rune::{El, Phase, col, el, row};
-use rune_kit::{Combobox, ComboboxOption, ComboboxState};
+use rune::{El, col, el, row};
+use rune_kit::ComboboxOption;
+use crate::desktop::components::scoped_combobox;
+use std::rc::Rc;
 
-#[derive(Clone, Copy)]
-enum Select {
-    Device,
-    Backend,
-    Mode,
-    Recognition,
-    Language,
-}
-impl Select {
-    fn key(self) -> &'static str {
-        match self {
-            Self::Device => "settings-asr-device",
-            Self::Backend => "settings-asr-backend",
-            Self::Mode => "settings-asr-mode",
-            Self::Recognition => "settings-asr-recognition-mode",
-            Self::Language => "settings-asr-language",
-        }
-    }
-    fn state(self, s: &AsrUi) -> &ComboboxState {
-        match self {
-            Self::Device => &s.device_combo,
-            Self::Backend => &s.backend_combo,
-            Self::Mode => &s.mode_combo,
-            Self::Recognition => &s.recognition_combo,
-            Self::Language => &s.language_combo,
-        }
-    }
-    fn state_mut(self, s: &mut AsrUi) -> &mut ComboboxState {
-        match self {
-            Self::Device => &mut s.device_combo,
-            Self::Backend => &mut s.backend_combo,
-            Self::Mode => &mut s.mode_combo,
-            Self::Recognition => &mut s.recognition_combo,
-            Self::Language => &mut s.language_combo,
-        }
-    }
-    fn choose(self, s: &mut State, id: &str) {
-        let Some(settings) = s.settings.as_ref() else { return; };
-        let p = &settings.values.speech.asr;
-        let edit = match self {
-            Self::Device => {
-                let Some(d) = s
-                    .asr_ui
-                    .devices
-                    .iter()
-                    .find(|d| (p.audio_backend.is_empty() || d.backend == p.audio_backend) && device_key(&d.backend, &d.id) == id)
-                else {
-                    return;
-                };
-                Edit::AsrDevice(d.backend.clone(), d.id.clone())
-            }
-            Self::Backend if s.asr_ui.devices.iter().any(|d| d.backend == id) => Edit::AsrBackend(id.into()),
-            Self::Backend => return,
-            Self::Mode => Edit::InputMode(id.into()),
-            Self::Recognition => match id {
-                "batch" => Edit::RecognitionMode(AsrRecognitionMode::Batch),
-                "streaming" if streaming_support(s) == Some(true) => Edit::RecognitionMode(AsrRecognitionMode::Streaming),
-                _ => return,
-            },
-            Self::Language => Edit::AsrLanguage(id.into()),
-        };
-        s.edit_settings(edit);
-    }
-}
 fn select(
     s: &State,
     kind: Select,
@@ -107,40 +43,27 @@ fn select(
     };
     let kit = sk::form_kit();
     let navigation = s.navigation_epoch();
-    let combo = Combobox::new(
-        kind.key(),
-        kind.state(&s.asr_ui),
-        &options,
-        move |s: &mut State| kind.state_mut(&mut s.asr_ui),
-    )
-    .label(title)
-    .current(current.as_deref())
-    .trigger(trigger)
-    .width(320.0)
-    .max_height(280.0)
-    .search_label(search.clone())
-    .search_placeholder(search)
-    .empty_message(s.t(tr::hub_empty_filter()))
-    .disabled(!enabled || options.is_empty() || s.settings_locked())
-    .on_choose(move |s: &mut State, id, _| {
-        if s.navigation_epoch() == navigation && s.page == Page::Settings
-            && s.settings_ui.tab == super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Asr)
-        {
-            kind.choose(s, id);
-        }
-    });
-    let combo = if is_device {
+    let render_option = if is_device {
         let font = kit.ty.ui_compact;
         let color = kit.c.text_base;
-        combo.render_option(move |option, _| {
+        Some(Rc::new(move |option: &ComboboxOption, _: bool| {
             rune::text(&option.label)
                 .font(font).color(color).truncate()
                 .help_when_truncated(&option.label)
                 .help_anchor(format!("settings-asr-device-option-{}", option.id))
                 .help_above()
-        })
-    } else { combo };
-    combo.build(&kit, layer)
+        }) as Rc<dyn Fn(&ComboboxOption, bool) -> El>)
+    } else { None };
+    scoped_combobox::View {
+        key: kind.key(), title, search, empty: s.t(tr::hub_empty_filter()), current,
+        disabled: !enabled || options.is_empty() || s.settings_locked(), options, trigger,
+        width: 320.0, max_height: 280.0, render_option,
+    }.build(
+        s.speech.picker_binding(kind),
+        move |s: &mut State| s.speech_input_combo_at(navigation, kind),
+        move |s: &mut State, id, _| s.choose_speech_input(navigation, kind, id),
+        &kit, layer,
+    )
 }
 
 fn top(title: String, control: El) -> El {
@@ -151,6 +74,7 @@ fn top(title: String, control: El) -> El {
         .child(control)
 }
 fn refresh(s: &State, key: &str, title: LocalizedText) -> El {
+    let epoch = s.navigation_epoch();
     sk::button_enabled(
         key,
         String::new(),
@@ -159,14 +83,13 @@ fn refresh(s: &State, key: &str, title: LocalizedText) -> El {
         !s.preview && !s.settings_locked(), |visual| visual
     .label(s.t(title))
     .w(38.0))
-    .on_press(|s: &mut State| {
-        s.dispatch(Command::RefreshSpeechInventory);
-    }).build()
+    .on_press(move |s: &mut State| s.refresh_speech_inventory_at(epoch)).build()
 }
 fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut Vec<El>) -> El {
     let p = &v.speech.asr;
+    let epoch = s.navigation_epoch();
     let phase = s.engine_ui.service(AiService::Asr);
-    let session = &s.asr_ui.session;
+    let session = s.speech.session();
     let worker = match phase.phase {
         RuntimePhase::Stopped => s.t(tr::settings_stopped()),
         RuntimePhase::Starting => s.t(tr::settings_starting()),
@@ -222,13 +145,12 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
         .min_w(0.0)
         .gap(12.0)
         .items_center()
-        .child(sk::switch(
-            s,
+        .child(sk::switch_control(
             "settings-asr-enabled",
             title.clone(),
             p.enabled,
-            Edit::AsrEnabled(!p.enabled),
-            available || p.enabled,
+            (available || p.enabled) && !s.settings_locked(),
+            { let enabled = p.enabled; move |s: &mut State| s.toggle_asr_at(epoch, SettingToggle::Enabled, enabled) },
         ))
         .child(
             col()
@@ -282,9 +204,7 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
                     && p.enabled
                     && phase.phase != RuntimePhase::Starting
                     && !s.settings_locked(), std::convert::identity)
-            .on_press(|s: &mut State| {
-                s.dispatch(Command::RestartAsrWorker);
-            }).build(),
+            .on_press(move |s: &mut State| s.restart_asr_at(epoch)).build(),
         );
     let mut card = sk::card("settings-asr-toolbar", 16.0, 9.0).child(if wide {
         row()
@@ -303,41 +223,15 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
         );
         card = card.child(label(detail, 12.0, 400.0, SETTINGS_ASR_DANGER).wrap());
     }
+    card = card.children(crate::desktop::components::worker_diagnostics::lines(
+        s, "asr-worker", crate::desktop::features::engine::WorkerDiagnostics::project(Some(phase)),
+    ));
     if p.input_mode == "push_to_talk" {
-        let ptt_available = !s.preview && p.enabled
-            && (session.phase == SpeechSessionPhase::Listening
-                || (phase.phase == RuntimePhase::ModelReady
-                    && matches!(session.phase, SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed)));
-        card = card.child(
-            rune_kit::headless::Button::new(sk::button_visual(
-                "settings-asr-ptt",
-                s.t(tr::ref_asr_ptt()),
-                None,
-                false,
-                ptt_available,
-            )
-            .w_full()
-            .on_physical_input(|s: &mut State, event, _| match event {
-                rune::PhysicalInput::Key { key: rune::PhysicalKeyCode::Space, pressed, repeat, .. } => {
-                    if !*repeat { dispatch_ptt(s, *pressed); }
-                    true
-                }
-                rune::PhysicalInput::FocusLost => {
-                    s.dispatch(Command::SpeechPushToTalk(false));
-                    false
-                }
-                _ => false,
-            })
-            .on_focus_change(|s: &mut State, focused, _| {
-                if !focused { s.dispatch(Command::SpeechPushToTalk(false)); }
-            })
-            .drag_threshold(0.0)
-            .on_drag(|s: &mut State, d, _| match d.phase {
-                Phase::Down => dispatch_ptt(s, true),
-                Phase::Up => dispatch_ptt(s, false),
-                _ => {}
-            })).disabled(!ptt_available).press_on_return(false).build(),
-        );
+        let available = s.ptt_available();
+        card = card.child(crate::desktop::components::ptt_control::bind(
+            sk::button_visual("settings-asr-ptt", s.t(tr::ref_asr_ptt()), None, false, available).w_full(),
+            available, s.ptt_scope(), State::ptt_press, State::ptt_release,
+        ));
     }
     let model = row()
         .w_full()
@@ -348,7 +242,7 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .child(super::settings::model_selector(s, v, AiService::Asr, layer)),
+                .child(crate::desktop::components::speech_model_picker::view(s, AiService::Asr, layer)),
         )
         .child(refresh(
             s,
@@ -361,13 +255,12 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
                 s.t(tr::ref_asr_catalog()),
                 Some('\u{f1b3}'),
                 false, std::convert::identity)
-            .on_press(|s: &mut State| {
-                s.navigate(Page::AiHub);
-                s.hub.category = super::super::hub_state::Category::Asr;
-                s.hub.selected = None;
+            .on_press({
+                let epoch = s.navigation_epoch();
+                move |s: &mut State| s.open_asr_catalog_at(epoch)
             }).build(),
         );
-    let AudioChoices { devices, backends, selected_name, inventory_empty } = AudioChoices::project(&s.asr_ui.devices, p);
+    let AudioChoices { devices, backends, selected_name, inventory_empty } = AudioChoices::project(s.speech.devices(), p);
     let device_title = s.t(tr::ref_asr_input_device());
     let device = row()
         .w_full()
@@ -447,15 +340,16 @@ fn check(
     hint: LocalizedText,
     icon: char,
     on: bool,
-    edit: Edit,
+    field: SettingToggle,
 ) -> El {
     let title = s.t(title);
+    let epoch = s.navigation_epoch();
     sk::icon_setting_row(
         &format!("{key}-row"),
         title.clone(),
         s.t(hint),
         icon,
-        sk::checkbox(s, key, title, on, edit, true),
+        sk::checkbox_for(key, title, on, !s.settings_locked(), move |s: &mut State| s.toggle_asr_at(epoch, field, on)),
     )
 }
 fn numeric(
@@ -469,8 +363,8 @@ fn numeric(
     let title = s.t(title);
     let enabled = s.asr_number_enabled(n);
     let epoch = s.navigation_epoch();
-    let control = sk::spinbox(&s.asr_ui.numbers[&n], &key, &title, enabled,
-        move |s: &mut State| s.asr_ui.numbers.get_mut(&n).expect("fixed numeric registry"),
+    let control = sk::spinbox_scoped(s.speech.number(n), &key, &title, enabled,
+        move |s: &mut State| s.asr_number_edit(epoch, n),
         move |s: &mut State, step| s.commit_asr_number_at(epoch,n,step));
     sk::icon_setting_row(&key, title, s.t(hint), icon, control)
 }
@@ -489,7 +383,7 @@ fn behavior(s: &State, p: &AsrPreferences, layer: &mut Vec<El>) -> El {
             tr::ref_asr_instant_note(),
             '\u{f0e7}',
             p.instant_send,
-            Edit::InstantSend(!p.instant_send),
+            SettingToggle::InstantSend,
         ))
         .child(check(
             s,
@@ -498,7 +392,7 @@ fn behavior(s: &State, p: &AsrPreferences, layer: &mut Vec<El>) -> El {
             tr::ref_asr_delay_note(),
             '\u{f017}',
             p.delayed_send,
-            Edit::DelayedSend(!p.delayed_send),
+            SettingToggle::DelayedSend,
         ));
     if p.delayed_send {
         card = card.child(numeric(
@@ -527,7 +421,7 @@ fn behavior(s: &State, p: &AsrPreferences, layer: &mut Vec<El>) -> El {
         tr::ref_asr_merge_chat_note(),
         '\u{f4ad}',
         p.merge_chat,
-        Edit::MergeChat(!p.merge_chat),
+        SettingToggle::MergeChat,
     ))
     .child(check(
         s,
@@ -536,7 +430,7 @@ fn behavior(s: &State, p: &AsrPreferences, layer: &mut Vec<El>) -> El {
         tr::ref_asr_pause_speaking_note(),
         '\u{f04c}',
         p.pause_while_speaking,
-        Edit::PauseSpeaking(!p.pause_while_speaking),
+        SettingToggle::PauseSpeaking,
     ))
     .child(sk::icon_setting_row(
         "settings-asr-input-mode-row",
@@ -557,13 +451,6 @@ fn behavior(s: &State, p: &AsrPreferences, layer: &mut Vec<El>) -> El {
             layer,
         )),
     ))
-}
-pub(super) fn streaming_support(s: &State) -> Option<bool> {
-    let selected = s.settings.as_ref()?.values.speech.model_for(AiService::Asr)?;
-    let phase = s.engine_ui.service(AiService::Asr);
-    let active = phase.active_model.as_ref()?;
-    if phase.phase != RuntimePhase::ModelReady || active.plugin_id != selected.model_id || active.asset_revision.as_deref() != selected.source_key() { return None; }
-    phase.asr_capabilities.map(|c| c.streaming.is_some())
 }
 
 fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<El>) -> El {
@@ -588,7 +475,7 @@ fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<E
         })
         .unwrap_or_default();
     let title = s.t(tr::ref_asr_language());
-    let support = streaming_support(s);
+    let support = s.asr_streaming_support();
     let mode_title = s.t(tr::asr_recognition_mode());
     let batch = s.t(tr::asr_recognition_batch());
     let streaming = s.t(tr::asr_recognition_streaming());
@@ -617,7 +504,7 @@ fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<E
         .child(check(
             s, "settings-asr-confirm-streamed", tr::asr_confirm_streamed_text(),
             tr::asr_confirm_streamed_text_note(), '\u{f00c}', p.confirm_streamed_text,
-            Edit::ConfirmStreamedText(!p.confirm_streamed_text),
+            SettingToggle::ConfirmStreamedText,
         ))
         .child(top(
             title.clone(),
@@ -720,14 +607,15 @@ fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<E
     )
 }
 fn monitor(s: &State, p: &AsrPreferences) -> El {
-    let m = &s.asr_ui.monitor;
+    let m = s.speech.monitor();
     let selected = s
-        .asr_ui
-        .devices
+        .speech
+        .devices()
         .iter()
         .any(|d| d.id == p.device_id && d.backend == p.audio_backend);
     let locked = s.settings_locked();
-    rune::region_with("settings-asr-monitor", (s.locale.as_str(), s.preview, locked, selected, &p.audio_backend, &p.device_id), || {
+    let epoch = s.navigation_epoch();
+    rune::region_with("settings-asr-monitor", (s.locale.as_str(), s.preview, locked, selected, &p.audio_backend, &p.device_id, epoch), || {
         let running = m.status.running;
         let meter = m.meter.clone();
         let can_test = !s.preview && (running || (selected && !locked));
@@ -758,13 +646,7 @@ fn monitor(s: &State, p: &AsrPreferences) -> El {
                             Some('\u{f025}'),
                             false,
                             can_test, std::convert::identity)
-                        .on_press(move |s: &mut State| {
-                            s.dispatch(Command::MicrophoneTest(
-                                !running,
-                                backend.clone(),
-                                device.clone(),
-                            ));
-                        }).build(),
+                        .on_press(move |s: &mut State| s.microphone_test_at(epoch, running, &backend, &device)).build(),
                     ),
             )
             .child(
@@ -834,20 +716,10 @@ pub fn view(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
         } else {
             col().gap(14.0).child(behavior).child(recognition)
         })
-        .child(s.asr_ui.monitor.region.view("asr-monitor-region", |s: &State, _| {
+        .child(s.speech.monitor().region.view("asr-monitor-region", |s: &State, _| {
             match s.settings.as_ref() {
                 Some(settings) => monitor(s, &settings.values.speech.asr),
                 None => el(),
             }
         }).w_full())
-}
-
-
-// The desktop command queue preserves start -> arm -> release ordering,
-// even when opening the physical device takes longer than the first key press.
-fn dispatch_ptt(s: &mut State, pressed: bool) {
-    if pressed && matches!(s.asr_ui.session.phase, SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed) {
-        s.dispatch(Command::SpeechSessionEnabled(true));
-    }
-    s.dispatch(Command::SpeechPushToTalk(pressed));
 }

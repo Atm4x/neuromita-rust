@@ -8,6 +8,7 @@ enum FolderKind { Gallery, BeatCache }
 struct FolderIntent {
     path: PathBuf,
     navigation_epoch: u64,
+    beat_epoch: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -25,18 +26,17 @@ impl FolderWork {
 
 impl FolderKind {
     fn visible(self, s: &State) -> bool {
-        !s.onboarding.requires_consent && !s.onboarding.requires_guide && match self {
-            Self::Gallery => s.page == Page::Gallery,
-            Self::BeatCache => s.page == Page::Settings
-                && s.settings_ui.tab == Tab::Section(neuromita::settings::SettingsArea::Games),
+        match self {
+            Self::Gallery => s.mount().page() == Some(Page::Gallery),
+            Self::BeatCache => s.beat_cache_mounted(),
         }
     }
 
     fn current_path(self, s: &State) -> Option<&Path> {
         if !self.visible(s) { return None; }
         match self {
-            Self::Gallery => s.gallery_ui.directory.as_deref(),
-            Self::BeatCache if s.engine_live() => s.beat_ui.view.as_ref()?.as_ref().ok().map(|view| view.cache_root.as_path()),
+            Self::Gallery => s.gallery_ui.model().directory(),
+            Self::BeatCache if s.engine_live() => s.beats().view()?.as_ref().ok().map(|view| view.cache_root.as_path()),
             _ => None,
         }
     }
@@ -44,7 +44,7 @@ impl FolderKind {
     fn work(self, s: &mut State) -> &mut FolderWork {
         match self {
             Self::Gallery => &mut s.gallery_ui.folder,
-            Self::BeatCache => &mut s.beat_ui.folder,
+            Self::BeatCache => &mut s.beat_cache_folder_work,
         }
     }
 }
@@ -60,19 +60,37 @@ fn prepare_folder(kind: FolderKind, path: &Path) -> Result<(), String> {
     result.map_err(|e| e.to_string())
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct LogsBinding {
+    mount: super::shell_route::MountLease,
+    source: u64,
+}
+
+pub(super) enum LogsIntent { Refresh, Copy, Diagnostics, OpenFolder }
+
+pub(super) struct LogsRead<'a> {
+    pub binding: LogsBinding,
+    pub path: Option<&'a Path>,
+    pub loading: bool,
+    pub empty: bool,
+    pub error: Option<&'a str>,
+    pub folder_error: Option<&'a str>,
+    pub document_epoch: u64,
+}
+
 impl State {
     pub(super) fn open_gallery_folder(&mut self, tx: &mut rune::Tx) {
         self.open_resource_folder(FolderKind::Gallery, tx);
     }
 
     pub(super) fn open_beat_cache_folder(&mut self, tx: &mut rune::Tx) {
-        if self.beat_ui.ticket().is_some() { tx.live_only(); return; }
+        if self.beats().ticket().is_some() { tx.live_only(); return; }
         self.open_resource_folder(FolderKind::BeatCache, tx);
     }
 
     fn folder_error(&mut self, kind: FolderKind, error: String) {
         match kind {
-            FolderKind::Gallery => self.gallery_ui.replace(Err(error), self.page == Page::Gallery),
+            FolderKind::Gallery => { self.gallery_ui.set_folder_error(Some(error)); },
             FolderKind::BeatCache => self.error = Some(error),
         }
     }
@@ -80,7 +98,8 @@ impl State {
     fn open_resource_folder(&mut self, kind: FolderKind, tx: &mut rune::Tx) {
         if kind.work(self).pending() { tx.live_only(); return; }
         let Some(path) = kind.current_path(self).map(Path::to_path_buf) else { tx.live_only(); return; };
-        let intent = FolderIntent { path: path.clone(), navigation_epoch: self.navigation_epoch() };
+        if kind == FolderKind::Gallery { self.gallery_ui.set_folder_error(None); }
+        let intent = FolderIntent { path: path.clone(), navigation_epoch: self.navigation_epoch(), beat_epoch: (kind == FolderKind::BeatCache).then(|| self.beat_scope()) };
         match FileWork::spawn("neuromita-open-folder", self.resource_handle(), move || prepare_folder(kind, &path)) {
             Ok(work) => { kind.work(self).0 = Some((intent, work)); tx.request_poll(); }
             Err(error) => self.folder_error(kind, error),
@@ -89,7 +108,8 @@ impl State {
 
     fn poll_folder(&mut self, kind: FolderKind, tx: &mut rune::Tx) -> bool {
         let Some((intent, result)) = kind.work(self).poll() else { return false; };
-        if intent.navigation_epoch == self.navigation_epoch() && kind.current_path(self) == Some(intent.path.as_path()) {
+        if intent.navigation_epoch == self.navigation_epoch() && kind.current_path(self) == Some(intent.path.as_path())
+            && intent.beat_epoch.is_none_or(|scope| self.beat_scope() == scope) {
             if let Err(error) = result.and_then(|()| tx.open_path(&intent.path).map_err(|e| e.to_string())) {
                 self.folder_error(kind, error);
             }
@@ -98,20 +118,38 @@ impl State {
         kind.visible(self)
     }
 
-    pub(super) fn logs_visible(&self, epoch: u64) -> bool {
-        self.page == Page::Logs && self.navigation_epoch() == epoch
-            && !self.onboarding.requires_consent && !self.onboarding.requires_guide
+    pub(super) fn logs_read(&self) -> Option<LogsRead<'_>> {
+        let mount = self.mount_lease(super::shell_route::Mount::Page(Page::Logs))?;
+        let log = self.log_ui.model();
+        Some(LogsRead {
+            binding: LogsBinding { mount, source: log.source_epoch() },
+            path: log.path(), loading: log.loading(), empty: log.is_empty(),
+            error: log.error(), folder_error: log.folder_error(), document_epoch: log.epoch(),
+        })
     }
 
-    pub(super) fn open_log_folder(&mut self, epoch: u64, expected: &Path, tx: &mut rune::Tx) {
-        if !self.logs_visible(epoch) || self.log_ui.path.as_deref() != Some(expected) {
+    pub(super) fn logs_document(&self) -> &rune_kit::AnsiLog { self.log_ui.document() }
+
+    pub(super) fn logs_intent(&mut self, binding: LogsBinding, intent: LogsIntent, tx: &mut rune::Tx) {
+        if !self.admits_mount(binding.mount) || self.log_ui.model().source_epoch() != binding.source {
             tx.live_only(); return;
         }
-        let Some(folder) = expected.parent() else { tx.live_only(); return; };
-        match tx.open_path(folder) {
-            Ok(()) => tx.live_only(),
-            Err(e) if !self.log_ui.observe(Err(e.to_string())) => tx.live_only(),
-            Err(_) => {},
+        match intent {
+            LogsIntent::Refresh => {
+                if !self.refresh_resource(Page::Logs) { tx.live_only(); }
+            }
+            LogsIntent::Copy => {
+                if self.log_ui.model().error().is_none() && !self.log_ui.is_empty() {
+                    tx.copy(self.log_ui.copy_text());
+                }
+                tx.live_only();
+            }
+            LogsIntent::Diagnostics => self.open_sandbox_diagnostics(),
+            LogsIntent::OpenFolder => {
+                let Some(folder) = self.log_ui.model().path().and_then(Path::parent) else { tx.live_only(); return; };
+                let error = tx.open_path(folder).err().map(|e| e.to_string());
+                if !self.log_ui.set_folder_error(error) { tx.live_only(); }
+            }
         }
     }
 
@@ -121,27 +159,27 @@ impl State {
 
     pub(super) fn poll_resources(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         self.poll_thumbnail_retry(now, tx);
-        let mounted = !self.onboarding.requires_consent && !self.onboarding.requires_guide;
-        let media_changed = match self.page {
-            Page::Sandbox if mounted => self.sandbox_ui.poll_media_ready(),
-            Page::Settings if mounted && self.settings_ui.tab == Tab::Section(neuromita::settings::SettingsArea::Characters) => self.characters_ui.inspector.as_mut().is_some_and(|inspector| inspector.poll_preview_ready()),
+        let mounted = self.mount();
+        let media_changed = match mounted.page() {
+            Some(Page::Sandbox) => self.sandbox_ui.poll_media_ready(),
+            Some(Page::Settings) if mounted.settings() == Some(Tab::Section(neuromita::settings::SettingsArea::Characters)) => self.characters_ui.data.inspector_mut().is_some_and(|inspector| inspector.poll_preview_ready()),
             _ => false,
         };
-        let gallery_active = mounted && self.page == Page::Gallery;
-        let logs_active = mounted && self.page == Page::Logs;
+        let gallery_active = mounted.page() == Some(Page::Gallery);
+        let logs_active = mounted.page() == Some(Page::Logs);
         let file_changed = self.poll_schema_file()
             | self.poll_folder(FolderKind::Gallery, tx)
             | self.poll_folder(FolderKind::BeatCache, tx)
             | (self.log_ui.poll_read() && logs_active)
             | self.gallery_ui.poll(gallery_active);
-        let (refresh, wake) = self.log_ui.tick(logs_active && self.log_ui.path.is_some(), now);
+        let (refresh, wake) = self.log_ui.tick(logs_active && self.log_ui.model().path().is_some(), now);
         if let Some(duration) = wake { tx.wake_after(duration); }
         let log_changed = refresh && self.start_log_read(false);
         file_changed || log_changed || media_changed
     }
 
     pub fn refresh_resource(&mut self, page: Page) -> bool {
-        if self.page != page || self.onboarding.requires_consent || self.onboarding.requires_guide { return false; }
+        if self.mount().page() != Some(page) { return false; }
         let Some(handle) = self.resource_handle() else { return false; };
         match page {
             Page::Logs => self.start_log_read(true),
@@ -163,7 +201,7 @@ mod tests {
         let first = root.join("stale");
         let second = root.join("current");
         let mut s = State::fixture();
-        s.gallery_ui.directory = Some(first.clone());
+        s.gallery_ui.bind(first.clone(), None);
         s.navigate(Page::Gallery);
         let mut rt = rune::Runtime::new(s, super::super::view, (1120.0, 680.0), rune::Env::new(true, 1.0));
         rt.poll = Some(State::poll_resources);
@@ -186,9 +224,9 @@ mod tests {
         drain(&mut rt);
         assert!(first.is_dir());
         assert!(rt.take_path_requests().is_empty());
-        assert!(rt.state.gallery_ui.photos.is_ok());
+        assert!(rt.state.gallery_ui.model().photos().is_ok());
         rt.update_if(|s, tx| {
-            s.gallery_ui.directory = Some(second.clone());
+            s.gallery_ui.bind(second.clone(), None);
             s.open_gallery_folder(tx); true
         });
         drain(&mut rt);
@@ -214,24 +252,25 @@ mod tests {
         let gallery = root.join("Gallery");
         let beat = root.join("cache/beat");
         let mut s=State::fixture();
-        s.gallery_ui.directory=Some(gallery.clone());
+        s.gallery_ui.bind(gallery.clone(), None);
         s.navigate(Page::Gallery);
         s.open_gallery_folder(&mut rune::Tx::default());
         assert!(s.gallery_ui.folder.pending());
         s.navigate(Page::Settings);
         s.select_settings_tab(Tab::Section(SettingsArea::Games));
+        s.set_settings_section_open("game-beat", true);
         s.preview=false;
         s.connection=Connection::Connected("fixture".into());
-        s.beat_ui.view=Some(Ok(BeatCacheView{cache_root:beat.clone(),media_root:None,enabled:false,ready:false,stats:Default::default()}));
+        s.seed_beat_cache_view(BeatCacheView{cache_root:beat.clone(),media_root:None,enabled:false,ready:false,stats:Default::default()});
         s.open_beat_cache_folder(&mut rune::Tx::default());
-        assert!(s.gallery_ui.folder.pending() && s.beat_ui.folder.pending(), "each owner has its own single flight");
+        assert!(s.gallery_ui.folder.pending() && s.beat_cache_folder_work.pending(), "each owner has its own single flight");
         s.navigate(Page::Home);
         let mut rt=rune::Runtime::new(s,super::super::view,(1120.,680.),rune::Env::new(true,1.));
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         let baseline=rt.stats.rebuilds;
         rt.poll=Some(State::poll_resources);
         let deadline=std::time::Instant::now()+Duration::from_secs(5);
-        while rt.state.gallery_ui.folder.pending() || rt.state.beat_ui.folder.pending() {
+        while rt.state.gallery_ui.folder.pending() || rt.state.beat_cache_folder_work.pending() {
             rt.frame(0.016);
             assert!(std::time::Instant::now()<deadline);
             std::thread::sleep(Duration::from_millis(1));
@@ -281,14 +320,14 @@ mod tests {
         }
         rt.update_if(|s, _| {
             assert!(!s.start_log_read(false));
-            assert!(!s.log_ui.loading);
+            assert!(!s.log_ui.model().loading());
             assert!(s.start_log_read(true));
-            assert!(s.log_ui.loading);
+            assert!(s.log_ui.model().loading());
             assert!(!s.start_log_read(true));
             true
         });
         drain(&mut rt);
-        assert!(!rt.state.log_ui.loading);
+        assert!(!rt.state.log_ui.model().loading());
         assert_eq!(rt.state.log_ui.copy_text(), "INFO first");
         rt.settle_all(); rt.frame(0.0);
         let baseline = rt.stats.rebuilds;

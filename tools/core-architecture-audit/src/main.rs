@@ -1,3 +1,4 @@
+mod rune_graph;
 use quote::ToTokens;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -85,6 +86,9 @@ struct Audit {
     files: BTreeSet<PathBuf>,
     errors: Vec<String>,
     desktop_boundary: bool,
+    rune_feature_boundary: bool,
+    rune_dependency_graph: bool,
+    rune_graph: rune_graph::RuneGraph,
 }
 
 struct Scanner<'a> {
@@ -92,10 +96,134 @@ struct Scanner<'a> {
     scope: Vec<String>,
     file: PathBuf,
     module_dir: PathBuf,
+    in_state_impl: bool,
 }
 
 impl Scanner<'_> {
+    // This is a source-path gate, not a compiler name resolver. Explicit rooted paths
+    // and imports in feature implementations are checked, including aliased imports.
+    fn feature_dependency(&mut self, segments: &[String], line: usize) {
+        if self.audit.rune_feature_boundary
+            && self.scope.first().map(String::as_str) == Some("components")
+            && self.scope.get(1).is_some_and(|name| matches!(name.as_str(), "scoped_slot" | "scoped_combobox" | "control_visuals")) {
+            let owner = self.scope[1].as_str();
+            let local = |path: &[&str]| match path {
+                ["components", name, ..] => *name == owner || (owner == "scoped_combobox" && *name == "scoped_slot"),
+                ["theme", ..] => owner == "control_visuals",
+                _ => false,
+            };
+            let names = segments.iter().map(String::as_str).collect::<Vec<_>>();
+            let allowed = match names.as_slice() {
+                ["crate", "desktop", rest @ ..] => local(rest),
+                ["crate", ..] | ["neuromita", ..] => false,
+                ["super", ..] => {
+                    let mut path = self.scope.iter().map(String::as_str).collect::<Vec<_>>();
+                    let mut suffix = names.as_slice();
+                    while let ["super", rest @ ..] = suffix { path.pop(); suffix = rest; }
+                    path.extend_from_slice(suffix);
+                    local(&path)
+                }
+                ["rune", name, ..] => owner != "scoped_slot"
+                    && !matches!(*name, "StateAccess" | "StateRef" | "Runtime" | "AppHandle" | "AppSpec" | "App" | "*"),
+                ["rune_kit" | "rune_core", ..] => owner != "scoped_slot",
+                _ => true,
+            };
+            if !allowed {
+                self.audit.errors.push(format!(
+                    "Rune shared control dependency bypass at {}:{line}: {}",
+                    self.file.display(), segments.join("::")
+                ));
+            }
+            return;
+        }
+        if self.audit.rune_feature_boundary && self.scope.first().map(String::as_str) == Some("model_catalog") {
+            let names = segments.iter().map(String::as_str).collect::<Vec<_>>();
+            let allowed = match names.as_slice() {
+                ["crate", "desktop", "model_catalog", ..] => true,
+                ["crate", ..] | ["rune" | "rune_kit" | "rune_core", ..] => false,
+                ["super", ..] => {
+                    let mut path = self.scope.iter().map(String::as_str).collect::<Vec<_>>();
+                    let mut suffix = names.as_slice();
+                    while let ["super", rest @ ..] = suffix {
+                        path.pop();
+                        suffix = rest;
+                    }
+                    path.extend_from_slice(suffix);
+                    path.first().copied() == Some("model_catalog")
+                }
+                _ => true,
+            };
+            if !allowed {
+                self.audit.errors.push(format!(
+                    "Rune model catalog dependency bypass at {}:{line}: {}",
+                    self.file.display(), segments.join("::")
+                ));
+            }
+            return;
+        }
+        if !self.audit.rune_feature_boundary || self.scope.first().map(String::as_str) != Some("features") || self.scope.len() < 2 {
+            return;
+        }
+        let owner = &self.scope[1];
+        let names = segments.iter().map(String::as_str).collect::<Vec<_>>();
+        let local = |path: &[&str]| match path {
+            ["features", "capture", "surface" | "CameraSettingsSurface", ..]
+                if owner == "capture" && self.scope.get(2).is_some_and(|s| s == "owner") => false,
+            ["features", "local_voice", "surface" | "VoiceSettingsSurface", ..]
+                if owner == "local_voice" && self.scope.get(2).is_some_and(|s| s == "owner") => false,
+            ["features", "session", "SessionSlot"] => matches!(owner.as_str(), "chat" | "history" | "inspector" | "memory"),
+            ["features", feature, ..] => *feature == owner.as_str(),
+            ["numeric_policy", ..] => owner == "speech",
+            ["components", "scoped_combobox", "ScopedComboboxState"] => owner == "speech" || (matches!(owner.as_str(), "capture" | "local_voice") && self.scope.get(2).is_some_and(|s| s == "surface")),
+            ["components", "scoped_slot", "ScopedSlot" | "SlotEpoch"] => owner == "capture" && self.scope.get(2).is_some_and(|s| s == "surface"),
+            ["components", "control_visuals", "glyph" | "icon_button"] => owner == "speech",
+            ["theme", "c" | "label" | "PANEL" | "TEXT" | "MUTED" | "ACCENT"] => owner == "speech",
+            ["model_catalog", ..] => owner == "model_browser",
+            _ => false,
+        };
+        let allowed = match names.as_slice() {
+            ["crate", "desktop", rest @ ..] => local(rest),
+            ["crate", "desktop_common", "contracts", "ChatOrigin"] => owner == "speech" || owner == "capture" || owner == "chat",
+            ["crate", "desktop_common", "contracts", "capture", "View"] => owner == "capture",
+            ["crate", "desktop_common", "contracts", "dataset", "ActiveDataset" | "DatasetView" | "Query"] => owner == "dataset",
+            ["crate", "desktop_common", "contracts", "MemoryMaintenancePlan"] => owner == "memory",
+            ["crate", "desktop_common", "contracts", "game", "Scope" | "Completion" | "WatchOwner"] => owner == "games",
+            ["crate", ..] => false,
+            ["super", ..] => {
+                let mut path = self.scope.iter().map(String::as_str).collect::<Vec<_>>();
+                let mut suffix = names.as_slice();
+                while let ["super", rest @ ..] = suffix {
+                    path.pop();
+                    suffix = rest;
+                }
+                path.extend_from_slice(suffix);
+                local(&path)
+            }
+            ["neuromita" | "rune" | "rune_kit" | "rune_core", ..] if owner == "session" => false,
+            ["rune" | "rune_kit" | "rune_core", ..] if (owner == "presets" && self.scope.get(2).is_some_and(|s| s == "operations")) || (owner == "speech" && self.scope.get(2).is_some_and(|s| s == "microphone")) || (owner == "cloud_voice" && self.scope.get(2).is_some_and(|s| s == "portraits")) => false,
+            ["rune" | "rune_kit" | "rune_core", ..] if owner == "telegram" || owner == "cloud_voice" || owner == "presets" =>
+                matches!(names.as_slice(), ["rune", "TextEdit" | "SecretInput"] | ["rune", "TextEdit", "new"] | ["rune", "SecretInput", "empty" | "new"]),
+            ["rune" | "rune_kit" | "rune_core", ..] if owner == "memory" || owner == "history" || owner == "inspector" || owner == "dataset" =>
+                matches!(names.as_slice(), ["rune", "TextEdit"] | ["rune", "TextEdit", "new"]),
+            ["rune" | "rune_kit" | "rune_core", ..] if owner == "chat" =>
+                self.scope.get(2).is_some_and(|s| s == "composer") && matches!(names.as_slice(), ["rune", "TextEdit"] | ["rune", "TextEdit", "new"]),
+            ["rune" | "rune_kit" | "rune_core", ..] if owner == "guide" || owner == "engine" || owner == "model_operations" || owner == "capture" || owner == "character_profile" || owner == "local_voice" || owner == "native_update" || owner == "beat_cache" || owner == "games" || owner == "gallery" || owner == "logs" || owner == "releases" || matches!(owner.as_str(), "mcp" | "web" | "knowledge" | "reminders" | "standard_controls") => false,
+            ["rune", name, ..] => !matches!(*name, "StateAccess" | "StateRef" | "Runtime" | "AppHandle" | "AppSpec" | "App" | "*"),
+            _ => true,
+        };
+        if !allowed {
+            self.audit.errors.push(format!(
+                "Rune feature dependency bypass at {}:{line}: {}",
+                self.file.display(), segments.join("::")
+            ));
+        }
+    }
+
     fn edge(&mut self, segments: &[String], line: usize) {
+        self.feature_dependency(segments, line);
+        if self.audit.rune_dependency_graph {
+            self.audit.rune_graph.path(&self.scope, segments, format!("{}:{line}{}", self.file.display(), if self.in_state_impl { "[State-impl]" } else { "" }));
+        }
         if self.audit.desktop_boundary
             && segments.first().is_some_and(|s| s == "neuromita")
             && (segments.get(1).is_some_and(|s| s == "api")
@@ -160,6 +288,7 @@ impl Scanner<'_> {
         let name = m.ident.to_string();
         let mut scope = self.scope.clone();
         scope.push(name.clone());
+        if self.audit.rune_dependency_graph { self.audit.rune_graph.module(&scope); }
         let module_dir = self.module_dir.join(&name);
         if let Some((_, items)) = &m.content {
             let mut s = Scanner {
@@ -167,6 +296,7 @@ impl Scanner<'_> {
                 scope,
                 file: self.file.clone(),
                 module_dir,
+                in_state_impl: false,
             };
             for i in items {
                 s.visit_item(i);
@@ -201,6 +331,8 @@ impl Scanner<'_> {
 }
 
 impl<'ast> Visit<'ast> for Scanner<'_> {
+    fn visit_visibility(&mut self, _: &'ast syn::Visibility) {}
+
     fn visit_item(&mut self, i: &'ast Item) {
         if excluded(attrs(i)) {
             return;
@@ -210,6 +342,12 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         } else {
             visit::visit_item(self, i);
         }
+    }
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        let old = self.in_state_impl;
+        self.in_state_impl = matches!(item.self_ty.as_ref(), syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "State"));
+        visit::visit_item_impl(self, item);
+        self.in_state_impl = old;
     }
     fn visit_impl_item(&mut self, i: &'ast ImplItem) {
         let a = match i {
@@ -227,6 +365,50 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         use_paths(&i.tree, &mut Vec::new(), &mut |p, _| {
             self.edge(p, i.use_token.span.start().line)
         });
+    }
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if self.audit.rune_feature_boundary
+            && self.scope.first().is_some_and(|name| name == "pages")
+            && self.scope.get(1).is_some_and(|name| name == "sandbox")
+            && matches!(call.method.to_string().as_str(), "composer" | "operations")
+            && matches!(call.receiver.as_ref(), syn::Expr::MethodCall(owner) if owner.method == "chat")
+        {
+            self.audit.errors.push(format!("Rune view owner method bypass at {}:{}: chat().{}()",
+                self.file.display(), call.method.span().start().line, call.method));
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+    fn visit_expr_field(&mut self, field: &'ast syn::ExprField) {
+        let root = self.scope.first().map(String::as_str);
+        let page = self.scope.get(1).map(String::as_str);
+        if self.audit.rune_feature_boundary && !self.in_state_impl
+            && matches!(root, Some("character_data" | "character_history_actions" | "character_memory" | "character_memory_graph" | "character_inspector"))
+            && let syn::Member::Named(name) = &field.member && name == "characters_ui"
+        {
+            self.audit.errors.push(format!("Rune character data renderer bypass at {}:{}: {}", self.file.display(), name.span().start().line, name));
+        }
+        if self.audit.rune_feature_boundary && (matches!(root, Some("pages" | "api_routing" | "api_resilience" | "api_parameters")) || (root == Some("api_models") && page == Some("view")) || (root == Some("components") && page == Some("speech_surface"))) {
+            if let syn::Member::Named(name) = &field.member {
+                let name_str = name.to_string();
+                if matches!(name_str.as_str(), "gallery_ui" | "log_ui" | "release_ui" | "wiki_ui"
+                    | "mcp_ui" | "web_ui" | "knowledge_ui" | "reminders_ui" | "numeric_ui"
+                    | "beat_cache_folder_work" | "beat_ui" | "update_ui" | "settings_ui" | "pending_language")
+                    || (root == Some("pages") && page == Some("characters") && matches!(name_str.as_str(), "characters_ui" | "api_ui"))
+                    || ((root == Some("pages") && matches!(page, Some("api" | "api_pipeline")) || matches!(root, Some("api_routing" | "api_resilience" | "api_parameters")) || root == Some("api_models") && page == Some("view")) && name_str == "api_ui")
+                    || (page == Some("engine") && matches!(name_str.as_str(), "engine_ui" | "hub"))
+                    || (page == Some("hub") && self.scope.get(2).is_some_and(|s| s == "detail") && name_str == "engine_ui")
+                    || (root == Some("components") && page == Some("speech_surface") && matches!(name_str.as_str(), "speech" | "chat" | "settings" | "engine_ui"))
+                    || (page == Some("voice_forms") && name_str == "cloud_voice_ui")
+                    || (page == Some("logs") && name_str == "sandbox_ui")
+                    || (page == Some("sandbox") && self.scope.get(2).is_none_or(|s| matches!(s.as_str(), "inspector" | "request_progress" | "messages" | "message_media"))
+                        && matches!(name_str.as_str(), "sandbox_ui" | "engine_ui" | "games_ui"))
+                    || (page == Some("settings") && matches!(name_str.as_str(), "tab_scroll" | "translations")) {
+                    self.audit.errors.push(format!("Rune view owner field bypass at {}:{}: {}",
+                        self.file.display(), name.span().start().line, name));
+                }
+            }
+        }
+        visit::visit_expr_field(self, field);
     }
     fn visit_path(&mut self, p: &'ast syn::Path) {
         let names = p
@@ -253,6 +435,7 @@ fn scan_file(audit: &mut Audit, scope: Vec<String>, file: PathBuf, module_dir: P
                 scope,
                 file,
                 module_dir,
+                in_state_impl: false,
             };
             for i in &ast.items {
                 s.visit_item(i);
@@ -272,6 +455,8 @@ fn main() {
         .expect("parse library root");
     let mut audit = Audit {
         desktop_boundary: std::env::args().skip(2).any(|arg| arg == "--desktop-boundary"),
+        rune_feature_boundary: std::env::args().skip(2).any(|arg| matches!(arg.as_str(), "--rune-feature-boundary" | "--rune-dependency-graph")),
+        rune_dependency_graph: std::env::args().skip(2).any(|arg| arg == "--rune-dependency-graph"),
         ..Audit::default()
     };
     for i in &ast.items {
@@ -307,11 +492,14 @@ fn main() {
         root.clone(),
         root.parent().unwrap_or(Path::new(".")).to_owned(),
     );
-    if audit.desktop_boundary {
+    if audit.rune_dependency_graph {
+        audit.errors.extend(audit.rune_graph.report(&audit.aliases));
+    }
+    if audit.desktop_boundary || audit.rune_feature_boundary {
         for error in &audit.errors {
             eprintln!("{error}");
         }
-        eprintln!("desktop boundary reachable_files={}", audit.files.len());
+        eprintln!("boundary reachable_files={}", audit.files.len());
         if !audit.errors.is_empty() {
             std::process::exit(1);
         }

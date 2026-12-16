@@ -77,7 +77,7 @@ pub fn kit() -> rune_kit::Kit {
     kit
 }
 
-// SettingsTheme tokens: composited by Rune over the same canvas as the Slint reference.
+// SettingsTheme tokens: composited by Rune over the application canvas.
 pub const SETTINGS_PANEL: &str = "#0E101F";
 pub const SETTINGS_WORKSPACE: &str = "#0E101FFA";
 pub const SETTINGS_BORDER: &str = "#252236E6";

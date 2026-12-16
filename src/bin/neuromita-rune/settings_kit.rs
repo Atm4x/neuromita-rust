@@ -1,19 +1,8 @@
-//! Shared settings controls; geometry and semantic colors follow Slint SettingsTheme/gui_templates.py.
+//! Shared settings controls; consistent geometry and semantic colors.
 use super::{settings_state::Edit, state::State, theme::*};
-use rune::{El, Family, TextStyle, col, el, row, text};
+use rune::{El, TextStyle, col, el, row, text};
 
-pub fn glyph(code: char, size: f32, color: &str) -> El {
-    text(code.to_string())
-        .font(TextStyle::new(size, 900.0).family(Family::Named("Font Awesome 6 Free Solid")))
-        .color(c(color))
-        .a11y_hidden()
-}
-pub fn static_glyph(code: char, size: f32, color: &str) -> El {
-    glyph(code, size, color)
-        .key(format!("glyph-{code}-{color}"))
-        .instant_changes()
-        .transition(rune::Transition::none())
-}
+pub use super::components::control_visuals::{glyph, static_glyph};
 pub fn ink(value: impl Into<String>) -> El {
     label(value, 12.0, 400.0, TEXT)
 }
@@ -251,12 +240,12 @@ pub fn busy_field_trigger(key: &str, value: String, badge: Option<String>) -> El
 }
 
 pub fn worker_choices_loading(s: &State) -> bool {
-    !s.preview && s.hub.catalog_observation.awaiting()
+    !s.preview && s.model_catalog().catalog_observation().awaiting()
         && matches!(s.connection, super::state::Connection::Connecting | super::state::Connection::Connected(_))
 }
 
 pub fn voice_choices_loading(s: &State) -> bool {
-    !s.preview && s.hub.voice_inventory.is_none()
+    !s.preview && s.model_catalog().voice_inventory().is_none()
         && matches!(s.connection, super::state::Connection::Connecting | super::state::Connection::Connected(_))
 }
 
@@ -301,12 +290,9 @@ pub fn collapsible(
     collapsible_trailing(s,key,title,subtitle,icon,default_open,None,content)
 }
 pub fn collapsible_trailing(s: &State, key: &'static str, title: String, subtitle: Option<String>, icon: char, default_open: bool, trailing: Option<El>, content: El) -> El {
-    let open = s
-        .settings_ui
-        .expanded
-        .get(key)
-        .copied()
-        .unwrap_or(default_open);
+    let read = s.settings_section_read(key, default_open);
+    let open = read.open;
+    let binding = read.binding;
     let h = if subtitle.is_some() { 60.0 } else { 48.0 };
     let mut copy =
         col()
@@ -340,15 +326,9 @@ pub fn collapsible_trailing(s: &State, key: &'static str, title: String, subtitl
             13.0,
             SETTINGS_ARROW,
         ));
-    let epoch = s.navigation_epoch();
-    let page = s.page;
-    let tab = s.settings_ui.tab;
     let header = rune_kit::headless::Button::new(visual).label(title).expanded(open)
         .on_press(move |s: &mut State| {
-            if s.navigation_epoch() == epoch && s.page == page && s.settings_ui.tab == tab {
-                let current = s.settings_ui.expanded.get(key).copied().unwrap_or(default_open);
-                s.settings_ui.expanded.insert(key, !current);
-            }
+            if let Some(binding) = binding { s.settings_section_intent(binding); }
         }).build();
     let root = col()
         .key(format!("settings-group-{key}"))
@@ -450,6 +430,11 @@ pub fn line_edit_opt<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, 
     field.on_edit_opt(access).build(&kit).key(key)
 }
 
+pub fn line_edit_opt_changed<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, placeholder: String, enabled: bool, access: impl for<'a> Fn(&'a mut S) -> Option<&'a mut rune::TextEdit> + 'static, change: impl Fn(&mut S, &mut rune::Tx) + 'static) -> El {
+    let (kit, field) = line_edit_control(edit, title, placeholder, enabled);
+    field.on_edit_opt(access).on_change(change).build(&kit).key(key)
+}
+
 #[derive(Clone, Copy)]
 pub enum SecretFieldGeometry { Api, Voice }
 
@@ -492,6 +477,13 @@ pub fn read_only_field(key: &str, title: &str, value: String, arrow: bool) -> El
 pub fn spinbox<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, enabled: bool,
     access: impl for<'a> Fn(&'a mut S) -> &'a mut rune::TextEdit + 'static,
     commit: impl Fn(&mut S, i32) + Clone + 'static) -> El {
+    spinbox_scoped(edit, key, title, enabled, move |s| Some(access(s)), commit)
+}
+
+/// The fallible edit lens also fences delayed input after its surface has retired.
+pub fn spinbox_scoped<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, enabled: bool,
+    access: impl for<'a> Fn(&'a mut S) -> Option<&'a mut rune::TextEdit> + 'static,
+    commit: impl Fn(&mut S, i32) + Clone + 'static) -> El {
     let mut kit = form_kit();
     kit.c.bg_base = c(TRANSPARENT);
     kit.c.surface_base = c(TRANSPARENT);
@@ -501,7 +493,7 @@ pub fn spinbox<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, enable
     let input = if enabled {
         let submit = commit.clone();
         let key_commit = commit.clone();
-        input.on_edit(access)
+        input.on_edit_opt(access)
             .on_submit(move |s: &mut S, _| submit(s, 0))
             .on_key(move |s: &mut S, e, _| match e.key {
                 rune::Key::Up => { key_commit(s, 1); true }

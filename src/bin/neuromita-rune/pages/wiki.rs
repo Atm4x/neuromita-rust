@@ -1,31 +1,7 @@
-use std::collections::BTreeMap;
-
-use neuromita::{
-    onboarding::wiki::{self, WikiLink, WikiSettingsSection},
-    settings::SettingsArea,
-};
-use rune::{El, ScrollSpec, Tx, col, row};
+use neuromita::onboarding::wiki;
+use rune::{El, ScrollSpec, col, row};
 use rune_kit::Markdown;
-
-use super::super::{
-    components::button,
-    settings_state::Tab,
-    state::{Page, State},
-    theme::*,
-};
-
-#[derive(Default)]
-pub(in crate::desktop) struct WikiUi {
-    trail: Vec<&'static str>,
-    error: Option<String>,
-}
-
-impl WikiUi {
-    fn current(&self) -> &'static wiki::WikiArticle {
-        wiki::article(self.trail.last().copied().unwrap_or("index.md"))
-            .expect("only bundled wiki article IDs are recorded")
-    }
-}
+use super::super::{components::button, features::wiki::block_keys, state::{Page, State}, theme::*, wiki_state::WikiIntent};
 
 fn local(s: &State, ru: &str, en: &str) -> String {
     if s.locale.as_str() == "ru" {
@@ -35,149 +11,11 @@ fn local(s: &State, ru: &str, en: &str) -> String {
     }
 }
 
-fn block_keys(markdown: &str) -> Vec<(usize, String)> {
-    let mut keys = Vec::new();
-    let mut duplicates = BTreeMap::<String, usize>::new();
-    let mut fence = None;
-    let mut offset = 0;
-    for line in markdown.split_inclusive('\n') {
-        let start = offset;
-        offset += line.len();
-        if let Some(ch) = line
-            .trim_start()
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '\u{60}' | '~'))
-        {
-            if line.trim_start().chars().take_while(|c| *c == ch).count() >= 3 {
-                if fence == Some(ch) {
-                    fence = None;
-                } else if fence.is_none() {
-                    fence = Some(ch);
-                }
-                continue;
-            }
-        }
-        let count = line.bytes().take_while(|c| *c == b'#').count();
-        if fence.is_some() || !(1..=6).contains(&count) {
-            continue;
-        }
-        let Some(title) = line[count..].strip_prefix(' ') else {
-            continue;
-        };
-        let mut slug = String::new();
-        for ch in title.trim().chars().flat_map(char::to_lowercase) {
-            if ch.is_alphanumeric() {
-                slug.push(ch);
-            } else if (ch.is_whitespace() || ch == '-') && !slug.is_empty() && !slug.ends_with('-')
-            {
-                slug.push('-');
-            }
-        }
-        let base = slug.trim_end_matches('-').to_owned();
-        if base.is_empty() {
-            continue;
-        }
-        let count = duplicates.entry(base.clone()).or_default();
-        let anchor = if *count == 0 {
-            base
-        } else {
-            format!("{base}-{count}")
-        };
-        *count += 1;
-        keys.push((start, format!("wiki-anchor-{anchor}")));
-    }
-    keys
-}
-
-fn show_article(
-    s: &mut State,
-    tx: &mut Tx,
-    article: &'static wiki::WikiArticle,
-    anchor: Option<&str>,
-) {
-    let target = if let Some(anchor) = anchor {
-        let target = format!("wiki-anchor-{anchor}");
-        if !block_keys(article.markdown(s.locale.as_str()))
-            .iter()
-            .any(|(_, k)| *k == target)
-        {
-            s.wiki_ui.error = Some(local(
-                s,
-                "Раздел в этой статье не найден.",
-                "Section not found in this article.",
-            ));
-            return;
-        }
-        target
-    } else {
-        "wiki-article-top".into()
-    };
-    if s.wiki_ui.current().id != article.id {
-        s.wiki_ui.trail.push(article.id);
-    }
-    tx.scroll_into_view_in("wiki-scroll", target);
-}
-
-fn settings(s: &mut State, tx: &mut Tx, section: WikiSettingsSection) {
-    use WikiSettingsSection::*;
-    let tab = Tab::Section(match section {
-        Api => SettingsArea::Api,
-        Characters => SettingsArea::Characters,
-        Voice => SettingsArea::Voice,
-        Language => SettingsArea::Language,
-        Microphone => SettingsArea::Asr,
-        Models | ModelsRag => SettingsArea::Models,
-        Screen => SettingsArea::Images,
-    });
-    if !tab.visible(s.settings.as_ref().map(|settings| &settings.values)) {
-        s.wiki_ui.error = Some(local(
-            s,
-            "Раздел скрыт. Включите его в общих настройках.",
-            "This section is hidden. Enable it in General settings.",
-        ));
-        return;
-    }
-    s.navigate(Page::Settings);
-    s.select_settings_tab(tab);
-    if section == ModelsRag {
-        s.settings_ui.expanded.insert("models-rag", true);
-        tx.scroll_into_view_in("settings-scroll-models", "settings-section-models-rag");
-    }
-}
-
-pub(in crate::desktop) fn open(s: &mut State, target: &str, tx: &mut Tx) {
-    s.wiki_ui.error = None;
-    match wiki::resolve_link(target) {
-        Ok(WikiLink::Article { id, anchor }) => {
-            show_article(s, tx, wiki::article(id).expect("resolved article"), anchor)
-        }
-        Ok(WikiLink::SamePageAnchor(anchor)) => {
-            show_article(s, tx, s.wiki_ui.current(), Some(anchor))
-        }
-        Ok(WikiLink::AppHome) => s.navigate(Page::Home),
-        Ok(WikiLink::AppSandbox) => s.navigate(Page::Sandbox),
-        Ok(WikiLink::AppLogs) => s.navigate(Page::Logs),
-        Ok(WikiLink::AppSettings) => s.navigate(Page::Settings),
-        Ok(WikiLink::AppSettingsSection(section)) => settings(s, tx, section),
-        Ok(WikiLink::External(address)) => {
-            if let Err(error) = tx.open_url(address) {
-                s.wiki_ui.error = Some(error.to_string());
-            }
-        }
-        Err(_) => {
-            s.wiki_ui.error = Some(local(
-                s,
-                "Эта ссылка недоступна во встроенной Вики.",
-                "This link is not available in the bundled Wiki.",
-            ));
-        }
-    }
-}
-
 pub(in crate::desktop) fn view(s: &State) -> El {
-    let code = s.locale.as_str();
-    let current = s.wiki_ui.current();
+    let Some(read) = s.wiki_read() else { return rune::el(); };
+    let binding = read.binding;
+    let code = if read.russian { "ru" } else { "en" };
+    let current = read.current;
     let markdown = current.markdown(code);
     let picker = col()
         .w(225.0)
@@ -189,7 +27,7 @@ pub(in crate::desktop) fn view(s: &State) -> El {
                 article.title(code).into(),
                 std::convert::identity,
             )
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| open(s, target, tx))
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| s.wiki_intent(binding, WikiIntent::Open(target), tx))
             .build();
             if target == current.id {
                 item.current(rune::Current::Page)
@@ -212,7 +50,7 @@ pub(in crate::desktop) fn view(s: &State) -> El {
                     std::convert::identity,
                 )
                 .description(card.body(code))
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| open(s, target, tx))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| s.wiki_intent(binding, WikiIntent::Open(target), tx))
                 .build()
             }),
         ));
@@ -220,7 +58,7 @@ pub(in crate::desktop) fn view(s: &State) -> El {
     article = article.child(
         Markdown::new(markdown)
             .block_keys(block_keys(markdown))
-            .on_link_tx(open)
+            .on_link_tx(move |s: &mut State, target, tx| s.wiki_intent(binding, WikiIntent::Open(target), tx))
             .link_menu(false)
             .selectable(true)
             .build(&kit())
@@ -244,16 +82,27 @@ pub(in crate::desktop) fn view(s: &State) -> El {
                         local(s, "Назад", "Back"),
                         std::convert::identity,
                     )
-                    .disabled(s.wiki_ui.trail.is_empty())
-                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                        s.wiki_ui.trail.pop();
-                        s.wiki_ui.error = None;
-                        tx.scroll_into_view_in("wiki-scroll", "wiki-article-top");
-                    })
+                    .disabled(!read.can_back)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| s.wiki_intent(binding, WikiIntent::Back, tx))
                     .build(),
-                ),
+                )
+                .child(button("wiki-forward", local(s, "Вперёд", "Forward"), std::convert::identity)
+                    .disabled(!read.can_forward)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| s.wiki_intent(binding, WikiIntent::Forward, tx))
+                    .build())
+                .children([true, false].map(|russian| {
+                    let selected = read.russian == russian;
+                    let key = if russian { "wiki-language-ru" } else { "wiki-language-en" };
+                    let title = if russian { "Русский" } else { "English" };
+                    let item = button(key, title.into(), |visual| {
+                        if selected { visual.fill(c(ACCENT_SOFT)).border(1.0, c(ACCENT_BORDER)) } else { visual }
+                    })
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| s.wiki_intent(binding, WikiIntent::Language(russian), tx))
+                    .build();
+                    if selected { item.current(rune::Current::True) } else { item }
+                })),
         )
-        .children(s.wiki_ui.error.as_ref().map(|error| {
+        .children(read.error.map(|error| {
             label(error, 13.0, 450.0, DANGER)
                 .key("wiki-link-error")
                 .wrap()
@@ -273,24 +122,4 @@ pub(in crate::desktop) fn view(s: &State) -> El {
                     .child(article),
             ),
         )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn headings_have_stable_unicode_anchors_and_ignore_code() {
-        let markdown =
-            "# Быстрый старт!\n\n## Test title\n~~~\n## not a heading\n~~~\n## Test title\n";
-        let keys = block_keys(markdown);
-        assert_eq!(
-            keys.iter().map(|(_, key)| key.as_str()).collect::<Vec<_>>(),
-            [
-                "wiki-anchor-быстрый-старт",
-                "wiki-anchor-test-title",
-                "wiki-anchor-test-title-1"
-            ]
-        );
-        assert_eq!(keys[0].0, 0);
-    }
 }

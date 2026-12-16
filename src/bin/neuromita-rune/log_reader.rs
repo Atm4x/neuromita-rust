@@ -1,8 +1,7 @@
 //! Bounded append-oriented session-log reader. All file operations run in FileWork.
 use std::{collections::VecDeque, fs::File, io::{self, Read, Seek, SeekFrom}, path::Path};
 
-pub(super) const MAX_BYTES: usize = 64 * 1024;
-pub(super) const MAX_LINES: usize = 500;
+pub(super) use super::features::logs::{LogDelta, MAX_BYTES, MAX_LINES};
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const GUARD_BYTES: usize = 256;
 
@@ -39,18 +38,6 @@ pub(super) struct LogCursor {
     pending: Vec<u8>,
     discard: bool,
     overlong: bool,
-}
-
-pub(super) struct LogDelta {
-    pub reset: bool,
-    pub lines: VecDeque<String>,
-}
-
-impl LogDelta {
-    #[cfg(test)]
-    pub fn fixture(reset: bool, text: &str) -> Self {
-        Self { reset, lines: text.lines().map(str::to_owned).collect() }
-    }
 }
 
 fn read_at(file: &mut File, start: u64, count: usize) -> io::Result<Vec<u8>> {

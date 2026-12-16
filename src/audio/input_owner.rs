@@ -1,7 +1,7 @@
 //! Serializes microphone administration and recognition suspension in Core.
 
 use super::{
-    controller::{SpeechSessionController, SuspendedCapture},
+    controller::{SpeechCaptureConfig, SpeechCaptureError, SpeechSessionController, SpeechSessionStamp, SuspendedCapture},
     device::DeviceError,
     input_catalog::{AudioInputCatalog, AudioInputDevice},
     monitor::{MicrophoneMonitor, MonitorSnapshot},
@@ -165,28 +165,53 @@ impl AudioInputOwner {
     pub async fn start_capture(
         &self,
         handler: super::session::SpeechInputHandler,
-        stop: tokio_util::sync::CancellationToken,
-        config: super::controller::SpeechCaptureConfig,
-    ) -> Result<(), super::controller::SpeechCaptureError> {
+        stop: CancellationToken,
+        config: SpeechCaptureConfig,
+    ) -> Result<(), SpeechCaptureError> {
+        self.start_capture_at(handler, stop, config, None, None).await
+    }
+
+    pub(crate) async fn start_capture_at(
+        &self,
+        handler: super::session::SpeechInputHandler,
+        stop: CancellationToken,
+        config: SpeechCaptureConfig,
+        expected: Option<SpeechSessionStamp>,
+        hold: Option<uuid::Uuid>,
+    ) -> Result<(), SpeechCaptureError> {
         let _operation = self.operation.lock().await;
         if self.lifetime.is_cancelled() || stop.is_cancelled() {
-            return Err(super::controller::SpeechCaptureError::Stopped);
+            return Err(SpeechCaptureError::Stopped);
+        }
+        let mut capture = self.capture.lock().await;
+        if let Some(expected) = expected {
+            capture.require_stamp(expected).await?;
         }
         self.stop_watcher().await;
         self.monitor.lock().await.stop().await;
         self.suspended.lock().await.take();
         if self.lifetime.is_cancelled() || stop.is_cancelled() {
-            return Err(super::controller::SpeechCaptureError::Stopped);
+            return Err(SpeechCaptureError::Stopped);
         }
-        self.capture.lock().await.start(handler, stop, config).await
+        capture.start_with_hold(handler, stop, config, hold).await
     }
 
     pub async fn stop_capture(&self) {
+        let _ = self.stop_capture_at(None).await;
+    }
+
+    pub(crate) async fn stop_capture_at(&self, expected: Option<SpeechSessionStamp>) -> Result<(), SpeechCaptureError> {
         let _operation = self.operation.lock().await;
+        let mut capture = self.capture.lock().await;
+        if let Some(expected) = expected {
+            capture.require_stamp(expected).await?;
+        }
         self.stop_watcher().await;
         self.monitor.lock().await.stop().await;
         self.suspended.lock().await.take();
-        self.capture.lock().await.stop().await;
+        let _ = capture.press(false).await;
+        capture.stop().await;
+        Ok(())
     }
 
     pub async fn stop_test(&self, resume: bool) -> Result<(), DeviceError> {

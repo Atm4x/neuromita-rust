@@ -1,28 +1,37 @@
 use std::{path::PathBuf, sync::Arc};
 
-use neuromita::launcher::{LocationOpener, SystemLocationOpener};
-
-use super::state::State;
+use neuromita::{launcher::{LocationOpener, SystemLocationOpener}, settings::SettingsArea};
+use uuid::Uuid;
+use super::{features::session::SessionSlot, settings_state::Tab, shell_route::SectionLease, state::State};
 
 #[derive(Default)]
 pub(super) struct TranslationsFolder {
     pub directory: Option<PathBuf>,
-    pub error: Option<String>,
+    error: Option<String>,
     pub startup_error: Option<String>,
-    pending: bool,
+    pending: SessionSlot<PathBuf>,
     opener: Option<Arc<dyn LocationOpener>>,
 }
 
+pub(super) struct FolderBinding { section: SectionLease, directory: PathBuf }
+pub(super) struct TranslationsRead<'a> {
+    pub binding: Option<FolderBinding>,
+    pub error: Option<&'a str>,
+    pub startup_error: Option<&'a str>,
+}
+
 impl TranslationsFolder {
-    pub fn can_open(&self) -> bool {
-        self.directory.is_some() && !self.pending
+    fn begin(&mut self, directory: PathBuf) -> Option<Uuid> {
+        if self.directory.as_ref() != Some(&directory) { return None; }
+        let ticket = self.pending.try_open(directory)?;
+        self.error = None;
+        Some(ticket)
     }
-
-    fn result(&mut self, result: Result<(), String>) {
-        self.pending = false;
-        self.error = result.err();
+    fn result(&mut self, ticket: Uuid, result: Result<(), String>) -> bool {
+        let Some(directory) = self.pending.take(ticket) else { return false; };
+        if self.directory.as_ref() == Some(&directory) { self.error = result.err(); }
+        true
     }
-
     #[cfg(test)]
     pub(crate) fn set_test_opener(&mut self, opener: Arc<dyn LocationOpener>) {
         self.opener = Some(opener);
@@ -30,39 +39,41 @@ impl TranslationsFolder {
 }
 
 impl State {
-    pub(super) fn open_translations_folder(&mut self) {
-        if !self.translations.can_open() {
-            return;
-        }
-        let directory = self.translations.directory.clone().expect("checked above");
+    pub(super) fn translations_read(&self) -> TranslationsRead<'_> {
+        let owner = &self.translations;
+        let binding = self.settings_section_read("translations", false).binding
+            .filter(|section| section.open && owner.pending.is_none() && self.mount().settings() == Some(Tab::Section(SettingsArea::Language)))
+            .zip(owner.directory.clone()).map(|(section, directory)| FolderBinding { section, directory });
+        TranslationsRead { binding, error: owner.error.as_deref(), startup_error: owner.startup_error.as_deref() }
+    }
+    pub(super) fn open_translations_folder_at(&mut self, binding: &FolderBinding) {
+        if self.mount().settings() != Some(Tab::Section(SettingsArea::Language))
+            || binding.section.key != "translations" || !binding.section.open || !self.admits_section(binding.section) { return; }
+        let directory = binding.directory.clone();
         let opener = self.translations.opener.clone();
+        let handle = self.resource_handle();
+        // In-memory Rune fixtures have no host. Only explicit test openers are invoked there.
+        if handle.is_none() && opener.is_none() { return; }
+        let Some(ticket) = self.translations.begin(directory.clone()) else { return; };
         let process = move || {
             std::fs::create_dir_all(&directory)
                 .map_err(|error| format!("{}: {error}", directory.display()))?;
-            opener
-                .as_deref()
-                .unwrap_or(&SystemLocationOpener)
-                .open(&directory)
+            opener.as_deref().unwrap_or(&SystemLocationOpener).open(&directory)
                 .map_err(|error| error.to_string())
         };
-        self.translations.error = None;
-        if let Some(handle) = self.resource_handle() {
-            self.translations.pending = true;
-            if let Err(error) = std::thread::Builder::new()
-                .name("translations-folder".into())
-                .spawn(move || {
-                    let result = process();
-                    handle.update(move |state, _| state.translations.result(result));
-                })
-            {
-                self.translations.result(Err(error.to_string()));
-            }
+        if let Some(handle) = handle {
+            // Once admitted, the explicit folder-open intent is independent of page navigation.
+            if let Err(error) = rune::task::spawn("translations-folder", move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(process))
+                    .unwrap_or_else(|_| Err("Translations folder task panicked".into()));
+                handle.update_if(move |state, _| {
+                    state.translations.result(ticket, result)
+                        && state.mount().settings() == Some(Tab::Section(SettingsArea::Language))
+                        && state.settings_section_open("translations", false)
+                });
+            }) { self.translations.result(ticket, Err(error.to_string())); }
         } else {
-            // In-memory Rune fixtures have no host. Only explicit test openers are invoked there.
-            #[cfg(test)]
-            if self.translations.opener.is_some() {
-                self.translations.result(process());
-            }
+            self.translations.result(ticket, process());
         }
     }
 }

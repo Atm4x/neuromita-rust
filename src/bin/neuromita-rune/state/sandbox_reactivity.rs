@@ -1,6 +1,6 @@
 //! Runtime and projection regressions for the Sandbox ownership boundary.
 use super::*;
-use crate::desktop::sandbox_projection::{ConversationUi, RequestPhase};
+use crate::desktop::features::chat::{ConversationUi, RequestPhase};
 use neuromita::{
     character::{CharacterId, CharacterState},
     presentation::{ChatModel, RequestView},
@@ -78,7 +78,7 @@ fn rune_reactivity_sandbox_request_projection_ignores_nonvisual_observations() {
     publish(&mut rt, 1, &current, &unrelated);
     rt.settle_all(); frame(&mut rt);
     let baseline = rt.stats.rebuilds;
-    let version = rt.state.sandbox_ui.conversation.history().version(true);
+    let version = rt.state.chat.conversation().history().version(true);
     for revision in 2..6 {
         let r = Arc::make_mut(&mut current.snapshot);
         r.revision = revision;
@@ -86,8 +86,8 @@ fn rune_reactivity_sandbox_request_projection_ignores_nonvisual_observations() {
         Arc::make_mut(&mut unrelated.snapshot).revision = revision;
         publish(&mut rt, revision, &current, &unrelated);
         assert_eq!(rt.stats.rebuilds, baseline, "nonvisual update rebuilt root");
-        assert_eq!(rt.state.sandbox_ui.conversation.history().version(true), version, "empty history churned its generation");
-        assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().requests.revision, revision);
+        assert_eq!(rt.state.chat.conversation().history().version(true), version, "empty history churned its generation");
+        assert_eq!(rt.state.chat.conversation().snapshot().unwrap().requests.revision, revision);
     }
     let r = Arc::make_mut(&mut current.snapshot);
     r.revision = 6;
@@ -112,19 +112,19 @@ fn rune_reactivity_sandbox_request_projection_ignores_nonvisual_observations() {
     assert_eq!(text(&rt, "sandbox-streamed-label").as_deref(), Some("Visible response"));
     assert!(rt.stats.rebuilds > baseline, "visible response did not invalidate");
     assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("sandbox-streamed-label") && e.revealing));
-    assert!(rt.state.sandbox_ui.conversation.active_request().unwrap().snapshot.can_cancel());
+    assert!(rt.state.chat.conversation().active_request().unwrap().snapshot.can_cancel());
     let r = Arc::make_mut(&mut current.snapshot);
     r.revision = 11;
     r.state = RequestState::Processing(ProcessingStage::Accepting { text: "Visible response".into() });
     publish(&mut rt, 11, &current, &unrelated);
-    assert!(!rt.state.sandbox_ui.conversation.active_request().unwrap().snapshot.can_cancel());
-    assert!(rt.state.sandbox_ui.conversation.request_visual().unwrap().phase == RequestPhase::Accepting);
+    assert!(!rt.state.chat.conversation().active_request().unwrap().snapshot.can_cancel());
+    assert!(rt.state.chat.conversation().request_visual().unwrap().phase == RequestPhase::Accepting);
     let r = Arc::make_mut(&mut current.snapshot);
     r.revision = 12;
     r.durable_resolution = Some(DurableRequestResolution::AcceptedElsewhere(EventId::new()));
     publish(&mut rt, 12, &current, &unrelated);
     rt.settle_all(); frame(&mut rt);
-    assert!(rt.state.sandbox_ui.conversation.active_request().is_none());
+    assert!(rt.state.chat.conversation().active_request().is_none());
     assert!(rt.find("sandbox-streamed-label").is_none());
     println!("sandbox request projection: 4 raw provider + unrelated ticks, 3 tool argument ticks: 0 root rebuilds; visible reveal, accepting, durable resolution verified");
 }
@@ -150,20 +150,20 @@ fn rune_reactivity_sandbox_hidden_observations_keep_latest_state_without_root_re
         rt.update_if(|s, tx| s.apply_rendered(Update::SpeechDraft(SpeechDraftSnapshot { selection, revision, draft: format!("draft {revision}") }), tx));
         frame(&mut rt);
         assert_eq!(rt.stats.rebuilds, baseline);
-        assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().requests.revision, revision);
-        assert_eq!(rt.state.sandbox_ui.composer.editor.text, format!("draft {revision}"));
+        assert_eq!(rt.state.chat.conversation().snapshot().unwrap().requests.revision, revision);
+        assert_eq!(rt.state.chat.composer().editor().text, format!("draft {revision}"));
     }
     let foreign = ChatOrigin { selection_revision: origin.selection_revision - 1, ..origin };
     let stale = snapshot(99, 0, vec![], vec![]);
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(foreign, stale), tx));
     frame(&mut rt);
-    assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().requests.revision, 4);
+    assert_eq!(rt.state.chat.conversation().snapshot().unwrap().requests.revision, 4);
     assert_eq!(rt.stats.rebuilds, baseline);
     rt.update_if(|s, _| { s.navigate(Page::Sandbox); true });
     rt.settle_all(); frame(&mut rt);
     assert_eq!(text(&rt, "sandbox-streamed-label").as_deref(), Some("chunk 4"));
-    assert_eq!(rt.state.sandbox_ui.composer.editor.text, "draft 4");
-    assert_eq!(rt.state.sandbox_ui.conversation.streaming_content().unwrap().1, "chunk 4");
+    assert_eq!(rt.state.chat.composer().editor().text, "draft 4");
+    assert_eq!(rt.state.chat.conversation().streaming_content().unwrap().1, "chunk 4");
     println!("hidden Sandbox: 4 conversation + 4 draft observations + stale origin: 0 root rebuilds; latest state visible on navigation");
 }
 
@@ -210,8 +210,8 @@ fn rune_reactivity_camera_settings_observe_hidden_conversation_and_send_gate() {
     state.connection = Connection::Connected("fixture".into());
     state.settings = Some(crate::desktop::settings_state::fixture());
     state.selection = Some(ChatSelection { character: CharacterId::Crazy, revision: 1 });
-    state.sandbox_ui.scope_pending = true;
-    state.sandbox_ui.capture = Some(View { available: true, cameras: vec![], camera_ids: vec![], camera_inventory: uuid::Uuid::new_v4(), busy: false, frames: Arc::from([]), preview_id: None, preview_origin: None, status: String::new() });
+    state.chat.selection_changed();
+    state.observe_capture(View { available: true, cameras: vec![], camera_ids: vec![], camera_inventory: uuid::Uuid::new_v4(), busy: false, frames: Arc::from([]), preview_id: None, preview_origin: None, status: String::new() });
     state.navigate(Page::Settings);
     state.select_settings_tab(Tab::Section(SettingsArea::Images));
     let origin = state.origin().unwrap();
@@ -236,14 +236,14 @@ fn rune_reactivity_camera_settings_observe_hidden_conversation_and_send_gate() {
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, snapshot(2, 0, vec![], vec![])), tx));
     frame(&mut rt);
     assert_eq!(rt.stats.rebuilds, baseline);
-    rt.update_if(|s, _| { s.navigate(Page::Sandbox); s.sandbox_ui.composer.editor.replace_text("pending send"); s.submit_message(); s.navigate(Page::Settings); true });
+    rt.update_if(|s, _| { s.navigate(Page::Sandbox); s.chat.composer_mut().editor_mut().replace_text("pending send"); s.submit_message(); s.navigate(Page::Settings); true });
     rt.settle_all(); frame(&mut rt);
     let Command::SubmitChat(ticket,o,crate::desktop_common::contracts::ChatSubmission::Text(text)) = commands.try_recv().unwrap() else { panic!("expected send"); };
     assert_eq!(o,origin);
     assert_eq!(text,"pending send");
     rt.update_if(|s, tx| s.apply_rendered(Update::ChatError(origin,"unrelated chat operation".into()), tx));
     frame(&mut rt);
-    assert!(rt.state.sandbox_ui.message_pending());
+    assert!(rt.state.chat.operations().message_pending());
     assert!(!rt.state.camera_controls_ready());
     assert!(!enabled(&rt));
     let baseline = rt.stats.rebuilds;
@@ -262,7 +262,7 @@ fn rune_reactivity_camera_settings_observe_hidden_conversation_and_send_gate() {
 #[test]
 fn rune_reactivity_thumbnail_pump_has_explicit_ingress() {
     use neuromita::timeline::domain::{TimelineAssetRef, TimelineMessagePart};
-    use super::super::sandbox_thumbnails::ThumbnailKey;
+    use super::super::features::chat::media::ThumbnailKey;
     let (mut state, mut commands) = State::fixture_with_command_channel();
     state.connection = Connection::Connected("fixture".into());
     state.settings = Some(crate::desktop::settings_state::fixture());
@@ -274,7 +274,7 @@ fn rune_reactivity_thumbnail_pump_has_explicit_ingress() {
     message.fields.insert("content".into(), serde_json::to_value(assets.iter().cloned().map(|asset| TimelineMessagePart::Image { asset }).collect::<Vec<_>>()).unwrap());
     let id = message.event_id;
     assert!(state.apply(Update::Snapshot(origin, snapshot(1, 1, vec![], vec![message]))));
-    let selection = state.sandbox_ui.conversation.snapshot().unwrap().selection;
+    let selection = state.chat.conversation().snapshot().unwrap().selection;
     let key = |part: usize| ThumbnailKey { event: id, part, asset: assets[part].clone() };
     // Queue through actual visibility ingress; only one request can be outstanding.
     state.sandbox_thumbnail_visibility(Some(origin), selection, key(0), true);
@@ -324,7 +324,7 @@ fn sandbox_stream_ingress_frame_profile() {
         rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, initial), tx));
         rt.frame(0.016); rt.settle_all(); frame(&mut rt);
         let before = rt.stats.rebuilds;
-        let version = rt.state.sandbox_ui.conversation.history().version(true);
+        let version = rt.state.chat.conversation().history().version(true);
         let mut samples = [Vec::new(), Vec::new(), Vec::new()];
         let mut layout_nodes = Vec::new();
         let mut visits = Vec::new();
@@ -335,13 +335,13 @@ fn sandbox_stream_ingress_frame_profile() {
             req.revision += 1;
             req.streamed_text = Some(text.clone().into());
             let start = Instant::now();
-            let next = request_tick(rt.state.sandbox_ui.conversation.snapshot().unwrap(), tick + 2, vec![current.clone()]);
+            let next = request_tick(rt.state.chat.conversation().snapshot().unwrap(), tick + 2, vec![current.clone()]);
             let built = Instant::now();
             rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
             let admitted = Instant::now();
             rt.frame(0.05);
             let rendered = Instant::now();
-            assert_eq!(rt.state.sandbox_ui.conversation.history().version(true), version);
+            assert_eq!(rt.state.chat.conversation().history().version(true), version);
             if tick >= 8 {
                 samples[0].push((built - start).as_micros());
                 samples[1].push((admitted - built).as_micros());
@@ -353,7 +353,7 @@ fn sandbox_stream_ingress_frame_profile() {
         let rebuilt = rt.stats.rebuilds - before;
         assert!(rebuilt < 40, "stream-local path should avoid most root rebuilds");
         assert_eq!(super::sandbox_reactivity::text(&rt, "sandbox-streamed-label").as_deref(), Some(text.as_str()));
-        assert_eq!(rt.state.sandbox_ui.conversation.streaming_content().unwrap().1, text);
+        assert_eq!(rt.state.chat.conversation().streaming_content().unwrap().1, text);
         let mounted = rt.elements().iter().filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| uuid::Uuid::parse_str(k).is_ok())).count();
         assert!(mounted < 250);
         println!("shared-stream-profile rows={count} samples=32 root_rebuilds={rebuilt} splices={} fallbacks={} mounted={mounted} layout_nodes_max={} solver_visits_max={} snapshot_us_p50/p95={}/{} ingress_us_p50/p95={}/{} frame_us_p50/p95={}/{}", rt.retained_stats().splices,rt.retained_stats().fallbacks,layout_nodes.iter().max().unwrap(), visits.iter().max().unwrap(), percentile(&samples[0],50),percentile(&samples[0],95),percentile(&samples[1],50),percentile(&samples[1],95),percentile(&samples[2],50),percentile(&samples[2],95));
@@ -387,7 +387,7 @@ fn stream_tick(rt: &mut Runtime<State>, origin: ChatOrigin, current: &mut Reques
     r.revision += 1;
     r.streamed_text = Some(value.into());
     let revision = r.revision;
-    let next = request_tick(rt.state.sandbox_ui.conversation.snapshot().unwrap(), revision, vec![current.clone()]);
+    let next = request_tick(rt.state.chat.conversation().snapshot().unwrap(), revision, vec![current.clone()]);
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx) || force_root);
     rt.frame(0.05);
 }
@@ -421,7 +421,7 @@ fn rune_reactivity_streamed_label_retained_matches_root_oracle() {
         assert!(local.retained_stats().splices>0);
         assert!(local.retained_stats().fallbacks>0);
         assert!(local.stats.rebuilds-before<40);
-        let last = local.state.sandbox_ui.conversation.stream_region.mount_token().unwrap();
+        let last = local.state.sandbox_ui.stream_region.mount_token().unwrap();
         println!("stream oracle scale={scale} rebuilds={} splices={} fallbacks={} reveal_frames={reveals} last_fallback={:?}",local.stats.rebuilds-before,local.retained_stats().splices,local.retained_stats().fallbacks,local.retained_stats().last_fallback);
         local.update_if(|s,_| { s.navigate(Page::Home); true });
         local.frame(0.016); local.settle_all(); local.frame(0.016);
@@ -545,7 +545,7 @@ fn sparse_history_scenario(copy: bool, record: bool) -> PaintTrace {
     let capture = |rt: &Runtime<State>| {
         if record { trace.borrow_mut().push((rt.paint_keep_mismatches(), rt.instances().to_vec())); }
     };
-    let current=rt.state.sandbox_ui.conversation.snapshot().unwrap();
+    let current=rt.state.chat.conversation().snapshot().unwrap();
     let full:Arc<MessageHistory>=Arc::new(current.messages.iter().enumerate().map(|(i,m)| {
         let mut m=m.clone();if i==501 {Arc::make_mut(&mut m).role=MessageRole::System;}m
     }).collect());
@@ -557,7 +557,7 @@ fn sparse_history_scenario(copy: bool, record: bool) -> PaintTrace {
     }
     let markers=Arc::new(markers);
     let publish=|rt:&mut Runtime<State>,messages:Arc<MessageHistory>| {
-        let current=rt.state.sandbox_ui.conversation.snapshot().unwrap();
+        let current=rt.state.chat.conversation().snapshot().unwrap();
         let mut next=request_tick(current,current.requests.revision+1,Vec::new());
         next.at.through+=1;
         next.actionable_messages=Arc::new(messages.iter().map(|m|m.event_id).collect());
@@ -573,16 +573,16 @@ fn sparse_history_scenario(copy: bool, record: bool) -> PaintTrace {
     assert!(!rt.state.sandbox_ui.chat_at_bottom);
     let before=rt.presented(&target_key).expect("detached reader").0[1];
     let mut hidden=(*full).clone();hidden.remove(5);
-    let old_version=rt.state.sandbox_ui.conversation.history().version(true);
+    let old_version=rt.state.chat.conversation().history().version(true);
     publish(&mut rt,Arc::new(hidden));
-    assert_ne!(rt.state.sandbox_ui.conversation.history().version(true),old_version);
-    assert!(rt.state.sandbox_ui.conversation.history().message_index(full[5].event_id).is_none());
+    assert_ne!(rt.state.chat.conversation().history().version(true),old_version);
+    assert!(rt.state.chat.conversation().history().message_index(full[5].event_id).is_none());
     let after=rt.presented(&target_key).expect("reader after hide").0[1];
     assert!((before-after).abs()<2.0,"hide moved detached reader: {before} -> {after}");
     publish(&mut rt,full.clone());
     let restored=rt.presented(&target_key).expect("reader after restore").0[1];
     assert!((before-restored).abs()<2.0,"restore moved detached reader: {before} -> {restored}");
-    assert_eq!(rt.state.sandbox_ui.conversation.history().message_index(target),Some(500));
+    assert_eq!(rt.state.chat.conversation().history().message_index(target),Some(500));
     let system_key=system.0.to_string();
     let marker_key=format!("sandbox-participants-{}",system.0);
     assert!(rt.presented(&system_key).is_some());assert!(rt.presented(&marker_key).is_some());
@@ -593,14 +593,14 @@ fn sparse_history_scenario(copy: bool, record: bool) -> PaintTrace {
     let bubble=format!("sandbox-bubble-{}-0",target.0);
     let (x,y)=rt.find(&bubble).expect("target bubble");
     rt.secondary_down(x,y);rt.secondary_up(x,y);for _ in 0..4 {rt.frame(0.016);capture(&rt);}
-    assert!(rt.state.sandbox_ui.messages.menu.is_some_and(|(event,_,_)|event==target));
+    assert!(rt.state.sandbox_ui.messages.menu.as_ref().is_some_and(|(event,_,_)|*event==target));
     let mut hidden=(*full).clone();hidden.remove(500);
     publish(&mut rt,Arc::new(hidden));
     assert!(rt.state.sandbox_ui.messages.menu.is_none());
-    assert!(rt.state.sandbox_ui.conversation.history().message_index(target).is_none());
+    assert!(rt.state.chat.conversation().history().message_index(target).is_none());
     assert!(rt.find("sandbox-message-copy").is_none());
     publish(&mut rt,full.clone());
-    assert_eq!(rt.state.sandbox_ui.conversation.history().message_index(target),Some(500));
+    assert_eq!(rt.state.chat.conversation().history().message_index(target),Some(500));
     assert!(rt.state.sandbox_ui.messages.menu.is_none());
     if record {
         let repeat_anchor = rt.presented(&target_key).expect("repeat reader").0[1];
@@ -671,7 +671,7 @@ fn sandbox_sparse_history_actual_copy_diagnostic() {
 
 #[test]
 fn rune_reactivity_confirmation_admits_only_matching_visible_transition() {
-    use super::super::sandbox_state::{ChangeFlow, ChangeKind, ChangePhase};
+    use super::super::features::chat::{ChangeKind, ChangePhase};
     use neuromita::presentation::ConversationChange;
     let mut state=State::fixture();
     state.preview=false;
@@ -680,7 +680,7 @@ fn rune_reactivity_confirmation_admits_only_matching_visible_transition() {
     state.selection=Some(ChatSelection{character:CharacterId::Crazy,revision:1});
     let origin=state.origin().unwrap();
     let ticket=uuid::Uuid::new_v4();
-    state.sandbox_ui.change=Some(ChangeFlow{ticket,origin,kind:ChangeKind::Clear,phase:ChangePhase::Preview});
+    state.chat.operations_mut().begin_change(ticket,origin,ChangeKind::Clear);
     let mut rt=Runtime::new(state,crate::desktop::view,(1440.0,900.0),Env::new(true,1.0));
     rt.add_font(include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
     rt.settle_all();frame(&mut rt);
@@ -690,11 +690,11 @@ fn rune_reactivity_confirmation_admits_only_matching_visible_transition() {
     };
     preview(&mut rt,uuid::Uuid::new_v4(),ConversationChange::ClearMessages);
     preview(&mut rt,ticket,ConversationChange::ResetContext);
-    assert_eq!(rt.state.sandbox_ui.change.unwrap().phase,ChangePhase::Preview);
+    assert_eq!(rt.state.chat.operations().change().unwrap().phase,ChangePhase::Preview);
     preview(&mut rt,ticket,ConversationChange::ClearMessages);
-    assert_eq!(rt.state.sandbox_ui.change.unwrap().phase,ChangePhase::Confirm(3));
+    assert_eq!(rt.state.chat.operations().change().unwrap().phase,ChangePhase::Confirm(3));
     assert_eq!(rt.stats.rebuilds,before);
-    rt.update(|s,_| {s.navigate(Page::Sandbox);s.sandbox_ui.change.as_mut().unwrap().phase=ChangePhase::Finishing{confirm:true};});rt.settle_all();frame(&mut rt);
+    rt.update(|s,_| {s.navigate(Page::Sandbox);let flow=s.chat.operations().change().unwrap();s.chat.operations_mut().record_decision(flow,true);});rt.settle_all();frame(&mut rt);
     let before=rt.stats.rebuilds;
     preview(&mut rt,ticket,ConversationChange::ClearMessages);
     let decision=|rt:&mut Runtime<State>,id,owner| {
@@ -704,7 +704,7 @@ fn rune_reactivity_confirmation_admits_only_matching_visible_transition() {
     decision(&mut rt,ticket,ChatOrigin{selection_revision:0,..origin});
     assert_eq!(rt.stats.rebuilds,before);
     decision(&mut rt,ticket,origin);
-    assert!(rt.state.sandbox_ui.change.is_none());
+    assert!(rt.state.chat.operations().change().is_none());
     assert!(rt.stats.rebuilds>before);
 }
 
@@ -737,7 +737,7 @@ fn rune_reactivity_structured_memo_tracks_payload_expansion_and_scope() {
     assert!(rt.state.sandbox_ui.messages.expanded(id));assert!(rt.presented(&body).is_some());
     let contains=|rt:&Runtime<State>,value:&str|rt.elements().iter().any(|e|!e.exiting&&e.text.as_deref().is_some_and(|t|t.contains(value)));
     assert!(contains(&rt,"first-segment"));assert!(contains(&rt,"first-effect"));
-    rt.update(|s,_|s.sandbox_ui.conversation.edit_snapshot(|v| {
+    rt.update(|s,_|s.chat.conversation_fixture().edit_snapshot(|v| {
         let mut m=(*v.messages[0]).clone();
         m.fields.insert("content".into(),serde_json::to_value(vec![ResponseSegment{text:"second-segment".into(),emotions:vec!["sadness".into()],..Default::default()}]).unwrap());
         v.messages=Arc::new(vec![Arc::new(m)].into_iter().collect());
@@ -746,14 +746,14 @@ fn rune_reactivity_structured_memo_tracks_payload_expansion_and_scope() {
     assert!(contains(&rt,"second-segment"));assert!(contains(&rt,"second-effect"));assert!(!contains(&rt,"first-effect"));
     rt.update(|s,_|Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.structured_display=StructuredDisplayMode::Json);frame(&mut rt);rt.settle_all();frame(&mut rt);
     assert!(contains(&rt,"second-effect"));
-    let old=crate::desktop::sandbox_messages::MessageScope::new(&rt.state,rt.state.sandbox_ui.conversation.snapshot().unwrap());
+    let old=crate::desktop::sandbox_messages::MessageScope::new(&rt.state,rt.state.chat.conversation().snapshot().unwrap());
     assert!(old.message(&rt.state,id).is_some());
     rt.update(|s,_|s.navigate(Page::Home));frame(&mut rt);
     rt.update(|s,_|s.navigate(Page::Sandbox));frame(&mut rt);rt.settle_all();frame(&mut rt);
     assert!(!old.current(&rt.state));assert!(old.message(&rt.state,id).is_none());
     rt.update(|s,tx| {
         Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.chat_presentation.show_system_messages=true;
-        s.sandbox_ui.conversation.edit_snapshot(|v| {
+        s.chat.conversation_fixture().edit_snapshot(|v| {
             Arc::make_mut(&mut v.messages).push(Arc::new(message(102,MessageRole::System)));
         });
         tx.scroll_to_bottom_instant("chat-scroll");
@@ -761,7 +761,7 @@ fn rune_reactivity_structured_memo_tracks_payload_expansion_and_scope() {
     let system=EventId(uuid::Uuid::from_u128(102));
     let (x,y)=rt.find(&format!("sandbox-bubble-{}-0",system.0)).unwrap();
     rt.secondary_down(x,y);rt.secondary_up(x,y);frame(&mut rt);rt.settle_all();frame(&mut rt);
-    assert!(rt.state.sandbox_ui.messages.menu.is_some_and(|m|m.0==system));
+    assert!(rt.state.sandbox_ui.messages.menu.as_ref().is_some_and(|m|m.0==system));
     let mut settings=rt.state.settings.as_deref().unwrap().clone();
     let update=|settings:&neuromita::settings::SettingsSnapshot|Update::Administration(Box::new(crate::desktop_common::contracts::AdministrationSnapshot{
         settings:Arc::new(settings.clone()),presets:neuromita::presentation::PresetsView{revision:20,records:vec![],providers:vec![],parameters:vec![]},prompt_sets:vec![],
@@ -842,16 +842,16 @@ fn mixed_history_workload(count: usize, viewport: (f32,f32), scale: f32) {
         }
     };
     step(&mut rt,24);
-    assert_eq!(rt.state.sandbox_ui.conversation.history().len(true),count);
+    assert_eq!(rt.state.chat.conversation().history().len(true),count);
     assert!(rt.state.sandbox_ui.chat_at_bottom);
     rt.update(|_,tx|tx.scroll_center_in_instant("chat-scroll",&target));
     step(&mut rt,24);
     assert!(!rt.state.sandbox_ui.chat_at_bottom);
     let before=rt.presented(&target).expect("detached target").0[1];
     let stable=|rt:&Runtime<State>| {let after=rt.presented(&target).expect("reader target").0[1];assert!((before-after).abs()<2.0,"reader anchor {before} -> {after}");};
-    let original=rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.clone();
+    let original=rt.state.chat.conversation().snapshot().unwrap().messages.clone();
     let publish=|rt:&mut Runtime<State>,messages:Arc<MessageHistory>,request:&RequestView| {
-        let old=rt.state.sandbox_ui.conversation.snapshot().unwrap();
+        let old=rt.state.chat.conversation().snapshot().unwrap();
         let mut next=request_tick(old,old.requests.revision+1,vec![request.clone()]);next.at.through+=1;
         next.actionable_messages=Arc::new(messages.iter().map(|m|m.event_id).collect());next.messages=messages;
         rt.update_if(|s,tx|s.apply_rendered(Update::Snapshot(origin,next),tx));
@@ -871,14 +871,14 @@ fn mixed_history_workload(count: usize, viewport: (f32,f32), scale: f32) {
     let mut value=String::new();
     for i in 0..40 {
         value.push_str(if i%2==0 {" текст"} else {" content"});stream_tick(&mut rt,origin,&mut current,&value,false);stable(&rt);
-        assert_eq!(rt.state.sandbox_ui.conversation.streaming_content().unwrap().1,value);
+        assert_eq!(rt.state.chat.conversation().streaming_content().unwrap().1,value);
         assert_eq!(text(&rt,"sandbox-streamed-label").as_deref(),Some(value.as_str()));
     }
     let delta=(rt.stats.rebuilds-base,rt.retained_stats().splices-regions,rt.retained_stats().fallbacks-fallbacks);
-    assert_eq!(rt.state.sandbox_ui.conversation.streaming_content().unwrap().1,value);
+    assert_eq!(rt.state.chat.conversation().streaming_content().unwrap().1,value);
     rt.update(|s,_|Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.chat_presentation.show_system_messages=false);
     step(&mut rt,16);
-    assert_eq!(rt.state.sandbox_ui.conversation.history().len(false),count+1-count/8);
+    assert_eq!(rt.state.chat.conversation().history().len(false),count+1-count/8);
     assert!(rt.presented(&target).is_some());
     rt.update(|_,tx|tx.scroll_to_bottom_instant("chat-scroll"));step(&mut rt,24);
     assert!(rt.state.sandbox_ui.chat_at_bottom);
@@ -887,26 +887,26 @@ fn mixed_history_workload(count: usize, viewport: (f32,f32), scale: f32) {
     publish(&mut rt,Arc::new(bottom),&current);step(&mut rt,24);
     assert!(rt.state.sandbox_ui.chat_at_bottom);
     assert!(rt.presented(&key(count+1)).is_some());
-    let mount=rt.state.sandbox_ui.conversation.stream_region.mount_token().unwrap();
+    let mount=rt.state.sandbox_ui.stream_region.mount_token().unwrap();
     rt.update(|s,_|s.navigate(Page::Home));rt.frame(0.016);rt.settle_all();frame(&mut rt);
     assert!(!mount.invalidate());
     let hidden=rt.stats.rebuilds;
     stream_tick(&mut rt,origin,&mut current,"latest while hidden",false);
     assert_eq!(rt.stats.rebuilds,hidden);
-    assert_eq!(rt.state.sandbox_ui.conversation.streaming_content().unwrap().1,"latest while hidden");
+    assert_eq!(rt.state.chat.conversation().streaming_content().unwrap().1,"latest while hidden");
     rt.update(|s,_|s.navigate(Page::Sandbox));rt.frame(0.016);rt.settle_all();step(&mut rt,24);
     assert_eq!(text(&rt,"sandbox-streamed-label").as_deref(),Some("latest while hidden"));
     let request=Arc::make_mut(&mut current.snapshot);
     request.revision+=1;request.durable_resolution=Some(DurableRequestResolution::AcceptedElsewhere(EventId::new()));
-    let next=request_tick(rt.state.sandbox_ui.conversation.snapshot().unwrap(),request.revision,vec![current.clone()]);
+    let next=request_tick(rt.state.chat.conversation().snapshot().unwrap(),request.revision,vec![current.clone()]);
     rt.update_if(|s,tx|s.apply_rendered(Update::Snapshot(origin,next),tx));step(&mut rt,16);
-    assert!(rt.state.sandbox_ui.conversation.active_request().is_none());
+    assert!(rt.state.chat.conversation().active_request().is_none());
     assert!(rt.find("sandbox-streamed-label").is_none());
     let mut branch=snapshot(1000,8,vec![],(0..8).map(|i|make(count+10+i)).collect());
     branch.at.branch_id=uuid::Uuid::from_u128(99999);branch.selection=TimelineSelection{branch_id:BranchId(branch.at.branch_id),generation:2};
     rt.update_if(|s,tx|s.apply_rendered(Update::Snapshot(origin,branch),tx));step(&mut rt,24);
-    assert_eq!(rt.state.sandbox_ui.conversation.history().len(true),8);
-    assert!(rt.state.sandbox_ui.conversation.history().message_index(EventId(uuid::Uuid::from_u128(100+target_index as u128))).is_none());
+    assert_eq!(rt.state.chat.conversation().history().len(true),8);
+    assert!(rt.state.chat.conversation().history().message_index(EventId(uuid::Uuid::from_u128(100+target_index as u128))).is_none());
     assert!(rt.find("sandbox-streamed-label").is_none());
     rt.update(|s,_|s.navigate(Page::Home));frame(&mut rt);
     assert_eq!(rt.state.sandbox_ui.messages.thumbnails.resource_counts(),(0,0,0));
@@ -1137,14 +1137,14 @@ fn rune_reactivity_chat_receipts_preserve_hidden_draft_and_shared_error() {
     let mut submit = |rt: &mut Runtime<State>, draft: &str, hidden: bool| {
         rt.update(|s,_| {
             s.navigate(Page::Sandbox);
-            s.sandbox_ui.composer.editor.replace_text(draft);
+            s.chat.composer_mut().editor_mut().replace_text(draft);
             s.submit_message();
             if hidden { s.navigate(Page::Home); }
         });
         rt.settle_all(); frame(rt);
         let Command::SubmitChat(ticket,o,ChatSubmission::Text(text)) = commands.try_recv().unwrap() else { panic!("expected text submit") };
         assert_eq!(o,origin); assert_eq!(text,draft);
-        assert!(rt.state.sandbox_ui.message_pending());
+        assert!(rt.state.chat.operations().message_pending());
         ticket
     };
     let ticket = submit(&mut rt,"hidden send",true);
@@ -1152,29 +1152,186 @@ fn rune_reactivity_chat_receipts_preserve_hidden_draft_and_shared_error() {
     publish(&mut rt,uuid::Uuid::new_v4(),origin,Err("foreign send".into()));
     publish(&mut rt,ticket,ChatOrigin {selection_revision:0,..origin},Ok(()));
     assert_eq!(rt.stats.rebuilds,before);
-    assert!(rt.state.sandbox_ui.message_pending());
+    assert!(rt.state.chat.operations().message_pending());
     publish(&mut rt,ticket,origin,Ok(()));
     assert_eq!(rt.stats.rebuilds,before);
-    assert!(!rt.state.sandbox_ui.message_pending());
-    assert!(rt.state.sandbox_ui.composer.editor.text.is_empty());
+    assert!(!rt.state.chat.operations().message_pending());
+    assert!(rt.state.chat.composer().editor().text.is_empty());
     publish(&mut rt,ticket,origin,Err("duplicate send".into()));
     assert_eq!(rt.stats.rebuilds,before); assert!(rt.state.error.is_none());
     let ticket = submit(&mut rt,"visible send",false);
     let before=rt.stats.rebuilds;
     publish(&mut rt,ticket,origin,Ok(()));
     assert!(rt.stats.rebuilds>before);
-    assert!(!rt.state.sandbox_ui.message_pending());
-    assert!(rt.state.sandbox_ui.composer.editor.text.is_empty());
+    assert!(!rt.state.chat.operations().message_pending());
+    assert!(rt.state.chat.composer().editor().text.is_empty());
     let ticket=submit(&mut rt,"retained after rejection",true);
     let before=rt.stats.rebuilds;
     publish(&mut rt,ticket,origin,Err("current send error".into()));
     assert!(rt.stats.rebuilds>before);
     assert_eq!(rt.state.error.as_deref(),Some("current send error"));
-    assert_eq!(rt.state.sandbox_ui.composer.editor.text,"retained after rejection");
-    assert!(!rt.state.sandbox_ui.message_pending());
+    assert_eq!(rt.state.chat.composer().editor().text,"retained after rejection");
+    assert!(!rt.state.chat.operations().message_pending());
     let before=rt.stats.rebuilds;
     publish(&mut rt,ticket,origin,Ok(()));
     assert_eq!(rt.stats.rebuilds,before);
     rt.update(|s,_|s.navigate(Page::Sandbox));rt.settle_all();frame(&mut rt);
-    assert_eq!(rt.state.sandbox_ui.composer.editor.text,"retained after rejection");
+    assert_eq!(rt.state.chat.composer().editor().text,"retained after rejection");
+}
+
+#[test]
+fn message_menu_and_editor_sessions_reject_same_event_aba_and_retry_callbacks() {
+    use crate::desktop::sandbox_messages::{MessageScope,MessageMenuIntent};
+    use neuromita::presentation::ConversationChange;
+    let (mut state,mut commands)=State::fixture_with_command_channel();
+    state.connection=Connection::Connected("fixture".into());
+    state.settings=Some(crate::desktop::settings_state::fixture());
+    state.selection=Some(ChatSelection{character:CharacterId::Crazy,revision:1});
+    state.navigate(Page::Sandbox);
+    let origin=state.origin().unwrap();
+    let mut user=message(900,MessageRole::User);
+    user.fields.insert("content".into(),serde_json::json!(user.content));
+    let id=user.event_id;
+    assert!(state.apply(Update::Snapshot(origin,snapshot(1,900,vec![],vec![user.clone()]))));
+    let scope=MessageScope::new(&state,state.chat().conversation().snapshot().unwrap());
+    let point=rune::PointerPress{x:10.0,y:20.0};
+    state.message_menu_open(scope,id,0,point,"wrong text",true);
+    assert!(state.message_menu_read().is_none());
+    state.message_menu_open(scope,id,0,point,&user.content,true);
+    let first=state.message_menu_read().unwrap().binding;
+    state.message_menu_intent(first,MessageMenuIntent::Close);
+    state.message_menu_open(scope,id,0,point,&user.content,true);
+    let second=state.message_menu_read().unwrap().binding;
+    assert_ne!(first.dialog.ticket,second.dialog.ticket);
+    state.message_menu_intent(first,MessageMenuIntent::Close);
+    assert!(state.message_menu_intent(first,MessageMenuIntent::Copy(user.content.clone())).is_none());
+    state.message_menu_intent(first,MessageMenuIntent::Hide);
+    assert_eq!(state.message_menu_read().unwrap().binding.dialog.ticket,second.dialog.ticket);
+    assert!(commands.try_recv().is_err());
+    state.message_menu_intent(second,MessageMenuIntent::Edit);
+    let first_edit=state.message_edit_read().unwrap().binding;
+    state.message_edit_close(first_edit);
+    state.message_menu_open(scope,id,0,point,&user.content,true);
+    state.message_menu_intent(state.message_menu_read().unwrap().binding,MessageMenuIntent::Edit);
+    let editor=state.message_edit_read().unwrap().binding;
+    assert_ne!(first_edit.ticket,editor.ticket);
+    assert!(state.message_edit_at(first_edit).is_none());
+    state.message_edit_close(first_edit);
+    state.message_edit_at(editor).unwrap().replace_text("revision");
+    state.message_edit_save(editor,"stale draft");
+    assert!(commands.try_recv().is_err());
+    state.message_edit_save(editor,"revision");
+    let Command::PreviewAt(ticket,who,fence,operation)=commands.try_recv().unwrap() else {panic!("revision preview")};
+    assert_eq!(who,origin);
+    assert!(matches!(&operation,ConversationChange::ReviseMessage(event,text) if *event==id && text=="revision"));
+    assert!(state.message_edit_read().is_none());
+    assert!(state.apply(Update::ChangePreviewReceipt(ticket,origin,Ok((operation.clone(),1)))));
+    state.sandbox_decide_change(false);
+    assert!(matches!(commands.try_recv().unwrap(),Command::DecideChangeAt(t,_,false) if t==ticket));
+    assert!(state.apply(Update::ChangeDecisionReceipt(ticket,origin,Ok(()))));
+    let retry=state.message_edit_read().unwrap().binding;
+    assert_eq!(retry.ticket,ticket);
+    assert!(state.message_edit_at(editor).is_none());
+    state.message_edit_save(editor,"revision");
+    assert!(commands.try_recv().is_err());
+    assert_eq!(state.message_edit_read().unwrap().text.text,"revision");
+    state.message_edit_save(retry,"revision");
+    let Command::PreviewAt(next,_,next_fence,operation)=commands.try_recv().unwrap() else {panic!("retry preview")};
+    assert_ne!(next,ticket);
+    assert_eq!(next_fence,fence);
+    assert!(state.apply(Update::ChangePreviewReceipt(next,origin,Ok((operation,1)))));
+    state.sandbox_decide_change(true);
+    assert!(matches!(commands.try_recv().unwrap(),Command::DecideChangeAt(t,_,true) if t==next));
+    assert!(!state.apply(Update::ChangeDecisionReceipt(ticket,origin,Ok(()))));
+    assert!(state.apply(Update::ChangeDecisionReceipt(next,origin,Ok(()))));
+    assert!(state.message_edit_read().is_none());
+}
+
+#[test]
+fn message_image_and_series_callbacks_admit_only_current_publications() {
+    use crate::desktop::{sandbox_messages::MessageScope, features::chat::media::image_keys};
+    use neuromita::timeline::domain::{TimelineAssetRef,TimelineMessagePart};
+    let (mut state,mut commands)=State::fixture_with_command_channel();
+    state.connection=Connection::Connected("fixture".into());
+    state.settings=Some(crate::desktop::settings_state::fixture());
+    state.selection=Some(ChatSelection{character:CharacterId::Crazy,revision:1});
+    state.navigate(Page::Sandbox);
+    let origin=state.origin().unwrap();
+    let mut user=message(901,MessageRole::User);
+    let assets=["a","b"].map(|s|TimelineAssetRef{digest:s.repeat(64),size:1,media_type:"image/png".into()});
+    user.fields.insert("content".into(),serde_json::to_value(assets.into_iter().map(|asset|TimelineMessagePart::Image{asset}).collect::<Vec<_>>()).unwrap());
+    let id=user.event_id;
+    let keys=image_keys(&user);
+    assert!(state.apply(Update::Snapshot(origin,snapshot(1,901,vec![],vec![user]))));
+    let scope=MessageScope::new(&state,state.chat().conversation().snapshot().unwrap());
+    let closed=state.message_expansion(id,true);
+    assert!(state.message_series_toggle(scope,id,&keys,closed));
+    let first=state.message_expansion(id,true);
+    assert!(state.message_image_open(scope,&keys[0],Some(first)));
+    let Command::ReadMessageImage(_,_,_,_,first_image)=commands.try_recv().unwrap() else {panic!("image read")};
+    let first_binding=state.message_image_read().unwrap().binding;
+    assert_eq!(first_image,first_binding.ticket);
+    state.message_image_close(first_binding);
+    assert!(state.message_series_toggle(scope,id,&keys,first));
+    assert!(state.message_series_toggle(scope,id,&keys,state.message_expansion(id,true)));
+    let second=state.message_expansion(id,true);
+    assert!(!state.message_series_toggle(scope,id,&keys,first));
+    assert!(!state.message_image_open(scope,&keys[0],Some(first)));
+    state.message_tile_visibility(scope,keys[0].clone(),Some(first),true);
+    assert!(commands.try_recv().is_err());
+    assert!(state.message_image_open(scope,&keys[0],Some(second)));
+    let Command::ReadMessageImage(_,_,_,_,second_image)=commands.try_recv().unwrap() else {panic!("second image read")};
+    state.message_image_close(first_binding);
+    assert_eq!(state.message_image_read().unwrap().binding.ticket,second_image);
+    assert!(!state.sandbox_image_result(first_image,Err("stale".into())));
+    assert!(state.sandbox_image_result(second_image,Err("current".into())));
+    assert!(!state.sandbox_image_result(second_image,Err("duplicate".into())));
+    assert!(matches!(state.message_image_read().unwrap().result,Some(Err(e)) if e=="current"));
+    state.message_tile_visibility(scope,keys[0].clone(),Some(second),true);
+    let Command::ReadMessageImage(_,_,_,_,pending)=commands.try_recv().unwrap() else {panic!("thumbnail read")};
+    state.message_tile_visibility(scope,keys[0].clone(),Some(first),false);
+    assert!(state.sandbox_image_result(pending,Err("current thumbnail".into())));
+    assert!(matches!(state.sandbox_ui.messages.thumbnails.get(&keys[0]),Some(Err(e)) if e=="current thumbnail"));
+}
+
+#[test]
+fn system_message_filter_retires_only_system_callbacks_and_previews() {
+    use crate::desktop::{sandbox_messages::MessageScope, features::chat::media::image_keys};
+    use neuromita::timeline::domain::{TimelineAssetRef,TimelineMessagePart};
+    let (mut state,mut commands)=State::fixture_with_command_channel();
+    state.connection=Connection::Connected("fixture".into());
+    state.settings=Some(crate::desktop::settings_state::fixture());
+    Arc::make_mut(state.settings.as_mut().unwrap()).values.interface.chat_presentation.show_system_messages=true;
+    state.selection=Some(ChatSelection{character:CharacterId::Crazy,revision:1});
+    state.navigate(Page::Sandbox);
+    let origin=state.origin().unwrap();
+    let user=message(902,MessageRole::User);
+    let user_id=user.event_id;
+    let mut system=message(903,MessageRole::System);
+    system.fields.insert("content".into(),serde_json::to_value(vec![TimelineMessagePart::Image{asset:TimelineAssetRef{digest:"a".repeat(64),size:1,media_type:"image/png".into()}}]).unwrap());
+    let system_id=system.event_id;
+    let key=image_keys(&system).remove(0);
+    assert!(state.apply(Update::Snapshot(origin,snapshot(1,903,vec![],vec![user,system]))));
+    let scope=MessageScope::new(&state,state.chat().conversation().snapshot().unwrap());
+    assert!(state.message_image_open(scope,&key,None));
+    assert!(matches!(commands.try_recv().unwrap(),Command::ReadMessageImage(..)));
+    state.message_tile_visibility(scope,key.clone(),None,true);
+    let Command::ReadMessageImage(_,_,_,_,pending)=commands.try_recv().unwrap() else {panic!("thumbnail read")};
+    let mut settings=state.settings.as_deref().unwrap().clone();
+    let update=|settings:&neuromita::settings::SettingsSnapshot|Update::Administration(Box::new(crate::desktop_common::contracts::AdministrationSnapshot{
+        settings:Arc::new(settings.clone()),presets:neuromita::presentation::PresetsView{revision:20,records:vec![],providers:vec![],parameters:vec![]},prompt_sets:vec![],
+    }));
+    settings.revision+=1;settings.values.interface.chat_presentation.show_system_messages=false;
+    state.apply(update(&settings));
+    assert!(state.message_image_read().is_none());
+    assert!(state.sandbox_image_result(pending,Err("hidden".into())));
+    assert!(state.sandbox_ui.messages.thumbnails.get(&key).is_none());
+    settings.revision+=1;settings.values.interface.chat_presentation.show_system_messages=true;
+    state.apply(update(&settings));
+    assert!(scope.message(&state,user_id).is_some());
+    assert!(scope.message(&state,system_id).is_none());
+    assert!(!state.message_image_open(scope,&key,None));
+    assert!(state.message_image_read().is_none());
+    let current=MessageScope::new(&state,state.chat().conversation().snapshot().unwrap());
+    assert!(current.message(&state,system_id).is_some());
 }

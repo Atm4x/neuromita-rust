@@ -1,8 +1,9 @@
 //! UI projection and pending commands for the indexed AI Hub. Core owns all admission and receipts.
 mod download;
-pub(super) mod choices;
 pub(super) use download::{DownloadUi, DownloadChange};
-use super::{state::State, strings};
+pub(super) use super::features::model_operations::{Pending, RecipeSession, RecipeStage};
+use super::features::model_operations::{HubOperations, ModelOrigin, PendingOperation, WorkerCompletion, RecipeApply, RecipeResume};
+use super::{model_catalog::{Backend, Card, Key, Model, ModelCatalog, Package, Receipt}, state::State, strings};
 use crate::desktop_common::contracts::{
     Command, SpeechSelector, WorkerBrowserCommand, WorkerBrowserUpdate, VoiceSetAction, HubWorkerAction,
 };
@@ -11,47 +12,23 @@ use neuromita::{
         AiService,
         native_model::{NativeBackend, NativeModelSnapshot},
         native_worker_package::{
-            IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency, WorkerPackagePlan,
+            IndexedCatalog, WorkerBackendDependency, WorkerPackagePlan,
         },
         native_worker_weights::WorkerModelRequest,
-        native_worker_recipe::{WorkerRecipePlan, WorkerRecipeSelection},
-        voice_set::VoiceRequirements,
     },
     character::CharacterId,
-    presentation::ai_hub_catalog::{
-        PublishedWorkerPackageKey, SpeechHubResourceState, UnifiedHubCatalog, worker_label,
-    },
     settings::{
-        InferenceParameter, InstalledWorkerReference, SileroVoice, SpeechModelReference,
-        WorkerInferenceEdit, WorkerInferenceOptions, WorkerVoiceConversionEdit, silero_speakers,
+        InferenceParameter, SpeechModelReference,
+        WorkerInferenceEdit, WorkerVoiceConversionEdit,
     },
 };
 use rune::TextEdit;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::PathBuf;
 
-pub type Key = PublishedWorkerPackageKey;
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Category {
-    #[default]
-    Tts,
-    Asr,
-    Runtime,
-    Rag,
-    Other,
-    Voices,
-}
+pub(super) use super::features::model_browser::{Category, Confirm, DetailMenu, DetailScope, DetailTab};
+use super::features::model_browser::HubBrowser;
+
 impl Category {
-    pub const ALL: [Self; 6] = [Self::Tts, Self::Asr, Self::Runtime, Self::Rag, Self::Voices, Self::Other];
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Tts => "tts",
-            Self::Asr => "asr",
-            Self::Runtime => "core",
-            Self::Rag => "rag",
-            Self::Other => "else",
-            Self::Voices => "voices",
-        }
-    }
     pub fn title(self) -> neuromita::localization::LocalizedText {
         match self {
             Self::Tts => strings::hub_tts(),
@@ -62,776 +39,128 @@ impl Category {
             Self::Voices => strings::hub_voice_sets(),
         }
     }
-    pub fn accepts(self, category: &str) -> bool {
-        self.key() == category
-    }
-}
-#[derive(Clone, PartialEq, Eq)]
-pub struct Card {
-    pub key: Option<Key>,
-    pub id: String,
-    pub category: String,
-    pub title: String,
-    pub status: SpeechHubResourceState,
-    pub ready: bool,
-    pub selected: bool,
-    pub dependency: Option<WorkerBackendDependency>,
-    pub issue: Option<String>,
-    pub version: Option<String>,
-    pub bytes: Option<u64>,
-    pub update_available: bool,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Backend {
-    pub id: NativeBackend,
-    pub gpu: bool,
-    pub available: bool,
-    pub adapters: Vec<(String, String)>,
-    pub missing: Option<WorkerBackendDependency>,
-    pub errors: Vec<String>,
-}
-impl Backend {
-    pub fn title(&self) -> &'static str {
-        match self.id {
-            NativeBackend::Cpu => "CPU",
-            NativeBackend::Flex => "Flex",
-            NativeBackend::Cuda => "CUDA",
-            NativeBackend::Wgpu => "WGPU",
-            NativeBackend::Trt => "TensorRT-RTX",
-            NativeBackend::Onnx => "ONNX",
-        }
-    }
-}
-#[derive(Clone, PartialEq, Eq)]
-pub struct Receipt {
-    pub reference: InstalledWorkerReference,
-    pub service: AiService,
-    pub selectable: bool,
-    pub selected: bool,
-    pub ready: bool,
-    pub rvc_available: bool,
-    pub rvc_required: bool,
-    pub rvc_enabled: bool,
-}
-#[derive(Clone, PartialEq, Eq)]
-pub struct Model {
-    pub id: String,
-    pub title: String,
-    pub language: String,
-    pub readiness: IndexedModelReadiness,
-    pub receipts: Vec<Receipt>,
-    pub execution: Option<(NativeBackend, Option<String>, bool)>,
-    pub inference: WorkerInferenceOptions,
-    pub artifacts: Vec<(String, bool)>,
-    pub automatic_download: bool,
-}
-impl Model {
-    pub fn recipe_installable(&self) -> bool {
-        self.automatic_download && !self.readiness.weights_ready
-    }
-}
-#[derive(Clone, PartialEq, Eq)]
-pub struct Package {
-    pub key: Key,
-    pub title: String,
-    pub version: String,
-    pub verified: bool,
-    pub supported: bool,
-    pub bytes: u64,
-    pub rvc_available: bool,
-    pub allows_recipe_model_selection: bool,
-    pub preferred_model: Option<String>,
-    pub preferred_backend: Option<NativeBackend>,
-    pub models: Vec<Model>,
-    pub backends: Vec<Backend>,
-}
-impl Package {
-    fn project(plan: &WorkerPackagePlan) -> Self {
-        let id = &plan.package.package_id;
-        let models = plan
-            .models
-            .iter()
-            .map(|model| {
-                let required = VoiceRequirements::for_package(id, false).is_some_and(|r| r.rvc);
-                let rvc = VoiceRequirements::for_package(id, true).is_some_and(|r| r.rvc);
-                let receipts = plan
-                    .service_installations
-                    .iter()
-                    .filter(|r| r.model_id == model.model_id)
-                    .map(|r| {
-                        let ready = plan.receipt_readiness(model, r);
-                        let rvc_available =
-                            r.service == AiService::Tts && rvc && plan.rvc_available;
-                        Receipt {
-                            reference: InstalledWorkerReference {
-                                model_id: r.model_id.clone(),
-                                package_id: r.package_id.clone(),
-                            },
-                            service: r.service,
-                            selectable: ready.selectable,
-                            selected: ready.selected,
-                            ready: ready.worker_ready,
-                            rvc_available,
-                            rvc_required: r.service == AiService::Tts && required,
-                            rvc_enabled: r.service == AiService::Tts
-                                && plan.rvc_enabled_models.contains(&r.model_id),
-                        }
-                    })
-                    .collect();
-                let local = plan.uses_local_artifacts(model);
-                let artifacts = model
-                    .artifact_arguments
-                    .iter()
-                    .map(|a| (a.clone(), local))
-                    .chain(
-                        plan.optional_artifacts()
-                            .iter()
-                            .filter(|a| !model.artifact_arguments.iter().any(|b| b == **a))
-                            .map(|a| (a.to_string(), false)),
-                    )
-                    .collect();
-                Model {
-                    id: model.model_id.clone(),
-                    title: model.catalog_title(),
-                    language: model.catalog_language().into(),
-                    readiness: plan.readiness(model),
-                    receipts,
-                    execution: plan
-                        .saved_execution
-                        .get(&model.model_id)
-                        .map(|e| (e.backend, e.gpu_luid.clone(), e.available)),
-                    inference: plan
-                        .inference_options
-                        .get(&model.model_id)
-                        .cloned()
-                        .unwrap_or_default(),
-                    artifacts,
-                    automatic_download: !local,
-                }
-            })
-            .collect();
-        let preferred_model = plan
-            .models
-            .iter()
-            .find(|m| plan.readiness(m).selected)
-            .or_else(|| plan.default_download_model())
-            .or_else(|| plan.models.first())
-            .map(|m| m.model_id.clone());
-        Self {
-            key: Key {
-                package_id: id.clone(),
-                archive_sha256: plan.package.archive.sha256.clone(),
-            },
-            title: worker_label(id).0.into(),
-            version: plan.package.package_version.clone(),
-            verified: plan.package_verified,
-            supported: plan.host_supported,
-            bytes: plan.package.archive.size_bytes,
-            rvc_available: plan.rvc_available,
-            allows_recipe_model_selection: plan.allows_recipe_model_selection(),
-            preferred_model,
-            preferred_backend: plan.preferred_backend(),
-            models,
-            backends: plan
-                .backends
-                .iter()
-                .map(|b| Backend {
-                    id: b.backend,
-                    gpu: b.uses_gpu(),
-                    available: plan.host_supported && b.hardware_available(),
-                    adapters: b
-                        .adapters
-                        .iter()
-                        .filter(|a| a.selectable())
-                        .map(|a| (a.luid.clone(), a.name.clone()))
-                        .collect(),
-                    missing: plan.missing_backend_dependency(b),
-                    errors: b.hardware_errors.clone(),
-                })
-                .collect(),
-        }
-    }
-}
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Pending {
-    Stop,
-    Remove,
-    RecipePrepare,
-    RecipeReview,
-    RecipeDiscover,
-    RecipeInstall,
-    VoiceSet,
-    Install,
-    Review,
-    Weights,
-    Execution,
-    Inference,
-    SpeechSelection,
-    KnowledgeSelection,
-    Runtime,
-    Refresh,
-    RvcSelection,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PendingOperation {
-    pub kind: Pending,
-    pub ticket: uuid::Uuid,
-}
-
-impl Pending {
-    fn worker_receipt(self) -> bool {
-        !matches!(self, Self::VoiceSet | Self::SpeechSelection | Self::RvcSelection)
-    }
-}
-#[derive(Clone)]
-pub enum Confirm {
-    Package(Key),
-    Remove { key: Key, model: Option<String> },
-    CancelRecipe { key: Key, return_to_recipe: bool },
-    VoiceSet(neuromita::ai_runtime::voice_set_distribution::VoiceSetInstallPlan),
-    Runtime(WorkerBackendDependency),
-    Execution,
-    Discard,
-    Model(String),
-    Character(CharacterId),
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecipeStage {
-    Preparing,
-    Review,
-    Discovering,
-    Installing,
-    Cancelling,
-    Complete,
-    Failed,
-    Cancelled,
-}
-impl RecipeStage {
-    pub fn transferring(self) -> bool {
-        matches!(self, Self::Preparing | Self::Discovering | Self::Installing | Self::Cancelling)
-    }
-    pub fn terminal(self) -> bool {
-        matches!(self, Self::Complete | Self::Failed | Self::Cancelled)
-    }
-}
-
-/// The installation workflow survives dismissal of its presentation. The desktop
-/// runtime owns the work and cancellation; this state only projects its results.
-pub struct RecipeSession {
-    pub key: Key,
-    pub requested_model: Option<String>,
-    pub updating: bool,
-    pub review_auto_open: bool,
-    pub stage: RecipeStage,
-    pub selection: Option<WorkerRecipeSelection>,
-    pub plan: Option<Box<WorkerRecipePlan>>,
-    pub error: Option<String>,
-    pub model_menu: bool,
-}
-impl RecipeSession {
-    pub fn new(key: Key) -> Self {
-        Self { key, requested_model: None, updating: false, review_auto_open: false, stage: RecipeStage::Preparing, selection: None, plan: None,
-            error: None, model_menu: false }
-    }
-    pub fn transition(&mut self, stage: RecipeStage) {
-        self.model_menu = false;
-        self.stage = stage;
-    }
-    pub fn fail(&mut self, error: String) {
-        self.transition(if self.stage == RecipeStage::Cancelling { RecipeStage::Cancelled } else { RecipeStage::Failed });
-        self.error = Some(error);
-    }
-    pub fn prepared(&mut self, selection: WorkerRecipeSelection, review: Result<Box<WorkerRecipePlan>, String>) {
-        if self.key.package_id != selection.package_id || (!self.updating && self.key.archive_sha256 != selection.archive_sha256) { return; }
-        if self.stage == RecipeStage::Cancelling { self.transition(RecipeStage::Cancelled); return; }
-        self.transition(RecipeStage::Review);
-        self.selection = Some(selection);
-        match review { Ok(plan) => { self.plan = Some(plan); self.error = None; }, Err(error) => { self.plan = None; self.error = Some(error); } }
-    }
-}
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum DetailTab {
-    #[default]
-    Parameters,
-    Resources,
-}
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DetailMenu {
-    Model,
-    Backend,
-    Gpu,
-    Character,
-    Speaker,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct DetailScope {
-    package: Option<Key>,
-    model: Option<String>,
-    backend: Option<NativeBackend>,
-    character: CharacterId,
-    tab: DetailTab,
-}
-
-#[derive(Default, PartialEq, Eq)]
-pub(super) enum CatalogObservation {
-    #[default]
-    Awaiting,
-    Ready,
-    Failed(String),
-}
-impl CatalogObservation {
-    pub fn awaiting(&self) -> bool { matches!(self, Self::Awaiting) }
-    pub fn error(&self) -> Option<&str> {
-        match self { Self::Failed(error) => Some(error), _ => None }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct HubReviewBinding {
+    epoch: u64,
+    presentation: u64,
+    publication: super::features::model_operations::RecipePublication,
 }
 
 pub struct Hub {
-    pub(super) catalog_observation: CatalogObservation,
-    pub voice_inventory: Option<Result<Box<neuromita::ai_runtime::voice_set::VoiceSetInventory>, String>>,
-    verifying: std::collections::BTreeSet<String>,
-    pub cards: Vec<Card>,
-    pub packages: Vec<Package>,
-    pub loaded: bool,
-    pub category: Category,
-    pub search: TextEdit,
-    pub installed_only: bool,
-    pub selected: Option<Key>,
-    pub model: Option<String>,
-    pub backend: Option<NativeBackend>,
-    pub gpu: Option<String>,
-    pub pending: Option<PendingOperation>,
-    pub confirmation: Option<Confirm>,
-    pub recipe: Option<RecipeSession>,
+    catalog: ModelCatalog,
+    operations: HubOperations,
+    browser: HubBrowser,
+    file_session: super::features::session::SessionSlot<(u64, DetailScope)>,
     pub error: Option<String>,
     pub notice: Option<neuromita::localization::LocalizedText>,
-    pub show_files: bool,
-    pub detail_tab: DetailTab,
-    pub detail_menu: Option<DetailMenu>,
-    pub review: Option<(WorkerModelRequest, u64)>,
-    pub paths: BTreeMap<String, PathBuf>,
-    pub parameters: BTreeMap<InferenceParameter, TextEdit>,
-    conversion_draft: BTreeMap<String, bool>,
-    pub voice_character: CharacterId,
-    pub voice_speaker: Option<String>,
-    pub voice_pitch: TextEdit,
     pub download: DownloadUi,
     pub session: Option<NativeModelSnapshot>,
-    pub discovery_errors: usize,
 }
 impl Hub {
     pub fn new() -> Self {
         Self {
-            verifying: Default::default(),
-            cards: vec![],
-            packages: vec![],
-            loaded: false,
-            catalog_observation: CatalogObservation::Awaiting,
-            voice_inventory: None,
-            category: Category::Tts,
-            search: TextEdit::new(""),
-            installed_only: false,
-            selected: None,
-            model: None,
-            backend: None,
-            gpu: None,
-            pending: None,
-            confirmation: None,
-            recipe: None,
+            catalog: ModelCatalog::default(),
+            operations: HubOperations::default(),
+            browser: HubBrowser::default(),
+            file_session: Default::default(),
             error: None,
             notice: None,
-            show_files: false,
-            detail_tab: DetailTab::Parameters,
-            detail_menu: None,
-            review: None,
-            paths: BTreeMap::new(),
-            parameters: BTreeMap::new(),
-            conversion_draft: BTreeMap::new(),
-            voice_character: CharacterId::Crazy,
-            voice_speaker: None,
-            voice_pitch: TextEdit::new("0"),
             download: DownloadUi::default(),
             session: None,
-            discovery_errors: 0,
         }
     }
+    pub(super) fn browser(&self) -> &HubBrowser { &self.browser }
+    pub(super) fn set_category(&mut self, category: Category) { self.browser.set_category(category); }
+    pub(super) fn search_mut(&mut self) -> &mut TextEdit { self.browser.search_mut() }
+    pub(super) fn toggle_installed_only(&mut self) { self.browser.toggle_installed_only(); }
+    pub(super) fn set_detail_menu(&mut self, menu: Option<DetailMenu>) { self.browser.set_detail_menu(menu); }
+    pub(super) fn set_detail_tab(&mut self, tab: DetailTab) { self.browser.set_detail_tab(tab); }
+    pub(super) fn toggle_show_files(&mut self) { self.browser.toggle_show_files(); }
+    pub(super) fn set_confirmation(&mut self, confirmation: Option<Confirm>) { self.browser.set_confirmation(confirmation); }
+    pub(super) fn parameter_edit(&mut self, scope: &DetailScope, key: InferenceParameter) -> Option<&mut TextEdit> {
+        let locked = self.locked();
+        self.browser.parameter_edit(locked, scope, key)
+    }
+    pub(super) fn pitch_edit(&mut self, scope: &DetailScope) -> Option<&mut TextEdit> {
+        let locked = self.locked();
+        self.browser.pitch_edit(&self.catalog, locked, scope)
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_parameter_mut(&mut self, key: InferenceParameter) -> Option<&mut TextEdit> { self.browser.fixture_parameter_mut(key) }
+
+    pub(super) fn catalog(&self) -> &ModelCatalog { &self.catalog }
+
+    pub(super) fn with_fixture_catalog(catalog: ModelCatalog) -> Self {
+        Self { catalog, ..Self::new() }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_catalog_mut(&mut self) -> &mut ModelCatalog { &mut self.catalog }
+
     pub fn verifying_install(&self, key: &Key) -> bool {
-        self.verifying.contains(&key.package_id)
+        self.operations.verifying_install(key)
     }
 
     pub fn update_available(&self, key: &Key) -> bool {
-        !self.verifying_install(key) && self.cards.iter()
+        !self.verifying_install(key) && self.catalog.cards().iter()
             .any(|card| card.key.as_ref() == Some(key) && card.update_available)
     }
-    pub fn package(&self) -> Option<&Package> {
-        let key = self.selected.as_ref()?;
-        self.packages.iter().find(|p| &p.key == key)
-    }
-    pub fn model(&self) -> Option<&Model> {
-        let id = self.model.as_ref()?;
-        self.package()?.models.iter().find(|m| &m.id == id)
-    }
-    pub fn backend(&self) -> Option<&Backend> {
-        let id = self.backend?;
-        self.package()?.backends.iter().find(|b| b.id == id)
-    }
-    pub fn request(&self) -> Option<WorkerModelRequest> {
-        let p = self.package()?;
-        Some(WorkerModelRequest {
-            package_id: p.key.package_id.clone(),
-            archive_sha256: p.key.archive_sha256.clone(),
-            model_id: self.model()?.id.clone(),
-            local_artifacts: Default::default(),
-            tensorrt: None,
-        })
-    }
+    pub fn package(&self) -> Option<&Package> { self.browser.package(&self.catalog) }
+    pub fn model(&self) -> Option<&Model> { self.browser.model(&self.catalog) }
+    pub fn backend(&self) -> Option<&Backend> { self.browser.backend(&self.catalog) }
+    pub fn request(&self) -> Option<WorkerModelRequest> { self.browser.request(&self.catalog) }
     pub fn recipe_for(&self, key: &Key) -> Option<&RecipeSession> {
-        self.recipe.as_ref().filter(|r| &r.key == key)
+        self.operations.recipe().filter(|r| &r.key == key)
     }
     pub fn recipe_reserved(&self) -> bool {
-        self.recipe.as_ref().is_some_and(|r| !r.stage.terminal())
+        self.operations.recipe_reserved()
     }
     pub fn locked(&self) -> bool {
-        self.busy() || self.confirmation.is_some() || self.recipe_reserved()
+        self.busy() || self.browser.confirmation().is_some() || self.recipe_reserved()
     }
     pub fn busy(&self) -> bool {
-        self.pending.is_some() || self.download.as_ref().is_some_and(|d| d.2)
+        self.pending_kind().is_some() || self.download.as_ref().is_some_and(|d| d.2)
     }
-    pub fn dirty_execution(&self) -> bool {
-        self.model().is_some_and(|m| {
-            self.backend.is_some()
-                && m.execution
-                    .as_ref()
-                    .is_none_or(|(b, g, ok)| Some(*b) != self.backend || g != &self.gpu || !ok)
-        })
-    }
-    pub fn inference_edits(&self) -> Result<Vec<WorkerInferenceEdit>, ()> {
-        let m = self.model().ok_or(())?;
-        let p = self.package().ok_or(())?;
-        let mut edits = Vec::new();
-        for (&k, text) in &self.parameters {
-            let (min, max, _) = k.range();
-            let value = text.text.parse::<i32>().ok().filter(|v| (min..=max).contains(v)).ok_or(())?;
-            if value != m.inference.value(k) {
-                edits.push(WorkerInferenceEdit::Parameter(k, value));
-            }
-        }
-        if p.key.package_id == "silero-tts" {
-            let speaker = self.voice_speaker.clone().filter(|v| silero_speakers(&m.id).contains(v)).ok_or(())?;
-            let pitch = self.voice_pitch.text.parse::<i32>().ok().filter(|v| (-24..=24).contains(v)).ok_or(())?;
-            let voice = SileroVoice { speaker, pitch };
-            if voice != m.inference.voice(&m.id, self.voice_character) {
-                edits.push(WorkerInferenceEdit::SileroVoice(self.voice_character, voice));
-            }
-        }
-        Ok(edits)
-    }
-    pub fn voice_conversion_enabled(&self, receipt: &Receipt) -> bool {
-        self.conversion_draft.get(&receipt.reference.package_id).copied().unwrap_or(receipt.rvc_enabled)
-    }
-    pub fn toggle_voice_conversion(&mut self, revision: &str) {
-        if self.locked() { return; }
-        let Some(receipt) = self.model().and_then(|m| m.receipts.iter().find(|r| r.service == AiService::Tts && r.reference.package_id == revision && !r.rvc_required)) else { return; };
-        let enabled = !self.voice_conversion_enabled(receipt);
-        if enabled && !receipt.rvc_available { return; }
-        if enabled == receipt.rvc_enabled { self.conversion_draft.remove(revision); }
-        else { self.conversion_draft.insert(revision.into(), enabled); }
-    }
-    pub fn conversion_edits(&self) -> Result<Vec<WorkerVoiceConversionEdit>, ()> {
-        let model = self.model().ok_or(())?;
-        self.conversion_draft.iter().filter_map(|(revision, &enabled)| {
-            let Some(receipt) = model.receipts.iter().find(|r| r.service == AiService::Tts && r.reference.package_id == *revision && !r.rvc_required) else { return Some(Err(())); };
-            if enabled && !receipt.rvc_available { return Some(Err(())); }
-            (enabled != receipt.rvc_enabled).then(|| Ok(WorkerVoiceConversionEdit {
-                model: SpeechModelReference::rust(&receipt.reference.model_id, revision), enabled,
-            }))
-        }).collect()
-    }
-    pub fn can_save(&self) -> bool {
-        !self.busy()
-            && self.package().is_some_and(|p| p.verified)
-            && self.inference_edits().is_ok_and(|edits| self.conversion_edits().is_ok_and(|conversions| self.dirty_execution() || !edits.is_empty() || !conversions.is_empty()))
-            && (!self.dirty_execution() || self.backend().is_some_and(|b| {
-                b.available && b.missing.is_none()
-                    && (!b.gpu || b.adapters.is_empty() || self.gpu.as_ref().is_some_and(|id| b.adapters.iter().any(|(a, _)| a == id)))
-            }))
-    }
-    fn default_gpu(p: &Package, backend: Option<NativeBackend>, saved: Option<&str>) -> Option<String> {
-        let b = p.backends.iter().find(|b| Some(b.id) == backend && b.gpu)?;
-        saved.filter(|id| b.adapters.iter().any(|(a, _)| a == id)).map(str::to_owned)
-            .or_else(|| b.adapters.first().map(|(id, _)| id.clone()))
-    }
-    pub fn reviewed(&self) -> bool {
-        self.request()
-            .zip(self.review.as_ref())
-            .is_some_and(|(r, (a, _))| {
-                r.package_id == a.package_id
-                    && r.archive_sha256 == a.archive_sha256
-                    && r.model_id == a.model_id
-            })
-    }
-    pub fn filter(&self, card: &Card) -> bool {
-        self.category.accepts(&card.category)
-            && (!self.installed_only || card.status == SpeechHubResourceState::PackageAndAssets)
-            && {
-                let q = self.search.text.trim().to_lowercase();
-                q.is_empty()
-                    || card.title.to_lowercase().contains(&q)
-                    || card.id.to_lowercase().contains(&q)
-            }
-    }
-    fn reset_draft(&mut self, model: Option<String>) {
-        self.model = model;
-        self.detail_menu = None;
-        self.review = None;
-        self.show_files = false;
-        self.paths.clear();
-        self.parameters.clear();
-        self.conversion_draft.clear();
-        let Some(p) = self.package() else {
-            self.backend = None;
-            self.gpu = None;
-            return;
-        };
-        let Some(m) = self.model() else {
-            self.backend = None;
-            self.gpu = None;
-            return;
-        };
-        let has_local_artifacts = m.artifacts.iter().any(|(_, required)| *required);
-        let backend = m.execution.as_ref().map(|e| e.0).or(p.preferred_backend);
-        let gpu = m
-            .execution
-            .as_ref()
-            .filter(|e| Some(e.0) == backend)
-            .and_then(|e| e.1.clone());
-        let gpu = Self::default_gpu(p, backend, gpu.as_deref());
-        let parameters = InferenceParameter::parameters(&p.key.package_id)
-            .iter()
-            .map(|&k| (k, TextEdit::new(m.inference.value(k).to_string())))
-            .collect();
-        let v = m.inference.voice(&m.id, self.voice_character);
-        self.backend = backend;
-        if !has_local_artifacts {
-            self.detail_tab = DetailTab::Parameters;
-        }
-        self.gpu = gpu;
-        self.parameters = parameters;
-        if !self.backend().is_some_and(|b| b.gpu) {
-            self.gpu = None;
-        }
-        self.voice_speaker = Some(v.speaker);
-        self.voice_pitch.replace_text(v.pitch.to_string());
-    }
-    pub fn has_draft_changes(&self) -> bool {
-        let Some(m) = self.model() else {
-            return false;
-        };
-        let p = self.package().unwrap();
-        let expected_backend = m.execution.as_ref().map(|e| e.0).or(p.preferred_backend);
-        let expected_gpu = m
-            .execution
-            .as_ref()
-            .filter(|e| Some(e.0) == expected_backend)
-            .and_then(|e| e.1.clone());
-        let expected_gpu = Self::default_gpu(p, expected_backend, expected_gpu.as_deref());
-        let voice = m.inference.voice(&m.id, self.voice_character);
-        self.backend != expected_backend
-            || self.gpu != expected_gpu
-            || !self.paths.is_empty()
-            || !self.conversion_draft.is_empty()
-            || self
-                .parameters
-                .iter()
-                .any(|(k, t)| t.text != m.inference.value(*k).to_string())
-            || (p.key.package_id == "silero-tts"
-                && (self.voice_speaker.as_ref() != Some(&voice.speaker)
-                    || self.voice_pitch.text != voice.pitch.to_string()))
-    }
-    pub fn clear_selection(&mut self) {
-        self.selected = None;
-        self.detail_tab = DetailTab::Parameters;
-        self.reset_draft(None);
-        self.error = None;
-        self.notice = None;
-    }
-    pub fn select_package(&mut self, key: Key) {
-        self.selected = Some(key);
-        self.detail_tab = DetailTab::Parameters;
-        let model = self.package().and_then(|p| p.preferred_model.clone());
-        self.reset_draft(model);
-        self.error = None;
-        self.notice = None;
-    }
-    pub fn select_model(&mut self, id: String) {
-        if !self.locked()
-            && self.model.as_ref() != Some(&id)
-            && self
-                .package()
-                .is_some_and(|p| p.models.iter().any(|m| m.id == id))
-        {
-            if self.has_draft_changes() {
-                self.confirmation = Some(Confirm::Model(id));
-            } else {
-                self.reset_draft(Some(id));
-                self.error = None;
-            }
-        }
-    }
-    pub(super) fn detail_scope(&self) -> DetailScope {
-        DetailScope { package: self.selected.clone(), model: self.model.clone(), backend: self.backend,
-            character: self.voice_character, tab: self.detail_tab }
-    }
-    pub(super) fn admits_detail(&self, scope: &DetailScope) -> bool {
-        !self.locked() && self.selected == scope.package && self.model == scope.model
-            && self.backend == scope.backend && self.voice_character == scope.character && self.detail_tab == scope.tab
-    }
-    pub(super) fn choose_gpu(&mut self, id: &str) {
-        if !self.locked() && self.backend().is_some_and(|b| b.available && b.gpu && b.adapters.iter().any(|(a, _)| a == id)) {
-            self.gpu = Some(id.to_owned());
-        }
-    }
-    pub(super) fn choose_speaker(&mut self, id: &str) {
-        if !self.locked() && self.model().is_some_and(|m| silero_speakers(&m.id).iter().any(|speaker| speaker == id)) {
-            self.voice_speaker = Some(id.to_owned());
-        }
-    }
-    pub(super) fn request_backend_install(&mut self, backend: NativeBackend, dependency: WorkerBackendDependency) {
-        if !self.locked() && self.package().is_some_and(|p| p.backends.iter().any(|b| b.id == backend && b.available && b.missing == Some(dependency))) {
-            self.detail_menu = None;
-            self.confirmation = Some(Confirm::Runtime(dependency));
-        }
-    }
-    pub fn choose_backend(&mut self, id: NativeBackend) {
-        if !self.locked()
-            && self.backend != Some(id)
-            && self
-                .package()
-                .is_some_and(|p| p.backends.iter().any(|b| b.id == id && b.available && b.missing.is_none()))
-        {
-            self.backend = Some(id);
-            self.gpu = self.package().and_then(|p| Self::default_gpu(p, Some(id), None));
-        }
-    }
-    pub fn change_artifact(&mut self, key: &Key, model: &str, arg: String, path: Option<PathBuf>) {
-        if self.selected.as_ref() == Some(key)
-            && self.model.as_deref() == Some(model)
-            && !self.busy()
-        {
-            self.review = None;
-            if let Some(path) = path {
-                self.paths.insert(arg, path);
-            } else {
-                self.paths.remove(&arg);
-            }
-        }
-    }
-    pub fn change_voice_character(&mut self, character: CharacterId) {
-        if self.voice_character == character {
-            return;
-        }
-        if self.model().is_some_and(|m| {
-            let v = m.inference.voice(&m.id, self.voice_character);
-            self.voice_speaker.as_ref() != Some(&v.speaker)
-                || self.voice_pitch.text != v.pitch.to_string()
-        }) {
-            self.confirmation = Some(Confirm::Character(character));
-            return;
-        }
-        self.reset_voice_character(character);
-    }
-    fn reset_voice_character(&mut self, character: CharacterId) {
-        self.voice_character = character;
-        self.detail_menu = None;
-        if let Some(m) = self.model() {
-            let v = m.inference.voice(&m.id, character);
-            self.voice_speaker = Some(v.speaker);
-            self.voice_pitch.replace_text(v.pitch.to_string());
-        }
-    }
+    pub fn dirty_execution(&self) -> bool { self.browser.dirty_execution(&self.catalog) }
+    pub fn inference_edits(&self) -> Result<Vec<WorkerInferenceEdit>, ()> { self.browser.inference_edits(&self.catalog) }
+    pub fn voice_conversion_enabled(&self, receipt: &Receipt) -> bool { self.browser.voice_conversion_enabled(receipt) }
+    pub fn toggle_voice_conversion(&mut self, revision: &str) { let locked = self.locked(); self.browser.toggle_voice_conversion(&self.catalog, locked, revision); }
+    pub fn conversion_edits(&self) -> Result<Vec<WorkerVoiceConversionEdit>, ()> { self.browser.conversion_edits(&self.catalog) }
+    pub fn can_save(&self) -> bool { self.browser.can_save(&self.catalog, self.busy()) }
+
+    pub fn reviewed(&self) -> bool { self.browser.reviewed(&self.catalog) }
+    pub fn filter(&self, card: &Card) -> bool { self.browser.filter(card) }
+    fn reset_draft(&mut self, model: Option<String>) { self.browser.reset_draft(&self.catalog, model); }
+    pub fn has_draft_changes(&self) -> bool { self.browser.has_draft_changes(&self.catalog) }
+    pub(super) fn show_catalog_category(&mut self, category: Category) { self.browser.show_catalog_category(category); }
+
+    pub fn clear_selection(&mut self) { self.browser.clear_selection(); self.error = None; self.notice = None; }
+    pub fn select_package(&mut self, key: Key) { self.browser.select_package(&self.catalog, key); self.error = None; self.notice = None; }
+    pub fn select_model(&mut self, id: String) { let locked = self.locked(); let before = self.browser.detail_scope(); self.browser.select_model(&self.catalog, locked, id); if before.model() != self.browser.model_id() { self.error = None; } }
+    pub(super) fn detail_scope(&self) -> DetailScope { self.browser.detail_scope() }
+    pub(super) fn admits_detail(&self, scope: &DetailScope) -> bool { self.browser.admits_detail(self.locked(), scope) }
+    pub(super) fn choose_gpu(&mut self, id: &str) { let locked = self.locked(); self.browser.choose_gpu(&self.catalog, locked, id); }
+    pub(super) fn choose_speaker(&mut self, id: &str) { let locked = self.locked(); self.browser.choose_speaker(&self.catalog, locked, id); }
+    pub(super) fn request_backend_install(&mut self, backend: NativeBackend, dependency: WorkerBackendDependency) { let locked = self.locked(); self.browser.request_backend_install(&self.catalog, locked, backend, dependency); }
+    pub fn choose_backend(&mut self, id: NativeBackend) { let locked = self.locked(); self.browser.choose_backend(&self.catalog, locked, id); }
+    pub fn change_artifact(&mut self, key: &Key, model: &str, arg: String, path: Option<PathBuf>) { let busy = self.busy(); self.browser.change_artifact(busy, key, model, arg, path); }
+    pub fn change_voice_character(&mut self, character: CharacterId) { self.browser.change_voice_character(&self.catalog, character); }
+    fn reset_voice_character(&mut self, character: CharacterId) { self.browser.reset_voice_character(&self.catalog, character); }
     pub fn replace_catalog(&mut self, catalog: &IndexedCatalog) -> bool {
-        let projected = UnifiedHubCatalog::from_indexed(catalog);
-        let mut cards: Vec<Card> = projected
-            .entries
-            .into_iter()
-            .map(|e| Card {
-                key: e.indexed_key,
-                id: e.identity.model_id,
-                category: e.service,
-                title: e.title,
-                status: e.state,
-                ready: e.worker_ready,
-                selected: e.selected,
-                dependency: match e.dependency.as_deref() {
-                    Some("cuda-runtime") => Some(WorkerBackendDependency::CudaRuntime),
-                    Some("tensorrt-rtx") => Some(WorkerBackendDependency::TensorRtRtx),
-                    _ => None,
-                },
-                issue: None,
-                version: None, bytes: None, update_available: false,
-            })
-            .chain(projected.pending_packages.into_iter().map(|p| Card {
-                key: Some(Key {
-                    package_id: p.package_id.clone(),
-                    archive_sha256: p.archive_sha256,
-                }),
-                id: p.package_id.clone(),
-                category: p.category,
-                title: worker_label(&p.package_id).0.into(),
-                status: SpeechHubResourceState::Discovered,
-                ready: false,
-                selected: false,
-                dependency: None,
-                issue: Some(p.metadata_error),
-                version: None, bytes: None, update_available: false,
-            }))
-            .collect();
-        let metadata = catalog.packages.iter().map(|plan| &plan.package)
-            .chain(catalog.discovered.iter()).chain(catalog.issues.iter().map(|issue| &issue.package))
-            .collect::<Vec<_>>();
-        for card in &mut cards {
-            let Some(key) = &card.key else { continue; };
-            if let Some(package) = metadata.iter().find(|p| p.package_id == key.package_id && p.archive.sha256 == key.archive_sha256) {
-                card.update_available = catalog.updates.contains(&key.package_id);
-                card.version = Some(package.package_version.clone());
-                card.bytes = Some(package.archive.size_bytes);
-            }
-        }
-        cards.sort_by(|a,b| a.id.cmp(&b.id));
-        let packages: Vec<Package> = catalog.packages.iter().map(Package::project).collect();
-        let verifying = std::mem::take(&mut self.verifying);
-        if verifying.is_empty() && self.loaded && self.catalog_observation == CatalogObservation::Ready
-            && self.cards == cards && self.packages == packages
-            && self.discovery_errors == projected.discovery_error_count
-        {
+        let verifying = self.operations.take_verifying();
+        if !self.catalog.replace_catalog(catalog) && verifying.is_empty() {
             return false;
         }
-        self.cards = cards;
-        self.packages = packages;
-        self.discovery_errors = projected.discovery_error_count;
-        self.loaded = true;
-        self.catalog_observation = CatalogObservation::Ready;
-        if let Some(key) = self.selected.clone() {
-            if self.package().is_none() && !self.cards.iter().any(|c| c.key.as_ref() == Some(&key))
-            {
-                if let Some(current) = self.packages.iter().find(|p| p.key.package_id == key.package_id) {
-                    let model = self.model.clone().filter(|id| current.models.iter().any(|m| &m.id == id));
-                    self.select_package(current.key.clone());
-                    if model.is_some() { self.reset_draft(model); }
-                } else {
-                    self.selected = None;
-                    self.reset_draft(None);
-                }
-            } else if self.model().is_none() {
-                self.select_package(key);
-            }
+        if self.browser.reconcile_catalog(&self.catalog) {
+            self.error = None;
+            self.notice = None;
         }
         if !verifying.is_empty() {
-            let confirmed = verifying.iter().all(|id| self.packages.iter()
-                .any(|package| &package.key.package_id == id && package.verified));
-            if confirmed && self.error.is_none() && self.pending.is_none() {
+            let confirmed = verifying.iter().all(|(id, digest)| self.catalog.packages().iter()
+                .any(|package| &package.key.package_id == id && &package.key.archive_sha256 == digest && package.verified));
+            if confirmed && self.error.is_none() && self.pending_kind().is_none() {
                 self.notice = Some(strings::hub_install_complete());
             }
         }
@@ -839,68 +168,69 @@ impl Hub {
     }
 
     pub fn observe_catalog_error(&mut self, error: String) -> bool {
-        let cleared = !self.verifying.is_empty();
-        self.verifying.clear();
-        let next = CatalogObservation::Failed(error.clone());
-        let changed = cleared || self.catalog_observation != next || self.error.as_deref() != Some(error.as_str());
-        self.catalog_observation = next;
+        let cleared = !self.operations.take_verifying().is_empty();
+        let changed = self.catalog.observe_error(error.clone());
+        let changed = cleared || changed || self.error.as_deref() != Some(error.as_str());
         self.error = Some(error);
         changed
     }
 
     pub fn observe_voice_inventory(&mut self, result: Result<Box<neuromita::ai_runtime::voice_set::VoiceSetInventory>, String>) -> bool {
-        use neuromita::ai_runtime::voice_set::VoiceSetSummary;
-        fn summaries_equal(a: &[VoiceSetSummary], b: &[VoiceSetSummary]) -> bool {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
-                a.identity == b.identity && a.name == b.name && a.locale == b.locale
-                    && a.version == b.version && a.catalog_verified == b.catalog_verified
-            })
-        }
-        let unchanged = match (&self.voice_inventory, &result) {
-            (Some(Ok(old)), Ok(next)) => old.issues == next.issues
-                && summaries_equal(&old.installed, &next.installed)
-                && summaries_equal(&old.available, &next.available),
-            (Some(Err(old)), Err(next)) => old == next,
-            _ => false,
-        };
-        if unchanged { return false; }
-        self.voice_inventory = Some(result);
-        true
+        self.catalog.observe_voice_inventory(result)
     }
     fn replace_plan(&mut self, plan: &WorkerPackagePlan) {
-        let p = Package::project(plan);
-        let key = p.key.clone();
-        if !self.cards.iter().any(|card| card.key.as_ref() == Some(&key)) { return; }
-        if let Some(existing) = self.packages.iter_mut().find(|old| old.key.package_id == key.package_id) {
-            *existing = p;
-        } else {
-            self.packages.push(p);
-        }
-        if self.selected.as_ref() == Some(&key) && self.model().is_none() {
-            self.select_package(key);
+        let Some(key) = self.catalog.replace_plan(plan) else { return; };
+        if self.browser.reconcile_plan(&self.catalog, key) {
+            self.error = None;
+            self.notice = None;
         }
     }
-    pub fn pending_kind(&self) -> Option<Pending> { self.pending.map(|p| p.kind) }
-    pub fn pending_ticket(&self) -> Option<uuid::Uuid> { self.pending.map(|p| p.ticket) }
+    pub fn pending_kind(&self) -> Option<Pending> { self.operations.pending_kind() }
+    pub fn pending_ticket(&self) -> Option<uuid::Uuid> { self.operations.pending_ticket() }
+    pub fn recipe(&self) -> Option<&RecipeSession> { self.operations.recipe() }
+
+    fn begin_file(&mut self, epoch: u64, scope: &DetailScope) -> Option<uuid::Uuid> {
+        self.file_session.retain(|(current_epoch, current)| *current_epoch == epoch && current == scope);
+        self.file_session.try_open((epoch, scope.clone()))
+    }
+    fn finish_file(&mut self, ticket: uuid::Uuid) -> bool { self.file_session.take(ticket).is_some() }
+
+    pub(super) fn dismiss_surface(&mut self) {
+        self.browser.dismiss_surface();
+        self.file_session.clear();
+        self.operations.dismiss_recipe_presentation(None);
+    }
+
+    pub(super) fn open_recipe_model_menu(&mut self, key: &Key) {
+        if self.busy() { return; }
+        self.operations.open_model_menu(key);
+    }
 
     #[cfg(test)]
     pub fn fixture_pending(&mut self, kind: Pending) -> uuid::Uuid {
         let ticket = uuid::Uuid::new_v4();
-        self.pending = Some(PendingOperation { kind, ticket });
+        self.operations.interrupt();
+        assert!(self.operations.begin(PendingOperation::new(kind, ticket, None).expect("fixture kind without model origin")
+            .with_presentation_revision(self.browser.presentation_revision())));
         ticket
     }
 
-    fn take_pending(&mut self, kind: Pending, ticket: uuid::Uuid) -> bool {
-        if self.pending != Some(PendingOperation { kind, ticket }) { return false; }
-        self.pending = None;
-        true
-    }
+    #[cfg(test)]
+    pub fn fixture_clear_pending(&mut self) { self.operations.interrupt(); }
+    #[cfg(test)]
+    pub fn fixture_set_recipe(&mut self, recipe: RecipeSession) { self.operations.fixture_set_recipe(recipe); }
+    #[cfg(test)]
+    pub fn fixture_recipe_mut(&mut self) -> Option<&mut RecipeSession> { self.operations.fixture_recipe_mut() }
 
     pub fn voice_set_result(&mut self, ticket: uuid::Uuid, result: Result<crate::desktop_common::contracts::VoiceSetUpdate, String>) -> bool {
         use crate::desktop_common::contracts::VoiceSetUpdate;
-        if !self.take_pending(Pending::VoiceSet, ticket) { return false; }
+        let Some(operation) = self.operations.take_matching_operation(Pending::VoiceSet, ticket) else { return false; };
         match result {
-            Ok(VoiceSetUpdate::Plan(plan)) => self.confirmation = Some(Confirm::VoiceSet(plan)),
+            Ok(VoiceSetUpdate::Plan(plan)) => {
+                if operation.presentation_revision() == Some(self.browser.presentation_revision()) {
+                    self.browser.set_confirmation(Some(Confirm::VoiceSet(plan)));
+                }
+            }
             Ok(VoiceSetUpdate::Requested) => self.notice = Some(strings::hub_install_started()),
             Ok(VoiceSetUpdate::Refreshed | VoiceSetUpdate::Exported) => self.notice = None,
             Err(error) => self.error = Some(error),
@@ -908,20 +238,39 @@ impl Hub {
         true
     }
     pub fn result(&mut self, ticket: uuid::Uuid, result: Result<WorkerBrowserUpdate, String>) -> bool {
-        let Some(operation) = self.pending.filter(|p| p.ticket == ticket && p.kind.worker_receipt()) else { return false; };
-        if let Ok(update) = &result {
-            if (operation.kind == Pending::Refresh) != matches!(update, WorkerBrowserUpdate::UpdatesChecked) { return false; }
-        }
-        let pending = self.pending.take().map(|p| p.kind);
+        let plan_key;
+        let completion = match &result {
+            Err(_) => WorkerCompletion::Failed,
+            Ok(WorkerBrowserUpdate::UpdatesChecked) => WorkerCompletion::Kind(Pending::Refresh),
+            Ok(WorkerBrowserUpdate::ExecutionSaved(model, _)) => WorkerCompletion::Execution(model),
+            Ok(WorkerBrowserUpdate::Plan(plan)) => {
+                plan_key = Key { package_id: plan.package.package_id.clone(), archive_sha256: plan.package.archive.sha256.clone() };
+                WorkerCompletion::Configuration(&plan_key)
+            }
+            Ok(WorkerBrowserUpdate::WeightsPlan(_, request)) => WorkerCompletion::WeightsReview(request),
+            Ok(WorkerBrowserUpdate::RecipePrepared { package, selection, review, .. }) => {
+                if package.as_ref().is_some_and(|plan| plan.package.package_id != selection.package_id || plan.package.archive.sha256 != selection.archive_sha256)
+                    || review.as_ref().is_ok_and(|plan| plan.selection != *selection) { return false; }
+                WorkerCompletion::RecipePrepared(selection)
+            }
+            Ok(WorkerBrowserUpdate::RecipePlan(plan)) => WorkerCompletion::RecipePlan(&plan.selection),
+            Ok(WorkerBrowserUpdate::Installed { .. }) => WorkerCompletion::Installed,
+            Ok(WorkerBrowserUpdate::RuntimeInstalled(..)) => WorkerCompletion::Kind(Pending::Runtime),
+            Ok(WorkerBrowserUpdate::Removed(_)) => WorkerCompletion::Kind(Pending::Remove),
+            Ok(WorkerBrowserUpdate::Stopped) => WorkerCompletion::Kind(Pending::Stop),
+            Ok(WorkerBrowserUpdate::KnowledgeSelected) => WorkerCompletion::Kind(Pending::KnowledgeSelection),
+            Ok(WorkerBrowserUpdate::WeightsRequested) => WorkerCompletion::Kind(Pending::Weights),
+            Ok(WorkerBrowserUpdate::Started(_) | WorkerBrowserUpdate::VoiceConversionSaved) => WorkerCompletion::Unsupported,
+        };
+        let Some(operation) = self.operations.take_worker(ticket, completion) else { return false; };
+        let pending = Some(operation.kind());
+        let current_presentation = operation.presentation_revision() == Some(self.browser.presentation_revision());
+        let current_model = current_presentation && operation.origin().is_some_and(|origin| origin.matches_selection(self.browser.selected(), self.browser.model_id()));
+        let current_removal = current_presentation && operation.removal_origin().is_some_and(|origin| origin.matches_selection(self.browser.selected(), self.browser.model_id()));
         match result {
             Err(e) => {
                 if matches!(pending, Some(Pending::RecipePrepare | Pending::RecipeReview | Pending::RecipeDiscover | Pending::RecipeInstall)) {
-                    if let Some(recipe) = &mut self.recipe {
-                        if pending == Some(Pending::RecipeReview) {
-                            recipe.transition(RecipeStage::Review);
-                            recipe.error = Some(e);
-                        } else { recipe.fail(e); }
-                    }
+                    self.operations.recipe_failed(operation.kind(), e, false);
                 } else { self.error = Some(e); }
                 self.notice = None;
             }
@@ -936,7 +285,7 @@ impl Hub {
                     WorkerBrowserUpdate::Plan(plan) => {
                         self.replace_plan(&plan);
                         if pending == Some(Pending::Inference) {
-                            self.conversion_draft.clear();
+                            if current_model { self.browser.clear_conversion_draft(); }
                             Some(strings::hub_saved())
                         } else {
                             None
@@ -944,67 +293,43 @@ impl Hub {
                     }
                     WorkerBrowserUpdate::RecipePrepared { package, selection, review, already_installed } => {
                         if let Some(package) = package { self.replace_plan(&package); }
-                        if already_installed && let Some(recipe) = self.recipe.as_ref().filter(|recipe| {
-                            recipe.stage == RecipeStage::Preparing
-                                && recipe.key.package_id == selection.package_id
-                                && !recipe.updating && recipe.key.archive_sha256 == selection.archive_sha256
-                        }) {
-                            self.verifying.insert(recipe.key.package_id.clone());
-                            self.recipe = None;
-                            if matches!(&self.confirmation, Some(Confirm::Package(key))
-                                if key.package_id == selection.package_id && key.archive_sha256 == selection.archive_sha256)
-                            {
-                                self.confirmation = None;
+                        if let Some(completed) = self.operations.prepared_recipe(selection, review, already_installed) {
+                            if matches!(self.browser.confirmation(), Some(Confirm::Package(key)) if key == &completed) {
+                                self.browser.set_confirmation(None);
                             }
                             self.notice = None;
                             return true;
                         }
-                        if let Some(recipe) = &mut self.recipe { recipe.prepared(selection, review); }
                         None
                     }
                     WorkerBrowserUpdate::RecipePlan(plan) => {
-                        if let Some(recipe) = &mut self.recipe {
-                            if recipe.stage == RecipeStage::Cancelling { recipe.transition(RecipeStage::Cancelled); }
-                            else if recipe.selection.as_ref() == Some(&plan.selection) {
-                                recipe.transition(RecipeStage::Review);
-                                recipe.plan = Some(plan);
-                                recipe.error = None;
-                            }
-                        }
+                        self.operations.receive_recipe_plan(plan);
                         None
                     }
                     WorkerBrowserUpdate::WeightsPlan(plan, request) => {
-                        self.review = Some((*request, plan.size_bytes()));
+                        if current_model { self.browser.set_review(Some((*request, plan.size_bytes()))); }
                         None
                     }
                     WorkerBrowserUpdate::ExecutionSaved(id, choice) => {
-                        if let Some(p) = self
-                            .packages
-                            .iter_mut()
-                            .find(|p| Some(&p.key) == self.selected.as_ref())
-                        {
-                            if let Some(m) = p.models.iter_mut().find(|m| m.id == id) {
-                                m.execution = Some((
-                                    choice.backend,
-                                    choice.gpu_luid.clone(),
-                                    choice.available,
-                                ));
-                            }
+                        if let Some(origin) = operation.origin() {
+                            self.catalog.save_execution(origin.key(), &id, (choice.backend, choice.gpu_luid.clone(), choice.available));
                         }
                         Some(strings::hub_saved())
                     }
                     WorkerBrowserUpdate::Installed { .. }
                     | WorkerBrowserUpdate::RuntimeInstalled(..) => {
-                        self.review = None;
+                        if pending == Some(Pending::Weights) && current_model {
+                            self.browser.set_review(None);
+                        }
 
                         if pending == Some(Pending::RecipeInstall) {
-                            if let Some(recipe) = &mut self.recipe {
-                                self.verifying.insert(recipe.key.package_id.clone());
-                                recipe.transition(RecipeStage::Complete);
-                                recipe.error = install_warning.clone();
-                                if let Some(Confirm::CancelRecipe { key, return_to_recipe }) = &self.confirmation {
-                                    if key == &recipe.key {
-                                        self.confirmation = return_to_recipe.then(|| Confirm::Package(key.clone()));
+                            if let Some(recipe_key) = self.operations.complete_recipe(install_warning.clone()) {
+                                if current_presentation && self.browser.selected() == Some(&recipe_key) {
+                                    self.browser.set_review(None);
+                                }
+                                if let Some(Confirm::CancelRecipe { key, return_to_recipe, .. }) = self.browser.confirmation() {
+                                    if key == &recipe_key {
+                                        self.browser.set_confirmation(return_to_recipe.then(|| Confirm::Package(key.clone())));
                                     }
                                 }
                             }
@@ -1021,7 +346,7 @@ impl Hub {
                     }
                     WorkerBrowserUpdate::Removed(warning) => {
                         self.session = None;
-                        self.clear_selection();
+                        if current_removal { self.clear_selection(); }
                         self.error = warning;
                         Some(strings::hub_removed())
                     }
@@ -1035,7 +360,7 @@ impl Hub {
         true
     }
     pub(super) fn finish_rvc_selection(&mut self, ticket: uuid::Uuid, result: Result<(), String>) -> bool {
-        if !self.take_pending(Pending::RvcSelection, ticket) { return false; }
+        if !self.operations.take_matching(Pending::RvcSelection, ticket) { return false; }
         match result {
             Ok(()) => self.notice = Some(strings::hub_saved()),
             Err(error) => self.error = Some(error),
@@ -1044,9 +369,11 @@ impl Hub {
     }
 
     pub(super) fn interrupted(&mut self, error: &str) {
-        if let Some(operation) = self.pending.take() {
-            if matches!(operation.kind, Pending::RecipePrepare | Pending::RecipeReview | Pending::RecipeDiscover | Pending::RecipeInstall) {
-                if let Some(recipe) = &mut self.recipe { recipe.fail(error.into()); }
+        self.dismiss_surface();
+        self.operations.finish_models();
+        if let Some(operation) = self.operations.interrupt() {
+            if matches!(operation.kind(), Pending::RecipePrepare | Pending::RecipeReview | Pending::RecipeDiscover | Pending::RecipeInstall) {
+                self.operations.recipe_failed(operation.kind(), error.into(), true);
             } else { self.error = Some(error.into()); }
         }
         // Core reconnect will publish the authoritative transfer state.
@@ -1054,7 +381,7 @@ impl Hub {
     }
 
     pub fn speech_result(&mut self, ticket: uuid::Uuid, result: Result<(), String>) -> bool {
-        if !self.take_pending(Pending::SpeechSelection, ticket) { return false; }
+        if !self.operations.take_matching(Pending::SpeechSelection, ticket) { return false; }
         match result {
             Ok(()) => self.notice = Some(strings::hub_saved()),
             Err(e) => self.error = Some(e),
@@ -1062,20 +389,84 @@ impl Hub {
         true
     }
 }
+#[derive(Clone)]
+pub(super) struct HubStopBinding {
+    pub target: super::features::engine::WorkerStop,
+    navigation: u64,
+    detail: DetailScope,
+}
+
 impl State {
     fn hub_visible(&self, epoch: u64) -> bool {
-        self.navigation_epoch() == epoch && self.page == super::state::Page::AiHub
-            && !self.onboarding.requires_consent && !self.onboarding.requires_guide
+        self.navigation_epoch() == epoch && self.mount() == super::shell_route::Mount::Page(super::state::Page::AiHub)
     }
 
-    fn hub_voice_import_current(&self, epoch: u64) -> bool {
-        self.hub_visible(epoch) && self.hub.selected.is_none() && self.hub.category == Category::Voices && !self.hub.locked()
+    pub(super) fn hub_cancel_download_at(&mut self, epoch: u64, operation: uuid::Uuid) {
+        if !self.hub_visible(epoch) || self.hub.recipe_reserved()
+            || self.hub.browser.confirmation().is_some()
+            || self.hub.download.cancel_target() != Some(operation) {
+            return;
+        }
+        self.dispatch(Command::CancelNativePackageInstall(operation));
     }
 
-    pub(super) fn choose_hub_voice_import(&mut self, epoch: u64, tx: &mut rune::Tx) {
-        if !self.hub_voice_import_current(epoch) { tx.live_only(); return; }
+    pub(super) fn hub_review_binding(&self) -> HubReviewBinding {
+        HubReviewBinding { epoch: self.navigation_epoch(), presentation: self.hub.browser.presentation_revision(), publication: self.hub.operations.recipe_publication() }
+    }
+    pub(super) fn hub_review_current(&self, binding: HubReviewBinding) -> bool {
+        self.hub_confirmation_current(binding.epoch, binding.presentation) && self.hub_review_binding() == binding
+    }
+    pub(super) fn hub_review_confirm(&mut self, binding: HubReviewBinding) {
+        if self.hub_review_current(binding) { self.hub_confirm(); }
+    }
+
+    pub(super) fn hub_detail_current(&self, epoch: u64, scope: &DetailScope) -> bool {
+        self.hub_visible(epoch) && self.hub.browser.matches_detail(scope)
+    }
+
+    pub(super) fn hub_admits_detail(&self, epoch: u64, scope: &DetailScope) -> bool {
+        self.hub_visible(epoch) && self.hub.admits_detail(scope)
+    }
+
+    pub(super) fn hub_catalog_current(&self, epoch: u64, scope: &DetailScope) -> bool {
+        self.hub_detail_current(epoch, scope) && self.hub.browser.selected().is_none()
+            && self.hub.browser.confirmation().is_none()
+    }
+    pub(super) fn hub_card_current(&self, epoch: u64, scope: &DetailScope, key: &Key) -> bool {
+        self.hub_catalog_current(epoch, scope) && self.hub.catalog.cards().iter().any(|card| card.key.as_ref() == Some(key) && self.hub.filter(card))
+    }
+    pub(super) fn hub_voice_action_at(&mut self, epoch: u64, scope: &DetailScope, action: VoiceSetAction) {
+        if self.hub_voice_import_current(epoch, scope) {
+            self.hub_voice_set(action);
+        }
+    }
+    pub(super) fn hub_search_edit(&mut self, epoch: u64, scope: &DetailScope) -> Option<&mut TextEdit> {
+        if !self.hub_visible(epoch) || !self.hub.browser.matches_detail(scope)
+            || self.hub.browser.selected().is_some() || self.hub.browser.category() == Category::Voices {
+            return None;
+        }
+        Some(self.hub.search_mut())
+    }
+
+    pub(super) fn hub_parameter_edit(&mut self, epoch: u64, scope: &DetailScope, key: InferenceParameter) -> Option<&mut TextEdit> {
+        if !self.hub_visible(epoch) { return None; }
+        self.hub.parameter_edit(scope, key)
+    }
+
+    pub(super) fn hub_pitch_edit(&mut self, epoch: u64, scope: &DetailScope) -> Option<&mut TextEdit> {
+        if !self.hub_visible(epoch) { return None; }
+        self.hub.pitch_edit(scope)
+    }
+
+    fn hub_voice_import_current(&self, epoch: u64, scope: &DetailScope) -> bool {
+        self.hub_admits_detail(epoch, scope) && self.hub.browser.selected().is_none() && self.hub.browser.category() == Category::Voices && !self.hub.locked()
+    }
+
+    pub(super) fn choose_hub_voice_import(&mut self, epoch: u64, scope: DetailScope, tx: &mut rune::Tx) {
+        if !self.hub_voice_import_current(epoch, &scope) { tx.live_only(); return; }
+        let Some(ticket) = self.hub.begin_file(epoch, &scope) else { tx.live_only(); return; };
         tx.open_file(rune::FileDialogOptions { title: self.t(strings::hub_voice_set_import()), ..Default::default() }, move |s: &mut State, result, tx| {
-            if !s.hub_voice_import_current(epoch) { tx.live_only(); return; }
+            if !s.hub.finish_file(ticket) || !s.hub_voice_import_current(epoch, &scope) { tx.live_only(); return; }
             match result {
                 Ok(Some(path)) => s.hub_voice_set(VoiceSetAction::Import(path)),
                 Ok(None) => tx.live_only(),
@@ -1085,18 +476,19 @@ impl State {
     }
 
     fn hub_artifact_current(&self, epoch: u64, scope: &DetailScope, arg: &str, previous: Option<&PathBuf>) -> bool {
-        self.hub_visible(epoch) && self.hub.admits_detail(scope) && scope.tab == DetailTab::Resources
+        self.hub_visible(epoch) && self.hub.admits_detail(scope) && scope.tab() == DetailTab::Resources
             && self.hub.package().is_some_and(|p| p.verified)
-            && self.hub.model().is_some_and(|m| m.artifacts.iter().any(|(a, required)| a == arg && (*required || self.hub.show_files)))
-            && self.hub.paths.get(arg) == previous
+            && self.hub.model().is_some_and(|m| m.artifacts.iter().any(|(a, required)| a == arg && (*required || self.hub.browser.show_files())))
+            && self.hub.browser.paths().get(arg) == previous
     }
 
     pub(super) fn choose_hub_artifact(&mut self, epoch: u64, scope: DetailScope, arg: String, previous: Option<PathBuf>, tx: &mut rune::Tx) {
         if !self.hub_artifact_current(epoch, &scope, &arg, previous.as_ref()) { tx.live_only(); return; }
+        let Some(ticket) = self.hub.begin_file(epoch, &scope) else { tx.live_only(); return; };
         tx.open_file(rune::FileDialogOptions { title: arg.clone(), ..Default::default() }, move |s: &mut State, result, tx| {
-            if !s.hub_artifact_current(epoch, &scope, &arg, previous.as_ref()) { tx.live_only(); return; }
+            if !s.hub.finish_file(ticket) || !s.hub_artifact_current(epoch, &scope, &arg, previous.as_ref()) { tx.live_only(); return; }
             match result {
-                Ok(Some(path)) => s.hub.change_artifact(scope.package.as_ref().unwrap(), scope.model.as_deref().unwrap(), arg, Some(path)),
+                Ok(Some(path)) => s.hub.change_artifact(scope.package().unwrap(), scope.model().unwrap(), arg, Some(path)),
                 Ok(None) => tx.live_only(),
                 Err(error) => s.hub.error = Some(error.to_string()),
             }
@@ -1105,7 +497,7 @@ impl State {
 
     pub(super) fn remove_hub_artifact(&mut self, epoch: u64, scope: &DetailScope, arg: &str, previous: Option<&PathBuf>, tx: &mut rune::Tx) {
         if !self.hub_artifact_current(epoch, scope, arg, previous) || previous.is_none() { tx.live_only(); return; }
-        self.hub.change_artifact(scope.package.as_ref().unwrap(), scope.model.as_deref().unwrap(), arg.to_owned(), None);
+        self.hub.change_artifact(scope.package().unwrap(), scope.model().unwrap(), arg.to_owned(), None);
     }
 
     fn hub_submit(&mut self, pending: Pending, ticket: uuid::Uuid, command: Command) -> bool {
@@ -1120,9 +512,24 @@ impl State {
             self.hub.notice = Some(strings::preview_no_action());
             return false;
         }
+        let operation = match &command {
+            Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::RemoveWorker { id, digest, model }))
+                if kind == Pending::Remove => Some(PendingOperation::remove(ticket, Key {
+                    package_id: id.clone(), archive_sha256: digest.clone(),
+                }, model.clone())),
+            Command::HubWorkerAt(_, HubWorkerAction::Browse(
+                WorkerBrowserCommand::SaveExecution { request, .. }
+                | WorkerBrowserCommand::SaveConfiguration { request, .. }
+                | WorkerBrowserCommand::SaveInference { request, .. }
+                | WorkerBrowserCommand::PreviewWeights { request, .. }
+                | WorkerBrowserCommand::InstallWeights(request)
+            )) => PendingOperation::new(kind, ticket, Some(ModelOrigin::from_request(request))),
+            _ => PendingOperation::new(kind, ticket, None),
+        };
+        let Some(operation) = operation.map(|op| op.with_presentation_revision(self.hub.browser.presentation_revision())) else { return false; };
+        if self.hub.pending_kind().is_some() { return false; }
         if self.dispatch(command) {
-            self.hub.pending = Some(PendingOperation { kind, ticket });
-            true
+            self.hub.operations.begin(operation)
         } else {
             self.hub.error = self.error.take();
             false
@@ -1142,13 +549,34 @@ impl State {
         }
         self.hub.select_package(key);
     }
+    pub(super) fn hub_check_updates_at(&mut self, epoch: u64, scope: &DetailScope) {
+        if self.hub_admits_detail(epoch, scope) { self.hub_check_updates(); }
+    }
     pub fn hub_check_updates(&mut self) {
         let ticket = uuid::Uuid::new_v4();
         self.hub_submit(Pending::Refresh, ticket, Command::CheckWorkerUpdates(Some(ticket)));
     }
 
-    pub fn hub_stop_worker(&mut self, service: AiService, model: InstalledWorkerReference) {
-        self.hub_browse(Pending::Stop, WorkerBrowserCommand::StopService(service, model));
+    pub(super) fn hub_stop_targets(&self, runtime: &neuromita::ai_runtime::runtime_status::RuntimeSnapshot) -> Vec<super::features::engine::WorkerStop> {
+        use super::features::engine::WorkerStop;
+        self.hub.package().into_iter().flat_map(|package| &package.models).flat_map(|model| &model.receipts)
+            .filter_map(|receipt| WorkerStop::from_status(receipt.service, &receipt.reference, runtime.services.get(&receipt.service)?)).collect()
+    }
+
+    pub(super) fn hub_stop_bindings(&self) -> Vec<HubStopBinding> {
+        if !self.engine_ui.runtime_observed { return Vec::new(); }
+        let detail = self.hub.detail_scope();
+        let navigation = self.navigation_epoch();
+        self.hub_stop_targets(&self.engine_ui.runtime_status).into_iter()
+            .map(|target| HubStopBinding { target, navigation, detail: detail.clone() }).collect()
+    }
+
+    pub(super) fn hub_stop_worker_at(&mut self, binding: &HubStopBinding) {
+        let target = &binding.target;
+        if !self.hub_admits_detail(binding.navigation, &binding.detail) || !self.engine_live()
+            || !self.engine_ui.runtime_observed
+            || !self.hub_stop_targets(&self.engine_ui.runtime_status).contains(target) { return; }
+        self.hub_browse(Pending::Stop, WorkerBrowserCommand::StopService(target.service, target.model.clone(), target.generation));
     }
 
     pub fn hub_update_worker(&mut self, old: Key, model: Option<String>) {
@@ -1158,45 +586,41 @@ impl State {
     }
     pub fn hub_review_recipe(&mut self) {
         if self.hub.busy() { return; }
-        let Some(recipe) = &mut self.hub.recipe else { return; };
-        if recipe.stage != RecipeStage::Review { return; }
-        recipe.plan = None;
-        recipe.error = None;
-        if let Some(selection) = recipe.selection.clone() {
+        if let Some(selection) = self.hub.operations.review_recipe() {
             self.hub_browse(Pending::RecipeReview, WorkerBrowserCommand::PreviewRecipe(selection));
         }
     }
     pub fn hub_toggle_recipe_model(&mut self, id: &str) {
         if self.hub.busy() { return; }
-        let Some(recipe) = &mut self.hub.recipe else { return; };
-        if recipe.stage != RecipeStage::Review || recipe.updating { return; }
-        if !self.hub.packages.iter().find(|p| p.key == recipe.key).is_some_and(|p| {
+        let Some(recipe) = self.hub.recipe() else { return; };
+        if !self.hub.catalog.packages().iter().find(|p| p.key == recipe.key).is_some_and(|p| {
             p.allows_recipe_model_selection && p.models.iter().any(|m| m.id == id && m.recipe_installable())
         }) { return; }
-        let Some(selection) = &mut recipe.selection else { return; };
-        if selection.model_ids.iter().any(|m| m == id) { selection.model_ids.retain(|m| m != id); }
-        else { selection.model_ids.push(id.into()); selection.model_ids.sort(); }
-        if !recipe.model_menu { self.hub_review_recipe(); }
+        if self.hub.operations.toggle_model(id) { self.hub_review_recipe(); }
     }
     pub fn hub_finish_recipe_models(&mut self) {
-        let Some(recipe) = &mut self.hub.recipe else { return; };
-        if !recipe.model_menu { return; }
-        recipe.model_menu = false;
-        if recipe.stage == RecipeStage::Review && recipe.plan.as_ref().map(|plan| &plan.selection) != recipe.selection.as_ref() {
-            self.hub_review_recipe();
-        }
+        if self.hub.operations.finish_models() { self.hub_review_recipe(); }
     }
     pub fn hub_toggle_recipe_rvc(&mut self) {
         if self.hub.busy() { return; }
-        if let Some(recipe) = &mut self.hub.recipe {
-            if recipe.stage != RecipeStage::Review || recipe.updating || self.hub.packages.iter().find(|p| p.key == recipe.key).is_some_and(|p| p.rvc_available) { return; }
-            if let Some(selection) = &mut recipe.selection { selection.include_rvc = !selection.include_rvc; }
+        let Some(recipe) = self.hub.recipe() else { return; };
+        if self.hub.catalog.packages().iter().find(|p| p.key == recipe.key).is_some_and(|p| p.rvc_available) { return; }
+        if self.hub.operations.toggle_rvc() { self.hub_review_recipe(); }
+    }
+    pub(super) fn hub_show_recipe_status_at(&mut self, scope: &DetailScope, binding: HubReviewBinding, key: &Key) {
+        if self.hub_detail_current(binding.epoch, scope) && self.hub_review_binding() == binding
+            && self.hub.browser.confirmation().is_none() && self.hub.recipe_for(key).is_some() {
+            self.hub_show_recipe(key.clone());
         }
-        self.hub_review_recipe();
     }
     pub fn hub_show_recipe(&mut self, key: Key) {
-        if let Some(Confirm::Package(_)) | None = &self.hub.confirmation {
-            self.hub.confirmation = Some(Confirm::Package(key));
+        if let Some(Confirm::Package(_)) | None = self.hub.browser.confirmation() {
+            self.hub.set_confirmation(Some(Confirm::Package(key)));
+        }
+    }
+    pub(super) fn hub_open_recipe_at(&mut self, epoch: u64, scope: &DetailScope, key: Key) {
+        if self.hub_admits_detail(epoch, scope) && self.hub.browser.selected() == Some(&key) {
+            self.hub_open_recipe(key);
         }
     }
     pub fn hub_open_recipe(&mut self, key: Key) {
@@ -1212,7 +636,7 @@ impl State {
             self.hub_update_worker(key, Some(model));
             return;
         }
-        if self.hub.packages.iter().find(|p| p.key == key)
+        if self.hub.catalog.packages().iter().find(|p| p.key == key)
             .is_some_and(|p| p.models.iter().any(|m| m.id == model && m.recipe_installable()))
         {
             self.hub_start_recipe_with_model(key, Some(model));
@@ -1224,19 +648,16 @@ impl State {
     fn hub_prepare_recipe(&mut self, key: Key, model: Option<String>, updating: bool) {
         if self.hub.busy() || self.hub.recipe_reserved() || self.hub.verifying_install(&key) { return; }
         if self.preview { self.hub.notice = Some(strings::preview_no_action()); return; }
-        let mut recipe = RecipeSession::new(key.clone());
-        recipe.review_auto_open = model.is_some() || updating;
-        recipe.requested_model.clone_from(&model);
-        recipe.updating = updating;
-        self.hub.recipe = Some(recipe);
+        if !self.hub.operations.start_recipe(key.clone(), model.clone(), updating) { return; }
         self.hub_browse(Pending::RecipePrepare, WorkerBrowserCommand::PrepareRecipe { id: key.package_id, digest: key.archive_sha256, model, update: updating });
         if self.hub.pending_kind() != Some(Pending::RecipePrepare) {
-            if let Some(recipe) = &mut self.hub.recipe { recipe.fail(self.hub.error.take().unwrap_or_else(|| "Could not start installation".into())); }
+            let error = self.hub.error.take().unwrap_or_else(|| "Could not start installation".into());
+            self.hub.operations.recipe_failed(Pending::RecipePrepare, error, false);
         }
     }
     pub fn hub_worker_result(&mut self, ticket: uuid::Uuid, result: Result<WorkerBrowserUpdate, String>) -> bool {
         let prepared = match &result {
-            Ok(WorkerBrowserUpdate::RecipePrepared { .. }) => self.hub.recipe.as_ref().map(|recipe| recipe.key.clone()),
+            Ok(WorkerBrowserUpdate::RecipePrepared { .. }) => self.hub.recipe().map(|recipe| recipe.key.clone()),
             _ => None,
         };
         if !self.hub.result(ticket, result) { return false; }
@@ -1245,148 +666,91 @@ impl State {
     }
 
     fn hub_resume_prepared_recipe(&mut self, key: Key) {
-        let Some(recipe) = self
-            .hub
-            .recipe_for(&key)
-            .filter(|r| r.stage == RecipeStage::Review)
-        else {
-            return;
-        };
-        if let Some(plan) = recipe.plan.as_ref().filter(|_| recipe.updating) {
-            if plan.download_bytes() == 0 && !plan.requires_license() {
-                self.hub_apply_recipe_plan();
-            } else if recipe.review_auto_open && self.page == crate::desktop::state::Page::AiHub
-                && (self.hub.selected.is_none() || self.hub.selected.as_ref() == Some(&recipe.key))
-            {
-                self.hub_show_recipe(key);
-            }
-            return;
-        }
-        let Some(model) = recipe.requested_model.as_ref() else {
-            return;
-        };
-        if let Some(plan) = recipe.plan.as_ref()
-            && plan.selection.model_ids.len() == 1
-            && plan.selection.model_ids.first() == Some(model)
-            && !plan.selection.include_rvc
-            && plan.pending_rvc.is_none()
-            && !plan.requires_license()
-        {
-            self.hub_apply_recipe_plan();
-        } else if recipe.plan.is_some()
-            && recipe.review_auto_open
-            && self.page == crate::desktop::state::Page::AiHub
-            && self.hub.selected.as_ref() == Some(&recipe.key)
-        {
-            self.hub_show_recipe(key);
+        match self.hub.operations.resume_recipe(&key) {
+            Some(RecipeResume::Apply) => self.hub_apply_recipe_plan(),
+            Some(RecipeResume::Offer { allow_catalog })
+                if self.page == crate::desktop::state::Page::AiHub
+                    && (self.hub.browser.selected() == Some(&key) || (allow_catalog && self.hub.browser.selected().is_none())) => self.hub_show_recipe(key),
+            _ => {}
         }
     }
 
     fn hub_apply_recipe_plan(&mut self) {
-        if self.hub.pending.is_some() {
-            return;
-        }
-        let Some(recipe) = self.hub.recipe.as_mut() else {
-            return;
+        let (pending, command) = match self.hub.operations.apply_recipe() {
+            None => return,
+            Some(RecipeApply::Review) => { self.hub_review_recipe(); return; }
+            Some(RecipeApply::Discover { selection, revision }) => (
+                Pending::RecipeDiscover, WorkerBrowserCommand::DiscoverRecipeRvc { selection, revision },
+            ),
+            Some(RecipeApply::Install { selection, revision, license_accepted }) => (
+                Pending::RecipeInstall, WorkerBrowserCommand::ConfirmRecipe { selection, revision, license_accepted },
+            ),
         };
-        let Some(plan) = recipe.plan.as_ref() else {
-            self.hub_review_recipe();
-            return;
-        };
-        if recipe.selection.as_ref() != Some(&plan.selection) {
-            self.hub_review_recipe();
-            return;
-        }
-        if !plan.has_installation_targets() {
-            return;
-        }
-        let revision = match plan.revision() {
-            Ok(revision) => revision,
-            Err(error) => {
-                recipe.error = Some(error);
-                return;
-            }
-        };
-        let selection = plan.selection.clone();
-        let license_accepted = plan.requires_license();
-        let (stage, pending, command) = if plan.pending_rvc.is_some() {
-            (
-                RecipeStage::Discovering,
-                Pending::RecipeDiscover,
-                WorkerBrowserCommand::DiscoverRecipeRvc {
-                    selection,
-                    revision,
-                },
-            )
-        } else {
-            (
-                RecipeStage::Installing,
-                Pending::RecipeInstall,
-                WorkerBrowserCommand::ConfirmRecipe {
-                    selection,
-                    revision,
-                    license_accepted,
-                },
-            )
-        };
-        recipe.transition(stage);
-        recipe.error = None;
         let ticket = uuid::Uuid::new_v4();
-        self.hub_dispatch(pending, ticket, Command::HubWorkerAt(ticket, HubWorkerAction::Browse(command)));
-        if self.hub.pending_kind() != Some(pending)
-            && let Some(recipe) = &mut self.hub.recipe
-        {
-            recipe.fail(
-                self.hub
-                    .error
-                    .take()
-                    .unwrap_or_else(|| "Could not start installation".into()),
-            );
+        if !self.hub_dispatch(pending, ticket, Command::HubWorkerAt(ticket, HubWorkerAction::Browse(command))) {
+            let error = self.hub.error.take().unwrap_or_else(|| "Could not start installation".into());
+            self.hub.operations.recipe_failed(pending, error, false);
+        }
+    }
+    pub(super) fn hub_request_cancel_recipe_at(&mut self, epoch: u64, key: &Key, ticket: Option<uuid::Uuid>) {
+        if self.hub_visible(epoch) && self.hub.operations.cancel_ticket(key).is_some_and(|active| Some(active) == ticket) {
+            self.hub_request_cancel_recipe();
         }
     }
     pub fn hub_request_cancel_recipe(&mut self) {
-        let Some(recipe) = &self.hub.recipe else { return; };
+        let Some(recipe) = self.hub.recipe() else { return; };
         if !recipe.stage.transferring() || recipe.stage == RecipeStage::Cancelling { return; }
         let key = recipe.key.clone();
-        let return_to_recipe = match &self.hub.confirmation {
+        let Some(ticket) = self.hub.operations.cancel_ticket(&key) else { return; };
+        let return_to_recipe = match self.hub.browser.confirmation() {
             Some(Confirm::Package(current)) if current == &key => true,
             None => false,
             _ => return,
         };
-        self.hub.confirmation = Some(Confirm::CancelRecipe { key, return_to_recipe });
+        self.hub.set_confirmation(Some(Confirm::CancelRecipe { key, ticket, return_to_recipe }));
     }
-    fn hub_cancel_recipe(&mut self, key: &Key) {
-        if !self.hub.recipe_for(key).is_some_and(|r| r.stage.transferring() && r.stage != RecipeStage::Cancelling) { return; }
-        let Some(ticket) = self.hub.pending_ticket() else { return; };
+    pub(super) fn hub_can_cancel_recipe(&self, key: &Key, ticket: uuid::Uuid) -> bool {
+        self.hub.operations.cancel_ticket(key) == Some(ticket)
+    }
+    fn hub_cancel_recipe(&mut self, key: &Key, ticket: uuid::Uuid) {
+        if !self.hub_can_cancel_recipe(key, ticket) { return; }
         if self.dispatch(Command::CancelWorkerRecipe(ticket)) {
-            if let Some(recipe) = &mut self.hub.recipe { recipe.transition(RecipeStage::Cancelling); }
+            self.hub.operations.mark_cancelling(key, ticket);
         }
     }
     pub fn hub_defer_recipe(&mut self) {
-        if !self.hub.busy() && self.hub.recipe.as_ref().is_some_and(|r| r.stage == RecipeStage::Review) {
-            self.hub.recipe = None;
+        if !self.hub.busy() && self.hub.operations.defer_recipe() {
             self.hub_cancel_confirmation();
         }
     }
+    pub(super) fn hub_confirm_at(&mut self, epoch: u64, revision: u64) {
+        if self.hub_confirmation_current(epoch, revision) { self.hub_confirm(); }
+    }
+    pub(super) fn hub_cancel_confirmation_at(&mut self, epoch: u64, revision: u64) {
+        if self.hub_confirmation_current(epoch, revision) { self.hub_cancel_confirmation(); }
+    }
+    pub(super) fn hub_confirmation_current(&self, epoch: u64, revision: u64) -> bool {
+        self.hub_visible(epoch) && self.hub.browser.presentation_revision() == revision && self.hub.browser.confirmation().is_some()
+    }
     pub fn hub_cancel_confirmation(&mut self) {
-        let previous = self.hub.confirmation.take();
+        let previous = self.hub.browser.take_confirmation();
         if let Some(Confirm::Package(key)) = &previous {
-            if let Some(recipe) = self.hub.recipe.as_mut().filter(|r| &r.key == key) { recipe.review_auto_open = false; }
+            self.hub.operations.dismiss_recipe_presentation(Some(key));
         }
         self.hub_finish_recipe_models();
-        if let Some(Confirm::CancelRecipe { key, return_to_recipe: true }) = previous {
-            self.hub.confirmation = Some(Confirm::Package(key));
+        if let Some(Confirm::CancelRecipe { key, return_to_recipe: true, .. }) = previous {
+            self.hub.set_confirmation(Some(Confirm::Package(key)));
         }
     }
     pub fn hub_confirm(&mut self) {
-        let Some(confirm) = self.hub.confirmation.take() else { return; };
+        let Some(confirm) = self.hub.browser.take_confirmation() else { return; };
         match confirm {
-            Confirm::CancelRecipe { key, return_to_recipe } => {
-                self.hub_cancel_recipe(&key);
-                if return_to_recipe { self.hub.confirmation = Some(Confirm::Package(key)); }
+            Confirm::CancelRecipe { key, ticket, return_to_recipe } => {
+                self.hub_cancel_recipe(&key, ticket);
+                if return_to_recipe { self.hub.set_confirmation(Some(Confirm::Package(key))); }
             }
             Confirm::Package(key) => {
-                self.hub.confirmation = Some(Confirm::Package(key.clone()));
+                self.hub.set_confirmation(Some(Confirm::Package(key.clone())));
                 if self.hub.busy() { return; }
                 let Some(recipe) = self.hub.recipe_for(&key) else { self.hub_start_recipe(key); return; };
                 match recipe.stage {
@@ -1422,7 +786,7 @@ impl State {
         let Some(request) = self.hub.request() else { return; };
         let Ok(edits) = self.hub.inference_edits() else { return; };
         let Ok(conversions) = self.hub.conversion_edits() else { return; };
-        let execution = self.hub.dirty_execution().then(|| self.hub.backend.map(|b| (b, self.hub.gpu.clone()))).flatten();
+        let execution = self.hub.dirty_execution().then(|| self.hub.browser.backend_id().map(|b| (b, self.hub.browser.gpu_id().map(str::to_owned)))).flatten();
         self.hub_browse(Pending::Inference, WorkerBrowserCommand::SaveConfiguration { request, execution, edits, conversions });
     }
     pub fn hub_close(&mut self) {
@@ -1430,7 +794,7 @@ impl State {
             return;
         }
         if self.hub.has_draft_changes() {
-            self.hub.confirmation = Some(Confirm::Discard)
+            self.hub.set_confirmation(Some(Confirm::Discard))
         } else {
             self.hub.clear_selection()
         }
@@ -1443,7 +807,7 @@ impl State {
             Pending::Review,
             WorkerBrowserCommand::PreviewWeights {
                 request,
-                paths: self.hub.paths.clone(),
+                paths: self.hub.browser.paths().clone(),
             },
         );
     }
@@ -1456,6 +820,16 @@ impl State {
                 Pending::Weights,
                 WorkerBrowserCommand::InstallWeights(request),
             );
+        }
+    }
+    pub(super) fn hub_select_at(&mut self, epoch: u64, scope: &DetailScope, receipt: Receipt) {
+        if self.hub_admits_detail(epoch, scope) && self.hub.model().is_some_and(|model| model.receipts.contains(&receipt)) {
+            self.hub_select(receipt);
+        }
+    }
+    pub(super) fn hub_toggle_conversion_at(&mut self, epoch: u64, scope: &DetailScope, receipt: &Receipt, expected: bool) {
+        if self.hub_admits_detail(epoch, scope) && self.hub.model().is_some_and(|model| model.receipts.contains(receipt)) && self.hub.voice_conversion_enabled(receipt) == expected {
+            self.hub.toggle_voice_conversion(&receipt.reference.package_id);
         }
     }
     pub fn hub_select(&mut self, receipt: Receipt) {
@@ -1490,10 +864,10 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neuromita::ai_runtime::native_worker_recipe::{WorkerRecipePlan, WorkerRecipeSelection};
     fn open(id: &str) -> Hub {
         let mut hub = super::super::hub_fixture::fixture();
-        let key = hub
-            .packages
+        let key = hub.catalog().packages()
             .iter()
             .find(|p| p.key.package_id == id)
             .unwrap()
@@ -1502,6 +876,97 @@ mod tests {
         hub.select_package(key);
         hub
     }
+    #[test]
+    fn download_cancellation_requires_current_publication_even_for_equal_progress() {
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        state.page = super::super::state::Page::AiHub;
+        let epoch = state.navigation_epoch();
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        let sample = || Some(("Downloading".into(), 5, true));
+        assert_eq!(state.hub.download.observe(sample(), Some(first)), DownloadChange::Structural);
+        assert_eq!(state.hub.download.observe(Some(("Downloading".into(), 6, true)), Some(first)), DownloadChange::Visual);
+        assert_eq!(state.hub.download.observe(sample(), Some(first)), DownloadChange::Visual);
+        assert_eq!(state.hub.download.observe(sample(), Some(second)), DownloadChange::Structural);
+        state.hub_cancel_download_at(epoch, first);
+        assert!(commands.try_recv().is_err());
+        state.hub_cancel_download_at(epoch, second);
+        assert!(matches!(commands.try_recv(), Ok(Command::CancelNativePackageInstall(id)) if id == second));
+        assert_eq!(state.hub.download.observe(sample(), None), DownloadChange::Structural);
+        state.hub_cancel_download_at(epoch, second);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn recipe_review_rejects_an_old_publication_without_consuming_the_dialog() {
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        state.page = super::super::state::Page::AiHub;
+        state.hub = open("f5-tts");
+        let key = state.hub.browser.selected().unwrap().clone();
+        let selection = WorkerRecipeSelection { package_id: key.package_id.clone(), archive_sha256: key.archive_sha256.clone(), model_ids: vec!["f5_tts_ru".into()], include_rvc: false, replace_archive: None };
+        let plan = |inventory_revision| Box::new(WorkerRecipePlan { selection: selection.clone(), entries: Vec::new(), runtimes: Vec::new(), pending_rvc: None, settings_revision: None, inventory_revision });
+        let mut recipe = RecipeSession::new(key.clone());
+        recipe.prepared(selection.clone(), Ok(plan(1)));
+        state.hub.fixture_set_recipe(recipe);
+        state.hub.set_confirmation(Some(Confirm::Package(key)));
+        let old = state.hub_review_binding();
+        assert!(state.hub_review_current(old));
+        state.hub.operations.receive_recipe_plan(plan(2));
+        assert!(!state.hub_review_current(old));
+        state.hub_review_confirm(old);
+        assert!(matches!(state.hub.browser.confirmation(), Some(Confirm::Package(_))));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn hub_refresh_and_recipe_open_require_current_surface_and_publication() {
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        state.page = super::super::state::Page::AiHub;
+        state.hub = open("f5-tts");
+        let key = state.hub.browser.selected().unwrap().clone();
+        let epoch = state.navigation_epoch();
+        let old_scope = state.hub.detail_scope();
+        state.hub.clear_selection();
+        state.hub.select_package(key.clone());
+        state.hub_open_recipe_at(epoch, &old_scope, key.clone());
+        assert!(state.hub.browser.confirmation().is_none());
+        assert!(commands.try_recv().is_err());
+        state.hub_check_updates_at(epoch, &old_scope);
+        assert!(commands.try_recv().is_err());
+        let scope = state.hub.detail_scope();
+        assert!(state.hub_admits_detail(epoch, &scope));
+        state.hub_check_updates_at(epoch, &scope);
+        assert!(matches!(commands.try_recv(), Ok(Command::CheckWorkerUpdates(Some(_)))));
+
+        let (mut state, _) = State::fixture_with_command_channel();
+        state.page = super::super::state::Page::AiHub;
+        state.hub = open("f5-tts");
+        state.hub.fixture_set_recipe(RecipeSession::new(key.clone()));
+        let scope = state.hub.detail_scope();
+        let old = state.hub_review_binding();
+        state.hub.fixture_set_recipe(RecipeSession::new(key.clone()));
+        state.hub_show_recipe_status_at(&scope, old, &key);
+        assert!(state.hub.browser.confirmation().is_none());
+        let current = state.hub_review_binding();
+        state.hub_show_recipe_status_at(&scope, current, &key);
+        assert!(matches!(state.hub.browser.confirmation(), Some(Confirm::Package(k)) if k == &key));
+    }
+
+    #[test]
+    fn hub_file_ticket_is_single_flight_and_cannot_consume_reopened_picker() {
+        let mut hub = open("f5-tts");
+        let scope = hub.detail_scope();
+        let first = hub.begin_file(0, &scope).unwrap();
+        assert!(hub.begin_file(0, &scope).is_none());
+        hub.dismiss_surface();
+        let scope = hub.detail_scope();
+        let next = hub.begin_file(1, &scope).unwrap();
+        assert_ne!(first, next);
+        assert!(!hub.finish_file(first));
+        assert!(hub.finish_file(next));
+        assert!(!hub.finish_file(next));
+    }
+
     #[test]
     fn hub_resumes_a_prepared_update_while_previous_progress_is_still_visible() {
         use crate::desktop::state::Page;
@@ -1529,12 +994,12 @@ mod tests {
         recipe.updating = true;
         recipe.review_auto_open = true;
         recipe.prepared(selection.clone(), Ok(Box::new(plan)));
-        state.hub.recipe = Some(recipe);
+        state.hub.fixture_set_recipe(recipe);
         state.hub.download.set(Some(("Previous archive is publishing".into(), 100, true)));
 
         state.hub_resume_prepared_recipe(old);
 
-        assert!(state.hub.confirmation.is_none());
+        assert!(state.hub.browser.confirmation().is_none());
         assert_eq!(state.hub.pending_kind(), Some(Pending::RecipeInstall));
         assert!(matches!(commands.try_recv().unwrap(),
             Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::ConfirmRecipe { selection: sent, .. }))
@@ -1542,41 +1007,100 @@ mod tests {
     }
 
     #[test]
+    fn late_execution_receipt_cannot_update_another_selected_package() {
+        use neuromita::ai_runtime::native_worker_package::SavedWorkerExecution;
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        state.hub = open("f5-tts");
+        let origin = state.hub.request().unwrap();
+        let other = {
+            let package = state.hub.fixture_catalog_mut().fixture_packages_mut().iter_mut()
+                .find(|package| package.key.package_id == "whisper").unwrap();
+            package.models[0].id = origin.model_id.clone();
+            package.preferred_model = Some(origin.model_id.clone());
+            package.key.clone()
+        };
+        state.hub_browse(Pending::Execution, WorkerBrowserCommand::SaveExecution {
+            request: origin.clone(), backend: NativeBackend::Cpu, gpu_luid: None,
+        });
+        let Command::HubWorkerAt(ticket, HubWorkerAction::Browse(WorkerBrowserCommand::SaveExecution { .. })) = commands.try_recv().unwrap() else { panic!("expected execution command") };
+        state.hub.select_package(other.clone());
+        let before = state.hub.model().unwrap().execution.clone();
+        let receipt = || Ok(WorkerBrowserUpdate::ExecutionSaved(origin.model_id.clone(), SavedWorkerExecution { backend: NativeBackend::Wgpu, gpu_luid: None, available: true }));
+        assert!(state.hub_worker_result(ticket, receipt()));
+        assert_eq!(state.hub.browser.selected(), Some(&other));
+        assert_eq!(state.hub.model().unwrap().execution, before);
+        let first = state.hub.catalog().packages().iter().find(|p| p.key.package_id == origin.package_id).unwrap();
+        assert_eq!(first.models.iter().find(|m| m.id == origin.model_id).unwrap().execution, Some((NativeBackend::Wgpu, None, true)));
+        assert!(!state.hub_worker_result(ticket, receipt()));
+    }
+
+    #[test]
+    fn late_removal_receipt_does_not_close_a_replacement_browser() {
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        state.hub = open("f5-tts");
+        let origin = state.hub.request().unwrap();
+        let other = state.hub.catalog().packages().iter().find(|p| p.key.package_id == "whisper").unwrap().key.clone();
+        state.hub_browse(Pending::Remove, WorkerBrowserCommand::RemoveWorker { id: origin.package_id, digest: origin.archive_sha256, model: Some(origin.model_id) });
+        let Command::HubWorkerAt(ticket, HubWorkerAction::Browse(WorkerBrowserCommand::RemoveWorker { .. })) = commands.try_recv().unwrap() else { panic!("expected removal command") };
+        state.hub.select_package(other.clone());
+        assert!(state.hub_worker_result(ticket, Ok(WorkerBrowserUpdate::Removed(None))));
+        assert_eq!(state.hub.browser.selected(), Some(&other));
+        assert!(!state.hub_worker_result(ticket, Ok(WorkerBrowserUpdate::Removed(None))));
+    }
+
+    #[test]
+    fn retired_confirmation_cannot_submit_a_reopened_modal() {
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        state.page = super::super::state::Page::AiHub;
+        state.hub = open("f5-tts");
+        let key = state.hub.browser.selected().unwrap().clone();
+        let confirm = Confirm::Remove { key, model: None };
+        state.hub.set_confirmation(Some(confirm.clone()));
+        let retired = state.hub.browser.presentation_revision();
+        let epoch = state.navigation_epoch();
+        state.hub.set_confirmation(None);
+        state.hub.set_confirmation(Some(confirm));
+        state.hub_confirm_at(epoch, retired);
+        assert!(matches!(state.hub.browser.confirmation(), Some(Confirm::Remove { .. })));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
     fn silero_prefers_russian_and_cpu_has_no_gpu() {
         let hub = open("silero-tts");
-        assert_eq!(hub.model.as_deref(), Some("v5_ru"));
+        assert_eq!(hub.browser.model_id(), Some("v5_ru"));
         assert!(!hub.backend().unwrap().gpu);
-        assert!(hub.gpu.is_none());
+        assert!(hub.browser.gpu_id().is_none());
         assert!(!hub.model().unwrap().receipts[0].rvc_required);
     }
     #[test]
     fn backend_switch_clears_gpu_and_preserves_dirty_model_selection() {
         let mut hub = open("f5-tts");
-        assert_eq!(hub.gpu.as_deref(), Some("fixture-gpu"));
-        hub.gpu = Some("fixture-gpu2".into());
+        assert_eq!(hub.browser.gpu_id(), Some("fixture-gpu"));
+        hub.browser.fixture_gpu(Some("fixture-gpu2".into()));
         hub.choose_backend(NativeBackend::Wgpu);
-        assert_eq!(hub.gpu.as_deref(), Some("fixture-gpu"));
+        assert_eq!(hub.browser.gpu_id(), Some("fixture-gpu"));
         assert!(hub.can_save());
         hub.select_model("f5_tts_cross_lingual".into());
-        assert!(matches!(hub.confirmation, Some(Confirm::Model(_))));
-        assert_eq!(hub.model.as_deref(), Some("f5_tts_ru"));
+        assert!(matches!(hub.browser.confirmation(), Some(Confirm::Model(_))));
+        assert_eq!(hub.browser.model_id(), Some("f5_tts_ru"));
     }
     #[test]
     fn search_and_category_are_intersected() {
         let mut hub = super::super::hub_fixture::fixture();
-        assert_eq!(hub.cards.iter().filter(|c| hub.filter(c)).count(), 4);
-        hub.search.replace_text("silero");
-        assert_eq!(hub.cards.iter().filter(|c| hub.filter(c)).count(), 1);
-        hub.category = Category::Asr;
-        assert_eq!(hub.cards.iter().filter(|c| hub.filter(c)).count(), 0);
+        assert_eq!(hub.catalog().cards().iter().filter(|c| hub.filter(c)).count(), 4);
+        hub.search_mut().replace_text("silero");
+        assert_eq!(hub.catalog().cards().iter().filter(|c| hub.filter(c)).count(), 1);
+        hub.set_category(Category::Asr);
+        assert_eq!(hub.catalog().cards().iter().filter(|c| hub.filter(c)).count(), 0);
     }
     #[test]
     fn review_is_fenced_to_current_model_and_paths() {
         let mut hub = open("f5-tts");
         let request = hub.request().unwrap();
-        hub.review = Some((request, 10));
+        hub.browser.set_review(Some((request, 10)));
         assert!(hub.reviewed());
-        let key = hub.selected.clone().unwrap();
+        let key = hub.browser.selected().cloned().unwrap();
         hub.change_artifact(
             &key,
             "f5_tts_cross_lingual",

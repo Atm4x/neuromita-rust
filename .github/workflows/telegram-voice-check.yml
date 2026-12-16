@@ -24,15 +24,14 @@ jobs:
           sudo apt-get install -y pkg-config libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev libssl-dev
       - name: Install Rust
         run: |
-          rustup toolchain install 1.89.0 --profile minimal --component rustfmt --component clippy
-          rustup default 1.89.0
-          rustup toolchain install 1.92.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.0
       - name: Python Telethon fake-transport tests
         run: python3 -m unittest discover -s tools/tests -p 'test_telegram_sidecar.py' -v
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Compile Slint Telegram GUI integration
-        run: cargo +1.92.0 check --locked --offline --features gui --bin neuromita
+      - name: Compile Rune Telegram GUI integration
+        run: cargo check --locked --offline --features rune-ui --bin neuromita
       - name: Telegram focused tests
         run: cargo test --locked --offline telegram_
       - name: Clippy

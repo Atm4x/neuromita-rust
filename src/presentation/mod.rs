@@ -13,6 +13,8 @@ pub mod character_inspector;
 mod characters;
 pub mod memory_graph;
 mod chess;
+mod game_snapshot;
+pub use game_snapshot::GameSnapshot;
 pub use audio_input::AudioInputPresenter;
 pub use character_debug::project_character_debug;
 mod chat;
@@ -32,7 +34,7 @@ pub use selection::{ChatRoster, ChatScope, ChatSelection, ChatSelectionPresenter
 mod group_dialogue;
 mod launcher_history;
 pub use launcher_history::{ParticipantHistory, AcceptedReplyHistory};
-pub use group_dialogue::{GroupTurn, GroupPhase};
+pub use group_dialogue::{GroupAttemptId, GroupTurn, GroupPhase};
 mod presets;
 mod remote_voice;
 mod telegram;

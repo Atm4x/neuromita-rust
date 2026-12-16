@@ -34,7 +34,7 @@ math = [
     "markdown",
     "dep:rune-core",
     "dep:skrifa",
-    "dep:tiny-skia",
+    "dep:rune-svg",
     "dep:wasmi",
     "dep:js-sys",
     "dep:wasm-bindgen",
@@ -77,6 +77,10 @@ zoom-pan = []
 [lib]
 name = "rune_kit_core"
 path = "src/lib.rs"
+
+[[test]]
+name = "code_editor_gutter_typing_alloc"
+path = "tests/code_editor_gutter_typing_alloc.rs"
 
 [dependencies.icu_normalizer]
 version = "2"
@@ -167,12 +171,8 @@ features = [
 ]
 optional = true
 
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.tiny-skia]
-version = "0.12"
-features = [
-    "std",
-    "simd",
-]
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.rune-svg]
+path = '..\rune-svg'
 optional = true
 default-features = false
 

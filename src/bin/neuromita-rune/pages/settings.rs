@@ -1,22 +1,20 @@
 use super::super::{
-    components::error_message,
+    components::{error_message, scoped_combobox},
+    features::{local_voice::Toggle as VoiceToggle, standard_controls::ControlEdit},
+    standard_state::StandardSurface,
     settings_kit as sk,
-    settings_state::{Edit, Tab},
-    state::{Page, State},
+    settings_state::Tab,
+    state::{Page, State, SettingsNavigation},
     strings as tr,
     theme::*,
 };
-use crate::desktop_common::contracts::Command;
 use neuromita::{
-    ai_runtime::{AiService, runtime_status::RuntimePhase},
+    ai_runtime::AiService,
     settings::{AppSettings, PersistenceState, SettingsArea, TtsBackend},
 };
 use rune::{El, ScrollSpec, col, el, row};
-use rune_kit::{Combobox, ComboboxOption, Slider};
+use rune_kit::{ComboboxOption, Slider};
 
-fn toggle(s: &State, key: &str, title: String, on: bool, edit: Edit, enabled: bool) -> El {
-    sk::toggle_row(s, key, title, None, on, edit, enabled)
-}
 fn tab_icon(tab: Tab) -> char {
     match tab {
         Tab::General => '\u{f013}',
@@ -36,19 +34,20 @@ fn tab_icon(tab: Tab) -> char {
         },
     }
 }
-fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
-    let visible_mask = Tab::all().enumerate().fold(0u16, |mask, (i, tab)| mask | (u16::from(tab.visible(values)) << i));
-    rune::memo("settings-tab-chrome", (active.key(), visible_mask, s.locale.as_str(), std::rc::Rc::as_ptr(&s.settings_ui.tab_scroll)), || {
-        let offset = s.settings_ui.tab_scroll.clone();
+fn tabs(s: &State, nav: &SettingsNavigation) -> El {
+    let active = nav.active;
+    let lease = nav.lease;
+    rune::memo("settings-tab-chrome", (active.key(), nav.visible_mask, s.locale.as_str(), nav.scroll.identity(), lease.epoch()), || {
+        let offset = nav.scroll.clone();
         let wheel = offset.clone();
         use rune_kit::headless::{TabActivation, TabItem, Tabs};
-        let selected_index = Tab::all().filter(|t| t.visible(values)).position(|t| t == active);
+        let selected_index = nav.visible_tabs().position(|t| t == active);
         let strip = Tabs::new("settings-navigation")
             .label(s.t(tr::page_settings_title()))
             .activation(TabActivation::Manual)
             .selected_opt(selected_index)
             .tablist(row().key("settings-tabs").w_full().h(42.0).gap(3.0).px(10.0).justify_center())
-            .tabs(Tab::all().filter(|t| t.visible(values)).map(|tab| {
+            .tabs(nav.visible_tabs().map(|tab| {
                 let title = s.t(tab.title());
                 let selected = active == tab;
                 let item = row()
@@ -79,10 +78,8 @@ fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
                 if selected { native = native.controls("settings-section-content"); }
                 native
             }))
-            .on_select(|s: &mut State, _, key| {
-                if let Some(tab) = Tab::all().find(|t| t.key() == key && t.visible(s.settings.as_ref().map(|s| &s.values))) {
-                    if s.settings_ui.tab != tab { s.select_settings_tab(tab); }
-                }
+            .on_select(move |s: &mut State, _, key| {
+                if let Some(tab) = Tab::all().find(|t| t.key() == key) { s.settings_tab_intent(lease, tab); }
             }).build_tablist();
         col()
             .w_full()
@@ -99,7 +96,7 @@ fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
                         if event.precise || event.dx != 0.0 || event.dy == 0.0 || event.mods.ctrl {
                             return false;
                         }
-                        let position = wheel.get();
+                        let Some(position) = wheel.read() else { return false; };
                         if position.max[0] <= 0.0 {
                             return false;
                         }
@@ -114,26 +111,31 @@ fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
 }
 fn structured_display(s: &State, v: &AppSettings) -> El {
     use neuromita::settings::StructuredDisplayMode as Mode;
-    let enabled=!s.settings_locked();
+    let enabled=s.standard_editable();
+    let stamp=s.standard_stamp(StandardSurface::Chat);
+    let observed=v.interface.structured_display;
     let ru=s.locale.as_str()=="ru";
     col().w_full().gap(6.0)
         .child(sk::ink(if ru {"Структурированный вывод"} else {"Structured output"}))
         .child(row().w_full().gap(6.0).children([(Mode::Off,"off","Выключен","Off"),(Mode::Brief,"brief","Кратко","Brief"),(Mode::Json,"json","JSON","JSON")].into_iter().map(|(mode,key,rus,eng)|
             sk::button_enabled(&format!("settings-structured-{key}"),if ru {rus.into()}else{eng.into()},None,v.interface.structured_display==mode,enabled, |visual| visual
-                .grow(1.0).min_w(0.0)).on_press(move |s:&mut State|s.edit_settings(Edit::Structured(mode))).build())))
+                .grow(1.0).min_w(0.0)).on_press(move |s:&mut State|s.standard_control_at(stamp,ControlEdit::Structured{observed,desired:mode})).build())))
 }
 
 pub(super) fn chat_visibility(s: &State, v: &AppSettings, key: &str, timestamps: bool) -> El {
-    let mut next = v.interface.chat_presentation;
-    let ru = s.locale.as_str()=="ru";
-    let (title,on) = if timestamps {
-        let on=next.show_timestamps;next.show_timestamps=!on;
-        (if ru{"Показывать метки времени"}else{"Show timestamps"},on)
+    let presentation=v.interface.chat_presentation;
+    let ru=s.locale.as_str()=="ru";
+    let (title,on,action)=if timestamps {
+        let observed=presentation.show_timestamps;
+        (if ru{"Показывать метки времени"}else{"Show timestamps"},observed,ControlEdit::ChatTimestamps{observed})
     } else {
-        let on=next.show_system_messages;next.show_system_messages=!on;
-        (if ru{"Показывать системные сообщения"}else{"Show system messages"},on)
+        let observed=presentation.show_system_messages;
+        (if ru{"Показывать системные сообщения"}else{"Show system messages"},observed,ControlEdit::ChatSystem{observed})
     };
-    toggle(s,key,title.into(),on,Edit::Standard(neuromita::presentation::StandardSettingsEdit::ChatPresentation(next)),s.standard_editable())
+    let binding=s.chat_visibility_binding();
+    row().w_full().min_h(26.0).items_center().gap(10.0)
+        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(sk::ink(title).wrap()))
+        .child(sk::switch_control(key,title.into(),on,s.standard_editable()&&binding.is_some(),move|s|s.chat_visibility_at(binding,action)))
 }
 
 fn general(s: &State, v: &AppSettings) -> El {
@@ -144,13 +146,11 @@ fn general(s: &State, v: &AppSettings) -> El {
             continue;
         }
         let on = tab.visible(Some(v));
-        visibility = visibility.child(toggle(
+        visibility = visibility.child(super::standard::control_toggle(
             s,
             &format!("settings-visible-{}", tab.key()),
             s.t(tab.title()),
-            on,
-            Edit::Visibility(area, !on),
-            true,
+            None,on,true,StandardSurface::Visibility,ControlEdit::Visibility{area,observed:on},
         ));
     }
     let saved = match s.settings.as_ref().map(|v| &v.persistence) {
@@ -191,14 +191,12 @@ fn general(s: &State, v: &AppSettings) -> El {
             None,
             '\u{f505}',
             false,
-            sk::toggle_row(
+            super::standard::control_toggle(
                 s,
                 "settings-hide-private",
                 s.t(tr::ref_settings_general_hide_private()),
                 Some(s.t(tr::ref_settings_general_hide_private_note())),
-                v.interface.hide_private,
-                Edit::HidePrivate(!v.interface.hide_private),
-                true,
+                v.interface.hide_private,true,StandardSurface::Privacy,ControlEdit::HidePrivate{observed:v.interface.hide_private},
             ),
         ))
         .child(sk::collapsible(
@@ -219,21 +217,17 @@ fn general(s: &State, v: &AppSettings) -> El {
             false,
             col()
                 .gap(10.0)
-                .child(toggle(
+                .child(super::standard::control_toggle(
                     s,
                     "settings-general-launcher-voice",
                     s.t(tr::ref_settings_voice_launcher()),
-                    v.voice.in_launcher,
-                    Edit::VoiceInChat(!v.voice.in_launcher),
-                    true,
+                    None,v.voice.in_launcher,true,StandardSurface::Chat,ControlEdit::ChatVoice{observed:v.voice.in_launcher},
                 ))
-                .child(toggle(
+                .child(super::standard::control_toggle(
                     s,
                     "settings-general-game-voice",
                     s.t(tr::ref_settings_voice_game()),
-                    v.voice.in_game,
-                    Edit::VoiceInGame(!v.voice.in_game),
-                    true,
+                    None,v.voice.in_game,true,StandardSurface::Chat,ControlEdit::GameVoice{observed:v.voice.in_game},
                 ))
                 .child(super::standard::number(s,super::super::standard_state::Number::ChatFont,if s.locale.as_str()=="ru" {"Размер шрифта чата".into()} else {"Chat font size".into()}))
                 .child(super::standard::number(s,super::super::standard_state::Number::BubbleWidth,if s.locale.as_str()=="ru" {"Макс. ширина пузыря (0 = без ограничения)".into()} else {"Max bubble width (0 = unlimited)".into()}))
@@ -270,6 +264,8 @@ fn general(s: &State, v: &AppSettings) -> El {
         ))
 }
 fn language(s: &State, layer: &mut Vec<El>) -> El {
+    let translations = s.translations_read();
+    let folder_binding = translations.binding;
     let options = s
         .catalog
         .languages()
@@ -291,24 +287,18 @@ fn language(s: &State, layer: &mut Vec<El>) -> El {
         .map(|(id, name)| format!("{} — {name}", id.as_str().to_uppercase()))
         .unwrap_or_else(|| s.locale.as_str().into());
     let trigger = sk::field_trigger(s, "language-value-trigger", current, None).w_full();
-    let selector = Combobox::new(
-        "settings-language",
-        &s.settings_ui.language_combo,
-        &choices,
-        |s: &mut State| &mut s.settings_ui.language_combo,
-    )
-    .label("Язык / Language")
-    .current(Some(s.locale.as_str()))
-    .width(360.0)
-    .trigger(trigger)
-    .max_height(280.0)
-    .disabled(s.settings_locked())
-    .on_choose(move |s: &mut State, id, _| {
-        if let Some((locale, _)) = options.iter().find(|(l, _)| l.as_str() == id) {
-            s.change_language(locale.clone());
+    let Some(read)=s.language_picker_read() else { return el(); };
+    let binding=read.binding;
+    let selector=scoped_combobox::View {
+        key:"settings-language", title:"Язык / Language".into(),
+        search:s.t(tr::asr_search_languages()), empty:s.t(tr::hub_empty_filter()),
+        current:Some(s.locale.as_str().into()), options:choices, trigger,
+        width:360.0, max_height:280.0, disabled:!read.enabled, render_option:None,
+    }.build(read.picker, move|s:&mut State|s.language_picker_at(binding), move|s:&mut State,id,_| {
+        if let Some((locale,_))=options.iter().find(|(locale,_)|locale.as_str()==id) {
+            s.choose_language_at(binding,locale.clone());
         }
-    })
-    .build(&kit(), layer);
+    },&kit(),layer);
     col()
         .w_full()
         .gap(12.0)
@@ -344,17 +334,17 @@ fn language(s: &State, layer: &mut Vec<El>) -> El {
                         false,
                         std::convert::identity,
                     )
-                    .disabled(!s.translations.can_open())
-                    .on_press(|s: &mut State| s.open_translations_folder())
+                    .disabled(folder_binding.is_none())
+                    .on_press(move |s: &mut State| { if let Some(binding) = &folder_binding { s.open_translations_folder_at(binding); } })
                     .build(),
                 )
-                .children(s.translations.startup_error.as_ref().map(|error| {
+                .children(translations.startup_error.map(|error| {
                     let caption = s.t(tr::ref_settings_language_load_error());
                     label(format!("{caption}: {error}"), 12.0, 500.0, DANGER)
                         .key("settings-language-load-error")
                         .wrap()
                 }))
-                .children(s.translations.error.as_ref().map(|error| {
+                .children(translations.error.map(|error| {
                     let caption = s.t(tr::ref_settings_language_folder_error());
                     label(format!("{caption}: {error}"), 12.0, 500.0, DANGER)
                         .key("settings-language-folder-error")
@@ -362,118 +352,14 @@ fn language(s: &State, layer: &mut Vec<El>) -> El {
                 })),
         ))
 }
-pub(super) fn model_selector(
-    s: &State,
-    v: &AppSettings,
-    service: AiService,
-    layer: &mut Vec<El>,
-) -> El {
-    let pending = s.settings_ui.pending_speech_model(service);
-    let selected = pending.cloned().or_else(|| v.speech.model_for(service));
-    let current = selected.as_ref().map(|m| m.variant_key());
-    let models = s.hub.speech_choices(service);
-    let title = s.t(if service == AiService::Asr {
-        tr::ref_asr_recognizer()
-    } else {
-        tr::ref_voice_local_model()
-    });
-    let empty = models.is_empty();
-    let loading = sk::worker_choices_loading(s);
-    let choices = models
-        .iter()
-        .map(|choice| {
-            ComboboxOption::new(
-                &choice.model.key,
-                match &choice.badge {
-                    Some(b) => format!("{} · {b}", choice.model.title),
-                    None => choice.model.title.clone(),
-                },
-            )
-        })
-        .collect::<Vec<_>>();
-    let shown = models
-        .iter()
-        .find(|choice| Some(&choice.model.key) == current.as_ref());
-    let (shown, badge) = shown
-        .map(|choice| (choice.model.title.clone(), choice.badge.clone()))
-        .unwrap_or((
-            s.t(if service == AiService::Asr {
-                if selected.is_some() {
-                    tr::ref_asr_unavailable_model()
-                } else if empty {
-                    tr::ref_asr_models_empty()
-                } else {
-                    tr::ref_asr_models_choose()
-                }
-            } else {
-                tr::ref_voice_local_choose()
-            }),
-            None,
-        ));
-    let key = if service == AiService::Tts {
-        "settings-tts-model"
-    } else {
-        "settings-asr-model"
-    };
-    let trigger_key = format!("{key}-value-trigger");
-    let trigger = if loading {
-        sk::loading_field_trigger(s, &trigger_key)
-    } else if pending.is_some() {
-        sk::busy_field_trigger(&trigger_key, shown, badge)
-    } else {
-        let value = if empty && s.hub.catalog_observation.error().is_some() {
-            s.t(tr::settings_choices_unavailable())
-        } else {
-            shown
-        };
-        sk::field_trigger(s, &trigger_key, value, badge)
-    };
-    let combo = if service == AiService::Tts {
-        Combobox::new(key, &s.settings_ui.tts_combo, &choices, |s: &mut State| {
-            &mut s.settings_ui.tts_combo
-        })
-    } else {
-        Combobox::new(key, &s.settings_ui.asr_combo, &choices, |s: &mut State| {
-            &mut s.settings_ui.asr_combo
-        })
-    };
-    col()
-        .gap(6.0)
-        .w_full()
-        .child(sk::hint(title.clone()))
-        .child(
-            combo
-                .label(title)
-                .current(current.as_deref())
-                .trigger(trigger)
-                .width(360.0)
-                .max_height(280.0)
-                .search_label(s.t(tr::hub_search()))
-                .search_placeholder(s.t(tr::hub_search()))
-                .empty_message(s.t(tr::hub_empty_filter()))
-                .disabled(s.settings_locked() || empty || loading || pending.is_some())
-                .on_choose(move |s: &mut State, id, _| {
-                    if let Some(choice) = models.iter().find(|choice| choice.model.key == id) {
-                        s.edit_settings(Edit::Model(service, choice.model.reference.clone()));
-                    }
-                })
-                .build(&kit(), layer),
-        )
-}
 fn voice_sets(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
     let id = |r: &neuromita::ai_runtime::voice_set::VoiceSetReference| {
         format!("{}@{}", r.id, r.revision)
     };
-    let pending = s.settings_ui.pending_voice_set();
+    let pending = s.pending_voice_set();
     let current = pending.or(v.speech.voice_set.as_ref()).map(id);
-    let mut sets = s.hub.voice_choices();
-    if s.preview && sets.is_empty() {
-        if let Some(reference) = v.speech.voice_set.as_ref() {
-            sets.push(super::super::hub_state::choices::Choice {
-                key: id(reference), title: "Ru VoiceSet, ru, 1.0.0".into(), reference: reference.clone(),
-            });
-        }
-    }
+    let sets = s.voice_set_choices();
+    let scope = s.voice_scope();
     let title = s.t(tr::settings_voice_set());
     let shown = sets
         .iter()
@@ -486,7 +372,7 @@ fn voice_sets(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
     } else if pending.is_some() {
         sk::busy_field_trigger("settings-voice-set-value-trigger", shown, None)
     } else {
-        let value = if s.hub.voice_inventory.as_ref().is_some_and(Result::is_err) {
+        let value = if s.model_catalog().voice_inventory().as_ref().is_some_and(Result::is_err) {
             s.t(tr::settings_choices_unavailable())
         } else {
             shown
@@ -502,28 +388,24 @@ fn voice_sets(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
         .w_full()
         .child(sk::hint(title.clone()))
         .child(
-            Combobox::new(
-                "settings-voice-set",
-                &s.settings_ui.voice_set_combo,
-                &opts,
-                |s: &mut State| &mut s.settings_ui.voice_set_combo,
-            )
-            .label(title)
-            .current(current.as_deref())
-            .trigger(trigger)
-            .width(360.0)
-            .max_height(280.0)
-            .disabled(s.settings_locked() || sets.is_empty() || loading || pending.is_some())
-            .search_label(s.t(tr::asr_search_generic()))
-            .search_placeholder(s.t(tr::asr_search_generic()))
-            .empty_message(s.t(tr::hub_empty_filter()))
-            .on_choose(move |s: &mut State, id, _| {
-                if let Some(choice) = sets.iter().find(|choice| choice.key == id) {
-                    s.edit_settings(Edit::VoiceSet(choice.reference.clone()));
-                }
-            })
-            .build(&kit(), layer),
+            scoped_combobox::View {
+                key: "settings-voice-set", title, current, options: opts, trigger,
+                width: 360.0, max_height: 280.0,
+                disabled: !s.voice_set_picker_enabled(scope),
+                search: s.t(tr::asr_search_generic()), empty: s.t(tr::hub_empty_filter()),
+                render_option: None,
+            }.build(s.voice_set_picker(),
+                move |s: &mut State| s.voice_set_picker_at(scope),
+                move |s: &mut State, id, _| s.choose_voice_set_at(scope, id),
+                &kit(), layer),
         )
+}
+fn voice_toggle(s: &State, v: &AppSettings, key: &str, title: String, field: VoiceToggle) -> El {
+    let scope = s.voice_scope();
+    let on = field.value(v);
+    row().w_full().min_h(26.0).items_center().gap(10.0)
+        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(sk::ink(title.clone()).wrap()))
+        .child(sk::switch_control(key, title, on, scope.is_some(), move |s| s.toggle_voice_at(scope, field, on)))
 }
 fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
     let p = &v.speech.tts;
@@ -538,11 +420,12 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
     });
     let use_title = s.t(tr::ref_voice_enabled());
     use rune_kit::headless::{RadioGroup,RadioItem};
-    let backend_epoch=s.navigation_epoch();
+    let scope = s.voice_scope();
+    let navigation_scope = s.voice_surface_scope();
     let methods = RadioGroup::new("settings-voice-methods")
         .label(if s.locale.as_str()=="ru" {"Способ озвучки"} else {"Voice backend"})
         .orientation(rune::Orientation::Horizontal)
-        .disabled(s.settings_locked())
+        .disabled(scope.is_none())
         .container(row().key("settings-voice-methods")
         .size(332.0, 46.0)
         .padding(4.0)
@@ -596,9 +479,8 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
             }),
         )
         .on_select(move |s:&mut State,_,id| {
-            if s.navigation_epoch()!=backend_epoch || s.page!=Page::Settings || s.settings_ui.tab!=Tab::Section(SettingsArea::Voice) || s.settings_locked(){return;}
             let backend=match id {"telegram"=>TtsBackend::Telegram,"local"=>TtsBackend::Local,"api"=>TtsBackend::Api,_=>return};
-            if s.settings.as_ref().is_some_and(|v|v.values.speech.tts.backend!=backend){s.edit_settings(Edit::Backend(backend));}
+            s.choose_voice_backend_at(scope, backend);
         }).build();
     let status =
         sk::status_pill("settings-voice-enabled-status", enabled_hint.clone(), MUTED).w(240.0);
@@ -606,14 +488,11 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
         .w_full()
         .items_center()
         .gap(12.0)
-        .child(sk::switch(
-            s,
-            "settings-tts-enabled",
-            use_title.clone(),
-            p.enabled,
-            Edit::TtsEnabled(!p.enabled),
-            true,
-        ))
+        .child({
+            let on = p.enabled;
+            sk::switch_control("settings-tts-enabled", use_title.clone(), on, scope.is_some(),
+                move |s| s.toggle_voice_at(scope, VoiceToggle::Enabled, on))
+        })
         .child(
             col()
                 .w(152.0)
@@ -634,17 +513,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
             .child(status)
     };
     let phase = s.engine_ui.service(AiService::Tts);
-    let selected = v.speech.model_for(AiService::Tts);
-    let available = selected.as_ref().is_some_and(|selected| s.hub.speech_available(AiService::Tts, selected));
-    let ready = phase.phase == RuntimePhase::ModelReady
-        && phase
-            .active_model
-            .as_ref()
-            .zip(selected.as_ref())
-            .is_some_and(|(active, selected)| {
-                active.plugin_id == selected.model_id && active.asset_revision.as_deref() == selected.source_key()
-            });
-    let starting = phase.phase == RuntimePhase::Starting;
+    let (_, ready, starting) = s.local_tts_status();
     let (left, runtime_card) = if p.backend == TtsBackend::Local {
         let left = sk::card("settings-local-voice", 17.0, 12.0)
             .child(sk::heading(
@@ -653,40 +522,19 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
                 '\u{f2db}',
                 false,
             ))
-            .child(model_selector(s, v, AiService::Tts, layer))
+            .child(crate::desktop::components::speech_model_picker::view(s, AiService::Tts, layer))
             .child(voice_sets(s, v, layer))
-            .child(toggle(
-                s,
-                "settings-preload",
-                s.t(tr::ref_voice_local_auto()),
-                p.local_auto_load,
-                Edit::Preload(!p.local_auto_load),
-                true,
-            ))
-            .child(toggle(
-                s,
-                "settings-lazy",
-                s.t(tr::ref_voice_local_lazy()),
-                p.local_lazy_init,
-                Edit::LazyInit(!p.local_lazy_init),
-                true,
-            ))
+            .child(voice_toggle(s, v, "settings-preload", s.t(tr::ref_voice_local_auto()), VoiceToggle::Preload))
+            .child(voice_toggle(s, v, "settings-lazy", s.t(tr::ref_voice_local_lazy()), VoiceToggle::LazyInit))
             .child(
                 sk::button_enabled(
                     "settings-restart-tts",
                     s.t(tr::ref_voice_local_restart()),
                     Some('\u{f021}'),
                     false,
-                    !s.preview
-                        && !s.settings_locked()
-                        && available
-                        && ready
-                        && !starting
-                        && p.enabled, |visual| visual
+                    s.local_tts_start_enabled(scope, true), |visual| visual
                 .w_full())
-                .on_press(|s: &mut State| {
-                    s.dispatch(Command::StartLocalTts);
-                }).build(),
+                .on_press(move |s: &mut State| s.start_local_tts_at(scope, true)).build(),
             )
             .child(
                 sk::button(
@@ -695,9 +543,8 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
                     Some('\u{f2db}'),
                     false, |visual| visual
                 .w_full())
-                .on_press(|s: &mut State| {
-                    s.select_settings_tab(Tab::Section(SettingsArea::AiEngine))
-                }).build(),
+                .disabled(navigation_scope.is_none())
+                .on_press(move |s: &mut State| s.open_voice_engine_at(navigation_scope)).build(),
             );
         let (message, color) = if ready {
             (s.t(tr::ref_voice_local_ready()), SUCCESS)
@@ -713,6 +560,8 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
             .as_ref()
             .map(|m| s.t(tr::ref_voice_active_model().arg("model", m.plugin_id.clone())))
             .unwrap_or_else(|| s.t(tr::settings_stopped()));
+        let mut diagnostics = crate::desktop::features::engine::WorkerDiagnostics::project(Some(phase));
+        if !ready && !starting { diagnostics.error = None; } // Already shown in the status pill.
         let right = sk::card("settings-runtime", 17.0, 9.0)
             .min_h(214.0)
             .child(sk::heading(
@@ -723,22 +572,16 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
             ))
             .child(sk::status_pill("settings-tts-status", message, color))
             .child(sk::hint(detail))
+            .children(crate::desktop::components::worker_diagnostics::lines(s, "tts-worker", diagnostics))
             .child(
                 sk::button_enabled(
                     "settings-start-worker",
                     s.t(tr::ref_voice_local_initialize()),
                     Some('\u{f04b}'),
                     true,
-                    !s.preview
-                        && !s.settings_locked()
-                        && p.enabled
-                        && available
-                        && !ready
-                        && !starting, |visual| visual
+                    s.local_tts_start_enabled(scope, false), |visual| visual
                 .w_full())
-                .on_press(|s: &mut State| {
-                    s.dispatch(Command::StartLocalTts);
-                }).build(),
+                .on_press(move |s: &mut State| s.start_local_tts_at(scope, false)).build(),
             )
             .child(sk::hint(s.t(tr::ref_voice_local_model_hint())));
         (left, right)
@@ -747,7 +590,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
     } else {
         super::voice_forms::cloud(s, layer, animate)
     };
-    let value = s.settings_ui.volume_draft.unwrap_or(v.voice.volume.get());
+    let value = s.voice_volume_draft().unwrap_or(v.voice.volume.get());
     let mut k = kit();
     k.c.bg_accent = c(ACCENT);
     k.c.knob = c(TEXT);
@@ -763,6 +606,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
         ))
         .child(
             row()
+                .key(format!("settings-volume-scope-{scope:?}"))
                 .w_full()
                 .h(28.0)
                 .items_center()
@@ -776,17 +620,9 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
                         .hide_label()
                         .fill()
                         .value_text(format!("{value}%"))
-                        .on_change(|s: &mut State, val, done| {
-                            if !s.settings_locked() {
-                                if done {
-                                    s.edit_settings(Edit::Volume(val.round() as u8));
-                                } else {
-                                    s.settings_ui.volume_draft = Some(val.round() as u8);
-                                }
-                            }
-                        })
+                        .on_change(move |s: &mut State, val, done| s.change_voice_volume_at(scope, val, done))
                         .build(&k)
-                        .disabled(s.settings_locked()),
+                        .disabled(scope.is_none()),
                 )
                 .child(
                     row()
@@ -795,14 +631,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
                         .child(sk::ink(format!("{value}%"))),
                 ),
         )
-        .child(toggle(
-            s,
-            "settings-chat-voice",
-            s.t(tr::ref_voice_output_chat()),
-            v.voice.in_launcher,
-            Edit::VoiceInChat(!v.voice.in_launcher),
-            true,
-        ));
+        .child(voice_toggle(s, v, "settings-chat-voice", s.t(tr::ref_voice_output_chat()), VoiceToggle::Launcher));
     let mut right = col().key("settings-voice-runtime-column").gap(16.0).child(runtime_card);
     if p.backend != TtsBackend::Telegram {
         right = right.child(output);
@@ -899,18 +728,16 @@ fn operation_status(s: &State, active: Tab) -> Option<sk::HeaderFeedback> {
     }
     if api && s.api_ui.busy() {
         return Some(sk::HeaderFeedback::Message(
-            s.t(if s.api_ui.checking.is_some() { tr::api_checking() } else { tr::api_saving() }), MUTED));
+            s.t(if s.api_ui.checking().is_some() { tr::api_checking() } else { tr::api_saving() }), MUTED));
     }
-    if s.settings_ui.pending.is_some() || s.pending_language.is_some()
-        || s.settings.as_ref().is_some_and(|snapshot| snapshot.persistence == PersistenceState::Pending)
-    {
+    if s.settings_save_pending() {
         return Some(sk::HeaderFeedback::Saving(s.t(tr::ref_settings_saving())));
     }
     None
 }
 
-fn page_header(s: &State) -> El {
-    rune::memo("settings-page-header", s.locale.as_str(), || {
+fn page_header(s: &State, lease: super::super::shell_route::MountLease) -> El {
+    rune::memo("settings-page-header", (s.locale.as_str(), lease.epoch()), || {
         let header = col()
             .grow(1.0)
             .min_w(0.0)
@@ -933,9 +760,7 @@ fn page_header(s: &State) -> El {
                     s.t(tr::ref_sandbox_header_guide()),
                     None,
                     false, std::convert::identity)
-                .on_press(|s: &mut State| {
-                    s.open_guide()
-                }).build(),
+                .on_press(move |s: &mut State| { if s.admits_mount(lease) { s.open_guide(); } }).build(),
             )
             .child(
                 sk::button(
@@ -943,7 +768,7 @@ fn page_header(s: &State) -> El {
                     s.t(tr::ref_sandbox_header_wiki()),
                     None,
                     false, std::convert::identity)
-                .on_press(|s: &mut State| s.navigate(Page::Wiki)).build(),
+                .on_press(move |s: &mut State| { if s.admits_mount(lease) { s.navigate(Page::Wiki); } }).build(),
             )
             .child(
                 sk::button(
@@ -951,7 +776,7 @@ fn page_header(s: &State) -> El {
                     s.t(tr::ref_sandbox_header_home()),
                     None,
                     false, std::convert::identity)
-                .on_press(|s: &mut State| s.navigate(Page::Home)).build(),
+                .on_press(move |s: &mut State| { if s.admits_mount(lease) { s.navigate(Page::Home); } }).build(),
             )
             .child(
                 sk::button(
@@ -966,12 +791,9 @@ fn page_header(s: &State) -> El {
 }
 
 pub fn view(s: &State, animate: bool) -> El {
+    let Some(nav) = s.settings_navigation() else { return el(); };
     let values = s.settings.as_ref().map(|s| &s.values);
-    let active = if s.settings_ui.tab.visible(values) {
-        s.settings_ui.tab
-    } else {
-        Tab::General
-    };
+    let active = nav.active;
     let mut layer = Vec::new();
     let content = match (active, values) {
         (Tab::Section(SettingsArea::Language), _) => language(s, &mut layer),
@@ -1000,7 +822,7 @@ pub fn view(s: &State, animate: bool) -> El {
         .border(1.0, c(SETTINGS_BORDER))
         .padding(14.0)
         .gap(14.0)
-        .child(tabs(s, active, values))
+        .child(tabs(s, &nav))
         .child(section_header(s, active));
     let section = if matches!(active, Tab::Section(SettingsArea::Api | SettingsArea::Characters)) {
         content
@@ -1026,7 +848,7 @@ pub fn view(s: &State, animate: bool) -> El {
         .gap(20.0)
         .fill(c(BACKGROUND))
         .child(
-            page_header(s),
+            page_header(s, nav.lease),
         )
         .child(workspace);
     rune_kit::root(page, layer)

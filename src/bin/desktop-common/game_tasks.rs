@@ -1,8 +1,13 @@
 #[cfg(feature = "rune-ui")]
-use super::contracts::SeaBattleView;
+use super::contracts::game::{Action, Completion, Observation, Request, Scope, WatchLease};
+#[cfg(feature = "rune-ui")]
+use neuromita::{games::{GameId, UserGameCommand}, presentation::GameSnapshot};
+#[cfg(feature = "rune-ui")]
+use std::sync::Arc;
 use super::contracts::Update;
+#[cfg(not(feature = "rune-ui"))]
+use neuromita::character::CharacterId;
 use neuromita::{
-    character::CharacterId,
     game_link::GameLinkHandle,
     presentation::{CharactersPresenter, ChessAction, GuiPresenter},
     request::GameActions,
@@ -12,9 +17,10 @@ pub(super) struct GameTasks<'a> {
     characters: &'a CharactersPresenter,
     #[cfg(feature = "rune-ui")]
     actions: &'a GameActions,
+    #[cfg(not(feature = "rune-ui"))]
     chess_character: CharacterId,
     #[cfg(feature = "rune-ui")]
-    sea_battle: Option<(CharacterId, SeaBattleView)>,
+    watches: [Option<GameWatch>; 2],
     #[cfg(feature = "rune-ui")]
     link: Option<GameLinkHandle>,
     #[cfg(feature = "rune-ui")]
@@ -22,10 +28,22 @@ pub(super) struct GameTasks<'a> {
     #[cfg(feature = "rune-ui")]
     sessions: Option<usize>,
 }
+#[cfg(feature = "rune-ui")]
+struct GameWatch {
+    scope: Scope,
+    lease: WatchLease,
+    last: Option<Arc<GameSnapshot>>,
+}
+
+#[cfg(feature = "rune-ui")]
+fn index(kind: GameId) -> usize {
+    match kind { GameId::Chess => 0, GameId::SeaBattle => 1 }
+}
+
 impl<'a> GameTasks<'a> {
     pub(super) fn new(
         api: &'a GuiPresenter,
-        character: CharacterId,
+        #[cfg(not(feature = "rune-ui"))] character: CharacterId,
         link: Option<GameLinkHandle>,
     ) -> Self {
         #[cfg(feature = "rune-ui")]
@@ -38,9 +56,10 @@ impl<'a> GameTasks<'a> {
             characters: &api.characters,
             #[cfg(feature = "rune-ui")]
             actions: &api.games,
+            #[cfg(not(feature = "rune-ui"))]
             chess_character: character,
             #[cfg(feature = "rune-ui")]
-            sea_battle: None,
+            watches: [None, None],
             #[cfg(feature = "rune-ui")]
             link,
             #[cfg(feature = "rune-ui")]
@@ -58,6 +77,7 @@ impl<'a> GameTasks<'a> {
         #[cfg(not(feature = "rune-ui"))]
         let _ = publish;
     }
+    #[cfg(not(feature = "rune-ui"))]
     pub(super) async fn chess(
         &mut self,
         character: CharacterId,
@@ -76,63 +96,69 @@ impl<'a> GameTasks<'a> {
         publish(Update::Chess(result));
     }
     #[cfg(feature = "rune-ui")]
-    pub(super) async fn sea_battle(
-        &mut self,
-        id: CharacterId,
-        action: Option<(
-            Option<neuromita::games::GameKey>,
-            neuromita::games::UserGameCommand,
-        )>,
-        publish: &impl Fn(Update),
-    ) {
-        if self
-            .sea_battle
-            .as_ref()
-            .is_none_or(|(current, _)| *current != id)
-            && action.is_some()
-        {
-            publish(Update::SeaBattle(
-                id,
-                true,
-                Err("Sea Battle selection changed".into()),
-            ));
-            return;
-        }
+    pub(super) async fn execute(&mut self, request: Request, publish: &impl Fn(Update)) {
+        let Request { scope, ticket, action } = request;
+        let slot = &mut self.watches[index(scope.kind)];
         let result = match action {
-            None => self
-                .actions
-                .view(id)
-                .await
-                .map(|receipt| (SeaBattleView::from(receipt), None)),
-            Some((key, command)) => {
-                self.actions
-                    .command_at(id, key, command)
-                    .await
+            Action::Inspect(lease) => {
+                if !lease.live() { return; }
+                *slot = Some(GameWatch { scope, lease, last: None });
+                self.actions.view(scope.character).await.map(|receipt| (receipt, None)).map_err(|error| error.to_string())
+            }
+            _ if slot.as_ref().is_none_or(|watch| watch.scope != scope) => {
+                publish(Update::Game(scope, Observation::Completed {
+                    ticket, result: Completion::Failed { error: "Game window binding changed".into(), current: None },
+                }));
+                return;
+            }
+            Action::Chess { at, action } if scope.kind == GameId::Chess
+                && !matches!(&action, ChessAction::Inspect) => self.characters
+                    .chess_action_at(scope.character, action, at).await
+                    .map(|receipt| (receipt, None)).map_err(|error| error.to_string()),
+            Action::SeaBattle { at, action } if scope.kind == GameId::SeaBattle
+                && !matches!(&action, UserGameCommand::Chess(_)) => self.actions
+                    .command_at_position(scope.character, at, action).await
                     .map(|outcome| {
-                        let error = outcome
-                            .reaction
-                            .and_then(Result::err)
-                            .map(|error| error.to_string());
-                        (SeaBattleView::from(outcome.receipt), error)
-                    })
+                        let warning = outcome.reaction.and_then(Result::err).map(|error| error.to_string());
+                        (outcome.receipt, warning)
+                    }).map_err(|error| error.to_string()),
+            _ => Err("Game action does not match window kind".into()),
+        }.map(|(receipt, warning)| (Arc::new(GameSnapshot::from(receipt)), warning));
+        let watch = slot.as_mut().expect("admitted game binding");
+        let result = match result {
+            Ok((snapshot, warning)) => {
+                watch.last = watch.lease.live().then(|| snapshot.clone());
+                Completion::Applied { snapshot, warning }
+            }
+            Err(error) => {
+                // A failed command may follow an external or partially committed owner change.
+                // Re-read before publishing the terminal receipt, not as a second UI operation.
+                let current = self.actions.view(scope.character).await.ok()
+                    .map(|receipt| Arc::new(GameSnapshot::from(receipt)));
+                watch.last = if watch.lease.live() { current.clone() } else { None };
+                Completion::Failed { error, current }
+            }
+        };
+        publish(Update::Game(scope, Observation::Completed { ticket, result }));
+    }
+
+    #[cfg(feature = "rune-ui")]
+    async fn refresh_watch(actions: &GameActions, watch: &mut GameWatch, publish: &impl Fn(Update)) {
+        if !watch.lease.live() { watch.last = None; return; }
+        if let Ok(receipt) = actions.view(watch.scope.character).await {
+            if !watch.lease.live() { watch.last = None; return; }
+            let snapshot = Arc::new(GameSnapshot::from(receipt));
+            if watch.last.as_ref() != Some(&snapshot) {
+                watch.last = Some(snapshot.clone());
+                publish(Update::Game(watch.scope, Observation::Snapshot(snapshot)));
             }
         }
-        .map_err(|error| error.to_string());
-        if let Ok((view, _)) = &result {
-            self.sea_battle = Some((id, view.clone()));
-        }
-        publish(Update::SeaBattle(id, true, result));
     }
+
     #[cfg(feature = "rune-ui")]
     pub(super) async fn refresh(&mut self, publish: &impl Fn(Update)) {
-        if let Some((id, previous)) = self.sea_battle.as_mut()
-            && let Ok(receipt) = self.actions.view(*id).await
-        {
-            let view = SeaBattleView::from(receipt);
-            if *previous != view {
-                *previous = view.clone();
-                publish(Update::SeaBattle(*id, false, Ok((view, None))));
-            }
+        for watch in self.watches.iter_mut().flatten() {
+            Self::refresh_watch(self.actions, watch, publish).await;
         }
     }
     pub(super) async fn connections_changed(

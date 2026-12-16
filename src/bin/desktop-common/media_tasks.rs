@@ -47,6 +47,7 @@ impl<'a> MediaTasks<'a> {
         self.publish(publish);
     }
 
+    #[cfg(not(feature = "rune-ui"))]
     pub(super) async fn speech_session_enabled(
         &mut self,
         enabled: bool,
@@ -65,19 +66,26 @@ impl<'a> MediaTasks<'a> {
         if let Err(error) = result {
             publish(Update::AdminError(error));
         }
-        publish(Update::SpeechSessionStatus(self.api.speech.snapshot()));
+        publish(Update::speech_session(self.api.speech.observation()));
     }
 
     pub(super) async fn chat_speech_toggle(
         &mut self,
+        #[cfg(feature = "rune-ui")] ticket: Uuid,
         origin: ChatOrigin,
+        #[cfg(feature = "rune-ui")] expected: neuromita::audio::controller::SpeechSessionStamp,
         enabled: bool,
         selected: ChatSelection,
         publish: &impl Fn(Update),
     ) {
         if origin.selection() != selected {
+            #[cfg(feature = "rune-ui")]
+            publish(Update::ChatSpeechReceipt(ticket, origin, Err("Speech selection changed".into())));
             return;
         }
+        #[cfg(feature = "rune-ui")]
+        let result = self.api.selection.set_vad_capture_at(origin.selection(), expected, enabled).await;
+        #[cfg(not(feature = "rune-ui"))]
         let result = if enabled {
             self.api
                 .selection
@@ -87,17 +95,33 @@ impl<'a> MediaTasks<'a> {
             self.api.selection.stop_capture().await;
             Ok(())
         };
-        if let Err(error) = result {
-            publish(Update::ChatError(origin, error));
-        }
-        publish(Update::SpeechSessionStatus(self.api.speech.snapshot()));
+        #[cfg(not(feature = "rune-ui"))]
+        if let Err(error) = result { publish(Update::ChatError(origin, error)); }
+        publish(Update::speech_session(self.api.speech.observation()));
+        #[cfg(feature = "rune-ui")]
+        publish(Update::ChatSpeechReceipt(ticket, origin, result));
     }
 
+    #[cfg(not(feature = "rune-ui"))]
     pub(super) async fn speech_push_to_talk(&mut self, pressed: bool, publish: &impl Fn(Update)) {
         if let Err(error) = self.api.selection.press(pressed).await
             && pressed
         {
             publish(Update::AdminError(error));
+        }
+    }
+
+    #[cfg(feature = "rune-ui")]
+    pub(super) async fn speech_push_to_talk(&mut self, intent: super::contracts::SpeechHold, publish: &impl Fn(Update)) {
+        use super::contracts::SpeechHold;
+        match intent {
+            SpeechHold::Begin { hold, origin, session } => {
+                if let Err(error) = self.api.selection.begin_speech_hold(origin.selection(), session, hold).await {
+                    publish(Update::AdminError(error));
+                }
+                publish(Update::speech_session(self.api.speech.observation()));
+            }
+            SpeechHold::End { hold } => self.api.selection.end_speech_hold(hold).await,
         }
     }
 

@@ -8,8 +8,16 @@ use super::{ChatPresenter,ChatScope,ChatSelection,ChatSelectionPresenter,Convers
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum GroupPhase { Waiting, Running, Completed, Cancelled, Failed(String) }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GroupAttemptId(uuid::Uuid);
+
+impl GroupAttemptId {
+    pub fn fresh() -> Self { Self(uuid::Uuid::new_v4()) }
+}
+
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct GroupTurn {
+    pub attempt: GroupAttemptId,
     pub scope:ChatScope,
     pub timeline:TimelineSelection,
     pub input:EventId,
@@ -33,9 +41,9 @@ impl GroupDialogue {
     pub fn new()->Self { Self{updates:watch::channel(None).0,active:Arc::new(Mutex::new(None))} }
     pub fn snapshot(&self)->Option<GroupTurn> { self.updates.borrow().clone() }
     pub fn observe(&self)->watch::Receiver<Option<GroupTurn>> { self.updates.subscribe() }
-    pub fn cancel(&self,expected:ChatSelection)->Result<(),String> {
+    pub fn cancel(&self, scope: ChatScope, attempt: GroupAttemptId) -> Result<(), String> {
         let active=self.active.lock().expect("group turn mutex poisoned");
-        if !self.snapshot().is_some_and(|turn|turn.scope.selection==expected && turn.busy()) {return Err("No active group turn for this selection".into());}
+        if !self.snapshot().is_some_and(|turn| turn.scope == scope && turn.attempt == attempt && turn.busy()) { return Err("Group attempt is no longer active".into()); }
         active.as_ref().ok_or("Group turn is no longer active")?.cancel();
         Ok(())
     }
@@ -55,13 +63,13 @@ impl GroupDialogue {
         Ok(input)
     }
 
-    pub fn retry(&self, scope: ChatScope, chat: ChatPresenter, conversation: ConversationPresenter,
+    pub fn retry(&self, scope: ChatScope, attempt: GroupAttemptId, chat: ChatPresenter, conversation: ConversationPresenter,
         selection: Arc<ChatSelectionPresenter>, stop: CancellationToken,
         playback: tokio::sync::mpsc::Sender<(ChatSelection, RequestHandle)>,
     ) -> Result<(), String> {
         let mut active = self.active.lock().expect("group turn mutex poisoned");
         if active.is_some() { return Err("Previous group turn is still finishing".into()); }
-        let previous = self.snapshot().filter(|turn| turn.scope == scope && turn.retryable && !turn.busy())
+        let previous = self.snapshot().filter(|turn| turn.scope == scope && turn.attempt == attempt && turn.retryable && !turn.busy())
             .ok_or("No failed group turn to retry")?;
         let (fence, members) = conversation.group_retry_plan(&previous)?;
         self.launch(&mut active, scope, previous.input, fence, members, chat, conversation, selection, stop, playback);
@@ -75,7 +83,7 @@ impl GroupDialogue {
     ) {
         let cancel = stop.child_token();
         *active = Some(cancel.clone());
-        let turn = GroupTurn { scope, timeline: fence.selection, input, speaker: members[0],
+        let turn = GroupTurn { attempt: GroupAttemptId::fresh(), scope, timeline: fence.selection, input, speaker: members[0],
             request: None, phase: GroupPhase::Waiting, retryable: false };
         self.updates.send_replace(Some(turn.clone()));
         let owner = self.clone();
@@ -126,5 +134,46 @@ impl GroupDialogue {
         turn.retryable = matches!(phase, GroupPhase::Cancelled | GroupPhase::Failed(_))
             && selection.scope() == turn.scope && conversation.group_retry_plan(&turn).is_ok();
         turn.phase=phase;self.updates.send_replace(Some(turn));*active=None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{identity::BranchId, presentation::ChatRoster};
+
+    #[test]
+    fn cancel_targets_attempt_not_reused_input_or_speaker() {
+        let owner = GroupDialogue::new();
+        let scope = ChatScope {
+            selection: ChatSelection { character: CharacterId::Crazy, revision: 1 },
+            roster: ChatRoster::new([CharacterId::Crazy, CharacterId::Kind]).unwrap(),
+        };
+        let mut turn = GroupTurn {
+            attempt: GroupAttemptId::fresh(), scope,
+            timeline: TimelineSelection { branch_id: BranchId::new(), generation: 1 },
+            input: EventId::new(), speaker: CharacterId::Crazy, request: None,
+            phase: GroupPhase::Waiting, retryable: false,
+        };
+        let first = turn.attempt;
+        let first_token = CancellationToken::new();
+        *owner.active.lock().unwrap() = Some(first_token.clone());
+        owner.updates.send_replace(Some(turn.clone()));
+        turn.speaker = CharacterId::Kind;
+        turn.phase = GroupPhase::Running;
+        owner.updates.send_replace(Some(turn.clone()));
+        assert!(owner.cancel(scope, first).is_ok());
+        assert!(first_token.is_cancelled());
+
+        let second_token = CancellationToken::new();
+        turn.attempt = GroupAttemptId::fresh();
+        *owner.active.lock().unwrap() = Some(second_token.clone());
+        owner.updates.send_replace(Some(turn.clone()));
+        assert!(owner.cancel(scope, first).is_err());
+        let foreign = ChatScope { roster: ChatRoster::single(CharacterId::Crazy), ..scope };
+        assert!(owner.cancel(foreign, turn.attempt).is_err());
+        assert!(!second_token.is_cancelled());
+        assert!(owner.cancel(scope, turn.attempt).is_ok());
+        assert!(second_token.is_cancelled());
     }
 }

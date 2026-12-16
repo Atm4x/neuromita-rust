@@ -10,6 +10,7 @@ pub(crate) enum DownloadChange {
 
 pub(crate) struct DownloadUi {
     current: Option<(String, i32, bool)>,
+    cancel_target: Option<uuid::Uuid>,
     summary: LiveText,
     percent_text: LiveText,
     fraction: Live<f32>,
@@ -20,6 +21,7 @@ impl Default for DownloadUi {
     fn default() -> Self {
         Self {
             current: None,
+            cancel_target: None,
             summary: LiveText::new(""),
             percent_text: LiveText::new(""),
             fraction: Live::new(0.0),
@@ -52,12 +54,23 @@ impl DownloadUi {
     }
 
     pub(crate) fn set(&mut self, next: Option<(String, i32, bool)>) -> DownloadChange {
-        if self.current == next {
+        self.observe(next, None)
+    }
+
+    pub(crate) fn cancel_target(&self) -> Option<uuid::Uuid> {
+        self.cancel_target
+    }
+
+    pub(crate) fn observe(&mut self, next: Option<(String, i32, bool)>, cancel_target: Option<uuid::Uuid>) -> DownloadChange {
+        let cancel_target = cancel_target.filter(|_| next.as_ref().is_some_and(|v| v.2));
+        let target_changed = self.cancel_target != cancel_target;
+        if self.current == next && !target_changed {
             return DownloadChange::Unchanged;
         }
         let old_active = self.active();
         let old_determinate = self.determinate();
         self.current = next;
+        self.cancel_target = cancel_target;
         let (summary, percent) = self
             .current
             .as_ref()
@@ -67,7 +80,7 @@ impl DownloadUi {
         if self.fraction.snap((percent as f32 / 100.0).clamp(0.0, 1.0)) {
             self.paint.bump();
         }
-        if old_active != self.active() || old_determinate != self.determinate() {
+        if target_changed || old_active != self.active() || old_determinate != self.determinate() {
             DownloadChange::Structural
         } else {
             DownloadChange::Visual

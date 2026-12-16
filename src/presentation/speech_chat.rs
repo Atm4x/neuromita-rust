@@ -1,5 +1,5 @@
 //! Application-owned speech transcript composition and submission.
-//! Slint and MCP are views/controllers of the same Presenter, not event owners.
+//! Rune and MCP are views/controllers of the same Presenter, not event owners.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -272,11 +272,11 @@ impl SpeechChatPresenter {
 
     pub fn group_snapshot(&self) -> Option<super::GroupTurn> { self.group.snapshot() }
     pub fn observe_group(&self) -> watch::Receiver<Option<super::GroupTurn>> { self.group.observe() }
-    pub async fn cancel_group(&self, expected: ChatSelection) -> Result<(), String> {
-        self.selection.run_fenced(expected, || self.group.cancel(expected)).await
+    pub async fn cancel_group(&self, expected: ChatSelection, attempt: super::GroupAttemptId) -> Result<(), String> {
+        self.selection.run_fenced(expected, || self.group.cancel(self.selection.scope(), attempt)).await
     }
-    pub async fn retry_group(&self, expected: ChatSelection) -> Result<(), String> {
-        self.selection.run_fenced(expected, || self.group.retry(self.selection.scope(), self.chat.clone(), self.conversation.clone(), self.selection.clone(), self.stop.clone(), self.playback.clone())).await
+    pub async fn retry_group(&self, expected: ChatSelection, attempt: super::GroupAttemptId) -> Result<(), String> {
+        self.selection.run_fenced(expected, || self.group.retry(self.selection.scope(), attempt, self.chat.clone(), self.conversation.clone(), self.selection.clone(), self.stop.clone(), self.playback.clone())).await
     }
 
     pub async fn attach_file(&self, expected: ChatSelection, text: String, source: &std::path::Path) -> Result<crate::identity::EventId, String> {
@@ -712,6 +712,27 @@ mod tests {
         assert!(gui.speech_chat.snapshot().draft.is_empty());
         for member in roster.members(){let messages=gui.conversation.snapshot(member).await.unwrap().messages;assert_eq!(messages.iter().filter(|m|m.event_id==turn.input&&m.content=="group voice").count(),1);}
         assert!(!gui.conversation.snapshot(CharacterId::Cappie).await.unwrap().messages.iter().any(|m|m.event_id==turn.input));
+        assert!(turn.retryable);
+        assert!(gui.speech_chat.retry_group(scope.selection, super::super::GroupAttemptId::fresh()).await.is_err());
+        gui.speech_chat.retry_group(scope.selection, turn.attempt).await.unwrap();
+        let retried = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(next) = watch.borrow_and_update().clone() {
+                    if next.attempt != turn.attempt && !next.busy() { break next; }
+                }
+                watch.changed().await.unwrap();
+            }
+        }).await.unwrap();
+        assert_eq!(retried.input, turn.input);
+        assert_eq!(retried.timeline, turn.timeline);
+        assert!(retried.retryable);
+        assert!(gui.speech_chat.retry_group(scope.selection, turn.attempt).await.is_err());
+        assert_eq!(gui.speech_chat.group_snapshot().unwrap(), retried);
+        for member in roster.members() {
+            let messages = gui.conversation.snapshot(member).await.unwrap().messages;
+            assert_eq!(messages.iter().filter(|m| m.event_id == turn.input).count(), 1);
+        }
+        let turn = retried;
         let fence=gui.conversation.current_fence().unwrap();
         let preview=gui.conversation.preview_scope_change(scope,fence,ConversationChange::ReviseMessage(turn.input,"edited shared voice".into())).await.unwrap();
         gui.conversation.apply_change(preview).unwrap();
@@ -720,7 +741,7 @@ mod tests {
         let preview=gui.conversation.preview_scope_change(scope,fence,ConversationChange::HideMessage(turn.input)).await.unwrap();
         gui.conversation.apply_change(preview).unwrap();
         for member in roster.members(){assert!(!gui.conversation.snapshot(member).await.unwrap().messages.iter().any(|m|m.event_id==turn.input));}
-        assert!(gui.speech_chat.retry_group(scope.selection).await.is_err(),"hidden input must not be retried");
+        assert!(gui.speech_chat.retry_group(scope.selection, turn.attempt).await.is_err(),"hidden input must not be retried");
         app.shutdown().await.unwrap();std::fs::remove_dir_all(root).unwrap();
     }
 

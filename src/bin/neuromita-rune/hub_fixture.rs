@@ -1,5 +1,5 @@
 //! Isolated UI test data. Never used by a live profile or installation command.
-use super::hub_state::*;
+use super::{hub_state::Hub, model_catalog::{Backend, Card, Key, Model, ModelCatalog, Package, Receipt}};
 use neuromita::{
     ai_runtime::{
         AiService, native_model::NativeBackend, native_worker_package::IndexedModelReadiness,
@@ -9,8 +9,8 @@ use neuromita::{
 };
 
 pub fn fixture() -> Hub {
-    let mut hub = Hub::new();
-    hub.loaded = true;
+    let mut cards = Vec::new();
+    let mut packages = Vec::new();
     for (id, title, category, version, models, backend, installed) in [
         (
             "f5-tts",
@@ -181,7 +181,7 @@ pub fn fixture() -> Hub {
                 errors: vec![],
             }]
         };
-        hub.cards.push(Card {
+        cards.push(Card {
             key: Some(key.clone()),
             id: id.into(),
             category: category.into(),
@@ -197,7 +197,7 @@ pub fn fixture() -> Hub {
             issue: None,
             version: Some(version.into()), bytes: Some(24 * 1024 * 1024), update_available: false,
         });
-        hub.packages.push(Package {
+        packages.push(Package {
             key,
             title: title.into(),
             version: version.into(),
@@ -226,7 +226,7 @@ pub fn fixture() -> Hub {
             false,
         ),
     ] {
-        hub.cards.push(Card {
+        cards.push(Card {
             key: None,
             id: id.into(),
             category: "core".into(),
@@ -243,5 +243,5 @@ pub fn fixture() -> Hub {
             version: None, bytes: None, update_available: false,
         });
     }
-    hub
+    Hub::with_fixture_catalog(ModelCatalog::fixture(cards, packages))
 }

@@ -76,13 +76,6 @@ fn main() {
         &output.join("bundled-worker-metadata.rs"),
         "BUNDLED_WORKER_METADATA",
     );
-    #[cfg(feature = "gui")]
-    slint_build::compile_with_config(
-        "ui/app.slint",
-        slint_build::CompilerConfiguration::new()
-            .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles),
-    )
-    .expect("compile desktop interface");
 }
 
 fn bundle_files(root: &std::path::Path, output: &std::path::Path, constant: &str) {

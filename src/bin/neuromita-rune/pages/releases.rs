@@ -4,7 +4,7 @@ use super::super::{
     state::{Page, State},
     theme::*,
 };
-use crate::desktop_common::contracts::Command;
+use super::super::{features::releases::Surface, release_state::ReleaseIntent};
 use neuromita::presentation::ReleaseLoadState;
 use rune::{El, ScrollSpec, col, row};
 pub fn view(s: &State) -> El {
@@ -14,12 +14,13 @@ pub fn view(s: &State) -> El {
 const RELEASE_LAYER: rune::present::RetainedLayerId = rune::present::RetainedLayerId(0x4e4d_0001);
 
 fn view_impl(s: &State, retained: bool) -> El {
-    let epoch=s.navigation_epoch();
+    let Some(feed)=s.release_read(Surface::Full) else { return rune::el(); };
+    let binding=feed.binding;
     let mut list = col().w_full().gap(12.0);
-    if s.release_ui.snapshot().records.is_empty() || matches!(s.release_ui.snapshot().state,ReleaseLoadState::Loading|ReleaseLoadState::Failed(_)) {
+    if feed.records.is_empty() || matches!(feed.state,ReleaseLoadState::Loading|ReleaseLoadState::Failed(_)) {
         list = list.child(
             panel().padding(22.0).child(
-                body(match &s.release_ui.snapshot().state {
+                body(match feed.state {
                     ReleaseLoadState::Loading => s.t(strings::releases_loading()),
                     ReleaseLoadState::Failed(error) => error.to_string(),
                     _ => s.t(strings::releases_empty()),
@@ -28,10 +29,10 @@ fn view_impl(s: &State, retained: bool) -> El {
             ),
         );
     }
-    for record in s.release_ui.snapshot().records.iter() {
+    for record in feed.records.iter() {
         let open_id = record.id.clone();
         let id=record.id.clone();
-        let expanded=s.release_ui.expanded()==Some(id.as_str());
+        let expanded=feed.expanded==Some(id.as_str());
         let local=|ru:&str,en:&str|if s.locale.as_str()=="ru"{ru.to_owned()}else{en.to_owned()};
         list = list.child(
             panel()
@@ -47,9 +48,9 @@ fn view_impl(s: &State, retained: bool) -> El {
                         .children(record.prerelease.then(||eyebrow(local("Предрелиз","Prerelease")))),
                 )
                 .child(body(if expanded{&record.details}else{&record.summary}).wrap_anywhere().selectable(true))
-                .child(row().justify_end().gap(8.0).child(button(&format!("release-details-{id}"),if expanded{local("Свернуть","Collapse")}else{local("Подробнее","Details")}, std::convert::identity).on_press(move|s:&mut State,tx:&mut rune::Tx|s.toggle_release_details(epoch,&id,tx)).build()).child(
+                .child(row().justify_end().gap(8.0).child(button(&format!("release-details-{id}"),if expanded{local("Свернуть","Collapse")}else{local("Подробнее","Details")}, std::convert::identity).on_press(move|s:&mut State,tx:&mut rune::Tx|s.release_intent(binding,ReleaseIntent::Toggle(&id),tx)).build()).child(
                     button(&format!("release-open-{}",record.id), s.t(strings::releases_open()), std::convert::identity).on_press(
-                        move |s: &mut State, tx: &mut rune::Tx| s.open_release(Page::Releases,epoch,&open_id,tx),
+                        move |s: &mut State, tx: &mut rune::Tx| s.release_intent(binding,ReleaseIntent::Open(&open_id),tx),
                     ).build(),
                 )),
         );
@@ -77,9 +78,9 @@ fn view_impl(s: &State, retained: bool) -> El {
                 .child(header(s, Page::Releases, s.t(strings::releases_subtitle())).grow(1.0))
                 .child(
                     button("refresh-releases", s.t(strings::refresh()), std::convert::identity)
-                        .disabled(!s.engine_live() || matches!(s.release_ui.snapshot().state,ReleaseLoadState::Loading))
-                        .on_press(|s: &mut State| {
-                            s.dispatch(Command::RefreshReleases);
+                        .disabled(!feed.can_refresh)
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            s.release_intent(binding,ReleaseIntent::Refresh,tx);
                         }).build(),
                 ),
         )
@@ -136,6 +137,153 @@ mod retained_tests {
         }
         (count,max,bounds)
     }
+    fn release_control_runtime(count: usize, retained: bool) -> Runtime<State> {
+        let view: fn(&State, &mut Cx<State>) -> El = if retained {
+            super::super::super::view
+        } else {
+            full
+        };
+        let mut rt = Runtime::new(fixture(count), view, (1120., 680.), Env::new(true, 1.25));
+        rt.set_paint_keep_strict(true);
+        rt.add_font(include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        settle(&mut rt);
+        rt.frame(0.016);
+        assert!(!rt.settled());
+        for i in 0..rt.images.pages.len() {
+            rt.images.drain_page_uploads(i, false, |_, _, _, _, _| {});
+        }
+        assert!(rt.images.dirty_images().is_none());
+        rt
+    }
+
+    fn assert_release_control_pixels(a: &mut Runtime<State>, b: &mut Runtime<State>, px: [u32; 2], phase: &str) {
+        let ai = a.instances().to_vec();
+        let bi = b.instances().to_vec();
+        let diff = compare_pixels(&raster(a, &ai, px), &raster(b, &bi, px), px);
+        println!("{phase}: pixels={diff:?}, clocks={:?}, scroll={:?}",
+            (a.clock(), b.clock()), (a.scroll_offset_f64("release-scroll"), b.scroll_offset_f64("release-scroll")));
+        assert_eq!(a.scroll_offset_f64("release-scroll"), b.scroll_offset_f64("release-scroll"), "{phase}");
+        assert_eq!(diff, (0, 0, None), "{phase}");
+        assert_eq!(a.paint_keep_mismatches(), 0, "{phase}");
+        assert_eq!(b.paint_keep_mismatches(), 0, "{phase}");
+    }
+
+    #[test]
+    fn rune_release_ordinary_resize_control() {
+        let mut rt = release_control_runtime(30, false);
+        assert!(rt.present_layer_content(RELEASE_LAYER).is_none());
+        rt.set_viewport((1040., 640.), 1.25);
+        settle(&mut rt);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+    }
+
+    fn finish_notch(a: &mut Runtime<State>, b: &mut Runtime<State>) {
+        for frame in 0..=120 {
+            let active = (a.animating(), b.animating());
+            if frame == 0 || active == (false, false) {
+                println!("notch frame +{frame}: animating={active:?}");
+            }
+            if active == (false, false) {
+                return;
+            }
+            assert!(frame < 120, "notch still animating after 120 frames: {active:?}");
+            a.frame(1.0 / 120.0);
+            b.frame(1.0 / 120.0);
+        }
+    }
+
+    fn release_notch_control(retained: bool, arm: bool, post_landing: bool) {
+        let px = [1400, 850];
+        let mut a = release_control_runtime(100, retained);
+        let mut b = release_control_runtime(100, false);
+        assert_release_control_pixels(&mut a, &mut b, px, "before wheel");
+        if arm {
+            a.present_arm_pose_headless(px).unwrap();
+        }
+        let (_, y) = a.find("release-scroll").unwrap();
+        for rt in [&mut a, &mut b] {
+            assert!(rt.wheel_glide());
+            rt.wheel_event(rune::WheelEvent::new(0., -120.).at(650., y).notch(true));
+        }
+        if arm {
+            let plan = a.present_step_pose_headless(px).unwrap();
+            assert_eq!(plan.layer_id, RELEASE_LAYER);
+        } else {
+            a.frame(1.0 / 120.0);
+        }
+        b.frame(1.0 / 120.0);
+        println!("matched first step: clocks={:?} scroll={:?}",
+            (a.clock(), b.clock()), (a.scroll_offset_f64("release-scroll"), b.scroll_offset_f64("release-scroll")));
+        for rt in [&mut a, &mut b] { settle(rt); }
+        assert!(b.scroll_offset_f64("release-scroll").unwrap().1 > 0.);
+        if post_landing {
+            let ai = a.instances().to_vec();
+            let bi = b.instances().to_vec();
+            let landing = compare_pixels(&raster(&mut a, &ai, px), &raster(&mut b, &bi, px), px);
+            let clocks = (a.clock(), b.clock());
+            let offsets = (a.scroll_offset_f64("release-scroll"), b.scroll_offset_f64("release-scroll"));
+            println!("landing diagnostic: pixels={landing:?}, clocks={clocks:?}, scroll={offsets:?}, animating={:?}", (a.animating(), b.animating()));
+            a.frame(0.0);
+            b.frame(0.0);
+            assert_eq!((a.clock(), b.clock()), clocks);
+            assert_eq!((a.scroll_offset_f64("release-scroll"), b.scroll_offset_f64("release-scroll")), offsets);
+            assert_release_control_pixels(&mut a, &mut b, px, "zero-time post-landing control");
+        } else {
+            finish_notch(&mut a, &mut b);
+            assert_release_control_pixels(&mut a, &mut b, px, "after matched notch");
+        }
+    }
+
+    #[test]
+    fn rune_release_ordinary_notch_control() {
+        release_notch_control(false, false, false);
+    }
+
+    #[test]
+    fn rune_release_unarmed_notch_control() {
+        release_notch_control(true, false, false);
+    }
+
+    #[test]
+    fn rune_release_matched_pose_notch_control() {
+        release_notch_control(true, true, false);
+    }
+
+    #[test]
+    fn rune_release_unarmed_notch_post_landing_control() {
+        release_notch_control(true, false, true);
+    }
+
+    #[test]
+    fn rune_release_matched_pose_notch_post_landing_control() {
+        release_notch_control(true, true, true);
+    }
+
+    #[test]
+    fn rune_release_feed_shrink_control() {
+        let mut a = release_control_runtime(100, true);
+        let mut b = release_control_runtime(100, false);
+        let px = [1400, 850];
+        let (_, y) = a.find("release-scroll").unwrap();
+        for rt in [&mut a, &mut b] {
+            rt.set_wheel_glide(false);
+            for _ in 0..12 {
+                rt.wheel(650., y, -120.);
+                rt.frame(0.016);
+            }
+            settle(rt);
+        }
+        assert!(b.scroll_offset_f64("release-scroll").unwrap().1 > 0.);
+        let fresh = fixture(2).release_ui.snapshot().clone();
+        for rt in [&mut a, &mut b] {
+            let next = fresh.clone();
+            rt.update(|s, _| { s.release_ui.observe(next); });
+            settle(rt);
+            assert!(rt.find("release-99").is_none());
+        }
+        assert_release_control_pixels(&mut a, &mut b, px, "feed shrink without pose");
+    }
+
     #[test]
     fn rune_gallery_independent_raster_control() {
         use crate::desktop::gallery_state::Photo;
@@ -319,14 +467,18 @@ mod retained_tests {
         retained.present_arm_pose_headless(px).unwrap();
         let (_,y)=retained.find("release-scroll").unwrap();
         for rt in [&mut retained,&mut reference] { rt.wheel_event(rune::WheelEvent::new(0.,-120.).at(650.,y).notch(true)); }
-        let rejection=retained.present_step_pose_headless(px).unwrap_err();
-        println!("default wheel notch fallback={rejection:?}");
+        let plan=retained.present_step_pose_headless(px).expect("pinned Rune admits a notched WheelEase pose");
+        assert_eq!(plan.layer_id, RELEASE_LAYER);
+        assert_eq!(retained.present_latest_frame().unwrap().layer(RELEASE_LAYER).unwrap().scroll_offset.y as f64,
+            retained.scroll_offset_f64("release-scroll").unwrap().1);
+        println!("default wheel notch admitted pose; compare settled scroll and pixels");
         for rt in [&mut retained,&mut reference] { settle(rt); }
+        finish_notch(&mut retained, &mut reference);
         assert_eq!(retained.scroll_offset_f64("release-scroll"),reference.scroll_offset_f64("release-scroll"));
         assert!(reference.scroll_offset_f64("release-scroll").unwrap().1>0.);
         let a=retained.instances().to_vec(); let b=reference.instances().to_vec();
         let diff=compare_pixels(&raster(&mut retained,&a,px),&raster(&mut reference,&b,px),px);
-        println!("notch fallback pixel diff={diff:?}"); assert_eq!(diff,(0,0,None));
+        println!("notch settled pixel diff={diff:?}"); assert_eq!(diff,(0,0,None));
         let fresh=fixture(2).release_ui.snapshot().clone();
         for rt in [&mut retained,&mut reference] {
             let next=fresh.clone();

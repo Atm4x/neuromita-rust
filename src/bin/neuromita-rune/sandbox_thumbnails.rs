@@ -1,9 +1,9 @@
 //! Bounded viewport projection of canonical image parts; never an asset store.
-use neuromita::{request::TimelineFence, timeline::{EventId, domain::{ProjectedMessage, TimelineAssetRef}}};
+use neuromita::{request::TimelineFence, timeline::{EventId, domain::ProjectedMessage}};
 use rune::Image;
 use std::collections::VecDeque;
 use uuid::Uuid;
-use super::sandbox_messages::image_reference;
+use super::features::chat::media::ThumbnailKey;
 
 const MAX_CACHED: usize = 24;
 
@@ -45,19 +45,6 @@ impl ThumbnailRetry {
             else { tx.cancel_wake(RETRY_WAKE); }
             self.armed = next;
         }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ThumbnailKey {
-    pub event: EventId,
-    pub part: usize,
-    pub asset: TimelineAssetRef,
-}
-
-impl ThumbnailKey {
-    pub fn matches(&self, message:Option<&ProjectedMessage>) -> bool {
-        message.filter(|m|m.event_id==self.event).and_then(|m|image_reference(m,self.part)).as_ref()==Some(&self.asset)
     }
 }
 
@@ -131,8 +118,12 @@ impl Thumbnails {
     }
 
     pub fn hide_series(&mut self, event: EventId) {
-        self.visible.retain(|k| k.event != event);
-        self.cached.retain(|entry| entry.key.event != event || entry.result.is_ok());
+        self.hide_events(|id| id == event);
+    }
+
+    pub fn hide_events(&mut self, hidden: impl Fn(EventId) -> bool) {
+        self.visible.retain(|key| !hidden(key.event));
+        self.cached.retain(|entry| !hidden(entry.key.event) || entry.result.is_ok());
     }
 
     pub fn observe<'a>(&mut self,fence:TimelineFence,lookup:impl Fn(EventId)->Option<&'a ProjectedMessage>) {
@@ -178,7 +169,7 @@ impl Thumbnails {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neuromita::timeline::{ContextAnchor, selection::TimelineSelection, domain::BranchId};
+    use neuromita::timeline::{ContextAnchor, selection::TimelineSelection, domain::{BranchId, TimelineAssetRef}};
 
     fn key() -> ThumbnailKey {
         ThumbnailKey { event:EventId::new(),part:0,asset:TimelineAssetRef{digest:"fixture".into(),size:1,media_type:"image/png".into()} }
@@ -292,10 +283,19 @@ mod tests {
     fn completed_decode_invalidates_only_current_visible_entries_once() {
         let path = std::env::temp_dir().join(format!("rune-thumb-ready-{}.png", Uuid::new_v4()));
         rune::render::write_png(&path, 4, 4, &[255; 64]).unwrap();
-        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let cache = rune::ImageCache::new(std::sync::Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
         let image = cache.file_scaled_with_limits(&path, 4.0, 1.0, super::super::image_policy::static_limits(512, 16 * 1024 * 1024));
         image.wait().unwrap();
         std::fs::remove_file(path).unwrap();
+        // CPU decode publication can precede the ready transition in a headless cache.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !image.is_ready() {
+            wake_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("thumbnail ready notification");
+        }
         let mut ui = Thumbnails::default();
         let visible = key(); let hidden = key();
         ui.visibility(visible.clone(), true);

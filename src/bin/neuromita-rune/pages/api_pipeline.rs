@@ -1,11 +1,10 @@
 //! The active PyQt MessageProcessingDialog, projected from an isolated preset draft.
-use super::super::{settings_kit as sk, state::State, strings as tr, theme::*};
-use neuromita::presentation::PresetsPresenter;
+use super::super::{settings_kit as sk, state::State, api_state::PipelineIntent, strings as tr, theme::*};
 use rune::{El, ScrollSpec, col, el, row};
 use rune_kit::headless::SelectOption;
 
 pub(super) fn view(s: &State, layer: &mut Vec<El>) {
-    let Some(dialog) = &s.api_ui.pipeline_dialog else { return; };
+    let Some(dialog) = s.api_pipeline_read() else { return; };
     let mut popups = Vec::new();
     let title = s.t(tr::api_pipeline());
     let header = row().gap(12.0).items_center()
@@ -17,21 +16,18 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
     let choice = dialog.choice.map(|kind| s.t(tr::transform_title(kind))).unwrap_or_else(|| "—".into());
     let trigger = sk::field_trigger(s,"api-transform-choice-value",choice,None).h(40.0);
     let options = dialog.available().map(|kind| SelectOption::new(kind.id(), s.t(tr::transform_title(kind))));
-    let selected = s.api_ui.selected;
+    let binding = dialog.binding;
     let select = sk::form_select("api-transform-choice", trigger, s.t(tr::pipeline_add()), dialog.choice.map(|kind| kind.id()), options, available, 460.0)
-        .open(dialog.choice_select.is_open())
-        .on_toggle(move |s: &mut State| { if s.api_ui.selected == selected && let Some(d) = &mut s.api_ui.pipeline_dialog { d.choice_select.toggle(); } })
-        .on_close(move |s: &mut State| { if s.api_ui.selected == selected && let Some(d) = &mut s.api_ui.pipeline_dialog { d.choice_select.close(); } })
+        .open(dialog.popup_open)
+        .on_toggle(move |s: &mut State| { s.api_pipeline_intent(binding, PipelineIntent::ToggleChoice); })
+        .on_close(move |s: &mut State| { s.api_pipeline_intent(binding, PipelineIntent::CloseChoice); })
         .on_choose(move |s: &mut State,id,_| {
-            if s.api_ui.selected == selected && let Some(d) = &mut s.api_ui.pipeline_dialog && d.choice_select.is_open() {
-                let kind = d.available().find(|kind| kind.id() == id);
-                if let Some(kind) = kind { d.choose(kind); }
-            }
+            s.api_pipeline_intent(binding, PipelineIntent::Choose(id));
         });
     let add = row().w_full().gap(10.0).items_center()
         .child(col().grow(1.0).min_w(0.0).child(select.build(&mut popups)))
         .child(sk::button_enabled("api-transform-add",s.t(tr::pipeline_add()),Some('\u{f067}'),true,available, |visual| visual.h(40.0))
-            .on_press(|s: &mut State| { if let Some(d) = &mut s.api_ui.pipeline_dialog { d.add(); } }).build());
+            .on_press(move |s: &mut State| { s.api_pipeline_intent(binding, PipelineIntent::Add); }).build());
     let help = dialog.help.map(|kind| s.t(tr::transform_help(kind))).unwrap_or_default();
     let explain = col().w_full().gap(8.0)
         .child(label(s.t(tr::pipeline_help()),13.0,600.0,TEXT))
@@ -41,11 +37,11 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
     let order = row().w_full().items_center().gap(8.0)
         .child(sk::ink(format!("{} · {}",s.t(tr::pipeline_order()),dialog.items.len())).grow(1.0))
         .child(sk::button_enabled("api-transform-up",String::new(),Some('\u{f062}'),false,dialog.selected.is_some_and(|i| i>0), |visual| visual.w(36.0).label(s.t(tr::api_move_up())))
-            .on_press(|s: &mut State| { if let Some(d) = &mut s.api_ui.pipeline_dialog { d.move_selected(-1); } }).build())
+            .on_press(move |s: &mut State| { s.api_pipeline_intent(binding, PipelineIntent::Move(-1)); }).build())
         .child(sk::button_enabled("api-transform-down",String::new(),Some('\u{f063}'),false,dialog.selected.is_some_and(|i| i+1<dialog.items.len()), |visual| visual.w(36.0).label(s.t(tr::api_move_down())))
-            .on_press(|s: &mut State| { if let Some(d) = &mut s.api_ui.pipeline_dialog { d.move_selected(1); } }).build())
+            .on_press(move |s: &mut State| { s.api_pipeline_intent(binding, PipelineIntent::Move(1)); }).build())
         .child(sk::button_enabled("api-transform-remove",String::new(),Some('\u{f2ed}'),false,dialog.selected.is_some(), |visual| visual.w(36.0).label(s.t(tr::pipeline_remove())))
-            .on_press(|s: &mut State| { if let Some(d) = &mut s.api_ui.pipeline_dialog { d.remove(); } }).build());
+            .on_press(move |s: &mut State| { s.api_pipeline_intent(binding, PipelineIntent::Remove); }).build());
     let list = if dialog.items.is_empty() {
         col().w_full().min_h(0.0).child(sk::hint(s.t(tr::pipeline_empty())))
     } else {
@@ -62,20 +58,19 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
                 .child(col().grow(1.0).min_w(0.0).gap(4.0).child(label(title,13.0,600.0,TEXT).wrap())
                     .child(label(s.t(tr::transform_description(kind)),12.0,400.0,MUTED).wrap())))
         }))
-        .on_select(|s: &mut State, i, _| { if let Some(d) = &mut s.api_ui.pipeline_dialog { d.select(i); } }).build();
+        .on_select(move |s: &mut State, i, _| { s.api_pipeline_intent(binding, PipelineIntent::Select(i)); }).build();
         col().key("api-transform-list").w_full().h((dialog.items.len().min(3)*86) as f32).shrink().min_h(0.0).scroll(ScrollSpec::default()).child(cards)
     };
-    let base = PresetsPresenter::template(&s.api_ui.template).ok().map(|t| t.protocol.base_transforms()).unwrap_or_default();
     let footer = row().w_full().gap(10.0).items_center()
-        .child(sk::button_enabled("api-transform-reset",s.t(tr::pipeline_reset()),Some('\u{f2ea}'),false,dialog.items!=base, std::convert::identity).on_press(|s: &mut State| s.api_ui.reset_pipeline()).build())
+        .child(sk::button_enabled("api-transform-reset",s.t(tr::pipeline_reset()),Some('\u{f2ea}'),false,dialog.can_reset, std::convert::identity).on_press(move |s: &mut State| { s.api_pipeline_intent(binding, PipelineIntent::Reset); }).build())
         .child(spacer())
-        .child(sk::button("api-transform-cancel",s.t(tr::pipeline_cancel()),None,false, std::convert::identity).on_press(|s: &mut State| s.api_ui.pipeline_dialog=None).build())
-        .child(sk::button_enabled("api-transform-apply",s.t(tr::pipeline_apply()),Some('\u{f00c}'),true,dialog.items!=s.api_ui.transforms, std::convert::identity).on_press(|s: &mut State| s.api_ui.accept_pipeline()).build());
+        .child(sk::button("api-transform-cancel",s.t(tr::pipeline_cancel()),None,false, std::convert::identity).on_press(move |s: &mut State| { s.api_pipeline_intent(binding, PipelineIntent::Cancel); }).build())
+        .child(sk::button_enabled("api-transform-apply",s.t(tr::pipeline_apply()),Some('\u{f00c}'),true,dialog.can_apply, std::convert::identity).on_press(move |s: &mut State| { s.api_pipeline_intent(binding, PipelineIntent::Apply); }).build());
     let body = col().w_full().min_h(0.0).shrink().gap(16.0).child(header).child(add).child(explain).child(order).child(list);
     let panel = col().key("api-transform-dialog").role("dialog").label(title).w_full().max_w(740.0).min_h(0.0).shrink().radius(12.0)
         .fill(c(BACKGROUND)).border(1.0,c(SETTINGS_BORDER)).padding(22.0).gap(16.0)
         .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(body)).child(footer)
-        .modal(false,|s: &mut State| s.api_ui.pipeline_dialog=None);
+        .modal(false,move |s: &mut State| { s.api_pipeline_intent(binding, PipelineIntent::Cancel); });
     layer.push(el().key("api-transform-scrim").absolute(0.0,0.0).w_full().h_full().fill(sk::form_kit().c.scrim).a11y_hidden());
     layer.push(col().key("api-transform-layer").absolute(0.0,0.0).w_full().h_full().padding(16.0).center().child(panel));
     layer.extend(popups);

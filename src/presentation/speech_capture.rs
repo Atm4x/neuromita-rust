@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::{ai_runtime::AiService, identity::CharacterId};
+use crate::{ai_runtime::AiService, audio::controller::SpeechSessionStamp, identity::CharacterId};
 
 /// Shared application speech capture administration for GUI and MCP clients.
 /// Neither interface owns a separate ASR worker, controller, or transcript queue.
@@ -29,6 +29,8 @@ impl SharedSpeechCapture {
         ffmpeg: std::path::PathBuf,
         ffplay: std::path::PathBuf,
         voice_activity: bool,
+        expected: Option<SpeechSessionStamp>,
+        hold: Option<uuid::Uuid>,
     ) -> Result<(), String> {
         if self.stop.is_cancelled() {
             return Err("application is stopping".into());
@@ -88,14 +90,26 @@ impl SharedSpeechCapture {
             crate::audio::controller::playback(&config),
         );
         self.audio_input
-            .start_capture(handler, self.stop.child_token(), config)
+            .start_capture_at(handler, self.stop.child_token(), config, expected, hold)
             .await
             .map_err(|error| error.to_string())
     }
 
     pub(crate) async fn stop(&self) {
-        let _ = self.controller.lock().await.press(false).await;
         self.audio_input.stop_capture().await;
+    }
+
+    pub(crate) async fn stop_at(&self, expected: SpeechSessionStamp) -> Result<(), String> {
+        self.audio_input.stop_capture_at(Some(expected)).await.map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn begin_hold(&self, expected: SpeechSessionStamp, hold: uuid::Uuid) -> Result<(), String> {
+        if self.stop.is_cancelled() { return Err("application is stopping".into()); }
+        self.controller.lock().await.begin_hold(expected, hold).await.map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn end_hold(&self, hold: uuid::Uuid) {
+        self.controller.lock().await.end_hold(hold).await;
     }
 
     pub(crate) async fn press(&self, pressed: bool) -> Result<(), String> {

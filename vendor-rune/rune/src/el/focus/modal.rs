@@ -3,13 +3,13 @@
 use std::rc::Rc;
 
 use super::ModalSpec;
-use crate::el::{BackGestureFn, El, InputKeyFn, PressFn, Tx};
+use crate::el::{BackGestureHandler, El, InputKeyFn, PressFn, Tx};
 use crate::states::downcast;
 
 impl El {
     #[inline(never)]
     fn set_modal_inner(mut self, click_outside: bool, dismiss: Option<PressFn>) -> Self {
-        self.handlers.modal = Some(ModalSpec {
+        rune_render::layers::register_layer_effects(); self.handlers.modal = Some(ModalSpec {
             outside: click_outside,
             wheel_outside: false,
             secondary_repost: None,
@@ -21,19 +21,13 @@ impl El {
 
     #[inline(never)]
     fn set_escape_inner(mut self, handler: PressFn) -> Self {
-        self.handlers.on_escape = Some(handler);
-        self
-    }
-
-    #[inline(never)]
-    fn set_back_gesture_inner(mut self, handler: BackGestureFn) -> Self {
-        self.handlers.on_back_gesture = Some(handler);
+        rune_render::layers::register_layer_effects(); self.handlers.on_escape = Some(handler);
         self
     }
 
     #[inline(never)]
     fn chain_escape_inner(mut self, next: PressFn) -> Self {
-        let h = &mut *self.handlers;
+        rune_render::layers::register_layer_effects(); let h = &mut *self.handlers;
         h.on_escape = Some(match h.on_escape.take() {
             Some(prev) => Rc::new(move |mut s, tx| {
                 prev(s.reborrow(), tx);
@@ -48,13 +42,13 @@ impl El {
 
     #[inline(never)]
     fn set_key_layer_inner(mut self, handler: InputKeyFn) -> Self {
-        self.handlers.key_layer = Some(handler);
+        rune_render::layers::register_layer_effects(); self.handlers.key_layer = Some(handler);
         self
     }
 
     #[inline(never)]
     fn set_key_layer_up_inner(mut self, handler: InputKeyFn) -> Self {
-        self.handlers.key_layer_up = Some(handler);
+        rune_render::layers::register_layer_effects(); self.handlers.key_layer_up = Some(handler);
         self
     }
 
@@ -130,11 +124,12 @@ impl El {
     /// }));
     /// assert_eq!(rt.state, 0.4);
     /// ```
+    #[inline]
     pub fn on_back_gesture<S: 'static>(
         self,
         f: impl Fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
-        self.set_back_gesture_inner(Rc::new(move |s, ev, tx| f(downcast::<S>(s), ev, tx)))
+        self.on_back_gesture_handler(BackGestureHandler::new(f))
     }
     /// Like [`El::on_escape`], but preserves any previously installed escape handler on this
     /// element instead of overwriting it.
@@ -166,12 +161,12 @@ impl El {
     }
     #[inline]
     fn modal_mut(&mut self) -> Option<&mut ModalSpec> {
-        if !self.handlers.get().is_some_and(|h| h.rare.get().is_some_and(|r| r.modal.is_some())) {
+        if !self.handlers.get().is_some_and(|h| h.rare_get().is_some_and(|r| r.modal.is_some())) {
             return None;
         }
         self.handlers
             .get_mut_if_some()
-            .and_then(|h| h.rare.get_mut_if_some())
+            .and_then(|h| h.rare_mut_if_some())
             .and_then(|r| r.modal.as_mut())
     }
     pub fn modal_click_outside(mut self, enabled: bool) -> Self {
@@ -237,7 +232,7 @@ impl El {
     /// An enclosing whole-window modal still takes precedence. Empty or unresolved `host` falls
     /// back to whole-window isolation. Ignored on non-modals.
     pub fn modal_scope(self, host: impl Into<String>) -> Self {
-        if self.handlers.get().is_none_or(|h| h.rare.get().is_none_or(|r| r.modal.is_none())) {
+        if self.handlers.get().is_none_or(|h| h.rare_get().is_none_or(|r| r.modal.is_none())) {
             return self;
         }
         self.set_modal_scope_inner(host.into())

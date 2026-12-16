@@ -79,7 +79,7 @@ pub(crate) use hooks::TurnScope;
 pub(crate) use quit_request::{QuitCleanupHook, QuitRequestHook};
 pub(crate) use requests::{window_request_order, Activation, HandleQuitConsent, QuitDecisionCallback, Shared, SharedCore, WindowRequest, WindowRequests};
 pub(crate) use saved_state::SavedStateHooks;
-pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, OnGpuFallback};
+pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, DEFAULT_WEB_IDLE_SURFACE_RECONFIGURE, OnGpuFallback};
 #[cfg(test)]
 pub(crate) use web::normalize_test_id_attribute;
 #[cfg(target_arch = "wasm32")]
@@ -108,6 +108,8 @@ pub struct App<S: 'static> {
     argv: Option<Vec<String>>,
     pub(crate) open: bool,
     pub(crate) release_gpu: bool,
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    pub(crate) release_gpu_minimized: Option<std::time::Duration>,
     pub(crate) cpu_first: crate::CpuFirst,
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
     pub(crate) pointer_dispatch: crate::PointerDispatch,
@@ -163,7 +165,7 @@ pub struct App<S: 'static> {
     /// windows over `S` at startup.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) shared_state: Option<std::rc::Rc<crate::runtime::SharedState<S>>>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) web_overlays: Vec<crate::platform::web_math::in_canvas::PendingWebOverlay>,
@@ -208,6 +210,7 @@ pub struct App<S: 'static> {
     pub(crate) linux_window: crate::LinuxWindowOptions,
     pub(crate) exclude_from_capture: Option<bool>,
     pub(crate) keep_awake: bool,
+    pub(crate) inhibit_shortcuts: bool,
     pub(crate) system_chrome: crate::SystemChrome,
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) confirm_leave: bool,
@@ -215,6 +218,7 @@ pub struct App<S: 'static> {
     pub(crate) window_backdrop: crate::WindowBackdrop,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) frame_latency: Option<u32>,
+    pub(crate) rest_after: std::time::Duration,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) wide_color: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -224,7 +228,7 @@ pub struct App<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) present_mode: Option<wgpu::PresentMode>,
+    pub(crate) present_mode: Option<rune_gpu::PresentMode>,
     pub(crate) gpu: Option<crate::render::Gpu>,
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     pub(crate) window_options: crate::WindowOptions,
@@ -239,6 +243,8 @@ pub struct App<S: 'static> {
     pub(crate) web_automation: bool,
     pub(crate) click_through_empty: bool,
     pub(crate) preserve_host_focus: bool,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) web_idle_surface_reconfigure: Option<std::time::Duration>,
     /// `App::font_url`'s fonts, which a web app fetches before its first frame.
     #[cfg(target_arch = "wasm32")]
     pub(crate) font_urls: Vec<String>,
@@ -280,6 +286,9 @@ pub struct App<S: 'static> {
 
 impl<S: 'static> App<S> {
     pub fn new(spec: AppSpec<S>) -> Self {
+        if spec.on_key.is_some() {
+            rune_render::layers::register_layer_effects();
+        }
         let shared: Arc<Shared<S>> = Arc::default();
         shared.shortcuts.named(spec.title);
         App {
@@ -290,6 +299,7 @@ impl<S: 'static> App<S> {
             argv: None,
             open: true,
             release_gpu: false,
+            release_gpu_minimized: None,
             cpu_first: crate::CpuFirst::Auto,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,
@@ -329,7 +339,7 @@ impl<S: 'static> App<S> {
             single_instance_dbus: true,
             shared,
             shared_state: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             overlays: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             web_overlays: Vec::new(),
@@ -363,11 +373,13 @@ impl<S: 'static> App<S> {
             linux_window: crate::LinuxWindowOptions::default(),
             exclude_from_capture: None,
             keep_awake: false,
+            inhibit_shortcuts: false,
             system_chrome: crate::SystemChrome::default(),
             confirm_leave: false,
             color_scheme: crate::ColorScheme::System,
             window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None,
+            rest_after: crate::window::rest::REST_AFTER,
             wide_color: false,
             wide_color_blend: crate::WideColorBlend::Linear,
             wide_color_depth: crate::WideColorDepth::Float16,
@@ -386,6 +398,7 @@ impl<S: 'static> App<S> {
             web_automation: false,
             click_through_empty: false,
             preserve_host_focus: false,
+            web_idle_surface_reconfigure: Some(DEFAULT_WEB_IDLE_SURFACE_RECONFIGURE),
             #[cfg(target_arch = "wasm32")]
             font_urls: Vec::new(),
             #[cfg(target_arch = "wasm32")]
@@ -433,7 +446,7 @@ impl<S: 'static> App<S> {
     /// Headless runs host overlays under `spec.name` (listed by `--list-windows`,
     /// selectable with `--window` and script `"window"`, and composited on `--desktop`).
     pub fn overlay<T: 'static>(&mut self, spec: crate::OverlaySpec<T>, state: T) -> crate::overlay::OverlayHandle<T> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let mut spec = spec;
             if spec.runtime.emoji_family.is_none() {
@@ -469,6 +482,11 @@ impl<S: 'static> App<S> {
             self.web_overlays.push(pending);
             handle
         }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = (spec, state);
+            crate::overlay::OverlayHandle::disconnected()
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -490,9 +508,9 @@ impl<S: 'static> App<S> {
 
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     pub(crate) fn has_pending_headless_overlays(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         { !self.overlays.is_empty() || self.shared.core.has_overlays() }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         false
     }
 

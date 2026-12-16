@@ -27,7 +27,7 @@ license = "MIT"
 default = ["hunspell"]
 hunspell = [
     "dep:spellbook",
-    "dep:unicode-segmentation",
+    "dep:icu_properties",
     "dep:js-sys",
     "dep:wasm-bindgen",
     "dep:wasm-bindgen-futures",
@@ -48,8 +48,10 @@ default-features = false
 [dev-dependencies]
 spellbook = "0.4"
 
-[dev-dependencies.unicode-segmentation]
-version = "1.13"
+[dev-dependencies.icu_properties]
+version = "2.3"
+features = ["compiled_data"]
+default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"
@@ -79,9 +81,11 @@ features = [
 ]
 optional = true
 
-[target.'cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.unicode-segmentation]
-version = "1.13"
+[target.'cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.icu_properties]
+version = "2.3"
+features = ["compiled_data"]
 optional = true
+default-features = false
 
 [target.'cfg(target_os = "linux")'.dependencies.spellbook]
 version = "0.4"
@@ -119,18 +123,12 @@ features = [
 ]
 default-features = false
 
-[target.'cfg(target_os = "windows")'.dependencies.windows]
-version = "0.62"
-features = [
-    "Win32_Foundation",
-    "Win32_Globalization",
-    "Win32_System_Com",
-]
-
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
 version = "0.61"
 features = [
     "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Com",
     "Win32_System_LibraryLoader",
 ]
 

@@ -1,18 +1,19 @@
 //! Drafts and operation states for the smaller native settings pages.
-use super::{settings_state::Edit, state::{Connection,State}};
+use super::{settings_state::Edit, state::{Connection,State}, components::scoped_combobox::ScopedComboboxState};
+use neuromita::ai_runtime::AiService;
 use neuromita::{presentation::StandardSettingsEdit as Section, settings::{AppSettings,HistoryGenerationMode,McpSettings}};
 use rune::TextEdit;
 use neuromita::reminders::TimeZoneId;
 use std::collections::BTreeMap;
-pub(super) mod beat_cache;
-pub(super) mod dataset;
-pub(super) mod native_update;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(super) enum Number { ChatFont, BubbleWidth, ToolDepth, Dedup, Results, Content, Window }
 impl Number {
     const ALL:[Self;7]=[Self::ChatFont,Self::BubbleWidth,Self::ToolDepth,Self::Dedup,Self::Results,Self::Content,Self::Window];
     pub fn key(self)->&'static str { match self {Self::ChatFont=>"chat-font",Self::BubbleWidth=>"chat-bubble-width",Self::ToolDepth=>"tool-depth",Self::Dedup=>"dedup-threshold",Self::Results=>"rag-results",Self::Content=>"rag-chars",Self::Window=>"rag-window"} }
+    pub fn surface(self) -> StandardSurface {
+        match self { Self::ChatFont | Self::BubbleWidth => StandardSurface::Chat, Self::ToolDepth => StandardSurface::Request, Self::Dedup => StandardSurface::Memory, _ => StandardSurface::Rag }
+    }
     fn bounds(self)->(u32,u32,u32) {match self {Self::ChatFont=>(6,96,1),Self::BubbleWidth=>(0,8192,50),Self::ToolDepth=>(1,5,1),Self::Dedup=>(500,1000,10),Self::Results=>(1,8,1),Self::Content=>(64,1200,16),Self::Window=>(1,64,1)}}
     fn value(self,v:&AppSettings)->u32 {match self {Self::ChatFont=>v.interface.font_size.into(),Self::BubbleWidth=>v.interface.chat_presentation.max_bubble_width.into(),Self::ToolDepth=>v.tools.max_depth.into(),Self::Dedup=>v.memory.threshold_per_mille.into(),Self::Results=>v.history_generation.max_results.into(),Self::Content=>v.history_generation.max_content_chars.into(),Self::Window=>v.history_generation.active_messages.into()}}
     fn display(self,n:u32)->String {if matches!(self,Self::Dedup) {format!("{}.{:03}",n/1000,n%1000)}else{n.to_string()}}
@@ -32,55 +33,40 @@ impl Number {
     }}
 }
 
-pub(super) struct McpDraft {
-    base:Option<McpSettings>,
-    pub endpoint:TextEdit,
-    pub enabled:bool,
-    pub write:bool,
-    pub content:bool,
-    pub conflict:bool,
+use super::features::{mcp::{McpFeature, Field}, web::{WebFeature, ToolToggle}, knowledge::KnowledgeFeature, reminders::{ReminderFeature, PolicyEdit}};
+
+#[derive(Default)]
+pub(super) struct McpUi {
+    pub model: McpFeature,
+    pub endpoint: TextEdit,
 }
-impl Default for McpDraft {fn default()->Self {Self{base:None,endpoint:TextEdit::new(""),enabled:false,write:false,content:false,conflict:false}}}
-impl McpDraft {
-    pub fn value(&self)->McpSettings {McpSettings{enabled:self.enabled,endpoint:self.endpoint.text.trim().into(),allow_write:self.write,allow_content:self.content}}
-    pub fn dirty(&self)->bool {self.base.as_ref().is_some_and(|v|v!=&self.value())}
-    pub fn load(&mut self,v:&McpSettings){self.base=Some(v.clone());self.endpoint.replace_text(&v.endpoint);self.enabled=v.enabled;self.write=v.allow_write;self.content=v.allow_content;self.conflict=false;}
-    fn observe(&mut self,v:&McpSettings){if self.base.as_ref()==Some(v){return;}if !self.dirty()||self.value()==*v{self.load(v)}else{self.conflict=true;}}
+impl McpUi {
+    pub fn value(&self) -> McpSettings { self.model.value(&self.endpoint.text) }
+    pub fn dirty(&self) -> bool { self.model.dirty(&self.endpoint.text) }
+    pub fn load(&mut self, value: &McpSettings) { self.model.load(value); self.endpoint.replace_text(&value.endpoint); }
+    fn observe(&mut self, value: &McpSettings) {
+        if self.model.observe(value, &self.endpoint.text) { self.endpoint.replace_text(&value.endpoint); }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct WebDraft {
-    base: Option<(Option<String>,Vec<String>)>,
+    pub model: WebFeature,
     pub endpoint: TextEdit,
     pub hosts: TextEdit,
-    pub conflict: bool,
 }
 impl WebDraft {
-    fn configuration(v:&neuromita::generation::WebToolSettings)->(Option<String>,Vec<String>){
-        (v.search_endpoint.clone(),v.reader_allowed_hosts.clone())
+    pub fn dirty(&self) -> bool { self.model.dirty(&self.endpoint.text, &self.hosts.text) }
+    fn reload_text(&mut self, value: &neuromita::generation::WebToolSettings) {
+        self.endpoint.replace_text(value.search_endpoint.as_deref().unwrap_or(""));
+        self.hosts.replace_text(value.reader_allowed_hosts.join(", "));
     }
-    fn candidate(&self)->(Option<String>,Vec<String>){
-        let endpoint=self.endpoint.text.trim();
-        let hosts=self.hosts.text.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_ascii_lowercase).collect();
-        ((!endpoint.is_empty()).then(||endpoint.to_owned()),hosts)
+    pub fn load(&mut self, value: &neuromita::generation::WebToolSettings) { self.model.load(value); self.reload_text(value); }
+    fn observe(&mut self, value: &neuromita::generation::WebToolSettings) {
+        if self.model.observe(value, &self.endpoint.text, &self.hosts.text) { self.reload_text(value); }
     }
-    pub fn dirty(&self)->bool{self.base.as_ref().is_some_and(|base|base!=&self.candidate())}
-    pub fn load(&mut self,v:&neuromita::generation::WebToolSettings){
-        self.base=Some(Self::configuration(v));self.endpoint.replace_text(v.search_endpoint.as_deref().unwrap_or(""));self.hosts.replace_text(v.reader_allowed_hosts.join(", "));self.conflict=false;
-    }
-    fn observe(&mut self,v:&neuromita::generation::WebToolSettings){
-        if self.base.as_ref().is_some_and(|(endpoint, hosts)| endpoint == &v.search_endpoint && hosts == &v.reader_allowed_hosts) { return; }
-        if !self.dirty() || self.candidate() == Self::configuration(v) { self.load(v) } else { self.conflict = true; }
-    }
-    pub fn value(&self, current:&neuromita::generation::ToolSettings)->Result<neuromita::generation::ToolSettings,String>{
-        let (endpoint,hosts)=self.candidate();
-        let mut next=current.clone();next.web.search_endpoint=endpoint;next.web.reader_allowed_hosts=hosts;
-        let mut check=next.web.clone();check.enabled=true;check.search_enabled=check.search_endpoint.is_some();check.reader_enabled=!check.reader_allowed_hosts.is_empty();
-        check.validate().map_err(|e|e.to_string())?;
-        if next.web.search_endpoint.is_none(){next.web.search_enabled=false;}
-        if next.web.reader_allowed_hosts.is_empty(){next.web.reader_enabled=false;}
-        next.web.enabled=next.web.search_enabled||next.web.reader_enabled;
-        next.validate().map_err(|e|e.to_string())?;Ok(next)
+    pub fn value(&self, current: &neuromita::generation::ToolSettings) -> Result<neuromita::generation::ToolSettings, String> {
+        self.model.value(current, &self.endpoint.text, &self.hosts.text)
     }
 }
 
@@ -124,61 +110,114 @@ impl NumberDrafts {
     }
 }
 
-#[derive(Default)]
-pub(super) struct McpUi {
-    pub draft: McpDraft,
-    pub status: Option<neuromita::mcp::McpStatus>,
-}
 impl McpUi {
-    pub(super) fn observe_status(&mut self, status: neuromita::mcp::McpStatus) -> bool {
-        if self.status.as_ref().is_some_and(|s| s.active == status.active && s.endpoint == status.endpoint && s.error == status.error) { return false; }
-        self.status = Some(status);
-        true
-    }
+    pub fn status(&self) -> Option<&neuromita::mcp::McpStatus> { self.model.status() }
+    pub(super) fn observe_status(&mut self, status: neuromita::mcp::McpStatus) -> bool { self.model.observe_status(status) }
 }
 
 #[derive(Default)]
 pub(super) struct KnowledgeUi {
-    pub embedding_combo: rune_kit::ComboboxState,
-    pub reranker_combo: rune_kit::ComboboxState,
-    pub last_history_mode: Option<HistoryGenerationMode>,
+    embedding_combo: ScopedComboboxState,
+    reranker_combo: ScopedComboboxState,
+    pub model: KnowledgeFeature,
 }
 impl KnowledgeUi {
-    fn observe(&mut self, mode: HistoryGenerationMode) {
-        if mode != HistoryGenerationMode::Off { self.last_history_mode = Some(mode); }
+    pub(super) fn close(&mut self) { self.embedding_combo.retire(); self.reranker_combo.retire(); }
+    pub fn picker_open(&self) -> bool { self.embedding_combo.state().is_open() || self.reranker_combo.state().is_open() }
+    pub fn picker(&self, service: AiService) -> Option<&ScopedComboboxState> {
+        match service { AiService::Embedding => Some(&self.embedding_combo), AiService::Reranker => Some(&self.reranker_combo), _ => None }
     }
-    pub(super) fn close(&mut self) { self.embedding_combo.close(); self.reranker_combo.close(); }
+    fn picker_mut(&mut self, service: AiService) -> Option<&mut ScopedComboboxState> {
+        match service { AiService::Embedding => Some(&mut self.embedding_combo), AiService::Reranker => Some(&mut self.reranker_combo), _ => None }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct ReminderUi {
     pub zone: TextEdit,
-    observed: Option<TimeZoneId>,
+    pub model: ReminderFeature,
 }
 impl ReminderUi {
     fn observe(&mut self, zone: &TimeZoneId) {
-        if self.observed.as_ref() != Some(zone) {
-            self.zone.replace_text(zone.as_str());
-            self.observed = Some(zone.clone());
+        if self.model.observe(zone, &self.zone.text) { self.zone.replace_text(zone.as_str()); }
+    }
+    pub fn load(&mut self, zone: &TimeZoneId) { self.model.load(zone); self.zone.replace_text(zone.as_str()); }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StandardSurface { Chat, Request, Memory, Rag, Web, Reminders, GameMod, Minigames, GameCamera, Visibility, Privacy }
+impl StandardSurface {
+    fn section(self) -> (&'static str, bool) {
+        match self {
+            Self::Chat => ("chat", false), Self::Request => ("models-request", true),
+            Self::Memory => ("models-memory", true), Self::Rag => ("models-rag", true),
+            Self::Web => ("models-web", false), Self::Reminders => ("models-reminders", false),
+            Self::GameMod => ("game-mod", true), Self::Minigames => ("game-minigames", true),
+            Self::GameCamera => ("images-mita", false),
+            Self::Visibility => ("visibility", true), Self::Privacy => ("privacy", false),
+        }
+    }
+    fn tab(self) -> super::settings_state::Tab {
+        use super::settings_state::Tab;
+        use neuromita::settings::SettingsArea;
+        match self {
+            Self::Chat | Self::Visibility | Self::Privacy => Tab::General,
+            Self::GameMod | Self::Minigames => Tab::Section(SettingsArea::Games),
+            Self::GameCamera => Tab::Section(SettingsArea::Images),
+            _ => Tab::Section(SettingsArea::Models),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StandardStamp { surface: StandardSurface, navigation: u64, disclosure: u64, session: u64 }
+
+#[derive(Clone, Copy)]
+pub(super) enum ModelsEdit {
+    Tools { field: ToolToggle, observed: bool },
+    MemoryDedup { observed: bool },
+    Reminders(PolicyEdit),
+}
+impl ModelsEdit {
+    pub fn surface(&self) -> StandardSurface {
+        match self { Self::Tools { .. } => StandardSurface::Request, Self::MemoryDedup { .. } => StandardSurface::Memory, Self::Reminders(_) => StandardSurface::Reminders }
+    }
+    fn candidate(self, values: &AppSettings) -> Option<Section> {
+        match self {
+            Self::Tools { field, observed } => field.candidate(&values.tools, observed).map(Section::Tools),
+            Self::MemoryDedup { observed } if observed == values.memory.model_add_dedup_enabled => {
+                let mut next = values.memory;
+                next.model_add_dedup_enabled = !observed;
+                Some(Section::Memory(next))
+            }
+            Self::Reminders(edit) => edit.candidate(&values.reminders).map(Section::Reminders),
+            _ => None,
         }
     }
 }
 
 impl State {
     pub(super) fn observe_standard(&mut self, values: &AppSettings) {
+        if self.settings.as_ref().is_none_or(|s| s.values.beats != values.beats) { self.retire_beat_surface(); }
         self.numeric_ui.observe(values);
-        self.mcp_ui.draft.observe(&values.mcp);
+        self.mcp_ui.observe(&values.mcp);
         self.web_ui.observe(&values.tools.web);
         self.reminders_ui.observe(&values.reminders.timezone);
-        self.knowledge_ui.observe(values.history_generation.mode);
+        self.knowledge_ui.model.observe(values.history_generation.mode);
     }
     pub(super) fn interrupt_standard(&mut self) {
         self.numeric_ui.reject();
-        self.knowledge_ui.last_history_mode = None;
+        self.knowledge_ui.model.interrupt();
+        self.mcp_ui.model.interrupt();
+        self.retire_standard_surfaces();
+        self.retire_camera_surface();
+        self.interrupt_beat();
+    }
+    pub(super) fn retire_standard_surfaces(&mut self) {
+        self.settings_ui.retire_standard_session();
         self.knowledge_ui.close();
-        self.mcp_ui.status = None;
-        self.camera_combo.close();
-        self.beat_ui.interrupt();
+        self.mcp_ui.model.retire();
+        self.web_ui.model.retire();
+        self.reminders_ui.model.retire();
     }
     pub fn standard_editable(&self)->bool { (self.preview||matches!(self.connection,Connection::Connected(_)))&&!self.settings_locked() }
     pub fn save_standard(&mut self,edit:Section){if self.standard_editable(){self.edit_settings(Edit::Standard(edit));}}
@@ -193,13 +232,12 @@ impl State {
             }
         })
     }
-    pub(super) fn standard_number_at(&mut self, epoch:u64, f:Number, step:i32) {
-        use super::{settings_state::Tab,state::Page};
-        let tab = if matches!(f,Number::ChatFont|Number::BubbleWidth) { Tab::General }
-            else { Tab::Section(neuromita::settings::SettingsArea::Models) };
-        if self.page == Page::Settings && self.settings_ui.tab == tab && self.navigation_epoch() == epoch {
-            self.standard_number(f,step);
-        }
+    pub(super) fn standard_number_editor_at(&mut self, stamp: StandardStamp, field: Number) -> Option<&mut TextEdit> {
+        if !self.standard_surface(stamp, field.surface()) || !self.standard_number_enabled(field) { return None; }
+        self.numeric_ui.get_mut(field)
+    }
+    pub(super) fn standard_number_at(&mut self, stamp: StandardStamp, field: Number, step: i32) {
+        if self.standard_surface(stamp, field.surface()) { self.standard_number(field, step); }
     }
     pub(super) fn standard_number(&mut self,f:Number,step:i32){
         if !self.standard_number_enabled(f){return;}
@@ -210,26 +248,33 @@ impl State {
         let action=f.edit(v,n);self.save_standard(action);
         self.numeric_ui.submit(f,n,self.settings_ui.pending.is_some());
     }
-    pub(super) fn choose_knowledge_model(&mut self, epoch: u64, service: neuromita::ai_runtime::AiService, reference: &neuromita::settings::InstalledWorkerReference) {
-        use neuromita::{ai_runtime::AiService, settings::SettingsArea};
-        use super::{settings_state::Tab, state::Page};
-        if self.page != Page::Settings || self.settings_ui.tab != Tab::Section(SettingsArea::Models)
-            || self.navigation_epoch() != epoch || !self.standard_editable() || self.hub.busy()
-            || super::settings_kit::worker_choices_loading(self)
-            || !matches!(service, AiService::Embedding | AiService::Reranker)
-            || (service == AiService::Reranker && self.settings.as_ref().is_none_or(|s| s.values.native_knowledge.0.is_none()))
-        { return; }
-        let receipt = self.hub.packages.iter().flat_map(|p| &p.models).flat_map(|m| &m.receipts)
-            .find(|r| r.service == service && r.selectable && &r.reference == reference).cloned();
-        if let Some(receipt) = receipt { self.hub_select(receipt); }
+    pub(super) fn knowledge_picker_enabled(&self, stamp: StandardStamp, service: AiService) -> bool {
+        self.standard_surface(stamp, StandardSurface::Rag) && !self.hub.busy()
+            && !super::settings_kit::worker_choices_loading(self)
+            && KnowledgeFeature::service_available(service, self.settings.as_ref().is_some_and(|s| s.values.native_knowledge.0.is_some()))
+            && self.model_catalog().has_selectable_models(service)
+    }
+    pub(super) fn knowledge_picker_at(&mut self, stamp: StandardStamp, service: AiService) -> Option<&mut ScopedComboboxState> {
+        if !self.knowledge_picker_enabled(stamp, service) { return None; }
+        self.knowledge_ui.picker_mut(service)
+    }
+    pub(super) fn reconcile_knowledge_pickers(&mut self) {
+        if self.page != super::state::Page::Settings || self.settings_ui.tab != StandardSurface::Rag.tab() { return; }
+        let stamp = self.standard_stamp(StandardSurface::Rag);
+        for service in [AiService::Embedding, AiService::Reranker] {
+            if !self.knowledge_picker_enabled(stamp, service) {
+                self.knowledge_ui.picker_mut(service).expect("knowledge service").retire();
+            }
+        }
+    }
+    pub(super) fn choose_knowledge_model(&mut self, stamp: StandardStamp, service: AiService, reference: &neuromita::settings::InstalledWorkerReference) {
+        if !self.knowledge_picker_enabled(stamp, service) { return; }
+        let receipt = self.model_catalog().selectable_receipt(service, reference).cloned();
+        if let Some(receipt) = receipt { self.hub_select(receipt); self.knowledge_ui.close(); }
     }
     pub(super) fn choose_camera(&mut self, epoch: u64, inventory: uuid::Uuid, index: Option<usize>) {
-        use neuromita::settings::SettingsArea;
-        use super::{settings_state::Tab, state::Page};
-        if self.page != Page::Settings || self.settings_ui.tab != Tab::Section(SettingsArea::Images)
-            || self.navigation_epoch() != epoch || !self.standard_editable() || !self.camera_controls_ready()
-        { return; }
-        let Some(view) = self.sandbox_ui.capture.as_ref().filter(|v| v.camera_inventory == inventory) else { return; };
+        if !self.camera_picker_enabled(epoch) { return; }
+        let Some(view) = self.capture_view().filter(|v| v.camera_inventory == inventory) else { return; };
         let device = match index {
             None => None,
             Some(i) => {
@@ -242,22 +287,294 @@ impl State {
         next.camera.device_id = device;
         self.save_standard(Section::Capture(next));
     }
-    pub fn save_mcp_draft(&mut self){if !self.standard_editable()||self.mcp_ui.draft.conflict||!self.mcp_ui.draft.dirty(){return;}self.save_standard(Section::Mcp(self.mcp_ui.draft.value()));}
-    pub fn save_web_draft(&mut self){
-        if !self.standard_editable()||self.web_ui.conflict||!self.web_ui.dirty(){return;}
-        let Some(v)=self.settings.as_ref()else{return;};
-        match self.web_ui.value(&v.values.tools){Ok(next)=>self.save_standard(Section::Tools(next)),Err(e)=>self.error=Some(e)}
+    fn mcp_surface(&self, nav: u64, epoch: u64) -> bool {
+        self.mount().settings() == Some(super::settings_state::Tab::Mcp)
+            && self.navigation_epoch() == nav && self.standard_editable() && self.mcp_ui.model.epoch() == epoch
     }
-    pub fn save_reminder_zone(&mut self) {
-        if !self.standard_editable() { return; }
-        let Some(v) = self.settings.as_ref() else { return; };
-        let mut next = v.values.reminders.clone();
-        match TimeZoneId::parse(&self.reminders_ui.zone.text) {
-            Ok(zone) => { next.timezone = zone; self.save_standard(Section::Reminders(next)); }
+    pub(super) fn standard_stamp(&self, surface: StandardSurface) -> StandardStamp {
+        StandardStamp { surface, navigation: self.navigation_epoch(), disclosure: self.settings_ui.disclosure_epoch(surface.section().0), session: self.settings_ui.standard_session() }
+    }
+    fn standard_surface(&self, stamp: StandardStamp, surface: StandardSurface) -> bool {
+        let (key, default_open) = surface.section();
+        self.mount().settings() == Some(surface.tab())
+            && stamp == self.standard_stamp(surface) && self.standard_editable()
+            && self.settings_section_open(key, default_open)
+    }
+    fn toggle_mcp_at(&mut self, nav: u64, epoch: u64, field: Field, observed: bool) {
+        if self.mcp_surface(nav, epoch) { self.mcp_ui.model.toggle(epoch, field, observed); }
+    }
+    fn reset_mcp_at(&mut self, nav: u64, epoch: u64) {
+        if self.mcp_surface(nav, epoch) {
+            if let Some(v) = &self.settings { self.mcp_ui.load(&v.values.mcp); }
+        }
+    }
+    fn save_mcp_at(&mut self, nav: u64, epoch: u64) {
+        if !self.mcp_surface(nav, epoch) { return; }
+        let Some(v) = &self.settings else { return; };
+        let draft = &self.mcp_ui;
+        if let Some(next) = draft.model.candidate(epoch, &draft.endpoint.text, &v.values.mcp) {
+            self.save_standard(Section::Mcp(next));
+        }
+    }
+    fn web_surface(&self, stamp: StandardStamp, epoch: u64) -> bool {
+        self.standard_surface(stamp, StandardSurface::Web) && self.web_ui.model.epoch() == epoch
+    }
+    fn reset_web_at(&mut self, stamp: StandardStamp, epoch: u64) {
+        if self.web_surface(stamp, epoch) { if let Some(v) = &self.settings { self.web_ui.load(&v.values.tools.web); } }
+    }
+    fn save_web_at(&mut self, stamp: StandardStamp, epoch: u64) {
+        if !self.web_surface(stamp, epoch) { return; }
+        let Some(v) = &self.settings else { return; };
+        let draft = &self.web_ui;
+        match draft.model.candidate(epoch, &v.values.tools, &draft.endpoint.text, &draft.hosts.text) {
+            Ok(Some(next)) => self.save_standard(Section::Tools(next)),
+            Ok(None) => {},
+            Err(e) => self.error = Some(e),
+        }
+    }
+    fn reminder_surface(&self, stamp: StandardStamp, epoch: u64) -> bool {
+        self.standard_surface(stamp, StandardSurface::Reminders) && self.reminders_ui.model.epoch() == epoch
+    }
+    fn reset_reminder_at(&mut self, stamp: StandardStamp, epoch: u64) {
+        if self.reminder_surface(stamp, epoch) { if let Some(v) = &self.settings { self.reminders_ui.load(&v.values.reminders.timezone); } }
+    }
+    fn system_zone_at(&mut self, stamp: StandardStamp, epoch: u64) {
+        if !self.reminder_surface(stamp, epoch) || self.reminders_ui.model.conflict() { return; }
+        match neuromita::reminders::system_timezone() {
+            Ok(zone) => self.reminders_ui.zone.replace_text(zone.as_str()),
             Err(error) => self.error = Some(error.to_string()),
         }
     }
+    fn save_reminder_at(&mut self, stamp: StandardStamp, epoch: u64) {
+        if !self.reminder_surface(stamp, epoch) { return; }
+        let Some(v) = &self.settings else { return; };
+        match self.reminders_ui.model.candidate(epoch, &v.values.reminders, &self.reminders_ui.zone.text) {
+            Ok(Some(next)) => self.save_standard(Section::Reminders(next)),
+            Ok(None) => {},
+            Err(error) => self.error = Some(error),
+        }
+    }
+    pub(super) fn models_edit_at(&mut self, stamp: StandardStamp, edit: ModelsEdit) {
+        if !self.standard_surface(stamp, edit.surface()) { return; }
+        let Some(v) = self.settings.as_ref().map(|s| &s.values) else { return; };
+        if let Some(next) = edit.candidate(v) { self.save_standard(next); }
+    }
+    pub(super) fn knowledge_mode_at(&mut self, stamp: StandardStamp, expected: HistoryGenerationMode, mode: HistoryGenerationMode) {
+        if self.standard_surface(stamp, StandardSurface::Rag) { self.change_knowledge_mode(expected, mode); }
+    }
+    pub(super) fn sandbox_knowledge_mode_at(&mut self, binding: super::sandbox_state::InspectorBinding, expected: HistoryGenerationMode, mode: HistoryGenerationMode) {
+        if !self.inspector_current(binding, super::sandbox_state::InspectorTab::Session) || !self.sandbox_live() || !self.standard_editable() { return; }
+        let current_target = if expected == HistoryGenerationMode::Off { self.knowledge_ui.model.restore() } else { HistoryGenerationMode::Off };
+        if mode == current_target { self.change_knowledge_mode(expected, mode); }
+    }
+    fn change_knowledge_mode(&mut self, expected: HistoryGenerationMode, mode: HistoryGenerationMode) {
+        let Some(v) = self.settings.as_ref().map(|s| &s.values) else { return; };
+        if v.history_generation.mode != expected { return; }
+        if let Some(next) = KnowledgeFeature::change_mode(v.history_generation, mode, v.native_knowledge.0.is_some()) { self.save_standard(Section::History(next)); }
+    }
 
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ChatVisibilityBinding { Settings(StandardStamp), Sandbox(super::sandbox_state::InspectorBinding) }
+
+#[derive(Clone, Copy)]
+pub(super) struct McpBinding { navigation: u64, epoch: u64 }
+pub(super) struct McpRead<'a> {
+    pub binding: McpBinding,
+    pub endpoint: &'a TextEdit,
+    pub enabled: bool,
+    pub write: bool,
+    pub content: bool,
+    pub editable: bool,
+    pub conflict: bool,
+    pub valid: bool,
+    pub can_reset: bool,
+    pub can_save: bool,
+    pub status: Option<&'a neuromita::mcp::McpStatus>,
+}
+pub(super) enum McpIntent { Reset, Save, Copy(String) }
+#[derive(Clone, Copy)]
+pub(super) struct DraftBinding { stamp: StandardStamp, epoch: u64 }
+#[derive(Clone, Copy)]
+pub(super) enum WebEditor { Endpoint, Hosts }
+#[derive(Clone, Copy)]
+pub(super) enum WebIntent { Reset, Save }
+pub(super) struct WebRead<'a> {
+    pub binding: DraftBinding,
+    pub endpoint: &'a TextEdit,
+    pub hosts: &'a TextEdit,
+    pub editable: bool,
+    pub conflict: bool,
+    pub validation: Result<(), String>,
+    pub can_reset: bool,
+    pub can_save: bool,
+}
+#[derive(Clone, Copy)]
+pub(super) enum ReminderIntent { Reset, Save, SystemZone }
+pub(super) struct ReminderRead<'a> {
+    pub binding: DraftBinding,
+    pub zone: &'a TextEdit,
+    pub editable: bool,
+    pub conflict: bool,
+    pub invalid: bool,
+    pub can_reset: bool,
+    pub can_save: bool,
+}
+pub(super) struct NumberRead<'a> {
+    pub stamp: StandardStamp,
+    pub editor: &'a TextEdit,
+    pub enabled: bool,
+}
+pub(super) struct KnowledgePickerRead<'a> {
+    pub stamp: StandardStamp,
+    pub picker: &'a ScopedComboboxState,
+    pub enabled: bool,
+}
+impl State {
+    pub(super) fn mcp_read(&self) -> McpRead<'_> {
+        let draft = &self.mcp_ui;
+        let conflict = draft.model.conflict();
+        let ready = self.standard_editable();
+        let valid = draft.value().validate().is_ok();
+        let dirty = draft.dirty();
+        McpRead {
+            binding: McpBinding { navigation: self.navigation_epoch(), epoch: draft.model.epoch() },
+            endpoint: &draft.endpoint, enabled: draft.model.checked(Field::Enabled),
+            write: draft.model.checked(Field::Write), content: draft.model.checked(Field::Content),
+            editable: ready && !conflict, conflict, valid,
+            can_reset: ready && (dirty || conflict), can_save: ready && !conflict && valid && dirty,
+            status: draft.status(),
+        }
+    }
+    pub(super) fn mcp_editor(&mut self, binding: McpBinding) -> Option<&mut TextEdit> {
+        if !self.mcp_surface(binding.navigation, binding.epoch) || self.mcp_ui.model.conflict() { return None; }
+        Some(&mut self.mcp_ui.endpoint)
+    }
+    pub(super) fn mcp_toggle(&mut self, binding: McpBinding, field: Field, observed: bool) {
+        self.toggle_mcp_at(binding.navigation, binding.epoch, field, observed);
+    }
+    pub(super) fn mcp_intent(&mut self, binding: McpBinding, intent: McpIntent, tx: &mut rune::Tx) {
+        let McpBinding { navigation, epoch } = binding;
+        match intent {
+            McpIntent::Reset => self.reset_mcp_at(navigation, epoch),
+            McpIntent::Save => self.save_mcp_at(navigation, epoch),
+            McpIntent::Copy(expected) => {
+                if self.mount().settings() == Some(super::settings_state::Tab::Mcp)
+                    && self.navigation_epoch() == navigation && !expected.is_empty()
+                    && self.mcp_ui.status().is_some_and(|status| status.endpoint == expected) {
+                    tx.copy(expected);
+                }
+                tx.live_only();
+            }
+        }
+    }
+    pub(super) fn web_read(&self, tools: &neuromita::generation::ToolSettings) -> WebRead<'_> {
+        let draft = &self.web_ui;
+        let conflict = draft.model.conflict();
+        let ready = self.standard_editable();
+        let dirty = draft.dirty();
+        let validation = draft.value(tools).map(|_| ());
+        WebRead {
+            binding: DraftBinding { stamp: self.standard_stamp(StandardSurface::Web), epoch: draft.model.epoch() },
+            endpoint: &draft.endpoint, hosts: &draft.hosts, editable: ready && !conflict, conflict,
+            can_reset: ready && (dirty || conflict), can_save: ready && !conflict && dirty && validation.is_ok(), validation,
+        }
+    }
+    pub(super) fn web_editor(&mut self, binding: DraftBinding, editor: WebEditor) -> Option<&mut TextEdit> {
+        if !self.web_surface(binding.stamp, binding.epoch) || self.web_ui.model.conflict() { return None; }
+        Some(match editor { WebEditor::Endpoint => &mut self.web_ui.endpoint, WebEditor::Hosts => &mut self.web_ui.hosts })
+    }
+    pub(super) fn web_intent(&mut self, binding: DraftBinding, intent: WebIntent) {
+        match intent {
+            WebIntent::Reset => self.reset_web_at(binding.stamp, binding.epoch),
+            WebIntent::Save => self.save_web_at(binding.stamp, binding.epoch),
+        }
+    }
+    pub(super) fn reminder_read(&self, values: &neuromita::settings::RemindersSettings) -> ReminderRead<'_> {
+        let draft = &self.reminders_ui;
+        let ready = self.standard_editable();
+        let conflict = draft.model.conflict();
+        let parsed = TimeZoneId::parse(&draft.zone.text);
+        ReminderRead {
+            binding: DraftBinding { stamp: self.standard_stamp(StandardSurface::Reminders), epoch: draft.model.epoch() },
+            zone: &draft.zone, editable: ready && !conflict, conflict,
+            invalid: parsed.is_err(), can_reset: ready && conflict,
+            can_save: ready && !conflict && parsed.is_ok_and(|zone| zone != values.timezone),
+        }
+    }
+    pub(super) fn reminder_editor(&mut self, binding: DraftBinding) -> Option<&mut TextEdit> {
+        if !self.reminder_surface(binding.stamp, binding.epoch) || self.reminders_ui.model.conflict() { return None; }
+        Some(&mut self.reminders_ui.zone)
+    }
+    pub(super) fn reminder_intent(&mut self, binding: DraftBinding, intent: ReminderIntent) {
+        match intent {
+            ReminderIntent::Reset => self.reset_reminder_at(binding.stamp, binding.epoch),
+            ReminderIntent::Save => self.save_reminder_at(binding.stamp, binding.epoch),
+            ReminderIntent::SystemZone => self.system_zone_at(binding.stamp, binding.epoch),
+        }
+    }
+    pub(super) fn number_read(&self, field: Number) -> Option<NumberRead<'_>> {
+        Some(NumberRead { stamp: self.standard_stamp(field.surface()), editor: self.numeric_ui.get(field)?, enabled: self.standard_number_enabled(field) })
+    }
+    pub(super) fn knowledge_picker_read(&self, service: AiService) -> Option<KnowledgePickerRead<'_>> {
+        let stamp = self.standard_stamp(StandardSurface::Rag);
+        Some(KnowledgePickerRead { stamp, picker: self.knowledge_ui.picker(service)?, enabled: self.knowledge_picker_enabled(stamp, service) })
+    }
+    pub(super) fn knowledge_restore(&self) -> HistoryGenerationMode { self.knowledge_ui.model.restore() }
+    pub(super) fn standard_control_at(&mut self, stamp: StandardStamp, action: super::features::standard_controls::ControlEdit) {
+        use super::features::standard_controls::ControlEdit;
+        let allowed = match action {
+            ControlEdit::Minigame { .. } => stamp.surface == StandardSurface::Minigames,
+            ControlEdit::IgnoreRequests { .. } => stamp.surface == StandardSurface::GameMod,
+            ControlEdit::GameLink { .. } | ControlEdit::Screen { .. } | ControlEdit::Webcam { .. } | ControlEdit::Asr { .. } => false,
+            ControlEdit::GameVoice { .. } => matches!(stamp.surface, StandardSurface::GameMod | StandardSurface::Chat),
+            ControlEdit::GameCamera { .. } => stamp.surface == StandardSurface::GameCamera,
+            ControlEdit::Visibility { .. } => stamp.surface == StandardSurface::Visibility,
+            ControlEdit::HidePrivate { .. } => stamp.surface == StandardSurface::Privacy,
+            ControlEdit::ChatVoice { .. } | ControlEdit::ChatTimestamps { .. } | ControlEdit::ChatSystem { .. } | ControlEdit::Structured { .. } => stamp.surface == StandardSurface::Chat,
+        };
+        if allowed && self.standard_surface(stamp, stamp.surface) { self.apply_standard_control(action); }
+    }
+    fn apply_standard_control(&mut self, action: super::features::standard_controls::ControlEdit) {
+        use super::features::standard_controls::Candidate;
+        let Some(values) = self.settings.as_ref().map(|snapshot| &snapshot.values) else { return; };
+        match action.candidate(values) {
+            Some(Candidate::Standard(edit)) => self.save_standard(edit),
+            Some(Candidate::VoiceInGame(enabled)) => self.edit_settings(Edit::VoiceInGame(enabled)),
+            Some(Candidate::VoiceInChat(enabled)) => self.edit_settings(Edit::VoiceInChat(enabled)),
+            Some(Candidate::AsrEnabled(enabled)) => self.edit_settings(Edit::AsrEnabled(enabled)),
+            Some(Candidate::Visibility(area, enabled)) => self.edit_settings(Edit::Visibility(area, enabled)),
+            Some(Candidate::HidePrivate(enabled)) => self.edit_settings(Edit::HidePrivate(enabled)),
+            Some(Candidate::Structured(mode)) => self.edit_settings(Edit::Structured(mode)),
+            None => {},
+        }
+    }
+    pub(super) fn sandbox_capability_at(&mut self, binding: super::sandbox_state::InspectorBinding, action: super::features::standard_controls::ControlEdit) {
+        use super::features::standard_controls::ControlEdit;
+        if !self.inspector_current(binding, super::sandbox_state::InspectorTab::Session) || !self.sandbox_live() || self.settings_locked() { return; }
+        if matches!(action, ControlEdit::GameLink { .. } | ControlEdit::Screen { .. } | ControlEdit::Webcam { .. } | ControlEdit::ChatVoice { .. } | ControlEdit::Asr { .. }) {
+            self.apply_standard_control(action);
+        }
+    }
+    pub(super) fn chat_visibility_binding(&self) -> Option<ChatVisibilityBinding> {
+        use super::shell_route::Mount;
+        use super::settings_state::Tab;
+        match self.mount() {
+            Mount::Settings(Tab::General) => Some(ChatVisibilityBinding::Settings(self.standard_stamp(StandardSurface::Chat))),
+            Mount::Page(super::state::Page::Sandbox) if self.sandbox_debug_mounted() => Some(ChatVisibilityBinding::Sandbox(self.inspector_binding())),
+            _ => None,
+        }
+    }
+    pub(super) fn chat_visibility_at(&mut self, binding: Option<ChatVisibilityBinding>, action: super::features::standard_controls::ControlEdit) {
+        use super::features::standard_controls::ControlEdit;
+        if !matches!(action, ControlEdit::ChatSystem { .. } | ControlEdit::ChatTimestamps { .. }) { return; }
+        match binding {
+            Some(ChatVisibilityBinding::Settings(stamp)) => self.standard_control_at(stamp, action),
+            Some(ChatVisibilityBinding::Sandbox(binding)) if self.inspector_current(binding, super::sandbox_state::InspectorTab::Debug) && self.standard_editable() => self.apply_standard_control(action),
+            _ => {},
+        }
+    }
 
 }
 
@@ -270,17 +587,18 @@ mod tests {
         let mut numbers = NumberDrafts::default(); numbers.observe(&v);
         assert_eq!(Number::Dedup.parse("0.850"),Some(850));
         assert_eq!(Number::Dedup.parse("0.8501"),None);
-        let mut mcp = McpDraft::default(); mcp.observe(&v.mcp);
+        let mut mcp = McpUi::default(); mcp.observe(&v.mcp);
         let mut web = WebDraft::default(); web.observe(&v.tools.web);
-        mcp.enabled = !mcp.enabled;
+        let field = Field::Enabled;
+        assert!(mcp.model.toggle(mcp.model.epoch(), field, v.mcp.enabled));
         let mut next = v.clone(); next.mcp.allow_content = !next.mcp.allow_content; mcp.observe(&next.mcp);
-        assert!(mcp.conflict); mcp.load(&next.mcp); assert!(!mcp.dirty() && !mcp.conflict);
+        assert!(mcp.model.conflict()); mcp.load(&next.mcp); assert!(!mcp.dirty() && !mcp.model.conflict());
         web.endpoint.replace_text("https://search.example.org/search");
         web.hosts.replace_text("Docs.Example.org");
         let draft=web.value(&v.tools).unwrap(); assert_eq!(draft.web.reader_allowed_hosts,["docs.example.org"]); assert!(!draft.web.enabled);
         web.endpoint.replace_text("http://search.example.org/search"); assert!(web.value(&v.tools).is_err());
-        next.tools.web.search_endpoint=Some("https://other.example.org/search".into()); web.observe(&next.tools.web); assert!(web.conflict);
-        web.load(&next.tools.web); assert!(!web.dirty() && !web.conflict);
+        next.tools.web.search_endpoint=Some("https://other.example.org/search".into()); web.observe(&next.tools.web); assert!(web.model.conflict());
+        web.load(&next.tools.web); assert!(!web.dirty() && !web.model.conflict());
     }
     #[test]
     fn numeric_draft_rejection_preserves_other_and_unsubmitted_fields() {

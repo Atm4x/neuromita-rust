@@ -1,7 +1,7 @@
 //! PyQt ImageWidget and ImageSeriesWidget counterparts.
 use super::local;
-use crate::desktop::{sandbox_messages::MessageScope, sandbox_thumbnails::ThumbnailKey, settings_kit as sk, state::State, theme::*};
-use neuromita::{presentation::ConversationSnapshot, timeline::domain::{MessageRole, ProjectedMessage, TimelineMessagePart, parse_message_content}};
+use crate::desktop::{sandbox_messages::MessageScope, features::chat::media::{ThumbnailKey, image_keys}, settings_kit as sk, state::State, theme::*};
+use neuromita::{presentation::ConversationSnapshot, timeline::domain::{MessageRole, ProjectedMessage}};
 use rune::{El, SurfaceFit, col, el, row};
 
 pub(super) fn album_icon(count:usize, images: Option<&[rune::Image]>) -> El {
@@ -20,18 +20,15 @@ pub(super) fn album_icon(count:usize, images: Option<&[rune::Image]>) -> El {
 }
 
 pub(super) fn images(message: &ProjectedMessage) -> Vec<ThumbnailKey> {
-    message.fields.get("content").and_then(|v| parse_message_content(v).ok()).unwrap_or_default()
-        .into_iter().enumerate().filter_map(|(part,value)| match value {
-            TimelineMessagePart::Image{asset} => Some(ThumbnailKey{event:message.event_id,part,asset}),
-            _ => None,
-        }).collect()
+    image_keys(message)
 }
 
 pub(super) fn tile(s:&State,snapshot:&ConversationSnapshot,key:ThumbnailKey,series:bool) -> El {
-    let cached=s.sandbox_ui.messages.thumbnails.get(&key);
+    let cached=s.message_thumbnail(&key);
     let image=cached.and_then(|v|v.as_ref().ok());
     let dimensions=if series { [128.0,80.0] } else { [44.0,36.0] };
-    let id=key.event;let part=key.part;let origin=s.origin();let selection=snapshot.selection;let scope=MessageScope::new(s,snapshot);
+    let id=key.event;let part=key.part;let scope=MessageScope::new(s,snapshot);
+    let publication=series.then(||s.message_expansion(id,true));
     let failed=cached.is_some_and(|v|v.is_err()) || image.is_some_and(|img|img.error().is_some());
     let mut tile=el().size(dimensions[0],dimensions[1]).min_w(0.0).shrink().radius(6.0).clip_rounded(6.0).fill(c("#00000026")).center();
     if let Some(image)=image.filter(|img|img.is_ready()&&img.error().is_none()) {
@@ -49,13 +46,14 @@ pub(super) fn tile(s:&State,snapshot:&ConversationSnapshot,key:ThumbnailKey,seri
     let visible_key=key.clone();
     rune_kit::headless::Button::new(control.key(format!("sandbox-attachment-{}-{part}",id.0)).help(&title))
         .label(title).disabled(!s.sandbox_live())
-        .on_press(move |s:&mut State,tx:&mut rune::Tx|if key.matches(scope.message(s,id)){s.sandbox_open_image(id,part);}else{tx.live_only();})
-        .build().on_visible(move |s:&mut State,visible,_|if scope.current(s){s.sandbox_thumbnail_visibility(origin,selection,visible_key.clone(),visible);})
+        .on_press(move |s:&mut State,tx:&mut rune::Tx|if !s.message_image_open(scope,&key,publication){tx.live_only();})
+        .build().on_visible(move |s:&mut State,visible,_|s.message_tile_visibility(scope,visible_key.clone(),publication,visible))
 }
 
 pub(super) fn series_card(s:&State,snapshot:&ConversationSnapshot,message:&ProjectedMessage,keys:Vec<ThumbnailKey>) -> El {
     let id=message.event_id;let scope=MessageScope::new(s,snapshot);
-    let expanded=s.sandbox_ui.messages.series_expanded(id);
+    let publication=s.message_expansion(id,true);
+    let expanded=publication.value();
     let title=format!("{} · {} {}",local(s,"Серия изображений","Image sequence"),keys.len(),local(s,"кадров","frames"));
     let visual=row().key(format!("sandbox-image-series-toggle-{}",id.0)).w_full().min_h(34.0).gap(8.0).items_center().radius(7.0).px(5.0)
         .hover_fill(c(CONTROL))
@@ -65,10 +63,8 @@ pub(super) fn series_card(s:&State,snapshot:&ConversationSnapshot,message:&Proje
     let expected=keys.clone();
     let header=rune_kit::headless::Button::new(visual).label(title).expanded(expanded).controls(format!("sandbox-image-series-strip-{}",id.0))
         .on_press(move|s:&mut State,tx: &mut rune::Tx|{
-            if scope.message(s,id).is_some_and(|m|images(m)==expected) {
+            if s.message_series_toggle(scope,id,&expected,publication) {
                 tx.keep_on_screen(&format!("sandbox-image-series-toggle-{}",id.0));
-                s.sandbox_ui.messages.toggle_series(id);
-                s.queue_thumbnail();
             } else {tx.live_only();}
         }).build();
     let card=col().key(format!("sandbox-image-series-{}",id.0)).w_full().min_w(0.0).shrink()

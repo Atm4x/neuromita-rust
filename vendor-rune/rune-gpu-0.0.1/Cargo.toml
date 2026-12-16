@@ -13,25 +13,25 @@
 edition = "2024"
 name = "rune-gpu"
 version = "0.0.1"
-build = false
+build = "build.rs"
 autolib = false
 autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "GPU adapter selection, backend dispatch, and native Apple Metal backend for Rune."
+description = "Direct GPU backends (Metal, DX12, Vulkan, WebGPU, Noop), adapter selection, and zero-dependency WGSL compiler for Rune."
 readme = false
 license = "MIT"
 
 [features]
 default = [
-    "gles",
     "metal-backend",
-    "metal-ray-query",
     "metal-wgsl-compiler",
-    "wgpu-metal-fallback",
 ]
-gles = ["dep:wgpu-core"]
+direct-dx12 = []
+direct-vulkan = []
+direct-webgpu = []
+gles = []
 metal-backend = [
     "dep:libc",
     "dep:objc2-core-foundation",
@@ -40,62 +40,82 @@ metal-backend = [
     "dep:objc2-metal",
     "dep:objc2-quartz-core",
 ]
-metal-ray-query = [
-    "objc2-metal?/MTLAccelerationStructure",
-    "objc2-metal?/MTLAccelerationStructureCommandEncoder",
-    "objc2-metal?/MTLAccelerationStructureTypes",
-    "objc2-metal?/MTLResidencySet",
-]
-metal-wgsl-compiler = [
-    "dep:naga",
-    "dep:wgpu-naga-bridge",
-]
-test-gpu-counters = ["wgpu/counters"]
-wgpu-metal-fallback = [
-    "wgpu/metal",
-    "metal-wgsl-compiler",
-]
+metal-ray-query = []
+metal-wgsl-compiler = []
+test-gpu-counters = []
+test-gpu-noop = []
+webgl = []
+wgpu-metal-fallback = []
+wgpu-webgpu = []
 
 [lib]
 name = "rune_gpu"
 path = "src/lib.rs"
 
+[[test]]
+name = "dx12_backend"
+path = "tests/dx12_backend.rs"
+
+[[test]]
+name = "dx12_upload_barriers"
+path = "tests/dx12_upload_barriers.rs"
+
+[[test]]
+name = "metal_staging"
+path = "tests/metal_staging.rs"
+
+[[test]]
+name = "vulkan_backend"
+path = "tests/vulkan_backend.rs"
+
+[dependencies]
+bitflags = "2"
+
 [dependencies.bytemuck]
 version = "1.25"
-features = ["derive"]
+features = ["min_const_generics"]
 
 [dependencies.procwatch]
 path = '..\procwatch'
+
+[dependencies.raw-window-handle]
+version = "0.6"
+features = ["alloc"]
+default-features = false
 
 [dependencies.rune-core]
 path = '..\rune-core'
 default-features = false
 
-[dependencies.rune-staging]
-path = '..\rune-staging'
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
+version = "0.3"
 
-[dependencies.wgpu]
-version = "~30.0.1"
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
+version = "0.2"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen-futures]
+version = "0.4"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
+version = "0.3"
 features = [
-    "std",
-    "wgsl",
+    "DomException",
+    "Event",
+    "EventTarget",
+    "HtmlCanvasElement",
+    "HtmlVideoElement",
+    "ImageBitmap",
+    "OffscreenCanvas",
+    "VideoFrame",
+    "Window",
+    "WorkerGlobalScope",
 ]
-default-features = false
 
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["vulkan"]
-default-features = false
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.libc]
+version = "0.2.191"
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["webgpu"]
-default-features = false
-
-[target.'cfg(target_os = "android")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["gles"]
-default-features = false
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.rune-staging]
+path = '..\rune-staging'
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
@@ -107,46 +127,19 @@ features = [
     "staging",
 ]
 
-[target.'cfg(target_os = "linux")'.dependencies.wgpu-core]
-version = "~30.0.1"
-features = ["gles"]
-optional = true
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["dx12"]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.windows]
-version = "0.62"
-features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Security",
-    "Win32_System_LibraryLoader",
-]
-
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
 version = "0.61"
-features = ["Win32_Graphics_Gdi"]
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+]
 
 [target.'cfg(target_vendor = "apple")'.dependencies.libc]
-version = "0.2.190"
+version = "0.2.191"
 optional = true
-
-[target.'cfg(target_vendor = "apple")'.dependencies.naga]
-version = "~30.0.1"
-features = [
-    "msl-out",
-    "wgsl-in",
-]
-optional = true
-default-features = false
 
 [target.'cfg(target_vendor = "apple")'.dependencies.objc2]
 version = "0.6"
@@ -243,15 +236,6 @@ features = [
 ]
 optional = true
 default-features = false
-
-[target.'cfg(target_vendor = "apple")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["custom"]
-default-features = false
-
-[target.'cfg(target_vendor = "apple")'.dependencies.wgpu-naga-bridge]
-version = "~30.0.1"
-optional = true
 
 [target.'cfg(target_vendor = "apple")'.dev-dependencies.objc2-core-foundation]
 version = "0.3"

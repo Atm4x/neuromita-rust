@@ -89,7 +89,7 @@ impl DesktopRuntime {
                         #[cfg(feature = "rune-ui")]
                         Update::ChatReceipt(_, _, Err(_)) | Update::CaptureReceipt(_, _, Err(_))
                         | Update::RosterReceipt(_, _, Err(_)) | Update::ChangePreviewReceipt(_, _, Err(_))
-                        | Update::ChangeDecisionReceipt(_, _, Err(_)) => Some((6, "conversation")),
+                        | Update::ChangeDecisionReceipt(_, _, Err(_)) | Update::GroupActionError(..) => Some((6, "conversation")),
                         Update::InterfaceLanguageError(_) => Some((7, "localization")),
                         Update::CharacterProfileError(..) => Some((8, "character")),
                         #[cfg(feature = "rune-ui")]
@@ -279,6 +279,9 @@ async fn observe(
     let mut selected = administration.selection.observe();
     let mut conversation = ConversationTasks::new(administration, *selected.borrow_and_update());
     let current = conversation.scope().selection;
+    #[cfg(feature = "rune-ui")]
+    let mut games = GameTasks::new(administration, app.game_link().cloned());
+    #[cfg(not(feature = "rune-ui"))]
     let mut games = GameTasks::new(administration, current.character, app.game_link().cloned());
     let mut group_turns = administration.speech_chat.observe_group();
     publish(Update::Selection(current));
@@ -527,7 +530,8 @@ async fn observe(
                     }
                 },
                 #[cfg(feature = "rune-ui")]
-                Some(Command::SeaBattle(id, action)) => games.sea_battle(id, action, publish).await,
+                Some(Command::Game(request)) => games.execute(request, publish).await,
+                #[cfg(not(feature = "rune-ui"))]
                 Some(Command::Chess(action)) => games.chess(conversation.scope().selection.character, action, publish).await,
                 Some(Command::RetryGuideChange { request_id }) => {
                     match administration.guide_persistence.retry().await {
@@ -626,8 +630,12 @@ async fn observe(
                     Ok((id, record)) => publish(Update::PresetCreated(id, record)),
                     Err(error) => publish(Update::AdminError(error.to_string())),
                 },
+                #[cfg(not(feature = "rune-ui"))]
                 Some(Command::SpeechSessionEnabled(enabled)) => media.speech_session_enabled(enabled, conversation.scope().selection, publish).await,
+                #[cfg(not(feature = "rune-ui"))]
                 Some(Command::ChatSpeechToggle(origin, enabled)) => media.chat_speech_toggle(origin, enabled, conversation.scope().selection, publish).await,
+                #[cfg(feature = "rune-ui")]
+                Some(Command::ChatSpeechToggle(ticket, origin, expected, enabled)) => media.chat_speech_toggle(ticket, origin, expected, enabled, conversation.scope().selection, publish).await,
                 Some(Command::SpeechPushToTalk(pressed)) => media.speech_push_to_talk(pressed, publish).await,
                 Some(Command::MicrophoneTest(enabled, backend, device)) => media.microphone_test(enabled, backend, device, publish).await,
                 Some(Command::RefreshNativeModels) => native_jobs.refresh(),
@@ -640,14 +648,20 @@ async fn observe(
                 Some(Command::BrowseWorkers(action)) => {
                     if let Some(update) = native_jobs.start_worker(uuid::Uuid::new_v4(), HubWorkerAction::Browse(action)) { publish(update); }
                 },
+                #[cfg(not(feature = "rune-ui"))]
                 Some(Command::CleanupNativeRuntime) => native_jobs.cleanup_runtime(publish).await,
+                #[cfg(feature = "rune-ui")]
+                Some(Command::CleanupNativeRuntime(ticket)) => native_jobs.cleanup_runtime(ticket, publish).await,
                 Some(Command::SelectNativeRevision { model_id, manifest_sha256, backend }) => native_jobs.select_revision(model_id, manifest_sha256, backend, publish).await,
                 Some(Command::ActivateNativeModel { model_id, service, revision }) => native_jobs.activate_model(model_id, service, revision, publish).await,
                 Some(Command::StopNativeModel { service, model_id, revision }) => native_jobs.stop_model(service, model_id, revision, publish).await,
                 Some(Command::InstallNativePackage { model_id, manifest_sha256, backend }) => native_jobs.install_package(model_id, manifest_sha256, backend, publish).await,
                 Some(Command::PreviewNativePackage { model_id, manifest_sha256, backend }) => native_jobs.preview_package(model_id, manifest_sha256, backend, publish).await,
                 Some(Command::CancelWorkerRecipe(ticket)) => native_jobs.cancel_recipe(ticket),
+                #[cfg(not(feature = "rune-ui"))]
                 Some(Command::CancelNativePackageInstall) => native_jobs.cancel_package(publish).await,
+                #[cfg(feature = "rune-ui")]
+                Some(Command::CancelNativePackageInstall(operation)) => native_jobs.cancel_package(operation, publish).await,
                 Some(Command::RefreshPromptCatalog) => {
                     demand.prompts = true;
                     demand.administration = true;
@@ -711,7 +725,7 @@ async fn observe(
                 #[cfg(feature = "rune-ui")]
                 Some(Command::SelectRoster(ticket, origin, roster)) => conversation.select_roster(ticket, origin, roster, publish).await,
                 #[cfg(feature = "rune-ui")]
-                Some(Command::CancelGroup(origin)) => conversation.cancel_group(origin, publish).await,
+                Some(Command::CancelGroup(origin, attempt)) => conversation.cancel_group(origin, attempt, publish).await,
                 Some(Command::Refresh) => { demand.conversation = true; },
                 Some(Command::LoadOlder(origin, ticket, at, expected, offset)) => conversation.load_older(origin, ticket, at, expected, offset, publish).await,
                 Some(Command::DraftChanged(origin, text)) => conversation.draft_changed(origin, text, publish).await,
@@ -728,7 +742,7 @@ async fn observe(
                 Some(Command::Capture(origin, action)) => media.capture(origin, action, conversation.scope().selection, publish).await,
                 Some(Command::Cancel(origin, id)) => conversation.cancel(origin, id, publish),
                 #[cfg(feature = "rune-ui")]
-                Some(Command::RetryGroup(origin)) => conversation.retry_group(origin, publish).await,
+                Some(Command::RetryGroup(origin, attempt)) => conversation.retry_group(origin, attempt, publish).await,
                 Some(Command::Retry(origin, id)) => conversation.retry(origin, id, publish).await,
                 Some(Command::Volume(value)) => match Volume::new(value).map_err(SettingsError::from).and_then(|v| presenter.set_volume(v)) {
                     Ok(()) => {},

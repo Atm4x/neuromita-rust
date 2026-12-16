@@ -2,28 +2,15 @@
 use super::{file_work::FileWork, state::State};
 use rune::{AppHandle, Image, ImageCache, ImageLimits, Waker};
 use std::{path::{Path, PathBuf}, sync::Arc, time::SystemTime};
+use super::features::gallery::{Action, Gallery};
+#[cfg(test)]
+use super::features::gallery::PAGE_SIZE;
+pub(super) use super::features::gallery::Photo;
 
-const PAGE_SIZE: usize = 16;
 const THUMB_PT: f32 = 240.0;
 const MAX_THUMB_SIDE: u32 = 512;
 const SOURCE_SIDE: u32 = 8192;
 const SOURCE_PIXELS: u64 = (SOURCE_SIDE as u64) * (SOURCE_SIDE as u64);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Photo {
-    pub path: PathBuf,
-    pub modified: SystemTime,
-    pub bytes: u64,
-}
-
-impl Photo {
-    pub fn key(&self) -> String {
-        use std::fmt::Write;
-        let mut key = String::from("gallery-photo-");
-        for b in self.path.as_os_str().as_encoded_bytes() { write!(&mut key, "{b:02x}").unwrap(); }
-        key
-    }
-}
 
 fn scan(directory: &Path) -> Result<Vec<Photo>, String> {
     let entries = match std::fs::read_dir(directory) {
@@ -57,27 +44,24 @@ fn thumbnail_limits() -> ImageLimits {
 }
 
 pub(super) struct GalleryUi {
-    pub directory: Option<PathBuf>,
+    model: Gallery,
     pub folder: super::resource_state::FolderWork,
-    pub photos: Result<Vec<Photo>, String>,
-    pub page: usize,
-    pub newest_first: bool,
     pub thumbs: Vec<(usize, Image)>,
-    pub selected: Option<(usize, Image)>,
+    preview: Option<Image>,
     pub zoom: rune_kit::StageZoom,
     thumb_side: u32,
     ready_count: usize,
     waker: Waker,
     cache: ImageCache,
-    work: Option<FileWork<Vec<Photo>>>,
+    work: Option<(uuid::Uuid, FileWork<Vec<Photo>>)>,
 }
 
 impl Default for GalleryUi {
     fn default() -> Self {
         let waker: Waker = Arc::new(|| {});
         Self {
-            directory: None, folder: Default::default(), photos: Ok(Vec::new()), page: 0, newest_first: true,
-            thumbs: Vec::new(), selected: None, zoom: Default::default(),
+            model: Default::default(), folder: Default::default(),
+            thumbs: Vec::new(), preview: None, zoom: Default::default(),
             thumb_side: thumbnail_side(1.0), ready_count: 0,
             cache: ImageCache::new(waker.clone()), waker, work: None,
         }
@@ -86,34 +70,31 @@ impl Default for GalleryUi {
 
 impl GalleryUi {
     pub fn bind(&mut self, directory: PathBuf, wake: Option<AppHandle<State>>) {
-        if self.directory.as_ref() == Some(&directory) { return; }
+        if !self.model.bind(directory) { return; }
         self.work = None;
         self.folder = Default::default();
-        self.leave();
-        self.photos = Ok(Vec::new());
-        self.page = 0;
-        self.directory = Some(directory);
+        self.clear_images();
         self.waker = Arc::new(move || { if let Some(handle) = &wake { handle.wake(); } });
         self.cache = ImageCache::new(self.waker.clone());
     }
 
-    pub fn loading(&self) -> bool { self.work.is_some() }
-    pub fn count(&self) -> usize { self.photos.as_ref().map_or(0, Vec::len) }
-    pub fn pages(&self) -> usize { self.count().div_ceil(PAGE_SIZE).max(1) }
-    pub fn photo(&self, index: usize) -> Option<&Photo> { self.photos.as_ref().ok()?.get(index) }
+    pub fn model(&self) -> &Gallery { &self.model }
+    pub fn set_folder_error(&mut self, error: Option<String>) -> bool { self.model.set_folder_error(error) }
+    pub fn loading(&self) -> bool { self.model.loading() }
+    pub fn count(&self) -> usize { self.model.count() }
+    pub fn pages(&self) -> usize { self.model.pages() }
+    pub fn photo(&self, index: usize) -> Option<&Photo> { self.model.photo(index) }
+    pub fn selected(&self) -> Option<(usize, &Image)> { self.model.selected().zip(self.preview.as_ref()) }
 
     fn ready_images(&self) -> usize {
         self.thumbs.iter().filter(|(_, image)| image.is_ready()).count()
-            + usize::from(self.selected.as_ref().is_some_and(|(_, image)| image.is_ready()))
+            + usize::from(self.preview.as_ref().is_some_and(|image| image.is_ready()))
     }
 
     fn rebuild_thumbs(&mut self) {
         self.thumbs.clear();
-        let start = self.page * PAGE_SIZE;
-        let end = (start + PAGE_SIZE).min(self.count());
-        for position in start..end {
-            let index = if self.newest_first { position } else { self.count() - 1 - position };
-            if let Some(photo) = self.photo(index) {
+        for index in self.model.visible_indices() {
+            if let Some(photo) = self.model.photo(index) {
                 let image = self.cache.file_scaled_with_limits(&photo.path, self.thumb_side as f32, 1.0, thumbnail_limits());
                 self.thumbs.push((index, image));
             }
@@ -125,87 +106,76 @@ impl GalleryUi {
         let side = thumbnail_side(scale);
         if self.thumb_side == side { return false; }
         self.thumb_side = side;
-        if self.selected.is_some() { return false; }
+        if self.model.selected().is_some() { return false; }
         self.rebuild_thumbs();
         !self.thumbs.is_empty()
     }
 
     pub fn enter(&mut self) {
-        if self.selected.is_none() && self.thumbs.is_empty() { self.rebuild_thumbs(); }
+        if self.model.selected().is_none() && self.thumbs.is_empty() { self.rebuild_thumbs(); }
     }
 
-    pub fn leave(&mut self) {
-        self.selected = None;
+    fn clear_images(&mut self) {
+        self.preview = None;
         self.thumbs.clear();
         self.zoom = Default::default();
         self.ready_count = 0;
     }
 
-    pub fn page_to(&mut self, page: usize) {
-        self.page = page.min(self.pages() - 1);
-        self.selected = None;
-        self.zoom = Default::default();
-        self.rebuild_thumbs();
+    pub fn leave(&mut self) {
+        self.model.leave();
+        self.clear_images();
     }
 
-    pub fn close_photo(&mut self) {
-        if self.selected.take().is_some() {
-            self.zoom = Default::default();
-            self.rebuild_thumbs();
-        }
+    fn project_selection(&mut self) {
+        self.clear_images();
+        if let Some(photo) = self.model.selected().and_then(|i| self.model.photo(i)) {
+            self.preview = Some(self.cache.file(&photo.path, THUMB_PT, 1.0));
+            self.ready_count = self.ready_images();
+        } else { self.rebuild_thumbs(); }
     }
 
-    fn show_visible(&mut self, expected: &Photo) -> bool {
-        let Some(index) = self.thumbs.iter().find_map(|(i, _)| (self.photo(*i) == Some(expected)).then_some(*i)) else { return false; };
-        self.show(index);
+    pub fn act(&mut self, epoch: u64, action: Action) -> bool {
+        if !self.model.act(epoch, action) { return false; }
+        self.project_selection();
         true
     }
 
-    pub fn show(&mut self, index: usize) {
-        if let Some(photo) = self.photo(index) {
-            // Preserve the original-resolution viewer under Rune's native decode limits.
-            let image = self.cache.file(&photo.path, THUMB_PT, 1.0);
-            self.thumbs.clear();
-            self.zoom = Default::default();
-            self.selected = Some((index, image));
-            self.ready_count = self.ready_images();
-        }
+    fn show_visible(&mut self, epoch: u64, expected: &Photo) -> bool {
+        if !self.model.select(epoch, expected) { return false; }
+        self.project_selection();
+        true
     }
 
-    pub fn step(&mut self, step: i32) {
-        if let Some((index, _)) = &self.selected {
-            let delta = if self.newest_first { step } else { -step };
-            if let Some(next) = index.checked_add_signed(delta as isize).filter(|i| *i < self.count()) { self.show(next); }
-        }
-    }
-
-    pub fn replace(&mut self, result: Result<Vec<Photo>, String>, active: bool) {
-        self.leave();
-        self.photos = result;
-        self.page = self.page.min(self.pages() - 1);
-        // Refresh must not reuse path-keyed decodes from a previous file revision,
-        // even while a retiring Rune node temporarily keeps its old Pixels alive.
+    fn project_scan(&mut self, active: bool) {
+        self.clear_images();
         self.cache = ImageCache::new(self.waker.clone());
         if active { self.rebuild_thumbs(); }
     }
 
+    #[cfg(test)]
+    pub fn replace(&mut self, result: Result<Vec<Photo>, String>, active: bool) {
+        self.model.replace(result);
+        self.project_scan(active);
+    }
+
     pub fn refresh(&mut self, wake: Option<AppHandle<State>>) -> bool {
-        if self.work.is_some() { return false; }
-        let Some(path) = self.directory.clone() else { return false; };
+        let ticket = uuid::Uuid::new_v4();
+        let Some(path) = self.model.begin_scan(ticket) else { return false; };
         match FileWork::spawn("neuromita-gallery-scan", wake, move || scan(&path)) {
-            Ok(work) => self.work = Some(work),
-            Err(error) => self.replace(Err(error), true),
+            Ok(work) => self.work = Some((ticket, work)),
+            Err(error) => { self.model.complete_scan(ticket, Err(error)); self.project_scan(true); }
         }
         true
     }
 
     pub fn poll(&mut self, active: bool) -> bool {
-        let result = self.work.as_ref().and_then(FileWork::poll);
+        let result = self.work.as_ref().and_then(|(ticket, work)| work.poll().map(|result| (*ticket, result)));
         let mut changed = false;
-        if let Some(result) = result {
+        if let Some((ticket, result)) = result {
             self.work = None;
-            self.replace(result, active);
-            changed = true;
+            changed = self.model.complete_scan(ticket, result);
+            if changed { self.project_scan(active); }
         }
         let ready = self.ready_images();
         changed |= self.ready_count != ready;
@@ -214,22 +184,93 @@ impl GalleryUi {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct GalleryBinding {
+    mount: super::shell_route::MountLease,
+    revision: u64,
+}
+impl GalleryBinding {
+    pub(super) fn stage_key(self) -> String {
+        format!("gallery-stage-{}-{}", self.mount.epoch(), self.revision)
+    }
+}
+
+pub(super) enum GalleryIntent<'a> {
+    Navigate(Action),
+    Select(&'a Photo),
+    Open(&'a Photo),
+    Refresh,
+    OpenFolder,
+    Scale(f32),
+}
+
+/// Borrowed render projection. No mutable owner, worker or cache is exposed.
+pub(super) struct GalleryRead<'a> {
+    pub binding: GalleryBinding,
+    pub directory: Option<&'a Path>,
+    pub folder_pending: bool,
+    pub folder_error: Option<&'a str>,
+    pub loading: bool,
+    pub count: usize,
+    pub page: usize,
+    pub pages: usize,
+    pub newest_first: bool,
+    pub scan_error: Option<&'a str>,
+    pub thumbnails: &'a [(usize, Image)],
+    pub selected: Option<(usize, &'a Image)>,
+    pub zoom: &'a rune_kit::StageZoom,
+    model: &'a Gallery,
+}
+
+impl GalleryRead<'_> {
+    pub fn photo(&self, index: usize) -> Option<&Photo> { self.model.photo(index) }
+}
+
 impl State {
-    pub(super) fn gallery_visible(&self, epoch: u64) -> bool {
-        self.page == super::state::Page::Gallery && self.navigation_epoch() == epoch
-            && !self.onboarding.requires_consent && !self.onboarding.requires_guide
+    pub(super) fn gallery_read(&self) -> Option<GalleryRead<'_>> {
+        use super::{shell_route::Mount, state::Page};
+        let mount = self.mount_lease(Mount::Page(Page::Gallery))?;
+        let ui = &self.gallery_ui;
+        let model = ui.model();
+        Some(GalleryRead {
+            binding: GalleryBinding { mount, revision: model.epoch() },
+            directory: model.directory(), folder_pending: ui.folder.pending(), folder_error: model.folder_error(),
+            loading: model.loading(), count: model.count(), page: model.page(), pages: model.pages(),
+            newest_first: model.newest_first(), scan_error: model.photos().as_ref().err().map(String::as_str),
+            thumbnails: &ui.thumbs, selected: ui.selected(), zoom: &ui.zoom, model,
+        })
     }
 
-    pub(super) fn select_gallery_photo(&mut self, epoch: u64, expected: &Photo, tx: &mut rune::Tx) {
-        if !self.gallery_visible(epoch) || !self.gallery_ui.show_visible(expected) { tx.live_only(); }
-    }
+    // Stage keys retire on mount/selection changes; Rune may still call a retired drag for cancellation.
+    pub(super) fn gallery_stage_zoom(&mut self) -> &mut rune_kit::StageZoom { &mut self.gallery_ui.zoom }
 
-    pub(super) fn open_gallery_photo(&mut self, epoch: u64, expected: &Photo, tx: &mut rune::Tx) {
-        if !self.gallery_visible(epoch) || self.gallery_ui.selected.as_ref().and_then(|(i, _)| self.gallery_ui.photo(*i)) != Some(expected) {
+    pub(super) fn gallery_intent(&mut self, binding: GalleryBinding, intent: GalleryIntent<'_>, tx: &mut rune::Tx) {
+        if !self.admits_mount(binding.mount) {
             tx.live_only(); return;
         }
-        if let Err(e) = tx.open_path(&expected.path) { self.error = Some(e.to_string()); }
-        else { tx.live_only(); }
+        if !matches!(intent, GalleryIntent::Scale(_)) && self.gallery_ui.model().epoch() != binding.revision {
+            tx.live_only(); return;
+        }
+        match intent {
+            GalleryIntent::Navigate(action) => {
+                if !self.gallery_ui.act(binding.revision, action) { tx.live_only(); }
+            }
+            GalleryIntent::Select(photo) => {
+                if !self.gallery_ui.show_visible(binding.revision, photo) { tx.live_only(); }
+            }
+            GalleryIntent::Open(photo) => {
+                let Some(path) = self.gallery_ui.model().open_path(binding.revision, photo) else { tx.live_only(); return; };
+                if let Err(error) = tx.open_path(path) { self.error = Some(error.to_string()); }
+                else { tx.live_only(); }
+            }
+            GalleryIntent::Refresh => {
+                if !self.refresh_resource(super::state::Page::Gallery) { tx.live_only(); }
+            }
+            GalleryIntent::OpenFolder => self.open_gallery_folder(tx),
+            GalleryIntent::Scale(scale) => {
+                if !self.gallery_ui.set_scale(scale) { tx.live_only(); }
+            }
+        }
     }
 }
 
@@ -295,7 +336,7 @@ mod tests {
         gallery.bind(other.0.clone(), None);
         assert!(gallery.refresh(None));
         drain_scan(&mut gallery, false);
-        assert!(gallery.thumbs.is_empty() && gallery.selected.is_none());
+        assert!(gallery.thumbs.is_empty() && gallery.selected().is_none());
         assert_eq!(gallery.photo(0).unwrap().path, other.0.join("only-new.jpg"));
         assert_eq!(gallery.count(), 1);
     }
@@ -307,8 +348,7 @@ mod tests {
         rune::render::write_png(&path, 1024, 1024, &vec![255; 1024 * 1024 * 4]).unwrap();
         for i in 1..PAGE_SIZE { std::fs::copy(&path, root.0.join(format!("photo-{i}.png"))).unwrap(); }
         let mut gallery = GalleryUi::default();
-        gallery.photos = scan(&root.0);
-        gallery.page_to(0);
+        gallery.replace(scan(&root.0), true);
         let measure = |g: &GalleryUi, expected: u32| -> usize {
             assert_eq!(g.thumbs.len(), PAGE_SIZE);
             g.thumbs.iter().map(|(_, image)| {
@@ -325,13 +365,14 @@ mod tests {
         let mip_pixels: usize = (0..=9).map(|level| (512usize >> level).pow(2)).sum();
         assert!(capped <= PAGE_SIZE * mip_pixels * 4);
         println!("gallery 16 images: 1x={one} bytes, 1.25x={fractional}, 3x capped={capped}, ceiling={}", PAGE_SIZE * mip_pixels * 4);
-        gallery.show(0);
+        let photo = gallery.photo(0).unwrap().clone();
+        assert!(gallery.show_visible(gallery.model().epoch(), &photo));
         assert!(gallery.thumbs.is_empty());
-        let original = &gallery.selected.as_ref().unwrap().1;
+        let original = &gallery.selected().unwrap().1;
         assert_eq!(original.wait().unwrap(), [1024, 1024]);
         println!("one original preview={} bytes", original.decoded_bytes());
         gallery.leave();
-        assert!(gallery.selected.is_none() && gallery.thumbs.is_empty());
+        assert!(gallery.selected().is_none() && gallery.thumbs.is_empty());
         gallery.enter();
         assert_eq!(gallery.thumbs.len(), PAGE_SIZE);
     }
@@ -345,22 +386,24 @@ mod tests {
         let other=photos[1].clone();
         assert_ne!(old.key(),other.key());
         let mut state=State::fixture();state.navigate(super::super::state::Page::Gallery);
-        let epoch=state.navigation_epoch();
+        let retired = state.gallery_read().unwrap().binding;
         photos.swap(0,1);
         state.gallery_ui.replace(Ok(photos.clone()),true);
-        state.select_gallery_photo(epoch,&old,&mut rune::Tx::default());
-        assert_eq!(state.gallery_ui.selected.as_ref().unwrap().0,1);
+        state.gallery_intent(retired,GalleryIntent::Select(&old),&mut rune::Tx::default());
+        assert!(state.gallery_ui.selected().is_none());
+        state.gallery_intent(state.gallery_read().unwrap().binding,GalleryIntent::Select(&old),&mut rune::Tx::default());
+        assert_eq!(state.gallery_ui.selected().unwrap().0,1);
         assert_eq!(state.gallery_ui.photo(1),Some(&old));
-        state.gallery_ui.close_photo();
+        state.gallery_ui.act(state.gallery_ui.model().epoch(), Action::Close);
         photos[1].bytes+=1;
         state.gallery_ui.replace(Ok(photos),true);
-        state.select_gallery_photo(epoch,&old,&mut rune::Tx::default());
-        assert!(state.gallery_ui.selected.is_none());
+        state.gallery_intent(state.gallery_read().unwrap().binding,GalleryIntent::Select(&old),&mut rune::Tx::default());
+        assert!(state.gallery_ui.selected().is_none());
+        let old_mount=state.gallery_read().unwrap().binding;
         state.navigate(super::super::state::Page::Home);
         state.navigate(super::super::state::Page::Gallery);
-        state.select_gallery_photo(epoch,&other,&mut rune::Tx::default());
-        assert!(state.gallery_ui.selected.is_none());
-        let epoch=state.navigation_epoch();
+        state.gallery_intent(old_mount,GalleryIntent::Select(&other),&mut rune::Tx::default());
+        assert!(state.gallery_ui.selected().is_none());
         let mut rt=rune::Runtime::new(state,super::super::view,(1120.,680.),rune::Env::new(true,1.));
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         rt.update(|_,tx|tx.focus(&other.key(),true));
@@ -368,10 +411,10 @@ mod tests {
         assert_eq!(rt.presented_focus_key(),Some(other.key().as_str()));
         rt.key(rune::KeyEvent{key:rune::Key::Enter,mods:Default::default()});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        assert_eq!(rt.state.gallery_ui.selected.as_ref().unwrap().0,0);
-        rt.update(|s,tx|s.open_gallery_photo(epoch,&old,tx));rt.frame(0.016);
+        assert_eq!(rt.state.gallery_ui.selected().unwrap().0,0);
+        rt.update(|s,tx|s.gallery_intent(s.gallery_read().unwrap().binding,GalleryIntent::Open(&old),tx));rt.frame(0.016);
         assert!(rt.take_path_requests().is_empty());
-        rt.update(|s,tx|s.open_gallery_photo(epoch,&other,tx));rt.frame(0.016);
+        rt.update(|s,tx|s.gallery_intent(s.gallery_read().unwrap().binding,GalleryIntent::Open(&other),tx));rt.frame(0.016);
         assert_eq!(rt.take_path_requests(),vec![rune::PathRequest{path:other.path,action:rune::PathAction::Open}]);
     }
 

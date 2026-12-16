@@ -184,6 +184,9 @@ pub fn nav_sandbox() -> LocalizedText {
 pub fn onboarding_accept() -> LocalizedText {
     i18n("rune.onboarding.accept", "Принимаю")
 }
+pub fn onboarding_decline() -> LocalizedText {
+    i18n("rune.onboarding.decline", "Отказаться и выйти")
+}
 pub fn onboarding_eula() -> LocalizedText {
     i18n("rune.onboarding.eula", "Лицензионное соглашение")
 }
@@ -2737,3 +2740,19 @@ pub fn hub_not_installed() -> LocalizedText { i18n("rune.hub.not-installed", "Н
 pub fn hub_gpu_unselectable() -> LocalizedText { i18n("rune.hub.gpu-unselectable", "Для этой модели нельзя выбрать устройство.") }
 
 pub fn hub_gpu_unavailable() -> LocalizedText { i18n("rune.hub.gpu-unavailable", "Нет доступного устройства") }
+
+pub fn home_update_available() -> LocalizedText {
+    i18n("rune.home.update-available", "Доступно обновление {version}")
+}
+
+pub fn worker_pending_model() -> LocalizedText {
+    i18n("rune.worker.pending-model", "Подготавливается: {model}")
+}
+
+pub fn worker_recovery_progress() -> LocalizedText {
+    i18n("rune.worker.recovery-progress", "Попыток восстановления: {attempted}/{maximum}")
+}
+
+pub fn worker_recovery_exhausted() -> LocalizedText {
+    i18n("rune.worker.recovery-exhausted", "Восстановление исчерпано ({attempted}/{maximum})")
+}

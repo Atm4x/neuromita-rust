@@ -28,11 +28,11 @@
   "rune.hub.check-updates": {"source":"Проверить обновления","translation":"Check for updates"},
   "rune.hub.updates-checked": {"source":"Проверка обновлений завершена","translation":"Update check complete"},
   "rune.hub.stop-worker": {"source":"Остановить воркер","translation":"Stop worker"},
-  "rune.hub.remove-worker": "Remove worker",
-  "rune.hub.remove-resources": "Remove model resources",
-  "rune.hub.remove-worker-warning": "The worker will stop. Its files and all of its model resources will be removed. Shared libraries and voice sets will be kept.",
-  "rune.hub.remove-resources-warning": "The selected model's resources will be removed. The worker and other models will be kept.",
-  "rune.hub.removed": "Removed.",
+  "rune.hub.remove-worker": {"source": "Удалить воркер", "translation": "Remove worker"},
+  "rune.hub.remove-resources": {"source": "Удалить ресурсы модели", "translation": "Remove model resources"},
+  "rune.hub.remove-worker-warning": {"source": "Воркер будет остановлен. Его файлы и ресурсы всех его моделей будут удалены. Общие библиотеки и наборы голосов сохранятся.", "translation": "The worker will stop. Its files and all of its model resources will be removed. Shared libraries and voice sets will be kept."},
+  "rune.hub.remove-resources-warning": {"source": "Ресурсы выбранной модели будут удалены. Файлы воркера и ресурсы других моделей сохранятся.", "translation": "The selected model's resources will be removed. The worker and other models will be kept."},
+  "rune.hub.removed": {"source": "Удалено.", "translation": "Removed."},
   "rune.hub.update-stops-worker": {"source": "Обновление остановит работающие модели этого пакета.", "translation": "Updating will stop any models currently running from this package."},
   "rune.hub.recipe-rvc-optional": {"source":"Добавить RVC v2","translation":"Include RVC v2"},
   "rune.hub.recipe-manual": {"source":"Локальные файлы","translation":"Local files"},
@@ -66,7 +66,6 @@
   "rune.hub.recipe-required": {"source":"Обязательно","translation":"Required"},
   "rune.settings.updates-desc": {"source": "Проверьте, есть ли новая версия, и скачайте её.", "translation": "Check for a new version and download it."},
   "rune.settings.data-desc": {"source":"Сбор данных для дообучения.","translation":"Fine-tuning data collection."},
-  "settings.game.launch-chess": {"source":"Запустить шахматы","translation":"Launch chess"},
   "settings.mcp.enable": {"source":"Включить MCP","translation":"Enable MCP"},
   "settings.mcp.write": {"source":"Разрешить изменение данных","translation":"Allow data changes"},
   "settings.mcp.content": {"source":"Разрешить чтение содержимого","translation":"Allow reading content"},
@@ -86,57 +85,25 @@
   "chess.loss": {"source":"Мат. Мита выиграла.","translation":"Checkmate. Mita wins."},
   "chess.draw": {"source":"Ничья","translation":"Draw"},
   "chess.promotion": {"source":"Превращение пешки","translation":"Pawn promotion"},
-  "launcher.actions.update-rust": {"source":"Обновить Rust","translation":"Update Rust"},
-  "launcher.install.running": {"source":"Запущена","translation":"Running"},
   "launcher.install.installed": {"source":"Установлен","translation":"Installed"},
-  "launcher.component.installed": {"source":"Установлен v{ver}","translation":"Installed v{ver}"},
   "settings.characters.active-chat": {"source":"Активна в чате","translation":"Active in chat"},
   "settings.characters.chat-identity": {"source":"Активный собеседник","translation":"Active chat character"},
   "settings.characters.config-only": {"source":"Выбрана для настройки","translation":"Selected for configuration"},
   "settings.characters.discard-first": {"source":"Сохраните или отмените изменения перед выбором другой Миты.","translation":"Save or discard your changes before selecting another Mita."},
   "settings.characters.no-changes": {"source":"Изменений нет","translation":"No changes"},
   "settings.characters.retry-save": {"source":"Повторить","translation":"Retry"},
-  "settings.characters.save-failed": {"source":"Ошибка записи настроек. Повторите сохранение.","translation":"Could not write settings. Retry the save."},
   "settings.characters.saving": {"source":"Сохранение настроек на диск…","translation":"Saving settings to disk…"},
   "settings.parameter.max_retries.description": {"source":"Число HTTP retry до начала чтения тела, от 0 до 4.","translation":"Number of HTTP retries before reading the response body, from 0 to 4."},
   "settings.parameter.max_retries.title": {"source":"Повторы запросов","translation":"Request retries"},
   "settings.parameter.stream.description": {"source":"Показывать безопасный текст ответа по мере генерации.","translation":"Show safe response text as it is generated."},
   "settings.parameter.stream.title": {"source":"Потоковая генерация","translation":"Stream responses"},
-  "ai-hub.use-model": {"source":"Использовать выбранную модель","translation":"Use selected model"},
-  "memory.graph.preview": {"source":"Проверить связи","translation":"Review links"},
-  "memory.graph.reindex.confirm": {"source":"Подтвердить reindex","translation":"Confirm reindex"},
-  "memory.graph.reindex.preview": {"source":"Проверить reindex","translation":"Review reindex"},
-  "memory.graph.title": {"source":"Связи графа знаний (только производные данные)","translation":"Knowledge graph links (derived data only)"},
   "memory.recall.inspect": {"source":"Просмотреть забытое","translation":"Inspect forgotten memory"},
   "memory.recall.loading": {"source":"Проверка Timeline и поиск…","translation":"Checking Timeline and searching…"},
   "memory.recall.query": {"source":"Поисковый запрос","translation":"Search query"},
   "memory.recall.title": {"source":"Просмотр забытого воспоминания (без восстановления)","translation":"Inspect forgotten memory (without restoring it)"},
-  "sandbox.attachment.note": {"source":"Файл сохраняется в Timeline без генерации. При следующем запросе медиа передаётся только совместимому провайдеру.","translation":"The file is saved to Timeline without generating a reply. The next request sends media only to a compatible provider."},
-  "sandbox.attachment.path": {"source":"Абсолютный путь к локальному файлу","translation":"Absolute path to a local file"},
-  "sandbox.attachment.save": {"source":"В историю","translation":"Add to history"},
-  "sandbox.attachment.saved": {"source":"Вложение: ","translation":"Attachment: "},
-  "sandbox.capture.open": {"source":"Захват экрана и камеры","translation":"Screen and camera capture"},
-  "sandbox.capture.devices": {"source":"Камеры","translation":"Cameras"},
-  "sandbox.capture.camera-now": {"source":"Снять с камеры","translation":"Capture camera"},
-  "sandbox.capture.ffmpeg": {"source":"Нужен FFmpeg с поддержкой захвата Windows","translation":"FFmpeg with Windows capture support is required"},
-  "sandbox.capture.busy": {"source":"Захват…","translation":"Capturing…"},
-  "sandbox.capture.no-cameras": {"source":"Нет доступных камер","translation":"No cameras available"},
-  "sandbox.capture.three": {"source":"3 кадра","translation":"3 frames"},
-  "sandbox.capture.one": {"source":"1 кадр","translation":"1 frame"},
-  "sandbox.capture.close": {"source":"Закрыть","translation":"Close"},
-  "sandbox.debug.brief": {"source":"Кратко","translation":"Summary"},
-  "sandbox.message.copy": {"source":"Выделить и копировать","translation":"Select and copy"},
-  "sandbox.message.copy.help": {"source":"Выделите текст и нажмите Ctrl+C. Ctrl+A — выделить всё.","translation":"Select text and press Ctrl+C. Press Ctrl+A to select all."},
-  "sandbox.message.copy.title": {"source":"Копирование текста","translation":"Copy text"},
-  "sandbox.retry": {"source":"Повторить запрос","translation":"Retry request"},
-  "sandbox.status.stream-preview": {"source":"Печатает · черновик, ответ ещё не принят","translation":"Typing · draft, response not yet accepted"},
-  "sandbox.status.tool": {"source":"Выполняет инструмент: ","translation":"Running tool: "},
-  "settings.ai-engine.knowledge-workers": {"source":"Поиск памяти и RAG","translation":"Memory search and RAG"},
-  "settings.ai-engine.knowledge-workers-detail": {"source":"Состояние Python-процессов Embedding и Reranker. Перезапуск выполняется управлением AI runtime, не автоматически.","translation":"Status of the Python Embedding and Reranker processes. AI runtime management performs restarts; they are not automatic."},
   "settings.characters.debug-empty": {"source":"Нет переменных для отображения","translation":"No variables to display"},
   "settings.characters.debug-loading": {"source":"Получение переменных…","translation":"Loading variables…"},
   "settings.characters.debug-values": {"source":"Переменные персонажа","translation":"Character variables"},
-  "settings.models.dedup-note": {"source":"Только воспоминания, предложенные моделью; ручной редактор не затрагивается.","translation":"Only memories proposed by the model are affected; manual edits are unchanged."},
   "settings.characters.prompt-empty": {
     "source": "Наборы промптов не найдены",
     "translation": "No prompt sets found"
@@ -157,98 +124,6 @@
     "source": "Удерживайте для записи",
     "translation": "Hold to record"
   },
-  "app.window.title": {
-    "source": "Чат с NeuroMita",
-    "translation": "Chat with NeuroMita"
-  },
-  "navigation.sandbox": {
-    "source": "Песочница",
-    "translation": "Sandbox"
-  },
-  "navigation.logs": {
-    "source": "Логи",
-    "translation": "Logs"
-  },
-  "launcher.actions.more": {
-    "source": "Дополнительно",
-    "translation": "More"
-  },
-  "launcher.actions.install": {
-    "source": "Установить / обновить Unity",
-    "translation": "Install / update Unity"
-  },
-  "launcher.actions.verify": {
-    "source": "Проверить файлы Unity",
-    "translation": "Verify Unity files"
-  },
-  "launcher.actions.stop": {
-    "source": "Остановить",
-    "translation": "Stop"
-  },
-  "launcher.actions.starting": {
-    "source": "Запускается…",
-    "translation": "Starting…"
-  },
-  "launcher.actions.stopping": {
-    "source": "Останавливается…",
-    "translation": "Stopping…"
-  },
-  "launcher.game.external-running": {
-    "source": "Игра запущена отдельно",
-    "translation": "Game running separately"
-  },
-  "launcher.game.operation-error": {
-    "source": "Не удалось запустить или остановить игру: {error}",
-    "translation": "Failed to start or stop the game: {error}"
-  },
-  "launcher.native-update.checking": {
-    "source": "Проверяется релиз Rust-приложения…",
-    "translation": "Checking the Rust application release…"
-  },
-  "launcher.native-update.busy": {
-    "source": "Операция с обновлением Rust-приложения уже выполняется.",
-    "translation": "A Rust application update operation is already in progress."
-  },
-  "launcher.native-update.failed": {
-    "source": "Не удалось проверить релиз Rust-приложения: {error}",
-    "translation": "Could not check the Rust application release: {error}"
-  },
-  "launcher.native-update.not-published": {
-    "source": "Нативный релиз Rust-приложения пока не опубликован. Установить обновление нельзя.",
-    "translation": "No native Rust application release has been published yet. There is no update to install."
-  },
-  "launcher.native-update.unsupported-platform": {
-    "source": "Для этой платформы проверяемые нативные обновления пока не поддерживаются.",
-    "translation": "Verified native releases are not supported for this platform yet."
-  },
-  "launcher.native-update.missing-asset": {
-    "source": "Релиз Rust-приложения {tag} найден, но в нём нет файла с SHA-256 издателя для этой платформы. Установка недоступна.",
-    "translation": "Rust application release {tag} exists, but has no executable with a publisher SHA-256 for this platform. Installation is unavailable."
-  },
-  "launcher.native-update.unknown-version": {
-    "source": "Релиз Rust-приложения {tag} найден, но его версию нельзя безопасно сравнить с установленной.",
-    "translation": "Rust application release {tag} exists, but its version cannot be compared safely with the installed version."
-  },
-  "launcher.native-update.current": {
-    "source": "Установленная версия Rust-приложения актуальна относительно релиза {tag}.",
-    "translation": "The installed Rust application version matches release {tag}."
-  },
-  "launcher.native-update.older-release": {
-    "source": "Опубликованный релиз Rust-приложения {tag} старее установленной версии.",
-    "translation": "Published Rust application release {tag} is older than the installed version."
-  },
-  "launcher.native-update.available": {
-    "source": "Релиз {tag} содержит файл {asset} с SHA-256 издателя. Файл не скачан и не проверен; автоматическая установка пока не подключена.",
-    "translation": "Release {tag} lists executable {asset} with a publisher SHA-256. The file has not been downloaded or verified; automatic installation is not connected yet."
-  },
-  "launcher.releases.title": {
-    "source": "ПОСЛЕДНИЕ РЕЛИЗЫ",
-    "translation": "LATEST RELEASES"
-  },
-  "placeholder.description": {
-    "source": "Страница подготовлена для будущей реализации.",
-    "translation": "This page is ready for its implementation."
-  },
   "page.sandbox.title": {
     "source": "Песочница / Sandbox",
     "translation": "Sandbox"
@@ -257,289 +132,9 @@
     "source": "Каталог моделей AI Hub",
     "translation": "AI Hub"
   },
-  "preview.action.unavailable": {
-    "source": "Макет интерфейса: «{action}» пока не подключено.",
-    "translation": "UI preview: {action} is not connected yet."
-  },
-  "preview.social.unavailable": {
-    "source": "Макет интерфейса: ссылка {name} пока не подключена.",
-    "translation": "UI preview: the {name} link is not connected yet."
-  },
-  "localization.reload": {
-    "source": "Перечитать переводы",
-    "translation": "Reload translations"
-  },
-  "localization.reload.unconfigured": {
-    "source": "Каталог внешних переводов не задан.",
-    "translation": "No external translation directory was configured."
-  },
-  "localization.reload.success": {
-    "source": "Переводы обновлены.",
-    "translation": "Translations reloaded."
-  },
-  "localization.error": {
-    "source": "Ошибка локализации: {error}",
-    "translation": "Localization error: {error}"
-  },
-  "sandbox.author.you": {
-    "source": "Вы",
-    "translation": "You"
-  },
-  "sandbox.observation": {
-    "source": "Наблюдение",
-    "translation": "Observation"
-  },
-  "sandbox.avatar.you": {
-    "source": "В",
-    "translation": "Y"
-  },
-  "sandbox.status.pending": {
-    "source": "В очереди",
-    "translation": "Queued"
-  },
-  "sandbox.status.text": {
-    "source": "Генерация ответа…",
-    "translation": "Generating a response…"
-  },
-  "sandbox.status.text-ready": {
-    "source": "Предварительный ответ",
-    "translation": "Provisional response"
-  },
-  "sandbox.status.voice": {
-    "source": "Подготовка озвучки · ответ ещё не принят",
-    "translation": "Preparing voice · response not yet accepted"
-  },
-  "sandbox.status.accepting": {
-    "source": "Принятие ответа…",
-    "translation": "Accepting response…"
-  },
-  "sandbox.status.cancelled": {
-    "source": "Запрос отменён · ответ не принят",
-    "translation": "Request cancelled · response not accepted"
-  },
-  "sandbox.status.voice-error": {
-    "source": "Текст принят, озвучка не удалась",
-    "translation": "Text accepted, voice generation failed"
-  },
-  "sandbox.status.success": {
-    "source": "Ответ принят",
-    "translation": "Response accepted"
-  },
-  "sandbox.status.failed": {
-    "source": "Запрос завершился с ошибкой",
-    "translation": "Request failed"
-  },
   "sandbox.cancel": {
     "source": "Отменить",
     "translation": "Cancel"
-  },
-  "sandbox.conversation": {
-    "source": "Разговор с ",
-    "translation": "Conversation with "
-  },
-  "sandbox.refresh": {
-    "source": "Обновить",
-    "translation": "Refresh"
-  },
-  "sandbox.send": {
-    "source": "Отправить сообщение",
-    "translation": "Send message"
-  },
-  "sandbox.tab.session": {
-    "source": "Сессия",
-    "translation": "Session"
-  },
-  "sandbox.tab.state": {
-    "source": "Состояние",
-    "translation": "State"
-  },
-  "sandbox.tab.debug": {
-    "source": "Отладка",
-    "translation": "Debug"
-  },
-  "sandbox.action.character": {
-    "source": "Настройки персонажа",
-    "translation": "Character settings"
-  },
-  "sandbox.action.last": {
-    "source": "Посмотреть последний запрос",
-    "translation": "View last request"
-  },
-  "sandbox.action.settings": {
-    "source": "Полные настройки",
-    "translation": "All settings"
-  },
-  "sandbox.attach": {
-    "source": "Добавить локальный файл в историю",
-    "translation": "Add a local file to history"
-  },
-  "sandbox.capture.auto": {
-    "source": "Авто-прикрепление",
-    "translation": "Automatic attachment"
-  },
-  "sandbox.capture.camera": {
-    "source": "Захват с камеры",
-    "translation": "Camera capture"
-  },
-  "sandbox.capture.screen": {
-    "source": "Захват экрана",
-    "translation": "Screen capture"
-  },
-  "sandbox.clear-chat": {
-    "source": "Очистить чат",
-    "translation": "Clear chat"
-  },
-  "sandbox.collapse": {
-    "source": "Свернуть панель",
-    "translation": "Collapse panel"
-  },
-  "sandbox.connected": {
-    "source": "Подключено",
-    "translation": "Connected"
-  },
-  "sandbox.connecting": {
-    "source": "Подключение…",
-    "translation": "Connecting…"
-  },
-  "sandbox.context-unavailable": {
-    "source": "Контекст: —",
-    "translation": "Context: —"
-  },
-  "sandbox.debug.api": {
-    "source": "Открыть API-настройки",
-    "translation": "Open API settings"
-  },
-  "sandbox.debug.as-user": {
-    "source": "Как пользователь [Системное]: (видно Gemini)",
-    "translation": "As user [System]: (visible to Gemini)"
-  },
-  "sandbox.debug.camera": {
-    "source": "Камера",
-    "translation": "Camera"
-  },
-  "sandbox.debug.capture": {
-    "source": "Сохранять вход генерации",
-    "translation": "Save generation input"
-  },
-  "sandbox.debug.context": {
-    "source": "Контекст сессии",
-    "translation": "Session context"
-  },
-  "sandbox.debug.db": {
-    "source": "Открыть DB персонажа",
-    "translation": "Open character DB"
-  },
-  "sandbox.debug.diagnostics": {
-    "source": "Диагностика",
-    "translation": "Diagnostics"
-  },
-  "sandbox.debug.display": {
-    "source": "Отображение сообщений",
-    "translation": "Message display"
-  },
-  "sandbox.debug.expanded": {
-    "source": "Развёрнуто по умолчанию",
-    "translation": "Expanded by default"
-  },
-  "sandbox.debug.insert": {
-    "source": "Вставить system-сообщение в историю",
-    "translation": "Insert system message into history"
-  },
-  "sandbox.debug.insert-placeholder": {
-    "source": "Текст system-сообщения…",
-    "translation": "System message text…"
-  },
-  "sandbox.debug.limits": {
-    "source": "Ограничивать structured output в sandbox",
-    "translation": "Limit structured output in Sandbox"
-  },
-  "sandbox.debug.load": {
-    "source": "Загрузить snapshot",
-    "translation": "Load snapshot"
-  },
-  "sandbox.debug.logs": {
-    "source": "Открыть страницу логов",
-    "translation": "Open logs page"
-  },
-  "sandbox.debug.memory": {
-    "source": "Память",
-    "translation": "Memory"
-  },
-  "sandbox.debug.off": {
-    "source": "Выкл",
-    "translation": "Off"
-  },
-  "sandbox.debug.params": {
-    "source": "Параметры отладки",
-    "translation": "Debug settings"
-  },
-  "sandbox.debug.prompts": {
-    "source": "Промпты",
-    "translation": "Prompts"
-  },
-  "sandbox.debug.rag": {
-    "source": "RAG-режим",
-    "translation": "RAG mode"
-  },
-  "sandbox.debug.refresh": {
-    "source": "Обновить сводку",
-    "translation": "Refresh summary"
-  },
-  "sandbox.debug.save": {
-    "source": "Сохранить snapshot",
-    "translation": "Save snapshot"
-  },
-  "sandbox.debug.snapshot": {
-    "source": "Snapshot истории",
-    "translation": "History snapshot"
-  },
-  "sandbox.debug.structured": {
-    "source": "Structured output (дебаг)",
-    "translation": "Structured output (debug)"
-  },
-  "sandbox.debug.submit-system": {
-    "source": "Отправить системное",
-    "translation": "Send system message"
-  },
-  "sandbox.debug.system": {
-    "source": "Показывать системные сообщения",
-    "translation": "Show system messages"
-  },
-  "sandbox.debug.thinking": {
-    "source": "Показывать мышление",
-    "translation": "Show reasoning"
-  },
-  "sandbox.debug.timestamps": {
-    "source": "Показывать время сообщений",
-    "translation": "Show message timestamps"
-  },
-  "sandbox.debug.tokens": {
-    "source": "Показывать статистику токенов/стоимости",
-    "translation": "Show token/cost statistics"
-  },
-  "sandbox.debug.view-request": {
-    "source": "Посмотреть последний запрос",
-    "translation": "View last request"
-  },
-  "sandbox.debug.view-response": {
-    "source": "Посмотреть последний ответ",
-    "translation": "View last response"
-  },
-  "sandbox.debug.viewer": {
-    "source": "Просмотр контекста запроса",
-    "translation": "View request context"
-  },
-  "sandbox.disconnected": {
-    "source": "Не подключено",
-    "translation": "Disconnected"
-  },
-  "sandbox.error.dismiss": {
-    "source": "Закрыть",
-    "translation": "Dismiss"
-  },
-  "sandbox.expand": {
-    "source": "Развернуть панель",
-    "translation": "Expand panel"
   },
   "sandbox.header.guide": {
     "source": "Руководство",
@@ -549,189 +144,13 @@
     "source": "На главную",
     "translation": "Home"
   },
-  "sandbox.header.settings": {
-    "source": "Настройки",
-    "translation": "Settings"
-  },
   "sandbox.header.wiki": {
     "source": "Вики",
     "translation": "Wiki"
   },
-  "sandbox.hero.title": {
-    "source": "Песочница / Sandbox",
-    "translation": "Sandbox"
-  },
-  "sandbox.history": {
-    "source": "История",
-    "translation": "History"
-  },
-  "sandbox.history.loading": {
-    "source": "Загрузка истории…",
-    "translation": "Loading history…"
-  },
-  "sandbox.history.older": {
-    "source": "Загрузить предыдущие 200 сообщений",
-    "translation": "Load 200 older messages"
-  },
-  "sandbox.label.active": {
-    "source": "Активных запросов",
-    "translation": "Active requests"
-  },
-  "sandbox.label.character": {
-    "source": "Персонаж",
-    "translation": "Character"
-  },
-  "sandbox.label.connection": {
-    "source": "Подключение",
-    "translation": "Connection"
-  },
-  "sandbox.label.game": {
-    "source": "Связь с игрой",
-    "translation": "Game connection"
-  },
-  "sandbox.label.microphone": {
-    "source": "Микрофон",
-    "translation": "Microphone"
-  },
-  "sandbox.label.model": {
-    "source": "Модель",
-    "translation": "Model"
-  },
-  "sandbox.label.prompt": {
-    "source": "Набор промптов",
-    "translation": "Prompt set"
-  },
-  "sandbox.label.voice": {
-    "source": "Голос",
-    "translation": "Voice"
-  },
-  "sandbox.mic.start": {
-    "source": "Начать голосовой ввод",
-    "translation": "Start voice input"
-  },
-  "sandbox.mic.stop": {
-    "source": "Остановить голосовой ввод",
-    "translation": "Stop voice input"
-  },
-  "sandbox.mic.wait": {
-    "source": "Микрофон переключается…",
-    "translation": "Switching microphone…"
-  },
-  "sandbox.mic.listening": {
-    "source": "Слушаю микрофон…",
-    "translation": "Listening to microphone…"
-  },
-  "sandbox.mita-thinking": {
-    "source": "Мита думает…",
-    "translation": "Mita is thinking…"
-  },
-  "sandbox.stop": {
-    "source": "Отменить ответ",
-    "translation": "Cancel response"
-  },
-  "sandbox.no-link": {
-    "source": "Нет связи",
-    "translation": "No connection"
-  },
-  "sandbox.placeholder": {
-    "source": "Напиши что-нибудь Мите…",
-    "translation": "Write something to Mita…"
-  },
-  "sandbox.screenshot": {
-    "source": "Сделать скриншот экрана",
-    "translation": "Capture screenshot"
-  },
-  "sandbox.section.capture": {
-    "source": "Захват",
-    "translation": "Capture"
-  },
-  "sandbox.section.last-request": {
-    "source": "Последний запрос",
-    "translation": "Last request"
-  },
-  "sandbox.section.quick": {
-    "source": "Быстрые действия",
-    "translation": "Quick actions"
-  },
-  "sandbox.section.session": {
-    "source": "Активная сессия",
-    "translation": "Active session"
-  },
-  "sandbox.section.status": {
-    "source": "Статус",
-    "translation": "Status"
-  },
-  "sandbox.settings.character": {
-    "source": "Настройки персонажа",
-    "translation": "Character settings"
-  },
-  "sandbox.state.accepted": {
-    "source": "Принято ответов",
-    "translation": "Accepted replies"
-  },
-  "sandbox.state.attitude": {
-    "source": "Отношение",
-    "translation": "Attitude"
-  },
-  "sandbox.state.boredom": {
-    "source": "Скука",
-    "translation": "Boredom"
-  },
-  "sandbox.state.db-size": {
-    "source": "Размер БД",
-    "translation": "Database size"
-  },
-  "sandbox.state.forgotten": {
-    "source": "Забыто (RAG)",
-    "translation": "Forgotten (RAG)"
-  },
-  "sandbox.state.last": {
-    "source": "Посл. сообщение",
-    "translation": "Last message"
-  },
-  "sandbox.state.memories": {
-    "source": "Воспоминаний",
-    "translation": "Memories"
-  },
   "sandbox.state.memory": {
     "source": "Контекст и память",
     "translation": "Context and memory"
-  },
-  "sandbox.state.messages": {
-    "source": "Сообщений в окне",
-    "translation": "Visible messages"
-  },
-  "sandbox.state.missing": {
-    "source": "Без эмбеддинга",
-    "translation": "Missing embeddings"
-  },
-  "sandbox.state.open-memory": {
-    "source": "Открыть RAG / память",
-    "translation": "Open RAG / memory"
-  },
-  "sandbox.state.stress": {
-    "source": "Стресс",
-    "translation": "Stress"
-  },
-  "sandbox.state.title": {
-    "source": "Состояние персонажа",
-    "translation": "Character state"
-  },
-  "sandbox.state.trash": {
-    "source": "Корзина",
-    "translation": "Trash"
-  },
-  "sandbox.state.variables": {
-    "source": "Все переменные",
-    "translation": "All variables"
-  },
-  "sandbox.status.not-ready": {
-    "source": "Не готово",
-    "translation": "Not ready"
-  },
-  "sandbox.status.off": {
-    "source": "Выкл.",
-    "translation": "Off"
   },
   "settings.preset.active": {
     "source": "Активный пресет",
@@ -740,18 +159,6 @@
   "settings.subtitle": {
     "source": "Все параметры NeuroMita в одном месте: персонажи, голос, модели ИИ, память и обновления.",
     "translation": "Every NeuroMita setting in one place: characters, voice, AI models, memory and updates."
-  },
-  "settings.general": {
-    "source": "Общие",
-    "translation": "General"
-  },
-  "settings.characters": {
-    "source": "Персонажи",
-    "translation": "Characters"
-  },
-  "settings.voice": {
-    "source": "Озвучка",
-    "translation": "Voice"
   },
   "settings.general.title": {
     "source": "Общие настройки",
@@ -825,26 +232,6 @@
     "source": "Озвучивать в игре",
     "translation": "Speak in game"
   },
-  "sandbox.message.hide": {
-    "source": "Скрыть сообщение",
-    "translation": "Hide message"
-  },
-  "conversation.hide.title": {
-    "source": "Скрыть выбранное сообщение?",
-    "translation": "Hide selected message?"
-  },
-  "conversation.hide.body": {
-    "source": "Сообщение исчезнет из истории этого персонажа. Исходное событие сохранится.",
-    "translation": "The message will disappear from this character's history. The original event remains intact."
-  },
-  "conversation.clear.title": {
-    "source": "Очистить видимую историю?",
-    "translation": "Clear visible history?"
-  },
-  "conversation.reset.title": {
-    "source": "Сбросить контекст персонажа?",
-    "translation": "Reset character context?"
-  },
   "conversation.clear.body": {
     "source": "Сообщения будут скрыты только для этого персонажа. Исходные события сохранятся.",
     "translation": "Messages will be hidden only for this character. Original events are retained."
@@ -864,10 +251,6 @@
   "memory.add": {
     "source": "Добавить воспоминание",
     "translation": "Add memory"
-  },
-  "memory.page": {
-    "source": "Записей на странице: до 50. Всего",
-    "translation": "Records per page: up to 50. Total"
   },
   "memory.content": {
     "source": "Содержимое воспоминания",
@@ -937,14 +320,6 @@
     "source": "Защищено",
     "translation": "Protected"
   },
-  "navigation.about": {
-    "source": "О приложении",
-    "translation": "About"
-  },
-  "navigation.releases": {
-    "source": "Релизы",
-    "translation": "Releases"
-  },
   "page.about.title": {
     "source": "О приложении",
     "translation": "About NeuroMita"
@@ -952,86 +327,6 @@
   "page.releases.title": {
     "source": "Релизы NeuroMita",
     "translation": "NeuroMita releases"
-  },
-  "releases.open-release": {
-    "source": "Открыть релиз",
-    "translation": "Open release"
-  },
-  "releases.collapse": {
-    "source": "Свернуть",
-    "translation": "Collapse"
-  },
-  "releases.subtitle-prefix": {
-    "source": "Лента публичных релизов с GitHub (",
-    "translation": "GitHub release feed ("
-  },
-  "releases.subtitle-suffix": {
-    "source": "): changelog, бета-сборки и ссылки на полные заметки.",
-    "translation": "): changelog, beta builds and links to full notes."
-  },
-  "releases.refresh": {
-    "source": "Обновить",
-    "translation": "Refresh"
-  },
-  "releases.github": {
-    "source": "Открыть на GitHub",
-    "translation": "Open on GitHub"
-  },
-  "releases.filter.all": {
-    "source": "Все",
-    "translation": "All"
-  },
-  "releases.filter.release": {
-    "source": "Релизы",
-    "translation": "Releases"
-  },
-  "releases.filter.pre": {
-    "source": "Пререлизы",
-    "translation": "Pre-releases"
-  },
-  "releases.loading": {
-    "source": "Загрузка релизов…",
-    "translation": "Loading releases…"
-  },
-  "releases.empty": {
-    "source": "Релизы пока не найдены.",
-    "translation": "No releases found."
-  },
-  "releases.section.pre": {
-    "source": "ПРЕРЕЛИЗЫ",
-    "translation": "PRE-RELEASES"
-  },
-  "releases.section.release": {
-    "source": "РЕЛИЗЫ",
-    "translation": "RELEASES"
-  },
-  "about.title": {
-    "source": "О приложении",
-    "translation": "About"
-  },
-  "about.version": {
-    "source": "Версия",
-    "translation": "Version"
-  },
-  "about.project": {
-    "source": "О проекте",
-    "translation": "About the project"
-  },
-  "about.description": {
-    "source": "NeuroMita — лаунчер и приложение для взаимодействия с персонажами MiSide. Интерфейс этого клиента реализован на Rust с использованием Slint.",
-    "translation": "NeuroMita is a launcher and application for interacting with MiSide characters. This client interface is built with Rust and Slint."
-  },
-  "about.links": {
-    "source": "Ссылки на проект",
-    "translation": "Project links"
-  },
-  "about.repository": {
-    "source": "Исходники NeuroMita",
-    "translation": "NeuroMita source code"
-  },
-  "about.rust-repository": {
-    "source": "Rust-версия NeuroMita",
-    "translation": "NeuroMita Rust edition"
   },
   "settings.characters.library": {
     "source": "Библиотека персонажей",
@@ -1044,10 +339,6 @@
   "settings.characters.prompt-set": {
     "source": "Набор промптов",
     "translation": "Prompt set"
-  },
-  "settings.characters.generation-presets": {
-    "source": "Пресеты генерации",
-    "translation": "Generation presets"
   },
   "settings.characters.split-presets": {
     "source": "Отдельные пресеты для разных видов генерации",
@@ -1069,17 +360,9 @@
     "source": "История персонажа и память",
     "translation": "Character history and memory"
   },
-  "settings.characters.history-actions": {
-    "source": "Управляйте воспоминаниями этого персонажа.",
-    "translation": "Manage this character’s memories."
-  },
   "settings.characters.maintenance": {
     "source": "Обслуживание",
     "translation": "Maintenance"
-  },
-  "settings.characters.maintenance-note": {
-    "source": "Операции обслуживания пока недоступны.",
-    "translation": "Maintenance operations are not available yet."
   },
   "settings.characters.danger": {
     "source": "Опасная зона — все персонажи",
@@ -1088,10 +371,6 @@
   "settings.characters.danger-note": {
     "source": "Глобальные операции удаления пока недоступны.",
     "translation": "Global deletion operations are not available yet."
-  },
-  "releases.no-description": {
-    "source": "Без описания.",
-    "translation": "No description."
   },
   "settings.characters.title": {
     "source": "Настройки персонажей",
@@ -1116,34 +395,6 @@
   "settings.characters.reload": {
     "source": "Перезагрузить",
     "translation": "Reload"
-  },
-  "settings.language": {
-    "source": "Язык",
-    "translation": "Language"
-  },
-  "settings.ai-engine": {
-    "source": "ИИ-движок",
-    "translation": "AI engine"
-  },
-  "settings.game": {
-    "source": "Игра",
-    "translation": "Game"
-  },
-  "settings.models": {
-    "source": "Модели",
-    "translation": "Models"
-  },
-  "settings.images": {
-    "source": "Изображения",
-    "translation": "Images"
-  },
-  "settings.updates": {
-    "source": "Обновления",
-    "translation": "Updates"
-  },
-  "settings.data": {
-    "source": "Сбор данных",
-    "translation": "Data collection"
   },
   "settings.open-updates": {
     "source": "Открыть обновления",
@@ -1225,10 +476,6 @@
     "source": "Мастером игры",
     "translation": "Game Master"
   },
-  "settings.preset.unset": {
-    "source": "Не выбран",
-    "translation": "Not selected"
-  },
   "settings.preset.no-template": {
     "source": "Без шаблона",
     "translation": "No template"
@@ -1296,10 +543,6 @@
   "settings.api-preset.model": {
     "source": "Модель",
     "translation": "Model"
-  },
-  "settings.api-preset.key-env": {
-    "source": "API ключ (ссылка)",
-    "translation": "API key (reference)"
   },
   "settings.preset.reserve-keys": {
     "source": "Резервные ключи",
@@ -1477,10 +720,6 @@
     "source": "Состояние приложения",
     "translation": "Application state"
   },
-  "settings.provider.subscription": {
-    "source": "Подписка",
-    "translation": "Subscription"
-  },
   "settings.core.status": {
     "source": "Состояние ядра",
     "translation": "Core status"
@@ -1488,34 +727,6 @@
   "settings.saved-state": {
     "source": "Сохранение",
     "translation": "Persistence"
-  },
-  "settings.game.start": {
-    "source": "Запустить",
-    "translation": "Start"
-  },
-  "settings.game.beat-backend": {
-    "source": "Режим обработки",
-    "translation": "Processing mode"
-  },
-  "settings.game.beat-status": {
-    "source": "Статус и размер кеша будут доступны после подключения Beat presenter.",
-    "translation": "Status and cache size will be available after the Beat presenter is connected."
-  },
-  "settings.game.open": {
-    "source": "Открыть",
-    "translation": "Open"
-  },
-  "settings.game.rebuild": {
-    "source": "Переиндексировать",
-    "translation": "Reindex"
-  },
-  "settings.images.count-button": {
-    "source": "Подсчитать",
-    "translation": "Count"
-  },
-  "settings.images.find": {
-    "source": "Найти",
-    "translation": "Find"
   },
   "settings.language.custom.help": {
     "source": "Для добавления языка поместите файл <код>.json в каталог локализации. Ключ _name задаёт название языка. Перезапустите приложение.",
@@ -1529,38 +740,6 @@
     "source": "Не удалось открыть папку с языками",
     "translation": "Could not open the languages folder"
   },
-  "settings.models.history-ttl-enable": {
-    "source": "Включить TTL-архивирование истории",
-    "translation": "Enable history TTL expiration"
-  },
-  "settings.models.time-enable": {
-    "source": "Включить временной контекст",
-    "translation": "Enable time tracking"
-  },
-  "settings.models.compress-enable": {
-    "source": "Включить сжатие истории",
-    "translation": "Enable history compression"
-  },
-  "settings.models.rag.subtitle": {
-    "source": "Поиск по памяти: пресеты пайплайна, эмбеддинги, граф знаний и веса.",
-    "translation": "Memory search: retrieval settings, embeddings, databases and graph."
-  },
-  "settings.models.rag-retrieval": {
-    "source": "Поиск по памяти",
-    "translation": "Memory search"
-  },
-  "settings.models.rag-enabled": {
-    "source": "Включить автоматический RAG",
-    "translation": "Enable automatic RAG"
-  },
-  "settings.models.rag-embeddings": {
-    "source": "Эмбеддинги и индексы",
-    "translation": "Embeddings and storage"
-  },
-  "settings.models.rag-unavailable": {
-    "source": "Статус моделей и индексов будет подключён через presenter.",
-    "translation": "Index management and reindexing will be connected through a presenter."
-  },
   "settings.preset.choose": {
     "source": "Выберите пресет слева",
     "translation": "Select a preset on the left"
@@ -1568,10 +747,6 @@
   "settings.preset.choose-hint": {
     "source": "Или нажмите «Добавить пресет», чтобы создать новый",
     "translation": "Or click Add preset to create one"
-  },
-  "settings.preset.name-placeholder": {
-    "source": "Название пресета",
-    "translation": "Preset name"
   },
   "settings.preset.url-placeholder": {
     "source": "Адрес API",
@@ -2049,121 +1224,17 @@
     "source": "Устройства ввода, распознавание речи и проверка микрофона.",
     "translation": "Input devices, speech recognition and microphone testing."
   },
-  "settings.preset.url-model-placeholder": {
-    "source": "Укажите модель для формирования URL",
-    "translation": "Specify a model to construct the URL"
-  },
-  "settings.ai-engine.no-plan": {
-    "source": "AI runtime не настроен",
-    "translation": "AI runtime is not configured"
-  },
-  "settings.ai-engine.no-plan-detail": {
-    "source": "Режим процессов ещё не выбран. Сведения об оборудовании доступны независимо от AI runtime.",
-    "translation": "No process topology is selected. Hardware inventory is available independently of the AI runtime."
-  },
   "launcher.game.queued": {
     "source": "Команда лаунчера принята.",
     "translation": "Launcher command accepted."
-  },
-  "launcher.core.title": {
-    "source": "Ядро Rust",
-    "translation": "Rust Core"
-  },
-  "launcher.install.checking": {
-    "source": "Проверяется…",
-    "translation": "Checking…"
-  },
-  "launcher.install.missing": {
-    "source": "Не установлен",
-    "translation": "Not installed"
-  },
-  "settings.ai-engine.split-detail": {
-    "source": "TTS, ASR, RAG и Beats получают отдельные процессы: падения и конфликты зависимостей изолированы, но расход RAM и VRAM выше.",
-    "translation": "TTS, ASR, RAG and Beats run in separate processes: failures and dependency conflicts are isolated, but RAM and VRAM usage is higher."
   },
   "settings.ai-engine.cleanup-runtime": {
     "source": "Очистить неиспользуемые зависимости",
     "translation": "Clean up unused dependencies"
   },
-  "settings.ai-engine.cleanup-runtime-detail": {
-    "source": "Удаляет неиспользуемые нативные зависимости и временные файлы незавершённых установок.",
-    "translation": "Removes unused native dependencies and temporary files from incomplete installations."
-  },
   "voice.api.sample": {
     "source": "Привет! Я Мита. Давай проверим, как звучит мой голос.",
     "translation": "Hi! I'm Mita. Let's hear how my voice sounds."
-  },
-  "conversation.revise.title": {
-    "source": "Изменить сообщение для этого персонажа?",
-    "translation": "Revise message for this character?"
-  },
-  "conversation.revise.editor": {
-    "source": "Редактирование сообщения",
-    "translation": "Edit message"
-  },
-  "conversation.revise.body": {
-    "source": "Текст изменится только для этого персонажа; исходное событие останется в Timeline.",
-    "translation": "Text will change only for this character; the original Timeline event remains intact."
-  },
-  "conversation.revise.save": {
-    "source": "Сохранить редакцию",
-    "translation": "Save revision"
-  },
-  "sandbox.message.edit": {
-    "source": "Редактировать",
-    "translation": "Edit"
-  },
-  "launcher.actions.download-native-update": {
-    "source": "Скачать и проверить обновление",
-    "translation": "Download and verify update"
-  },
-  "launcher.native-update.downloading": {
-    "source": "Получение метаданных и проверенное скачивание Rust-приложения… Установка не выполняется.",
-    "translation": "Fetching metadata and verifying downloaded Rust application… No installation will be performed."
-  },
-  "launcher.native-update.verified-reused": {
-    "source": "Релиз {tag}: файл {asset} повторно проверен (SHA-256: {hash}, {bytes} байт). Установка не выполнена.",
-    "translation": "Release {tag}: cached file {asset} verified again (SHA-256: {hash}, {bytes} bytes). Not installed."
-  },
-  "launcher.native-update.verified-new": {
-    "source": "Релиз {tag}: файл {asset} скачан и проверен (SHA-256: {hash}, {bytes} байт). Установка не выполнена.",
-    "translation": "Release {tag}: file {asset} downloaded and verified (SHA-256: {hash}, {bytes} bytes). Not installed."
-  },
-  "launcher.native-update.download-failed": {
-    "source": "Не удалось скачать и проверить обновление: {error}. Установка не выполнялась.",
-    "translation": "Failed to download and verify update: {error}. Nothing was installed."
-  },
-  "launcher.actions.install-native-update": {
-    "source": "Установить Rust-обновление и перезапустить",
-    "translation": "Install Rust update and restart"
-  },
-  "launcher.native-update.preparing": {
-    "source": "Проверяется пакет и готовится установка нативного обновления с перезапуском…",
-    "translation": "Verifying the package and preparing a native update for restart…"
-  },
-  "launcher.native-update.prepared": {
-    "source": "Обновление подготовлено к применению после закрытия приложения.",
-    "translation": "The update is prepared for activation once the application closes."
-  },
-  "launcher.native-update.install-failed": {
-    "source": "Применение обновления не начато: {error}",
-    "translation": "Update activation has not started: {error}"
-  },
-  "launcher.native-update.handoff": {
-    "source": "Обновление проверено. Приложение закрывается; отдельный updater применит его после завершения процесса и попробует перезапустить GUI.",
-    "translation": "Update verified. The application is closing; the separate updater will apply it after this process exits and attempt to restart the GUI."
-  },
-  "launcher.native-update.shutdown-cancelled": {
-    "source": "Не удалось закрыть приложение ({shutdown}). Обновление безопасно отменено; текущая версия продолжает работу.",
-    "translation": "The application could not close ({shutdown}). The scheduled update was safely cancelled; the current version remains running."
-  },
-  "launcher.native-update.shutdown-pending": {
-    "source": "Не удалось закрыть приложение ({shutdown}) и завершить отмену обновления ({cancellation}). Состояние установки требует проверки; не запускайте повторную установку до восстановления.",
-    "translation": "The application could not close ({shutdown}) and update cancellation could not finish ({cancellation}). The installation state must be checked; do not start another installation until recovery."
-  },
-  "memory.graph.confirm": {
-    "source": "Подтвердить очистку",
-    "translation": "Confirm clear"
   },
   "rune.about.client": {
     "source": "Приложение для мира MiSide",
@@ -2378,6 +1449,10 @@
   "rune.onboarding.accept": {
     "source": "Принимаю",
     "translation": "Accept"
+  },
+  "rune.onboarding.decline": {
+    "source": "Отказаться и выйти",
+    "translation": "Decline and exit"
   },
   "rune.onboarding.eula": {
     "source": "Лицензионное соглашение",
@@ -3177,8 +2252,8 @@
     "source": "Остановка микрофона",
     "translation": "Stopping microphone"
   },
-  "rune.asr.capture-recovering": "Recognition is recovering. The microphone is still open.",
-  "rune.asr.capture-rearm": "Recognition is unavailable. Reinitialize ASR before another recording.",
+  "rune.asr.capture-recovering": {"source": "Распознавание восстанавливается. Микрофон не отключён.", "translation": "Recognition is recovering. The microphone is still open."},
+  "rune.asr.capture-rearm": {"source": "Распознавание недоступно. Переинициализируйте ASR перед новой записью.", "translation": "Recognition is unavailable. Reinitialize ASR before another recording."},
   "rune.asr.worker-timeout": {"source": "Воркер распознавания речи не ответил вовремя", "translation": "The speech recognition worker did not respond in time"},
   "rune.asr.worker-failed": {"source": "Ошибка воркера распознавания речи", "translation": "Speech recognition worker failed"},
   "rune.asr.diagnostic-log": {"source": "Подробности в журнале приложения (UserData/logs по умолчанию).", "translation": "See the application log for details (UserData/logs by default)."},
@@ -3370,5 +2445,21 @@
   "rune.engine.cleanup-empty": {"source": "Нет неиспользуемых компонентов или временных файлов.", "translation": "There are no unused components or temporary files."},
   "rune.engine.cleanup-done": {"source": "Удалено файлов и временных каталогов: {count}", "translation": "Files and temporary directories removed: {count}"},
   "rune.engine.cleanup-blocked": {"source": "Очистка недоступна во время операций AI Hub.", "translation": "Cleanup is unavailable during AI Hub operations."},
-  "rune.engine.stale": {"source": "Не удалось обновить сведения. Показаны последние доступные данные.", "translation": "Could not refresh. Showing the last available information."}
+  "rune.engine.stale": {"source": "Не удалось обновить сведения. Показаны последние доступные данные.", "translation": "Could not refresh. Showing the last available information."},
+  "rune.home.update-available": {
+    "source": "Доступно обновление {version}",
+    "translation": "Update {version} available"
+  },
+  "rune.worker.pending-model": {
+    "source": "Подготавливается: {model}",
+    "translation": "Preparing: {model}"
+  },
+  "rune.worker.recovery-progress": {
+    "source": "Попыток восстановления: {attempted}/{maximum}",
+    "translation": "Recovery attempts: {attempted}/{maximum}"
+  },
+  "rune.worker.recovery-exhausted": {
+    "source": "Восстановление исчерпано ({attempted}/{maximum})",
+    "translation": "Recovery exhausted ({attempted}/{maximum})"
+  }
 }

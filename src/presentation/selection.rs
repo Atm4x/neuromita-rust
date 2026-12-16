@@ -5,7 +5,7 @@ use std::{path::PathBuf};
 use tokio::sync::{Mutex, watch};
 
 use super::speech_capture::SharedSpeechCapture;
-use crate::identity::CharacterId;
+use crate::{audio::controller::{SpeechSessionPhase, SpeechSessionStamp}, identity::CharacterId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct ChatSelection {
@@ -127,6 +127,47 @@ impl ChatSelectionPresenter {
         .await
     }
 
+    pub async fn set_vad_capture_at(
+        &self,
+        expected: ChatSelection,
+        session: SpeechSessionStamp,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let _mutation = self.mutation.lock().await;
+        if self.snapshot() != expected { return Err("chat selection revision conflict".into()); }
+        if !matches!((session.phase, enabled), (SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed, true) | (SpeechSessionPhase::Listening, false)) {
+            return Err("speech session phase conflict".into());
+        }
+        if self.speech_capture.controller.lock().await.observation().stamp() != session {
+            return Err("speech session identity conflict".into());
+        }
+        if enabled {
+            self.speech_capture.start(expected.character, expected.revision, PathBuf::new(), PathBuf::new(), true, Some(session), None).await
+        } else {
+            self.speech_capture.stop_at(session).await
+        }
+    }
+
+    pub async fn begin_speech_hold(&self, expected: ChatSelection, session: SpeechSessionStamp, hold: uuid::Uuid) -> Result<(), String> {
+        let _mutation = self.mutation.lock().await;
+        if self.snapshot() != expected { return Err("chat selection revision conflict".into()); }
+        if self.speech_capture.controller.lock().await.observation().stamp() != session {
+            return Err("speech session identity conflict".into());
+        }
+        match session.phase {
+            SpeechSessionPhase::Listening => self.speech_capture.begin_hold(session, hold).await,
+            SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed => self.speech_capture.start(
+                expected.character, expected.revision, PathBuf::new(), PathBuf::new(), false, Some(session), Some(hold),
+            ).await,
+            _ => Err("speech session phase conflict".into()),
+        }
+    }
+
+    pub async fn end_speech_hold(&self, hold: uuid::Uuid) {
+        let _mutation = self.mutation.lock().await;
+        self.speech_capture.end_hold(hold).await;
+    }
+
     pub async fn start_capture_and_press(
         &self,
         expected: ChatSelection,
@@ -154,6 +195,10 @@ impl ChatSelectionPresenter {
         if self.snapshot() != expected {
             return Err("chat selection revision conflict".into());
         }
+        self.start_capture_admitted(expected, ffmpeg, ffplay, trigger).await
+    }
+
+    async fn start_capture_admitted(&self, expected: ChatSelection, ffmpeg: PathBuf, ffplay: PathBuf, trigger: CaptureTrigger) -> Result<(), String> {
         self.speech_capture
             .start(
                 expected.character,
@@ -161,6 +206,8 @@ impl ChatSelectionPresenter {
                 ffmpeg,
                 ffplay,
                 matches!(trigger, CaptureTrigger::VoiceActivity),
+                None,
+                None,
             )
             .await?;
         if matches!(

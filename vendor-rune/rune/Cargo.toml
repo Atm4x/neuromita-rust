@@ -19,20 +19,20 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element trees, Taffy layout, analytic springs, and headless tooling."
+description = "GPU-rendered Rust UI framework with keyed element trees, Taffy layout, analytic springs, and headless tooling."
 readme = "README.md"
 license = "MIT"
 
 [features]
 accessibility = [
-    "dep:accesskit_android",
-    "dep:accesskit_windows",
-    "dep:accesskit_macos",
-    "dep:accesskit_unix",
+    "rune-a11y/macos",
+    "rune-a11y/windows",
+    "rune-a11y/linux",
+    "rune-a11y/android",
 ]
 alloc-sites = [
     "procwatch/alloc-sites",
-    "wgpu/counters",
+    "rune-gpu/test-gpu-counters",
     "rune-render/alloc-sites",
 ]
 audio-decode = [
@@ -43,15 +43,7 @@ avif = ["rune-image/avif"]
 baseline-taffy = ["rune-taffy/baseline-taffy"]
 bmp = ["rune-image/bmp"]
 cpu-boot = []
-dbus = [
-    "dep:async-channel",
-    "dep:async-executor",
-    "dep:async-io",
-    "dep:futures-lite",
-    "dep:serde",
-    "dep:zbus",
-    "json",
-]
+dbus = ["dep:rune-dbus"]
 default = [
     "accessibility",
     "bmp",
@@ -60,7 +52,6 @@ default = [
     "devtools",
     "embedded-fonts",
     "gif",
-    "gles",
     "hunspell",
     "icc",
     "ico",
@@ -68,9 +59,9 @@ default = [
     "json",
     "jspi",
     "macos-media",
+    "macos-standard-menus",
     "media",
     "metal-backend",
-    "metal-ray-query",
     "metal-wgsl-compiler",
     "pdf-preview",
     "png",
@@ -81,7 +72,6 @@ default = [
     "web-browser",
     "web-video",
     "webp",
-    "wgpu-metal-fallback",
     "windows-media",
     "x11",
     "rune-core/default",
@@ -98,28 +88,33 @@ devtools = [
     "dep:rustc-demangle",
     "json",
 ]
-embedded-fonts = ["rune-text/embedded-fonts"]
+embedded-fonts = [
+    "embedded-sans",
+    "embedded-mono",
+    "rune-text/embedded-fonts",
+]
+embedded-inter = ["embedded-sans"]
+embedded-mono = ["rune-text/embedded-mono"]
+embedded-sans = ["rune-text/embedded-sans"]
 exr = ["rune-image/exr"]
 frame-profile = [
     "tooling",
     "rune-render/frame-profile",
 ]
 gif = ["rune-image/gif"]
-gles = [
-    "rune-gpu/gles",
-    "rune-render/gles",
-]
+gles = []
 heif = ["rune-image/heif"]
 hot = [
     "dep:subsecond",
-    "dep:dioxus-devtools",
     "devtools",
 ]
 hunspell = ["rune-spell/hunspell"]
 icc = ["rune-image/icc"]
 ico = ["rune-image/ico"]
 jpeg = ["rune-image/jpeg"]
+jpeg-encode = ["rune-image/jpeg-encode"]
 json = [
+    "dep:serde",
     "dep:serde_json",
     "rune-core/json",
     "rune-edit/json",
@@ -128,11 +123,13 @@ json = [
 jspi = ["rune-core/jspi"]
 jxl = ["rune-image/jxl"]
 keys-overlay = ["tooling"]
+macos-backdrop = []
 macos-background-cursor = []
 macos-media = [
     "media",
     "rune-media?/macos-media",
 ]
+macos-standard-menus = []
 media = [
     "dep:rune-media",
     "rune-render/media",
@@ -142,15 +139,12 @@ metal-backend = [
     "rune-media?/metal-backend",
     "rune-render/metal-backend",
 ]
-metal-ray-query = ["rune-gpu/metal-ray-query"]
+metal-ray-query = []
 metal-wgsl-compiler = [
     "rune-gpu/metal-wgsl-compiler",
     "rune-render/metal-wgsl-compiler",
 ]
-native-file-dialog = [
-    "dep:rfd",
-    "dbus",
-]
+native-file-dialog = ["dbus"]
 ogg-audio = [
     "macos-media",
     "rune-media?/ogg-audio",
@@ -164,6 +158,7 @@ png = [
 ]
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 speech = ["dep:rune-speech"]
+split = ["dep:rune-split-macro"]
 svg = [
     "rune-image/svg",
     "rune-text/svg",
@@ -177,11 +172,11 @@ svg-text = [
     "rune-image/svg-text",
 ]
 test-gpu-counters = [
-    "wgpu/counters",
+    "rune-gpu/test-gpu-counters",
     "rune-render/test-gpu-counters",
 ]
 test-gpu-noop = [
-    "wgpu/noop",
+    "rune-gpu/test-gpu-noop",
     "rune-render/test-gpu-noop",
 ]
 test-support = []
@@ -190,11 +185,8 @@ text-compare = [
     "json",
 ]
 tooling = ["devtools"]
-wayland-csd-frame = ["winit/wayland-csd-adwaita-notitle"]
-wayland-csd-title = [
-    "wayland-csd-frame",
-    "winit/wayland-csd-adwaita",
-]
+wayland-csd-frame = []
+wayland-csd-title = ["wayland-csd-frame"]
 web-browser = [
     "rune-image/web-browser",
     "rune-text/web-browser",
@@ -203,18 +195,9 @@ web-video = [
     "media",
     "rune-media?/web-video",
 ]
-webgl = [
-    "wgpu/webgl",
-    "rune-render/webgl",
-]
+webgl = []
 webp = ["rune-image/webp"]
-wgpu-metal-fallback = [
-    "wgpu/metal",
-    "metal-wgsl-compiler",
-    "rune-gpu/wgpu-metal-fallback",
-    "rune-media?/wgpu-metal-fallback",
-    "rune-render/wgpu-metal-fallback",
-]
+wgpu-metal-fallback = []
 windows-media = [
     "media",
     "rune-media?/windows-media",
@@ -234,8 +217,8 @@ windows-system-material = [
 ]
 woff2 = ["rune-text/woff2"]
 x11 = [
-    "winit/x11",
-    "dep:x11rb",
+    "rune-window/x11",
+    "rune-core/x11",
     "rune-transfer/x11",
 ]
 
@@ -420,6 +403,10 @@ name = "spaces_probe"
 path = "examples/spaces_probe.rs"
 
 [[example]]
+name = "split_lazy"
+path = "examples/split_lazy.rs"
+
+[[example]]
 name = "sticky"
 path = "examples/sticky.rs"
 
@@ -501,6 +488,10 @@ path = "tests/integration/main.rs"
 required-features = ["devtools"]
 
 [[test]]
+name = "layer_hook_unregistered"
+path = "tests/layer_hook_unregistered.rs"
+
+[[test]]
 name = "macos_harness"
 path = "tests/macos_harness/main.rs"
 harness = false
@@ -540,21 +531,9 @@ path = "tests/transcript_reading_virtual_tests.rs"
 name = "transcript_wheel_fold_tests"
 path = "tests/transcript_wheel_fold_tests.rs"
 
-[dependencies]
-accesskit = "0.25.2"
-
 [dependencies.bytemuck]
 version = "1.25"
-features = ["derive"]
-
-[dependencies.dioxus-devtools]
-version = "=0.7.10"
-optional = true
-
-[dependencies.parley]
-version = "0.12"
-features = ["std"]
-default-features = false
+features = ["min_const_generics"]
 
 [dependencies.png]
 version = "0.18"
@@ -562,6 +541,12 @@ optional = true
 
 [dependencies.procwatch]
 path = '..\procwatch'
+
+[dependencies.raw-window-handle]
+version = "0.6"
+
+[dependencies.rune-a11y]
+path = '..\rune-a11y'
 
 [dependencies.rune-core]
 path = '..\rune-core'
@@ -609,6 +594,10 @@ optional = true
 path = '..\rune-spell'
 default-features = false
 
+[dependencies.rune-split-macro]
+path = '..\rune-split-macro'
+optional = true
+
 [dependencies.rune-staging]
 path = '..\rune-staging'
 
@@ -622,6 +611,10 @@ default-features = false
 [dependencies.rune-transfer]
 path = '..\rune-transfer'
 default-features = false
+
+[dependencies.serde]
+version = "1"
+optional = true
 
 [dependencies.serde_json]
 version = "1"
@@ -642,43 +635,19 @@ features = [
 ]
 default-features = false
 
-[dependencies.wgpu]
-version = "~30.0.1"
-features = [
-    "std",
-    "wgsl",
-]
-default-features = false
-
-[dependencies.winit]
-version = "0.30.13"
-features = [
-    "rwh_06",
-    "wayland",
-    "wayland-dlopen",
-]
-default-features = false
-
 [dependencies.zeroize]
 version = "1.8"
 
 [dev-dependencies]
 log = "0.4"
 
-[dev-dependencies.half]
-version = "2"
-
-[dev-dependencies.naga]
-version = "~30.0.1"
-features = [
-    "wgsl-in",
-    "glsl-out",
-]
-default-features = false
-
 [dev-dependencies.rune-render]
 path = '..\rune-render'
 features = ["test-hooks"]
+default-features = false
+
+[dev-dependencies.rune-svg]
+path = '..\rune-svg'
 default-features = false
 
 [dev-dependencies.serde_json]
@@ -692,22 +661,21 @@ default-features = false
 [dev-dependencies.unicode-segmentation]
 version = "1.13"
 
-[dev-dependencies.zeno]
-version = "0.3.3"
-
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["vulkan"]
-default-features = false
-
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies.libc]
-version = "0.2.190"
+version = "0.2.191"
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 libloading = "0.8"
-raw-window-handle = "0.6"
 wayland-client = "0.31"
 xkbcommon-dl = "0.4.2"
+
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.rune-window]
+path = '..\rune-window'
+features = [
+    "wayland",
+    "wayland-dlopen",
+]
+default-features = false
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.wayland-backend]
 version = "0.3"
@@ -732,20 +700,6 @@ features = ["client"]
 version = "0.3"
 features = ["client"]
 
-[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.x11rb]
-version = "0.13"
-features = [
-    "shape",
-    "xfixes",
-    "xinput",
-    "randr",
-    "dri3",
-    "shm",
-    "allow-unsafe-code",
-    "dl-libxcb",
-]
-optional = true
-
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.image]
@@ -761,6 +715,11 @@ console_error_panic_hook = "0.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.js-sys]
 version = "0.3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.rune-window]
+path = '..\rune-window'
+features = ["web"]
+default-features = false
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.serde_json]
 version = "1"
@@ -786,29 +745,6 @@ features = [
     "Node",
     "console",
 ]
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["webgpu"]
-default-features = false
-
-[target.'cfg(target_os = "android")'.dependencies]
-jni-sys = "0.3"
-ndk-sys = "0.6"
-
-[target.'cfg(target_os = "android")'.dependencies.accesskit_android]
-version = "0.10"
-optional = true
-
-[target.'cfg(target_os = "android")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["gles"]
-default-features = false
-
-[target.'cfg(target_os = "android")'.dependencies.winit]
-version = "0.30.13"
-features = ["android-native-activity"]
-default-features = false
 
 [target.'cfg(target_os = "ios")'.dependencies.objc2-foundation]
 version = "0.3"
@@ -838,46 +774,12 @@ features = [
 ]
 default-features = false
 
-[target.'cfg(target_os = "linux")'.dependencies.accesskit_unix]
-path = "../../vendor/accesskit_unix"
-optional = true
-package = "rune-accesskit-unix"
-
-[target.'cfg(target_os = "linux")'.dependencies.async-channel]
-version = "2"
-optional = true
-
-[target.'cfg(target_os = "linux")'.dependencies.async-executor]
-version = "1"
-optional = true
-
-[target.'cfg(target_os = "linux")'.dependencies.async-io]
-version = "2"
-optional = true
-
-[target.'cfg(target_os = "linux")'.dependencies.futures-lite]
-version = "2"
-features = ["std"]
-optional = true
-default-features = false
-
 [target.'cfg(target_os = "linux")'.dependencies.libc]
-version = "0.2.190"
+version = "0.2.191"
 
-[target.'cfg(target_os = "linux")'.dependencies.serde]
-version = "1"
+[target.'cfg(target_os = "linux")'.dependencies.rune-dbus]
+path = '..\rune-dbus'
 optional = true
-
-[target.'cfg(target_os = "linux")'.dependencies.zbus]
-version = "5.19"
-features = ["async-io"]
-optional = true
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.accesskit_macos]
-path = "../../vendor/accesskit_macos"
-optional = true
-package = "rune-accesskit-macos"
 
 [target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
 version = "0.3"
@@ -1003,31 +905,21 @@ version = "0.3"
 features = ["MTLDevice"]
 default-features = false
 
-[target.'cfg(target_os = "macos")'.dependencies.rfd]
-version = "0.17"
-optional = true
+[target.'cfg(target_os = "macos")'.dependencies.rune-window]
+path = '..\rune-window'
+features = ["macos"]
 default-features = false
 
 [target.'cfg(target_os = "macos")'.dependencies.rustc-demangle]
 version = "0.1"
 optional = true
 
-[target.'cfg(target_os = "macos")'.dev-dependencies.naga]
-version = "~30.0.1"
-features = ["msl-out"]
-default-features = false
-
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-registry = "0.6"
 
-[target.'cfg(target_os = "windows")'.dependencies.accesskit_windows]
-path = "../../vendor/accesskit_windows"
-optional = true
-package = "rune-accesskit-windows"
-
-[target.'cfg(target_os = "windows")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["dx12"]
+[target.'cfg(target_os = "windows")'.dependencies.rune-window]
+path = '..\rune-window'
+features = ["windows"]
 default-features = false
 
 [target.'cfg(target_os = "windows")'.dependencies.windows]
@@ -1047,6 +939,7 @@ features = [
     "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_SystemServices",
+    "Win32_System_Variant",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
@@ -1090,13 +983,9 @@ features = [
     "Win32_Networking_WinSock",
 ]
 
-[target.'cfg(target_os = "windows")'.dev-dependencies.windows]
-version = "0.62"
-features = [
-    "Win32_Foundation",
-    "Win32_System_Com",
-    "Win32_UI_Accessibility",
-]
+[target.'cfg(target_os = "windows")'.dev-dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_System_Com"]
 
 [target.'cfg(target_vendor = "apple")'.dependencies.block2]
 version = "0.6"

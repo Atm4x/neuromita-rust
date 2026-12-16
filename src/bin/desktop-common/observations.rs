@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use neuromita::{
-    audio::controller::SpeechSessionSnapshot,
+    audio::controller::SpeechSessionObservation,
     character::CharacterId,
     presentation::{ChatScope, ConversationSnapshot, GuiPresenter, ReleasesSnapshot, RuntimeObservation, ServerSnapshot},
 };
@@ -12,7 +12,7 @@ use super::contracts::{ChatOrigin, Update};
 pub(super) struct DirectViews {
     releases: watch::Receiver<Arc<ReleasesSnapshot>>,
     connections: watch::Receiver<Arc<ServerSnapshot>>,
-    speech: watch::Receiver<SpeechSessionSnapshot>,
+    speech: watch::Receiver<SpeechSessionObservation>,
     runtime: RuntimeObservation,
 }
 
@@ -29,7 +29,7 @@ impl DirectViews {
     pub(super) fn initial(&mut self, publish: &impl Fn(Update)) {
         publish(Update::Releases(self.releases.borrow_and_update().clone()));
         publish(Update::Connections(self.connections.borrow_and_update().clone()));
-        publish(Update::SpeechSessionStatus(self.speech.borrow_and_update().clone()));
+        publish(Update::speech_session(self.speech.borrow_and_update().clone()));
         self.sample_runtime(publish);
     }
 
@@ -57,7 +57,7 @@ impl DirectViews {
             }
             result = self.speech.changed() => {
                 result.map_err(|_| "Speech session observation closed")?;
-                Ok(Update::SpeechSessionStatus(self.speech.borrow_and_update().clone()))
+                Ok(Update::speech_session(self.speech.borrow_and_update().clone()))
             }
             snapshot = self.runtime.changed() => Ok(Update::RuntimeStatus(snapshot)),
         }

@@ -235,9 +235,13 @@ impl<S: 'static> App<S> {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     pub(crate) fn opens_at_launch(&self) -> bool {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let has_launch_overlay = self.overlays.iter().any(|o| o.opens_at_launch());
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let has_launch_overlay = false;
         self.open
             || self.windows.iter().any(crate::AnyWindowSpec::opens_at_launch)
-            || self.overlays.iter().any(|o| o.opens_at_launch())
+            || has_launch_overlay
     }
 
     /// Closing the window, or a failed window creation, keeps the app and event loop running
@@ -252,6 +256,28 @@ impl<S: 'static> App<S> {
     /// recreates them, which costs a device creation.
     pub fn release_gpu_when_closed(mut self) -> Self {
         self.release_gpu = true;
+        self
+    }
+
+    /// Releases this window's GPU device, renderer, and swap-chain surface once the window stays
+    /// minimized for `after`, while keeping the native window, node tree, focus, scroll state,
+    /// and timers intact. Restoring the window recreates the GPU device and surface automatically
+    /// without counting as a device loss or software-fallback strike.
+    ///
+    /// Disabled by default (`None`): windows keep their GPU device while minimized unless you
+    /// opt in. Reattaching on restore costs a device and surface creation. Ignored under
+    /// [`GpuLossPolicy::Terminal`](crate::GpuLossPolicy::Terminal), on mobile, and on the web.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Tray Tool", (800.0, 600.0), || (), |_, _| el()))
+    ///     .release_gpu_when_minimized(Duration::from_secs(30))
+    ///     .run();
+    /// ```
+    pub fn release_gpu_when_minimized(mut self, after: std::time::Duration) -> Self {
+        self.release_gpu_minimized = Some(after);
         self
     }
 

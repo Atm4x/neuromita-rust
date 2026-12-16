@@ -66,12 +66,6 @@ impl Options {
                     ))
                 }
                 "--model" => model = Some(args.next().ok_or("--model requires an identifier")?),
-                "--voice-preview" | "--asr-preview" => {
-                    return Err(
-                        "The legacy speech preview is not migrated; use the explicit Slint build"
-                            .into(),
-                    );
-                }
                 // Rune owns its tooling arguments, but only in the explicitly isolated mode.
                 "--snap" | "--tree" | "--script" | "--size" | "--scale" | "--scene" | "--at"
                 | "--video" | "--trace" | "--fps" | "--duration" | "--frames" | "--out"

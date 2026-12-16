@@ -128,12 +128,6 @@ impl State {
         match action {
             Action::Discard => self.clear(),
             Action::Commit(id, text) => return self.commit(origin, id, text, speech).await,
-            #[cfg(feature = "gui")]
-            Action::Save(text) => {
-                if let Some(id) = self.preview.as_ref().map(|p| p.id) {
-                    return self.commit(origin, id, text, speech).await;
-                }
-            }
             action => {
                 if self.job.is_some() || self.preview.is_some() {
                     self.status = "Завершите или отмените текущий захват".into();
@@ -155,22 +149,11 @@ impl State {
                         });
                     }
                     Action::Screen(count) => self.grab(origin, VideoSource::Screen, count),
-                    #[cfg(feature = "rune-ui")]
                     Action::SelectedCamera => {
                         let presenter = self.presenter.clone();
                         self.start(origin, Some(neuromita::video_capture::CaptureKind::Webcam), move |stop| async move {
                             ResultKind::Capture(presenter.prepare_selected_camera(origin.character, &stop).await)
                         });
-                    }
-                    #[cfg(feature = "gui")]
-                    Action::Camera(inventory, index, count) => {
-                        if inventory == self.camera_inventory
-                            && let Some(camera) = self.cameras.get(index).cloned()
-                        {
-                            self.grab(origin, VideoSource::Camera(camera), count);
-                        } else {
-                            self.status = "Список камер изменился. Выберите источник снова".into();
-                        }
                     }
                     _ => unreachable!(),
                 }

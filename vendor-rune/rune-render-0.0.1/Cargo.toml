@@ -19,45 +19,46 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Window-free instanced wgpu renderer, offscreen layer compositor, partial-damage tracker, shader/pipeline caches, and GPU residency accounting for Rune."
+description = "Window-free instanced GPU renderer, offscreen layer compositor, partial-damage tracker, shader/pipeline caches, and GPU residency accounting for Rune."
 readme = false
 license = "MIT"
 
 [features]
 alloc-sites = [
     "procwatch/alloc-sites",
-    "wgpu/counters",
+    "rune-gpu/test-gpu-counters",
 ]
 default = [
-    "gles",
     "media",
     "metal-backend",
     "metal-wgsl-compiler",
-    "wgpu-metal-fallback",
+    "wgsl-compiler",
     "rune-core/default",
     "rune-gpu/default",
     "rune-image/default",
     "rune-media?/default",
     "rune-text/default",
 ]
+direct-dx12 = ["rune-gpu/direct-dx12"]
+direct-metal = ["metal-backend"]
+direct-vulkan = []
 frame-profile = []
-gles = ["rune-gpu/gles"]
+gles = []
 media = ["dep:rune-media"]
 metal-backend = [
     "rune-gpu/metal-backend",
     "rune-media?/metal-backend",
 ]
-metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler"]
-test-gpu-counters = ["wgpu/counters"]
-test-gpu-noop = ["wgpu/noop"]
-test-hooks = ["rune-image/test-hooks"]
-webgl = ["wgpu/webgl"]
-wgpu-metal-fallback = [
-    "wgpu/metal",
-    "metal-wgsl-compiler",
-    "rune-gpu/wgpu-metal-fallback",
-    "rune-media?/wgpu-metal-fallback",
+metal-wgsl-compiler = [
+    "wgsl-compiler",
+    "rune-gpu/metal-wgsl-compiler",
 ]
+test-gpu-counters = ["rune-gpu/test-gpu-counters"]
+test-gpu-noop = ["rune-gpu/test-gpu-noop"]
+test-hooks = ["rune-image/test-hooks"]
+webgl = []
+wgpu-metal-fallback = []
+wgsl-compiler = []
 
 [lib]
 name = "rune_render"
@@ -65,7 +66,7 @@ path = "src/lib.rs"
 
 [dependencies.bytemuck]
 version = "1.25"
-features = ["derive"]
+features = ["min_const_generics"]
 
 [dependencies.procwatch]
 path = '..\procwatch'
@@ -103,52 +104,11 @@ path = '..\rune-staging'
 path = '..\rune-text'
 default-features = false
 
-[dependencies.wgpu]
-version = "~30.0.1"
-features = [
-    "std",
-    "wgsl",
-]
-default-features = false
-
-[dev-dependencies.naga]
-version = "~30.0.1"
-features = [
-    "wgsl-in",
-    "glsl-out",
-]
-default-features = false
-
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["vulkan"]
-default-features = false
-
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 version = "0.3"
 features = ["console"]
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["webgpu"]
-default-features = false
-
-[target.'cfg(target_os = "android")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["gles"]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dev-dependencies.naga]
-version = "~30.0.1"
-features = ["msl-out"]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["dx12"]
-default-features = false
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
 version = "0.61"
@@ -161,7 +121,7 @@ features = [
 version = "0.6"
 
 [target."cfg(unix)".dependencies.libc]
-version = "0.2.190"
+version = "0.2.191"
 
 [lints.clippy]
 assertions_on_constants = "allow"

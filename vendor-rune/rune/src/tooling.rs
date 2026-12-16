@@ -122,8 +122,10 @@ type TreeHook = std::sync::Arc<dyn Fn(&mut Value) + Send + Sync>;
 
 static EXTRA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 static APP_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg(all(not(test), any(feature = "json", target_arch = "wasm32")))]
 static TREE_HOOK: std::sync::RwLock<Option<TreeHook>> = std::sync::RwLock::new(None);
+#[cfg(test)]
+thread_local! { static TREE_HOOK: std::cell::RefCell<Option<TreeHook>> = const { std::cell::RefCell::new(None) }; }
 
 /// Whether a run latches process-wide CLI/headless state (`App::run`, `run_windows*`) or scopes
 /// it to the calling thread via RAII guards (`App::try_run`, `try_run_windows*`).
@@ -176,16 +178,18 @@ impl HeadlessScopeGuard { pub(crate) fn report(&self) -> Option<&'static Headles
 pub fn set_tree_hook(f: impl Fn(&mut Value) + Send + Sync + 'static) { set_tree_hook_inner(std::sync::Arc::new(f)); }
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[inline(never)]
-fn set_tree_hook_inner(hook: TreeHook) { *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = Some(hook); }
+fn set_tree_hook_inner(hook: TreeHook) {
+    #[cfg(test)] { TREE_HOOK.with(|slot| *slot.borrow_mut() = Some(hook)); }
+    #[cfg(not(test))] { *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = Some(hook); }
+}
 
 #[cfg(test)]
-pub(crate) fn clear_tree_hook() {
-    *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = None;
-}
+pub(crate) fn clear_tree_hook() { TREE_HOOK.with(|slot| *slot.borrow_mut() = None); }
 
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) fn apply_tree_hook(tree: &mut Value) {
-    let hook = TREE_HOOK.read().unwrap_or_else(|e| e.into_inner()).clone();
+    #[cfg(test)] let hook = TREE_HOOK.with(|slot| slot.borrow().clone());
+    #[cfg(not(test))] let hook = TREE_HOOK.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(hook) = hook { hook(tree); }
 }
 
@@ -771,10 +775,10 @@ pub(crate) mod virtual_desktop {
         pub(crate) fn try_new<S: 'static>(_: crate::WindowSpec<S>, _: Option<crate::WindowHandle>, _: &super::Args, _: bool, _: bool, _: f32) -> Result<Self, super::StartError> { Err(super::StartError::Window(super::WITHOUT_TOOLING.into())) }
         pub(crate) fn new_shared<S: 'static>(_: crate::SharedWindowSpec<S>, _: std::rc::Rc<crate::runtime::SharedState<S>>, _: crate::WindowHandle, _: &super::Args, _: bool, _: f32) -> Self { Self }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) struct DesktopOverlay;
-    #[cfg(not(target_arch = "wasm32"))] impl Member for DesktopOverlay {}
-    #[cfg(not(target_arch = "wasm32"))] impl DesktopOverlay {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] impl Member for DesktopOverlay {}
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] impl DesktopOverlay {
         pub(crate) fn try_new(_: crate::overlay::OverlayHost, _: &super::Args, _: bool, _: f32) -> Result<Self, super::StartError> { Err(super::StartError::Window(super::WITHOUT_TOOLING.into())) }
     }
 }

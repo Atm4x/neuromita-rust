@@ -31,6 +31,10 @@ default = []
 name = "rune_taffy"
 path = "src/lib.rs"
 
+[[test]]
+name = "rest_zero_alloc"
+path = "tests/rest_zero_alloc.rs"
+
 [dependencies.procwatch]
 path = '..\procwatch'
 
@@ -51,7 +55,7 @@ features = ["taffy_tree"]
 default-features = false
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies.libc]
-version = "0.2.190"
+version = "0.2.191"
 
 [lints.clippy]
 assertions_on_constants = "allow"

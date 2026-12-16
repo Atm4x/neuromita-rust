@@ -48,6 +48,7 @@ impl State {
             let locale = next.values.interface.language.locale();
             if self.catalog.contains_locale(&locale) {
                 locale_changed = self.locale != locale;
+                if locale_changed { self.settings_ui.language_combo.retire(); }
                 self.locale = locale;
             }
         }
@@ -58,13 +59,15 @@ impl State {
         });
         let changed = values_changed || persistence_changed || characters_changed || preset_changed || locale_changed;
         let old_tab = self.settings_ui.tab;
+        let previous_mount = self.mount();
         let error_before = self.error.clone();
         let old_pending = self.settings_ui.pending.is_some();
-        let old_volume_draft = self.settings_ui.volume_draft;
+        let old_volume_draft = self.voice_volume_draft();
         let shared_changed = previous.is_none_or(|old| {
             old.values.interface.visibility != next.values.interface.visibility
                 || old.closed != next.closed || persistence_visible_change(&old.persistence, &next.persistence)
         });
+        let guide_targets_changed = previous.is_none_or(|old| old.values.interface.visibility != next.values.interface.visibility);
         let content_changed = values_changed && previous.is_none_or(|old| section_values_changed(old_tab, old, &next));
         let sandbox_changed = previous.is_none_or(|old| {
             let (a,b)=(&old.values,&next.values);
@@ -77,7 +80,7 @@ impl State {
             use crate::desktop::sandbox_state::InspectorTab;
             let prompt_changed=self.selection.is_some_and(|selection|
                 a.characters.for_character(selection.character).prompt_set!=b.characters.for_character(selection.character).prompt_set);
-            let inspector=self.sandbox_ui.inspector_open && match self.sandbox_ui.inspector {
+            let inspector=self.sandbox_ui.inspector_open() && match self.sandbox_ui.inspector_tab() {
                 InspectorTab::Debug => old.revision!=next.revision || prompt_changed,
                 InspectorTab::Session => prompt_changed || a.voice.in_launcher!=b.voice.in_launcher
                     || a.speech.tts!=b.speech.tts || a.game_link!=b.game_link
@@ -85,37 +88,51 @@ impl State {
                     || a.capture!=b.capture,
                 InspectorTab::State | InspectorTab::Actions => false,
             };
-            base || (self.sandbox_ui.attach_menu_open && a.capture!=b.capture) || inspector
+            base || (self.sandbox_ui.attach_menu_open() && a.capture!=b.capture) || inspector
         });
+        let show_system = next.values.interface.chat_presentation.show_system_messages;
+        let system_visibility_changed = previous.is_none_or(|old| old.values.interface.chat_presentation.show_system_messages != show_system);
         if values_changed || persistence_changed {
             let asr_changed = values_changed && previous.is_none_or(|s| s.values.speech.asr != next.values.speech.asr);
+            let ptt_changed = asr_changed || previous.is_none_or(|s| s.closed != next.closed || s.values.speech.asr_model != next.values.speech.asr_model);
+            let microphone_changed = previous.is_none_or(|old| old.closed != next.closed || old.values.speech.asr.enabled != next.values.speech.asr.enabled);
             let tts_changed = values_changed && previous.is_none_or(|s| s.values.speech.tts != next.values.speech.tts);
+            let tts_backend_changed = tts_changed && previous.is_none_or(|s| s.values.speech.tts.backend != next.values.speech.tts.backend);
             self.settings_ui.observe(&next.values, next.revision);
+            if old_pending && self.settings_ui.pending.is_none() { self.clear_voice_volume(); }
+            self.observe_voice_controls(&next.values);
             if values_changed {
                 self.observe_standard(&next.values);
             }
             self.numeric_ui.finish_if_idle(self.settings_ui.pending.is_some());
-            if old_tab != self.settings_ui.tab {
-                if self.page == Page::Settings { self.navigation_changed(); }
-                self.close_settings_popups();
-            }
-            if tts_changed { self.telegram_ui.observe(&next.values.speech.tts); }
-            if asr_changed { self.asr_ui.observe(&next.values.speech.asr); }
-            if !next.values.interface.chat_presentation.show_system_messages {
-                if let Some((id,..))=self.sandbox_ui.messages.menu {
-                    if self.sandbox_ui.conversation.snapshot().and_then(|v|self.sandbox_ui.conversation.history().message(v,id)).is_some_and(|m|m.role==neuromita::timeline::domain::MessageRole::System) {
-                        self.sandbox_ui.messages.menu=None;
-                    }
+            if tts_changed {
+                if tts_backend_changed {
+                    self.speech.retire_tts_model_picker();
+                    self.cloud_voice_ui.close_popups();
                 }
+                self.telegram_ui.observe(&next.values.speech.tts);
+            }
+            if microphone_changed { self.speech.invalidate_microphone(); }
+            if asr_changed { self.speech.observe(&next.values.speech.asr); }
+            if system_visibility_changed {
+                self.observe_system_message_visibility(show_system);
             }
             self.settings = Some(next);
+            self.reconcile_mount(previous_mount);
+            if ptt_changed { self.ptt.retire(); }
+            self.reconcile_ptt();
+            self.reconcile_speech_picker_scopes();
+            self.reconcile_camera_picker_scope();
+            self.reconcile_voice_picker_scope();
+            self.reconcile_knowledge_pickers();
         }
+        if guide_targets_changed || locale_changed { self.retire_guide_publication(); }
         let visible = locale_changed || error_before != self.error || (changed && (self.onboarding.requires_consent || self.onboarding.requires_guide || match self.page {
             Page::Sandbox => shared_changed || sandbox_changed
                 || (self.sandbox_session_mounted() && old_pending!=self.settings_ui.pending.is_some()),
             Page::Settings => shared_changed || content_changed || old_tab != self.settings_ui.tab
                 || old_pending != self.settings_ui.pending.is_some()
-                || (old_tab == Tab::Section(SettingsArea::Voice) && old_volume_draft != self.settings_ui.volume_draft)
+                || (old_tab == Tab::Section(SettingsArea::Voice) && old_volume_draft != self.voice_volume_draft())
                 || match old_tab {
                     Tab::Section(SettingsArea::Api) => preset_changed,
                     Tab::Section(SettingsArea::Characters) => preset_changed || characters_changed,

@@ -21,7 +21,7 @@ fn board(s: &GameWindow, game: &GameProjection, own: bool, ready: bool) -> El {
             let revision = s.publication.revision;
             let tile = el().key(format!("sea-{key}-{coord}")).size(28.0,28.0).radius(3.0).fill(c(fill)).border(1.0,c(BORDER)).center()
                 .label(&name).child(label(mark,15.0,700.0,TEXT));
-            r = r.child(if active {rune_kit::headless::Button::new(tile.hover_fill(c(ACCENT_SOFT)).focus_ring(2.0,1.0,c(ACCENT_HOVER))).label(name).on_press(move |s:&mut GameWindow|if s.publication.revision==revision{s.send(Intent::Sea(command.clone()))}).build()}else{tile});
+            r = r.child(if active {rune_kit::headless::Button::new(tile.hover_fill(c(ACCENT_SOFT)).focus_ring(2.0,1.0,c(ACCENT_HOVER))).label(name).on_press(move |s:&mut GameWindow|s.send_at(revision,Intent::Sea(command.clone()))).build()}else{tile});
         }
         grid = grid.child(r);
     }
@@ -30,21 +30,22 @@ fn board(s: &GameWindow, game: &GameProjection, own: bool, ready: bool) -> El {
 
 pub(super) fn view(s: &GameWindow) -> El {
     let ui = s.sea_battle();
-    let ready = s.policy().ready && !ui.pending;
+    let revision = s.publication.revision;
+    let ready = s.policy().ready && !ui.window().busy() && ui.window().snapshot().is_some();
     let mut body = col().key("sea-battle-panel").w_full().gap(10.0);
-    if let Some(id) = ui.character {
+    if let Some(id) = ui.window().character() {
         body = body.child(sk::value_row(local(s,"Персонаж","Character"),s.t(character_definition(id).name)).key("sea-character"));
     }
     if !s.policy().start && s.policy().ready {body=body.child(note(s,"Новые партии запрещены настройками игр.","New matches are blocked by game settings.").key("sea-policy"));}
-    if ui.pending {body = body.child(note(s,"Ожидание владельца игры…","Waiting for game owner…").key("sea-pending"));}
-    if let Some(error) = &ui.error {body = body.child(label(error,12.0,400.0,DANGER).wrap().key("sea-error"));}
-    let Some(view) = &ui.view else {return body;};
-    let Some(game) = &view.board else {
-        if view.key.is_some() {return body.child(note(s,"Сначала завершите шахматную партию этого персонажа.","Close this character's chess match first.").key("sea-blocked-by-chess"));}
+    if ui.window().busy() {body = body.child(note(s,"Ожидание владельца игры…","Waiting for game owner…").key("sea-pending"));}
+    if let Some(error) = ui.window().error() {body = body.child(label(error,12.0,400.0,DANGER).wrap().key("sea-error"));}
+    let Some(view) = ui.window().snapshot() else {return body;};
+    let Some(game) = &view.sea_battle else {
+        if view.position.key.is_some() {return body.child(note(s,"Сначала завершите шахматную партию этого персонажа.","Close this character's chess match first.").key("sea-blocked-by-chess"));}
         return body.child(row().key("sea-auto-row").w_full().items_center().gap(8.0)
             .child(sk::ink(local(s,"Автоматический ход Миты","Automatically request Mita's turn")).grow(1.0).wrap())
-            .child(sk::switch_for("sea-auto",local(s,"Автоматический ход Миты","Automatically request Mita's turn"),ui.auto_reactions,ready,|s:&mut GameWindow|s.send(Intent::Auto))))
-            .child(button(s,"sea-start",local(s,"Новая партия","New match"),ready&&s.policy().start,|s|s.send(Intent::Sea(UserGameCommand::Start{auto_reactions:s.sea_battle().auto_reactions}))));
+            .child(sk::switch_for("sea-auto",local(s,"Автоматический ход Миты","Automatically request Mita's turn"),ui.auto_reactions,ready,move|s:&mut GameWindow|s.send_at(revision,Intent::Auto))))
+            .child(button(s,"sea-start",local(s,"Новая партия","New match"),ready&&s.policy().start,|s|Intent::Sea(UserGameCommand::Start{auto_reactions:s.sea_battle().auto_reactions})));
     };
     let status = match game.phase {
         Phase::Placement => local(s,"Расстановка кораблей","Ship placement"),
@@ -61,18 +62,19 @@ pub(super) fn view(s: &GameWindow) -> El {
             .child(row().key("sea-lengths").gap(6.0).children((1..=4u8).rev().map(|length| {
                 let count=game.remaining.iter().filter(|v|**v==length).count();
                 sk::button_enabled(&format!("sea-length-{length}"),format!("{length} × {count}"),None,ui.length==length,ready&&count>0, std::convert::identity)
-                    .on_press(move |s:&mut GameWindow|s.send(Intent::Length(length))).build()
+                    .on_press(move |s:&mut GameWindow|s.send_at(revision,Intent::Length(length))).build()
             })))
             .child(row().key("sea-orientations").gap(6.0).children([(Orientation::Horizontal,"H","Горизонтально","Horizontal"),(Orientation::Vertical,"V","Вертикально","Vertical")].into_iter().map(|(orientation,key,ru,en)| {
                 sk::button_enabled(&format!("sea-orientation-{key}"),local(s,ru,en),None,ui.orientation==orientation,ready, std::convert::identity)
-                    .on_press(move |s:&mut GameWindow|s.send(Intent::Orientation(orientation))).build()
+                    .on_press(move |s:&mut GameWindow|s.send_at(revision,Intent::Orientation(orientation))).build()
             })))
-            .child(button(s,"sea-random",local(s,"Случайная расстановка","Random placement"),ready,|s|s.send(Intent::Sea(UserGameCommand::PlaceFleetRandomly{seed:uuid::Uuid::new_v4().as_u128() as u64}))));
+            .child(button(s,"sea-random",local(s,"Случайная расстановка","Random placement"),ready,|_|Intent::Sea(UserGameCommand::PlaceFleetRandomly{seed:uuid::Uuid::new_v4().as_u128() as u64})));
     }
+    let next_auto = !game.auto_reactions;
     let manual=game.phase==Phase::Placement && game.remaining.is_empty() || game.phase==Phase::Battle && !game.your_turn;
     body.child(row().key("sea-auto-row").w_full().gap(8.0).items_center().child(sk::ink(local(s,"Автоматический ход Миты","Automatically request Mita's turn")).grow(1.0).wrap())
-        .child(sk::switch_for("sea-auto",local(s,"Автоматический ход Миты","Automatically request Mita's turn"),game.auto_reactions,ready&&game.phase!=Phase::GameOver,|s:&mut GameWindow|if let Some(game)=s.sea_battle().view.as_ref().and_then(|v|v.board.as_ref()){s.send(Intent::Sea(UserGameCommand::SetAutoReactions(!game.auto_reactions)));})))
+        .child(sk::switch_for("sea-auto",local(s,"Автоматический ход Миты","Automatically request Mita's turn"),game.auto_reactions,ready&&game.phase!=Phase::GameOver,move|s:&mut GameWindow|s.send_at(revision,Intent::Sea(UserGameCommand::SetAutoReactions(next_auto))))))
         .child(row().key("sea-actions").gap(8.0)
-            .children(manual.then(||button(s,"sea-request-mita",local(s,"Ходи, Мита","Mita, your move"),ready,|s|s.send(Intent::Sea(UserGameCommand::RequestMitaTurn)))))
-            .child(button(s,"sea-close",local(s,"Завершить партию","Close match"),ready,|s|s.send(Intent::Sea(UserGameCommand::Close)))))
+            .children(manual.then(||button(s,"sea-request-mita",local(s,"Ходи, Мита","Mita, your move"),ready,|_|Intent::Sea(UserGameCommand::RequestMitaTurn))))
+            .child(button(s,"sea-close",local(s,"Завершить партию","Close match"),ready,|_|Intent::Sea(UserGameCommand::Close))))
 }

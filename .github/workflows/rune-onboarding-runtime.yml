@@ -1,0 +1,41 @@
+name: Rune onboarding and Wiki Runtime acceptance
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/onboarding/**"
+      - "src/bin/neuromita-rune/**"
+      - "localization/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/rune-onboarding-runtime.yml"
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.0'
+      - name: Native build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libxcb1-dev
+      - name: Rune Runtime consent, Wiki, Guide and worker diagnostics
+        run: |
+          cargo test --locked --offline --bin neuromita rune_eula_decline -- --test-threads=1
+          cargo test --locked --offline --bin neuromita wiki -- --test-threads=1
+          cargo test --locked --offline --bin neuromita guide_ -- --test-threads=1
+          cargo test --locked --offline --bin neuromita rune_engine_worker_rendering -- --test-threads=1
+          cargo test --locked --offline --test localization --test onboarding_consent -- --test-threads=1

@@ -35,7 +35,7 @@ pub(super) struct OpenTrackLayer {
     pub(super) pinh_paint_opacity: f32,
     pub(super) pinh_opacity: f32,
     pub(super) painted_v: f32,
-    pub(super) counts: [usize; 13],
+    pub(super) counts: [usize; 14],
     pub(super) rect: [f32; 4],
     pub(super) disqualified: bool,
 }
@@ -264,7 +264,7 @@ impl paint_state::PaintState {
         let c = &self.keep.cycles;
         let now_counts = [
             c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.layer_drop_shadows.len(), self.backdrop_filters.len(),
+            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.layer_drop_shadows.len(), self.backdrop_filters.len(), self.effect_backdrops.len(),
         ];
         if ot.disqualified || now_counts != ot.counts { return; }
         let mut has_rewind_target = nodes[ot.node].key.is_some() || nodes[ot.node].trace_name.is_some();
@@ -377,7 +377,7 @@ impl RuntimeCore {
         let c = &self.paint.keep.cycles;
         let counts = [
             c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(), self.paint.layer_drop_shadows.len(), self.paint.backdrop_filters.len(),
+            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(), self.paint.layer_drop_shadows.len(), self.paint.backdrop_filters.len(), self.paint.effect_backdrops.len(),
         ];
         self.paint.keep.cycles.open_track = Some(OpenTrackLayer {
             node: info.node, node_id: n.id, end, layer_start: info.layer_start, source,
@@ -403,7 +403,7 @@ impl RuntimeCore {
         if !info.eligible || self.reduced_motion || self.paint.keep.cycles.open.is_some()
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
             || self.paint.node_animated_icon || self.paint.keep.cycles.icons.len() != info.icon_start
-            || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 || n.vis.slant != 0.0 || n.vis.has_layer_affine() || has_presented_3d(&self.scene, n)
+            || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 || n.vis.slant != 0.0 || n.vis.has_layer_affine() || presented_press_scale_xy(&self.scene, n).is_some() || has_presented_3d(&self.scene, n)
             || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id) || n.vis.outline.is_some() || n.vis.has_shape()
             || n.vis.grid.is_some() || n.input.is_some() || node_blocks_cycle(n)
             || n.text_spec().is_some_and(|t| t.positioned().is_some())

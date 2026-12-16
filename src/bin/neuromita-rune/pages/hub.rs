@@ -1,12 +1,13 @@
 //! AI Hub is a page in the desktop shell, not a second window.
 use super::super::{
     components::{action, button, primary},
-    hub_state::{Card, Category, Confirm, RecipeStage, RecipeSession, Key},
+    hub_state::{Category, Confirm, RecipeStage, RecipeSession},
+    model_catalog::{Card, Key},
     state::State,
     strings as tr,
     theme::*,
 };
-use crate::desktop_common::contracts::{Command, VoiceSetAction};
+use crate::desktop_common::contracts::VoiceSetAction;
 use neuromita::{
     ai_runtime::{
         native_worker_package::WorkerBackendDependency,
@@ -87,6 +88,8 @@ fn language_name(value: &str) -> &str {
     }
 }
 fn category_bar(s: &State) -> El {
+    let epoch = s.navigation_epoch();
+    let scope = s.hub.detail_scope();
     row()
         .key("hub-categories")
         .w_full()
@@ -97,11 +100,12 @@ fn category_bar(s: &State) -> El {
         .fill(c(SIDEBAR))
         .border(1.0, c(BORDER))
         .children(Category::ALL.into_iter().map(|category| {
-            let selected = s.hub.category == category;
+            let scope = scope.clone();
+            let selected = s.hub.browser().category() == category;
             let count = if category == Category::Voices {
-                s.hub.voice_inventory.as_ref().and_then(|result| result.as_ref().ok())
+                s.model_catalog().voice_inventory().as_ref().and_then(|result| result.as_ref().ok())
                     .map_or(0, |c| c.installed.len() + c.available.iter().filter(|v| !c.installed.iter().any(|i| i.identity == v.identity)).count())
-            } else { s.hub.cards.iter().filter(|c| category.accepts(&c.category)).count() };
+            } else { s.model_catalog().cards().iter().filter(|c| category.accepts(&c.category)).count() };
             let name = match category {
                 Category::Tts => "TTS",
                 Category::Asr => "ASR",
@@ -137,23 +141,25 @@ fn category_bar(s: &State) -> El {
                     if selected { TEXT } else { MUTED },
                 )))
                 .on_press(move |s: &mut State| {
-                    if s.hub.confirmation.is_none() {
-                        s.hub.category = category;
+                    if s.hub_catalog_current(epoch, &scope) {
+                        s.hub.set_category(category);
                     }
                 }).build()
         }))
 }
 fn card_view(s: &State, card: &Card) -> El {
+    let epoch = s.navigation_epoch();
+    let scope = s.hub.detail_scope();
     let id = card.id.clone();
     let key = format!("hub-card-{id}");
-    let session = s.hub.recipe.as_ref().filter(|r| r.key.package_id == card.id);
+    let session = s.hub.recipe().filter(|r| r.key.package_id == card.id);
     let verifying = card.key.as_ref().is_some_and(|key| s.hub.verifying_install(key));
     let installed = card.status == SpeechHubResourceState::PackageAndAssets;
 
     let package = card
         .key
         .as_ref()
-        .and_then(|k| s.hub.packages.iter().find(|p| &p.key == k));
+        .and_then(|k| s.model_catalog().packages().iter().find(|p| &p.key == k));
     let mut backends = Vec::new();
     let mut languages = Vec::new();
     if let Some(p) = package {
@@ -209,6 +215,9 @@ fn card_view(s: &State, card: &Card) -> El {
         } else if let Some(recipe) = active {
             let caption = recipe_caption(s, recipe.stage);
             let k = recipe.key.clone();
+            let card_key = key.clone();
+            let binding = s.hub_review_binding();
+            let recipe_scope = s.hub.detail_scope();
             let is_transfer = recipe.stage.transferring();
             let percent = if is_transfer { recipe_percent(s) } else { None };
             // Use an explicit naming relation to the live caption. No copied accessible
@@ -221,12 +230,15 @@ fn card_view(s: &State, card: &Card) -> El {
             let caption = row().key("recipe-caption").items_center().gap(3.0).min_w(0.0)
                 .child(label(stage, 11.0, 600.0, TEXT).key("stage").min_w(0.0).truncate())
                 .children(percent.map(|p| label(format!("{p}%"), 11.0, 600.0, TEXT).key("recipe-card-percent").live_text_reflow(s.hub.download.percent_text())));
-            controls = controls.child(rune_kit::headless::Button::new(trigger.child(caption)).on_press(move |s: &mut State| s.hub_show_recipe(k.clone())).build());
+            controls = controls.child(rune_kit::headless::Button::new(trigger.child(caption)).on_press(move |s: &mut State| { if s.hub_card_current(epoch, &recipe_scope, &card_key) { s.hub_show_recipe_status_at(&recipe_scope, binding, &k); } }).build());
             if is_transfer {
+                let cancel_key = recipe.key.clone();
+                let cancel_epoch = s.navigation_epoch();
+                let cancel_ticket = s.hub.pending_ticket();
                 controls = controls.child(action(&format!("hub-cancel-{id}"), &s.t(tr::hub_cancel_download()), |visual| visual.size(36.0, 36.0).px(0.0)
                     .fill(c(SETTINGS_BUTTON)).border(1.0,c(SETTINGS_BUTTON_BORDER)).hover_fill(c("#542B3D")).child(super::super::settings_kit::glyph('\u{f00d}', 14.0, DANGER)))
                     .disabled(recipe.stage == RecipeStage::Cancelling)
-                    .on_press(|s: &mut State| s.hub_request_cancel_recipe()).build());
+                    .on_press(move |s: &mut State| s.hub_request_cancel_recipe_at(cancel_epoch, &cancel_key, cancel_ticket)).build());
             } else {
                 let k = key.clone();
                 controls = controls.child(info_button(s, &format!("hub-open-{id}"), k));
@@ -236,7 +248,7 @@ fn card_view(s: &State, card: &Card) -> El {
             let model = package.and_then(|p| p.preferred_model.clone());
             controls = controls.child(primary(&format!("hub-update-{id}"), s.t(tr::hub_recipe_update()), |visual| visual
                 .w(176.0).h(36.0)).disabled(s.hub.locked())
-                .on_press(move |s: &mut State| s.hub_update_worker(old.clone(), model.clone())).build());
+                .on_press(move |s: &mut State| { if s.hub_card_current(epoch, &scope, &old) { s.hub_update_worker(old.clone(), model.clone()); } }).build());
             controls = controls.child(info_button(s, &format!("hub-open-{id}"), key.clone()));
         } else if installed {
             let k = key.clone();
@@ -247,7 +259,7 @@ fn card_view(s: &State, card: &Card) -> El {
             controls = controls.child(action(&format!("hub-open-{id}"), &s.t(tr::hub_open()), |visual| visual
                 .size(36.0, 36.0).px(0.0)
                 .child(s.assets.icon("settings", 16.0, ICON))).disabled(s.hub.locked())
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| { s.hub_open(k.clone()); tx.instant(); }).build());
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| { if s.hub_card_current(epoch, &scope, &k) && !s.hub.locked() { s.hub_open(k.clone()); tx.instant(); } }).build());
         } else {
             let k = key.clone();
             let prepared = card.status == SpeechHubResourceState::PackageOnly;
@@ -255,7 +267,9 @@ fn card_view(s: &State, card: &Card) -> El {
             controls = controls.child(primary(&format!("hub-install-{id}"), caption, |visual| visual
                 .w(176.0).h(36.0)).disabled(s.hub.locked())
                 .on_press(move |s: &mut State| {
-                    if prepared { s.hub_open_recipe(k.clone()); } else { s.hub_start_recipe(k.clone()); }
+                    if s.hub_card_current(epoch, &scope, &k) && !s.hub.locked() {
+                        if prepared { s.hub_open_recipe(k.clone()); } else { s.hub_start_recipe(k.clone()); }
+                    }
                 }).build());
             controls = controls.child(info_button(s, &format!("hub-open-{id}"), key.clone()));
         }
@@ -272,8 +286,8 @@ fn card_view(s: &State, card: &Card) -> El {
             .h(36.0))
             .disabled(installed || s.hub.locked())
             .on_press(move |s: &mut State| {
-                if !s.hub.locked() {
-                    s.hub.confirmation = Some(Confirm::Runtime(dependency));
+                if s.hub_catalog_current(epoch, &scope) && !s.hub.locked() && s.model_catalog().cards().iter().any(|card| card.dependency == Some(dependency) && card.status != SpeechHubResourceState::PackageAndAssets && s.hub.filter(card)) {
+                    s.hub.set_confirmation(Some(Confirm::Runtime(dependency)));
                 }
             }).build(),
         );
@@ -285,9 +299,10 @@ fn card_view(s: &State, card: &Card) -> El {
             .child(info).child(metadata).child(controls))
 }
 fn info_button(s: &State, id: &str, key: Key) -> El {
+    let epoch = s.navigation_epoch(); let scope = s.hub.detail_scope();
     action(id, &s.t(tr::hub_recipe_info()), |visual| visual.size(36.0, 36.0).px(0.0)
         .child(super::super::settings_kit::glyph('\u{f05a}', 16.0, ICON)))
-        .on_press(move |s: &mut State| s.hub_show_recipe(key.clone())).build()
+        .on_press(move |s: &mut State| { if s.hub_card_current(epoch, &scope, &key) { s.hub_show_recipe(key.clone()); } }).build()
 }
 fn recipe_percent(s: &State) -> Option<i32> {
     s.hub.download.as_ref().filter(|(_, p, active)| *active && *p >= 0).map(|(_, p, _)| *p)
@@ -318,41 +333,47 @@ fn recipe_caption(s: &State, stage: RecipeStage) -> String {
 
 fn voice_set_catalog(s: &State) -> El {
     let epoch = s.navigation_epoch();
+    let scope = s.hub.detail_scope();
     let mut list = col().w_full().gap(10.0);
-    if let Some(Ok(inventory)) = &s.hub.voice_inventory {
+    if let Some(Ok(inventory)) = s.model_catalog().voice_inventory() {
         let installed = &inventory.installed;
         for set in installed.iter().chain(inventory.available.iter().filter(|v| !installed.iter().any(|i| i.identity == v.identity))) {
             let ready = installed.iter().any(|i| i.identity == set.identity);
             let identity = set.identity.clone();
+            let set_scope = scope.clone();
             list = list.child(panel().w_full().padding(14.0).child(row().items_center().gap(10.0)
                 .child(col().grow(1.0).gap(4.0).child(label(&set.name, 16.0, 650.0, TEXT)).child(body(format!("{}, {}", set.locale, set.version))))
-                .child(if ready { badge(s.t(tr::hub_installed()), SUCCESS) } else { primary_enabled(&format!("hub-voice-set-{}-{}", identity.id, identity.revision), s.t(tr::hub_install()), !s.hub.locked(), std::convert::identity).on_press(move |s: &mut State| s.hub_voice_set(VoiceSetAction::Preview(identity.clone()))).build() })));
+                .child(if ready { badge(s.t(tr::hub_installed()), SUCCESS) } else { primary_enabled(&format!("hub-voice-set-{}-{}", identity.id, identity.revision), s.t(tr::hub_install()), !s.hub.locked(), std::convert::identity).on_press(move |s: &mut State| s.hub_voice_action_at(epoch, &set_scope, VoiceSetAction::Preview(identity.clone()))).build() })));
         }
         if installed.is_empty() && inventory.available.is_empty() { list = list.child(body(s.t(tr::hub_empty_filter()))); }
         for error in &inventory.issues { list = list.child(label(error, 12.0, 500.0, MUTED).wrap()); }
-    } else if let Some(Err(error)) = &s.hub.voice_inventory {
+    } else if let Some(Err(error)) = s.model_catalog().voice_inventory() {
         list = list.child(body(error.clone()).wrap());
     } else if !s.preview {
         list = list.child(row().gap(8.0).items_center()
             .child(rune_kit::Loader::new().size(14.0).build(&super::super::theme::kit()))
             .child(body(s.t(tr::settings_choices_loading()))));
     }
+    let refresh_scope = scope.clone();
     col().grow(1.0).min_h(0.0).gap(12.0).child(category_bar(s))
         .child(row().items_center().gap(9.0).child(heading(s.t(tr::hub_voice_sets())).grow(1.0))
-            .child(button("hub-voice-set-refresh", s.t(tr::refresh()), std::convert::identity).disabled(s.hub.locked()).on_press(|s: &mut State| s.hub_voice_set(VoiceSetAction::Refresh)).build())
-            .child(button("hub-voice-set-import", s.t(tr::hub_voice_set_import()), std::convert::identity).disabled(s.hub.locked()).on_press(move |s: &mut State, tx: &mut rune::Tx| s.choose_hub_voice_import(epoch, tx)).build()))
+            .child(button("hub-voice-set-refresh", s.t(tr::refresh()), std::convert::identity).disabled(s.hub.locked()).on_press(move |s: &mut State| s.hub_voice_action_at(epoch, &refresh_scope, VoiceSetAction::Refresh)).build())
+            .child(button("hub-voice-set-import", s.t(tr::hub_voice_set_import()), std::convert::identity).disabled(s.hub.locked()).on_press(move |s: &mut State, tx: &mut rune::Tx| s.choose_hub_voice_import(epoch, scope.clone(), tx)).build()))
         .child(col().grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::default()).child(list))
 }
 fn catalog(s: &State) -> El {
-    if s.hub.category == Category::Voices { return voice_set_catalog(s); }
+    if s.hub.browser().category() == Category::Voices { return voice_set_catalog(s); }
+    let search_epoch = s.navigation_epoch();
+    let search_scope = s.hub.detail_scope();
+    let filter_scope = search_scope.clone();
     let mut list = col().key("hub-list").w_full().gap(10.0);
-    for card in s.hub.cards.iter().filter(|card| s.hub.filter(card)) {
+    for card in s.model_catalog().cards().iter().filter(|card| s.hub.filter(card)) {
         list = list.child(card_view(s, card));
     }
-    if !s.hub.loaded || !s.hub.cards.iter().any(|card| s.hub.filter(card)) {
+    if !s.model_catalog().loaded() || !s.model_catalog().cards().iter().any(|card| s.hub.filter(card)) {
         list = list.child(
             panel().w_full().padding(24.0).child(
-                body(s.t(if s.hub.loaded {
+                body(s.t(if s.model_catalog().loaded() {
                     tr::hub_empty_filter()
                 } else {
                     tr::hub_wait()
@@ -370,15 +391,15 @@ fn catalog(s: &State) -> El {
             row()
                 .items_center()
                 .gap(9.0)
-                .child(heading(s.t(s.hub.category.title())).grow(1.0))
+                .child(heading(s.t(s.hub.browser().category().title())).grow(1.0))
                 .child(
-                    field(&s.hub.search, s.t(tr::hub_search()))
+                    field(s.hub.browser().search(), s.t(tr::hub_search()))
                         .key("hub-search")
                         .w(230.0)
-                        .on_edit(|s: &mut State| &mut s.hub.search),
+                        .on_edit_opt(rune::edit_access_opt(move |s: &mut State| s.hub_search_edit(search_epoch, &search_scope))),
                 )
                 .child(
-                    rune_kit::headless::Checkbox::new(s.hub.installed_only,
+                    rune_kit::headless::Checkbox::new(s.hub.browser().installed_only(),
                         super::super::components::action_visual("hub-installed-only")
                         .h(38.0)
                         .fill(c(TRANSPARENT))
@@ -387,28 +408,27 @@ fn catalog(s: &State) -> El {
                             el().size(17.0, 17.0)
                                 .radius(4.0)
                                 .center()
-                                .fill(c(if s.hub.installed_only {
+                                .fill(c(if s.hub.browser().installed_only() {
                                     ACCENT
                                 } else {
                                     CONTROL
                                 }))
                                 .border(
                                     1.0,
-                                    c(if s.hub.installed_only {
+                                    c(if s.hub.browser().installed_only() {
                                         ACCENT_HOVER
                                     } else {
                                         BORDER
                                     }),
                                 )
                                 .children(
-                                    s.hub
-                                        .installed_only
+                                    s.hub.browser().installed_only()
                                         .then(|| s.assets.icon("check", 12.0, TEXT)),
                                 ),
                         )
                         .child(label(s.t(tr::hub_installed_only()), 12.0, 500.0, TEXT)))
                         .label(s.t(tr::hub_installed_only())).disabled(s.hub.locked())
-                        .on_toggle(|s: &mut State| s.hub.installed_only = !s.hub.installed_only).build(),
+                        .on_toggle(move |s: &mut State| { if s.hub_catalog_current(search_epoch, &filter_scope) && !s.hub.locked() { s.hub.toggle_installed_only(); } }).build(),
                 ),
         )
         .child(
@@ -466,7 +486,7 @@ fn recipe_check(checked: bool) -> El {
 }
 fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     let Some(selection) = &recipe.selection else { return body(s.t(tr::hub_issue())); };
-    let Some(package) = s.hub.packages.iter().find(|p| p.key == recipe.key) else { return body(s.t(tr::hub_issue())); };
+    let Some(package) = s.model_catalog().packages().iter().find(|p| p.key == recipe.key) else { return body(s.t(tr::hub_issue())); };
     let busy = s.hub.busy();
     let updating = recipe.updating;
     let enabled = !updating && !busy && package.allows_recipe_model_selection && package.models.iter().any(|m| m.recipe_installable());
@@ -477,7 +497,7 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
         _ => format!("{}: {count}", s.t(tr::hub_recipe_selected())),
     };
     let key=recipe.key.clone();
-    let navigation=s.navigation_epoch();
+    let binding = s.hub_review_binding();
     let trigger = rune_kit::headless::Button::new(row().key("hub-recipe-model-trigger")
         .w_full().min_w(0.0).h(34.0).radius(8.0).px(10.0).gap(8.0).items_center()
         .fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_FIELD_BORDER)).hover_fill(c(SETTINGS_BUTTON_HOVER))
@@ -485,11 +505,11 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
         .child(super::super::settings_kit::glyph('\u{f078}',10.0,MUTED)))
         .label(caption).expanded(recipe.model_menu).disabled(!enabled).has_popup(rune::HasPopup::Dialog)
         .on_press(move |s: &mut State| {
-            if s.page!=super::super::state::Page::AiHub || s.navigation_epoch()!=navigation || s.hub.busy() { return; }
-            if !s.hub.recipe.as_ref().is_some_and(|r|r.key==key && r.stage==RecipeStage::Review && !r.updating) {return;}
-            if !s.hub.packages.iter().any(|p|p.key==key && p.allows_recipe_model_selection && p.models.iter().any(|m|m.recipe_installable())) {return;}
-            if s.hub.recipe.as_ref().is_some_and(|r| r.model_menu) { s.hub_finish_recipe_models(); }
-            else if let Some(r) = &mut s.hub.recipe { r.model_menu = true; }
+            if !s.hub_review_current(binding) || s.hub.busy() { return; }
+            if !s.hub.recipe().is_some_and(|r|r.key==key && r.stage==RecipeStage::Review && !r.updating) {return;}
+            if !s.model_catalog().packages().iter().any(|p|p.key==key && p.allows_recipe_model_selection && p.models.iter().any(|m|m.recipe_installable())) {return;}
+            if s.hub.recipe().is_some_and(|r| r.model_menu) { s.hub_finish_recipe_models(); }
+            else { s.hub.open_recipe_model_menu(&key); }
         }).build();
     if recipe.model_menu {
         let list = col().w_full().gap(2.0).children(package.models.iter().map(|model| {
@@ -501,12 +521,12 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
                 .fill(c(if checked { ACCENT_SOFT } else { TRANSPARENT })).hover_fill(c(SETTINGS_BUTTON_HOVER))
                 .child(label(&model.title,12.0,if checked {650.0} else {500.0},if checked {TEXT} else {MUTED}).grow(1.0).min_w(0.0).truncate())
                 .child(if model.readiness.weights_ready { label(s.t(tr::hub_installed()),11.0,500.0,SUCCESS) } else if !model.automatic_download { label(s.t(tr::hub_recipe_manual()),11.0,500.0,MUTED) } else { recipe_check(checked) }))
-                .label(&model.title).disabled(!enabled).on_toggle(move |s: &mut State| s.hub_toggle_recipe_model(&id)).build()
+                .label(&model.title).disabled(!enabled).on_toggle(move |s: &mut State| { if s.hub_review_current(binding) { s.hub_toggle_recipe_model(&id); } }).build()
         }));
         layer.push(col().key("hub-recipe-model-menu").role("dialog").label(s.t(tr::hub_models()))
             .w(420.0).max_h(280.0).padding(5.0).radius(10.0).fill(c(PANEL)).border(1.0,c(BORDER)).shadow(5.0,20.0,c("#00000066"))
             .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(list))
-            .focus_return("hub-recipe-model-trigger").modal(true,State::hub_finish_recipe_models)
+            .focus_return("hub-recipe-model-trigger").modal(true, move |s: &mut State| { if s.hub_review_current(binding) { s.hub_finish_recipe_models(); } })
             .anchored_fit("hub-recipe-model-trigger",Side::Bottom,Align::Center,5.0));
     }
     let mut result = col().w_full().gap(12.0);
@@ -521,7 +541,7 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
             result.child(row().key("hub-recipe-rvc-installed").items_center().gap(8.0).h(30.0).child(label("RVC v2",13.0,500.0,TEXT).grow(1.0)).child(label(s.t(tr::hub_installed()),11.0,500.0,SUCCESS)))
         } else {
             result.child(rune_kit::headless::Checkbox::new(selection.include_rvc, row().key("hub-recipe-rvc").items_center().gap(8.0).h(30.0).radius(6.0).hover_fill(c(SETTINGS_BUTTON_HOVER))
-                .child(recipe_check(selection.include_rvc)).child(label(title.clone(),13.0,500.0,TEXT).wrap())).label(title).disabled(busy).on_toggle(|s: &mut State| s.hub_toggle_recipe_rvc()).build())
+                .child(recipe_check(selection.include_rvc)).child(label(title.clone(),13.0,500.0,TEXT).wrap())).label(title).disabled(busy).on_toggle(move |s: &mut State| { if s.hub_review_current(binding) { s.hub_toggle_recipe_rvc(); } }).build())
         };
     }
     if let Some(plan) = &recipe.plan {
@@ -555,9 +575,12 @@ fn danger_button(key: &str, title: String, filled: bool, decorate: impl FnOnce(E
     rune_kit::headless::Button::new(decorate(visual))
 }
 fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
+    let binding = s.hub_review_binding();
+    let modal_epoch = s.navigation_epoch();
+    let modal_revision = s.hub.browser().presentation_revision();
     let recipe = s.hub.recipe_for(key);
     let stage = recipe.map(|r| r.stage);
-    let card = s.hub.cards.iter().find(|card| card.key.as_ref() == Some(key));
+    let card = s.model_catalog().cards().iter().find(|card| card.key.as_ref() == Some(key));
     let title = card.map(|c| c.title.clone()).unwrap_or_else(|| worker_label(&key.package_id).0.into());
     let heading_text = stage.map(|stage| recipe_caption(s, stage)).unwrap_or_else(|| s.t(tr::hub_recipe_info()));
     let mut content = col().w_full().gap(12.0);
@@ -590,35 +613,39 @@ fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
     if trt { content = content.child(button("hub-runtime-license", s.t(tr::hub_license()), std::convert::identity).on_press(|_: &mut State, tx: &mut rune::Tx| { let _ = tx.open_url(TENSORRT_LICENSE_URL); }).build()); }
     let mut footer = row().justify_end().items_center().gap(8.0);
     if stage != Some(RecipeStage::Review) {
-        footer = footer.child(super::super::settings_kit::button("hub-confirm-cancel", s.t(tr::hub_recipe_close()),None,false, std::convert::identity).on_press(|s: &mut State| s.hub_cancel_confirmation()).build());
+        footer = footer.child(super::super::settings_kit::button("hub-confirm-cancel", s.t(tr::hub_recipe_close()),None,false, std::convert::identity).on_press(move |s: &mut State| s.hub_cancel_confirmation_at(modal_epoch, modal_revision)).build());
     }
     if stage.is_some_and(RecipeStage::transferring) {
-        footer = footer.child(danger_button("hub-recipe-cancel-operation", s.t(tr::hub_recipe_cancel_action()),false, std::convert::identity).disabled(stage == Some(RecipeStage::Cancelling)).on_press(|s: &mut State| s.hub_request_cancel_recipe()).build());
+        footer = footer.child(danger_button("hub-recipe-cancel-operation", s.t(tr::hub_recipe_cancel_action()),false, std::convert::identity).disabled(stage == Some(RecipeStage::Cancelling)).on_press(move |s: &mut State| { if s.hub_review_current(binding) { s.hub_request_cancel_recipe(); } }).build());
     } else if stage == Some(RecipeStage::Review) {
         let can_confirm = !s.hub.busy() && recipe.is_some_and(|r| !r.model_menu
             && r.plan.as_ref().is_none_or(|plan| plan.has_installation_targets()));
-        if s.hub.packages.iter().find(|p| &p.key == key).is_some_and(|p| p.models.iter().any(|m| m.artifacts.iter().any(|(_, required)| *required))) {
+        if s.model_catalog().packages().iter().find(|p| &p.key == key).is_some_and(|p| p.models.iter().any(|m| m.artifacts.iter().any(|(_, required)| *required))) {
             let key = key.clone();
             footer = footer.child(button("hub-recipe-manual", s.t(tr::hub_recipe_manual()), std::convert::identity).disabled(s.hub.busy()).on_press(move |s: &mut State| {
-                s.hub_defer_recipe();
-                s.hub_open(key.clone());
+                if s.hub_review_current(binding) {
+                    s.hub_defer_recipe();
+                    s.hub_open(key.clone());
+                }
             }).build());
         }
-        footer = footer.child(super::super::settings_kit::button("hub-recipe-defer", s.t(tr::hub_recipe_later()),None,false, std::convert::identity).disabled(s.hub.busy()).on_press(|s: &mut State| s.hub_defer_recipe()).build());
+        footer = footer.child(super::super::settings_kit::button("hub-recipe-defer", s.t(tr::hub_recipe_later()),None,false, std::convert::identity).disabled(s.hub.busy()).on_press(move |s: &mut State| { if s.hub_review_current(binding) { s.hub_defer_recipe(); } }).build());
         let text = if recipe.and_then(|r| r.plan.as_ref()).is_some_and(|p| p.pending_rvc.is_some()) { tr::hub_recipe_discover() }
             else if recipe.is_some_and(|r| r.plan.is_none()) { tr::hub_recipe_retry() }
             else if trt { tr::hub_accept_install() } else { tr::hub_recipe_install_selected() };
-        footer = footer.child(super::super::settings_kit::button_enabled("hub-confirm-accept", s.t(text),None,true,can_confirm, std::convert::identity).on_press(|s: &mut State| s.hub_confirm()).build());
+        footer = footer.child(super::super::settings_kit::button_enabled("hub-confirm-accept", s.t(text),None,true,can_confirm, std::convert::identity).on_press(move |s: &mut State| s.hub_review_confirm(binding)).build());
     } else if stage != Some(RecipeStage::Complete) {
-        footer = footer.child(super::super::settings_kit::button_enabled("hub-confirm-accept", s.t(tr::hub_install()),None,true,!s.hub.busy() && !s.hub.recipe_reserved(), std::convert::identity).on_press(|s: &mut State| s.hub_confirm()).build());
+        footer = footer.child(super::super::settings_kit::button_enabled("hub-confirm-accept", s.t(tr::hub_install()),None,true,!s.hub.busy() && !s.hub.recipe_reserved(), std::convert::identity).on_press(move |s: &mut State| s.hub_review_confirm(binding)).build());
     }
     let subtitle = if stage == Some(RecipeStage::Review) { format!("{} · {}",title,s.t(tr::hub_confirm_install())) } else { title };
     panel().key("hub-confirmation").w_full().padding(20.0).gap(14.0).shadow(8.0,24.0,c("#00000066"))
         .child(row().items_center().gap(9.0).child(label(subtitle, 19.0, 650.0, TEXT).grow(1.0).truncate())
-            .child(action("hub-recipe-close", &s.t(tr::hub_recipe_close()), |visual| visual.size(28.0,28.0).px(0.0).fill(c(TRANSPARENT)).border(1.0,c(TRANSPARENT)).child(super::super::settings_kit::glyph('\u{f00d}',12.0,MUTED))).on_press(|s: &mut State| s.hub_cancel_confirmation()).build()))
+            .child(action("hub-recipe-close", &s.t(tr::hub_recipe_close()), |visual| visual.size(28.0,28.0).px(0.0).fill(c(TRANSPARENT)).border(1.0,c(TRANSPARENT)).child(super::super::settings_kit::glyph('\u{f00d}',12.0,MUTED))).on_press(move |s: &mut State| s.hub_cancel_confirmation_at(modal_epoch, modal_revision)).build()))
         .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(content)).child(footer)
 }
 fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
+    let modal_epoch = s.navigation_epoch();
+    let modal_revision = s.hub.browser().presentation_revision();
     let (title, details) = match confirm {
         Confirm::Package(key) => return recipe_dialog(s, key, layer),
         Confirm::Remove { model, .. } => {
@@ -632,20 +659,21 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
                 .child(label(title.clone(), 19.0, 650.0, TEXT))
                 .child(body(s.t(warning)).wrap())
                 .child(row().justify_end().gap(8.0)
-                    .child(button("hub-remove-cancel", s.t(tr::hub_cancel()), std::convert::identity).on_press(State::hub_cancel_confirmation).build())
-                    .child(danger_button("hub-remove-confirm", title, true, std::convert::identity).on_press(State::hub_confirm).build()));
+                    .child(button("hub-remove-cancel", s.t(tr::hub_cancel()), std::convert::identity).on_press(move |s: &mut State| s.hub_cancel_confirmation_at(modal_epoch, modal_revision)).build())
+                    .child(danger_button("hub-remove-confirm", title, true, std::convert::identity).on_press(move |s: &mut State| s.hub_confirm_at(modal_epoch, modal_revision)).build()));
         }
-        Confirm::CancelRecipe { key, .. } => {
-            let active = s.hub.recipe_for(key).is_some_and(|r| r.stage.transferring() && r.stage != RecipeStage::Cancelling);
+        Confirm::CancelRecipe { key, ticket, .. } => {
+            let binding = s.hub_review_binding();
+            let active = s.hub_can_cancel_recipe(key, *ticket);
             return panel().key("hub-confirmation").w_full().padding(20.0).gap(12.0)
                 .child(label(s.t(tr::hub_recipe_cancel_question()),19.0,650.0,TEXT))
                 .child(body(s.t(tr::hub_recipe_cancel_warning())).wrap())
                 .child(row().justify_end().gap(8.0)
-                    .child(button("hub-cancel-keep",s.t(tr::hub_recipe_keep()), std::convert::identity).on_press(|s: &mut State| s.hub_cancel_confirmation()).build())
-                    .child(danger_button("hub-cancel-confirm",s.t(tr::hub_recipe_cancel_action()),true, std::convert::identity).disabled(!active).on_press(|s: &mut State| s.hub_confirm()).build()));
+                    .child(button("hub-cancel-keep",s.t(tr::hub_recipe_keep()), std::convert::identity).on_press(move |s: &mut State| s.hub_cancel_confirmation_at(modal_epoch, modal_revision)).build())
+                    .child(danger_button("hub-cancel-confirm",s.t(tr::hub_recipe_cancel_action()),true, std::convert::identity).disabled(!active).on_press(move |s: &mut State| s.hub_review_confirm(binding)).build()));
         }
         Confirm::VoiceSet(plan) => {
-            let name = s.hub.voice_inventory.as_ref().and_then(|inventory| inventory.as_ref().ok())
+            let name = s.model_catalog().voice_inventory().as_ref().and_then(|inventory| inventory.as_ref().ok())
                 .and_then(|inventory| inventory.available.iter().chain(&inventory.installed)
                     .find(|set| set.identity == plan.identity))
                 .map_or(plan.identity.id.as_str(), |set| set.name.as_str());
@@ -696,14 +724,14 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
             .gap(9.0)
             .child(
                 button("hub-confirm-cancel", s.t(tr::hub_cancel()), std::convert::identity)
-                    .on_press(|s: &mut State| s.hub_cancel_confirmation()).build(),
+                    .on_press(move |s: &mut State| s.hub_cancel_confirmation_at(modal_epoch, modal_revision)).build(),
             )
             .child(
                 primary_enabled(
                     "hub-confirm-accept",
                     s.t(if trt { tr::hub_accept_install() } else { tr::hub_confirm() }),
                     true, std::convert::identity)
-                .on_press(|s: &mut State| s.hub_confirm()).build(),
+                .on_press(move |s: &mut State| s.hub_confirm_at(modal_epoch, modal_revision)).build(),
             ),
     )
 }
@@ -712,7 +740,7 @@ fn passive_feedback(s: &State) -> El {
     let messages: Vec<_> = [
         error.clone(),
         s.hub.notice.as_ref().map(|notice| s.t(notice.clone())),
-        (s.hub.pending.is_some() && !s.hub.recipe_reserved()).then(|| s.t(tr::hub_working())),
+        (s.hub.pending_kind().is_some() && !s.hub.recipe_reserved()).then(|| s.t(tr::hub_working())),
     ].into_iter().flatten().collect();
     let color = if error.is_some() { DANGER } else if s.hub.notice.is_some() { SUCCESS } else { MUTED };
     super::super::settings_kit::operation_feedback("hub-operation-feedback",
@@ -732,14 +760,14 @@ fn transfer_bar(s: &State, percent: i32) -> El {
 }
 
 fn operation_status(s: &State) -> Option<El> {
-    let active_recipe = s.hub.recipe.as_ref().filter(|recipe| {
-        let in_catalog = s.hub.selected.is_none()
-            && s.hub.cards.iter().any(|card| {
+    let active_recipe = s.hub.recipe().filter(|recipe| {
+        let in_catalog = s.hub.browser().selected().is_none()
+            && s.model_catalog().cards().iter().any(|card| {
                 card.key.as_ref() == Some(&recipe.key) && s.hub.filter(card)
             });
         let selected_install = recipe.requested_model.is_some()
-            && s.hub.selected.as_ref() == Some(&recipe.key)
-            && s.hub.model == recipe.requested_model;
+            && s.hub.browser().selected() == Some(&recipe.key)
+            && s.hub.browser().model_id() == recipe.requested_model.as_deref();
         !in_catalog && (!recipe.stage.terminal() || selected_install)
     });
     let download = s
@@ -752,6 +780,8 @@ fn operation_status(s: &State) -> Option<El> {
     }
     let mut status = col().key("hub-operation-status").w_full().gap(6.0);
     if let Some((summary, percent, _)) = download {
+        let cancel_target = s.hub.download.cancel_target();
+        let epoch = s.navigation_epoch();
         status = status.child(
             panel()
                 .padding(11.0)
@@ -763,11 +793,13 @@ fn operation_status(s: &State) -> Option<El> {
                         .child(label(summary, 12.0, 550.0, TEXT).key("hub-transfer-summary").grow(1.0).wrap().live_text_reflow(s.hub.download.summary()))
                         .child(label(format!("{percent}%"), 12.0, 650.0, TEXT).key("hub-transfer-percent").live_text_reflow(s.hub.download.percent_text()))
                         .child(
-                            button("hub-cancel-download", s.t(tr::hub_cancel_download()), std::convert::identity).on_press(
-                                |s: &mut State| {
-                                    s.dispatch(Command::CancelNativePackageInstall);
-                                },
-                            ).build(),
+                            button("hub-cancel-download", s.t(tr::hub_cancel_download()), std::convert::identity)
+                                .disabled(cancel_target.is_none() || s.hub.browser().confirmation().is_some())
+                                .on_press(move |s: &mut State| {
+                                    if let Some(operation) = cancel_target {
+                                        s.hub_cancel_download_at(epoch, operation);
+                                    }
+                                }).build(),
                         ),
                 )
                 .child(
@@ -777,6 +809,11 @@ fn operation_status(s: &State) -> Option<El> {
     }
     if let Some(recipe) = active_recipe {
         let key = recipe.key.clone();
+        let cancel_key = key.clone();
+        let status_scope = s.hub.detail_scope();
+        let status_binding = s.hub_review_binding();
+        let cancel_epoch = s.navigation_epoch();
+        let cancel_ticket = s.hub.pending_ticket();
         let transferring = recipe.stage.transferring();
         let progress = transferring.then(|| recipe_percent(s)).flatten();
         let caption = format!(
@@ -801,12 +838,12 @@ fn operation_status(s: &State) -> Option<El> {
                         }))
                         .child(
                             button("hub-session-open", s.t(tr::hub_recipe_info()), std::convert::identity)
-                                .on_press(move |s: &mut State| s.hub_show_recipe(key.clone())).build(),
+                                .on_press(move |s: &mut State| s.hub_show_recipe_status_at(&status_scope, status_binding, &key)).build(),
                         )
                         .children(transferring.then(|| {
                             danger_button("hub-session-cancel", s.t(tr::hub_recipe_cancel_action()), false, std::convert::identity)
                                 .disabled(recipe.stage == RecipeStage::Cancelling)
-                                .on_press(|s: &mut State| s.hub_request_cancel_recipe()).build()
+                                .on_press(move |s: &mut State| s.hub_request_cancel_recipe_at(cancel_epoch, &cancel_key, cancel_ticket)).build()
                         })),
                 )
                 .children(recipe.error.as_ref().map(|message| {
@@ -818,6 +855,8 @@ fn operation_status(s: &State) -> Option<El> {
 }
 
 pub fn view(s: &State) -> El {
+    let epoch = s.navigation_epoch();
+    let scope = s.hub.detail_scope();
     let page = col()
         .key("page-hub")
         .w_full()
@@ -825,7 +864,7 @@ pub fn view(s: &State) -> El {
         .padding(24.0)
         .gap(12.0)
         .fill(c(BACKGROUND))
-        .children(s.hub.selected.is_none().then(|| row()
+        .children(s.hub.browser().selected().is_none().then(|| row()
                 .key("hub-header")
                 .items_center()
                 .gap(12.0)
@@ -848,30 +887,32 @@ pub fn view(s: &State) -> El {
                     badge(s.t(tr::hub_preview_data()), SUBTLE)
                 } else {
                     badge(
-                        format!("{} {}", s.t(tr::hub_model_count()), s.hub.cards.len()),
+                        format!("{} {}", s.t(tr::hub_model_count()), s.model_catalog().cards().len()),
                         MUTED,
                     )
                 })
                 .child(button("hub-refresh", s.t(tr::hub_check_updates()), |visual| visual.h(38.0))
-                    .disabled(s.hub.locked()).on_press(State::hub_check_updates).build())
+                    .disabled(s.hub.locked()).on_press(move |s: &mut State| s.hub_check_updates_at(epoch, &scope)).build())
         ))
-        .children(s.hub.selected.is_none().then(divider))
+        .children(s.hub.browser().selected().is_none().then(divider))
         .child(passive_feedback(s));
     let mut layer = Vec::new();
-    let content = page.child(if s.hub.selected.is_some() {
+    let content = page.child(if s.hub.browser().selected().is_some() {
         detail::view(s, &mut layer)
     } else {
         catalog(s)
     }).children(operation_status(s).map(|status| {
-        if s.hub.selected.is_some() {
+        if s.hub.browser().selected().is_some() {
             row().w_full().justify_center().child(status.max_w(820.0))
         } else {
             status
         }
     }));
-    if let Some(confirmation) = &s.hub.confirmation {
+    if let Some(confirmation) = s.hub.browser().confirmation() {
+        let modal_epoch = s.navigation_epoch();
+        let modal_revision = s.hub.browser().presentation_revision();
         let mut popups = Vec::new();
-        let panel = confirm(s, confirmation, &mut popups).role("dialog").label(s.t(tr::hub_confirm_install())).max_w(if matches!(confirmation, Confirm::Package(_) | Confirm::CancelRecipe { .. }) { 510.0 } else { 720.0 }).min_h(0.0).shrink().modal(false, |s: &mut State| s.hub_cancel_confirmation());
+        let panel = confirm(s, confirmation, &mut popups).role("dialog").label(s.t(tr::hub_confirm_install())).max_w(if matches!(confirmation, Confirm::Package(_) | Confirm::CancelRecipe { .. }) { 510.0 } else { 720.0 }).min_h(0.0).shrink().modal(false, move |s: &mut State| s.hub_cancel_confirmation_at(modal_epoch, modal_revision));
         layer.push(el().key("hub-confirm-scrim").absolute(0.0, 0.0).w_full().h_full().fill(super::super::settings_kit::form_kit().c.scrim).a11y_hidden());
         layer.push(col().key("hub-confirm-layer").absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
         layer.extend(popups);

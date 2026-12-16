@@ -7,7 +7,7 @@ use neuromita::{
     generation::{GenerationPreset, GenerationProvider, ProviderTemplate, ResponseGenerator,
         gemini::{GeminiProvider, GeminiTemplate, GenerationSettings}},
     presentation::{ChatRoster, ChatScope, ConversationChange, ConversationError, ConversationPresenter,
-        ConversationSnapshot, GroupPhase, GroupTurn},
+        ConversationSnapshot, GroupAttemptId, GroupPhase, GroupTurn},
     timeline::{EventId, conversation::{ConversationMessage, ConversationSpeaker},
         domain::{MessageRole, ProjectedMessage}, message_actions::MessageAction},
 };
@@ -43,7 +43,7 @@ async fn oracle(p: &ConversationPresenter, scope: ChatScope) -> ConversationSnap
     assert_eq!(snapshot.actionable_messages.iter().copied().collect::<HashSet<_>>(),expected);
     let last = snapshot.messages.iter().rev().find(|row|row.role==MessageRole::User && matches_old(scope.roster,row)).map(|row|row.event_id);
     for input in last.into_iter().chain(std::iter::once(EventId::new())) {
-        let turn = GroupTurn { scope, timeline:snapshot.selection, input, speaker:scope.selection.character,
+        let turn = GroupTurn { attempt: GroupAttemptId::fresh(), scope, timeline:snapshot.selection, input, speaker:scope.selection.character,
             request:None, phase:GroupPhase::Waiting, retryable:false };
         let current = p.snapshot_scope(scope,Some(turn)).await.unwrap();
         assert!(Arc::ptr_eq(&snapshot.messages,&current.messages));

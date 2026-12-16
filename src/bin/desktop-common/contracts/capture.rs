@@ -7,14 +7,9 @@ use super::ChatOrigin;
 pub enum Action {
     ListCameras,
     Screen(u8),
-    #[cfg(feature = "gui")]
-    Camera(Uuid, usize, u8),
-    #[cfg(feature = "rune-ui")]
     SelectedCamera,
     Discard,
     Commit(Uuid, String),
-    #[cfg(feature = "gui")]
-    Save(String),
 }
 
 pub struct View {

@@ -11,7 +11,7 @@ fn generated_template_is_a_valid_untranslated_catalog() {
     let other = localizer
         .with_catalog(LocaleId::new("xx").unwrap(), &template)
         .unwrap();
-    let welcome = i18n("launcher.home.welcome", "Добро пожаловать!");
+    let welcome = i18n("rune.home.welcome", "Добро пожаловать!");
     assert_eq!(
         other
             .resolve(&LocaleId::new("xx").unwrap(), &welcome)
@@ -38,16 +38,16 @@ fn catalog(sources: &[(&str, &str)]) -> Localizer {
 fn imported_catalogs_support_all_bundled_languages_and_context_override() {
     let localizer = Localizer::bundled(FallbackPolicy::EnglishThenSource).unwrap();
     assert_eq!(localizer.languages().len(), 16);
-    let more = i18n("launcher.actions.more", "Дополнительно");
+    let more = i18n("rune.home.more", "Дополнительно");
     assert_eq!(
         localizer.resolve(&LocaleId::english(), &more).unwrap(),
-        "More"
+        "More options"
     );
     assert_eq!(
         localizer.resolve(&LocaleId::russian(), &more).unwrap(),
         "Дополнительно"
     );
-    let welcome = i18n("launcher.home.welcome", "Добро пожаловать!");
+    let welcome = i18n("rune.home.welcome", "Добро пожаловать!");
     for language in localizer.languages() {
         assert!(
             !localizer
@@ -63,21 +63,24 @@ fn imported_catalogs_support_all_bundled_languages_and_context_override() {
 }
 
 #[test]
-fn every_current_declaration_has_a_non_source_english_translation() {
+fn every_current_russian_declaration_has_an_english_translation() {
     let localizer = Localizer::bundled(FallbackPolicy::EnglishThenSource).unwrap();
     let sources = extract::extract_sources(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))).unwrap();
     assert!(sources.len() >= 40);
+    let template: serde_json::Value = serde_json::from_str(&source_template_json().unwrap()).unwrap();
+    assert_eq!(template.as_object().unwrap().len(), sources.len());
     for (id, source) in sources {
-        if source.contains('{')
-            || !source.chars().any(char::is_alphabetic)
-            || matches!(source.as_str(), "Unity" | "NEW")
-        {
+        assert_eq!(template[&id]["source"].as_str(), Some(source.as_str()));
+        if source.contains('{') {
             continue;
         }
         let translated = localizer
             .resolve(&LocaleId::english(), &i18n(&id, &source))
             .unwrap();
-        assert_ne!(translated, source, "missing English translation for {id}");
+        assert!(!translated.is_empty(), "empty English translation for {id}");
+        if source.chars().any(|ch| matches!(ch, '\u{0400}'..='\u{052f}')) {
+            assert_ne!(translated, source, "missing English translation for {id}");
+        }
     }
 }
 
@@ -262,7 +265,7 @@ fn extraction_skips_comments_and_preserves_unicode_raw_strings_and_conflict_erro
         // i18n("ignored", "Ignored")
         /* outer /* i18n("ignored", "Ignored") */ */
         let a = i18n("menu.more", "Дополнительно");
-        text: I18n.i18n("menu.more", "Дополнительно");
+        let duplicate = i18n("menu.more", "Дополнительно");
         let b = i18n("message.raw", r#"Текст "в кавычках""#);
         let c = i18n("message.unicode", "\u{0410}");
         let d = i18n("message.trailing", "Запятая",);

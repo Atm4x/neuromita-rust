@@ -9,16 +9,10 @@ use neuromita::{
         StructuredDisplayMode, TtsBackend, Volume,
     },
 };
-use rune_kit::ComboboxState;
+use super::{components::scoped_combobox::ScopedComboboxState, shell_route::{Mount, SectionLease}};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Tab {
-    #[default]
-    General,
-    Section(SettingsArea),
-    Mcp,
-}
+pub use super::shell_route::Tab;
 impl Tab {
     pub fn all() -> impl Iterator<Item = Self> {
         std::iter::once(Self::General).chain(
@@ -115,7 +109,7 @@ pub enum Edit {
     AsrDevice(String, String),
     AsrBackend(String),
     AsrLanguage(String),
-    AsrNumbers(Vec<(super::asr_state::Number, u32)>),
+    AsrNumbers(Vec<(super::features::speech::Number, u32)>),
     Standard(neuromita::presentation::StandardSettingsEdit),
 }
 impl Edit {
@@ -226,17 +220,19 @@ pub struct PendingEdit {
 #[derive(Default)]
 pub struct SettingsUi {
     pub tab: Tab,
-    pub tts_combo: ComboboxState,
-    pub asr_combo: ComboboxState,
-    pub voice_set_combo: ComboboxState,
     pub pending: Option<PendingEdit>,
     pending_selectors: Vec<(uuid::Uuid, crate::desktop_common::contracts::SpeechSelector)>,
-    pub volume_draft: Option<u8>,
-    pub tab_scroll: std::rc::Rc<std::cell::Cell<rune::ScrollPos>>,
+    pub tab_scroll: super::components::scoped_scroll::ScrollOwner<rune::ScrollPos>,
     pub expanded: std::collections::BTreeMap<&'static str, bool>,
-    pub language_combo: ComboboxState,
+    disclosure_epochs: std::collections::BTreeMap<&'static str, u64>,
+    standard_session: u64,
+    pub language_combo: ScopedComboboxState,
 }
 impl SettingsUi {
+    pub(super) fn disclosure_epoch(&self, key: &'static str) -> u64 { self.disclosure_epochs.get(key).copied().unwrap_or(0) }
+    pub(super) fn standard_session(&self) -> u64 { self.standard_session }
+    pub(super) fn retire_standard_session(&mut self) { self.standard_session = self.standard_session.wrapping_add(1); }
+
     pub fn pending_speech_model(&self, service: AiService) -> Option<&SpeechModelReference> {
         use crate::desktop_common::contracts::SpeechSelector;
         self.pending_selectors.iter().find_map(|(_, selector)| match selector {
@@ -265,21 +261,17 @@ impl SettingsUi {
     }
     pub fn navigate(&mut self, tab: Tab) {
         self.tab = tab;
-        self.tts_combo.close();
-        self.asr_combo.close();
-        self.voice_set_combo.close();
-        self.language_combo.close();
-        self.volume_draft = None;
+        self.language_combo.retire();
     }
     pub(super) fn begin(&mut self, ticket: uuid::Uuid) {
         debug_assert!(self.pending.is_none());
+        self.language_combo.retire();
         self.pending = Some(PendingEdit { ticket, accepted_at: None });
     }
 
     fn finish_observed(&mut self, revision: u64) -> bool {
         if self.pending.as_ref().and_then(|p| p.accepted_at).is_some_and(|accepted| revision >= accepted) {
             self.pending = None;
-            self.volume_draft = None;
             return true;
         }
         false
@@ -293,7 +285,6 @@ impl SettingsUi {
     }
     pub fn failed(&mut self) {
         self.pending = None;
-        self.volume_draft = None;
     }
 
     pub fn interrupted(&mut self) {
@@ -301,18 +292,107 @@ impl SettingsUi {
         self.pending_selectors.clear();
     }
 }
+pub(super) struct SectionRead {
+    pub open: bool,
+    pub binding: Option<SectionLease>,
+}
+
+pub(super) struct LanguagePickerRead<'a> {
+    pub binding: SectionLease,
+    pub picker: &'a ScopedComboboxState,
+    pub enabled: bool,
+}
+
 impl State {
+    pub(super) fn settings_section_open(&self, key: &'static str, default_open: bool) -> bool {
+        self.settings_ui.expanded.get(key).copied().unwrap_or(default_open)
+    }
+    fn settings_section_ancestor_open(&self, key: &'static str) -> bool {
+        key != "beats-cache" || self.settings_section_open("game-beat", false)
+    }
+    pub(super) fn settings_section_read(&self, key: &'static str, default_open: bool) -> SectionRead {
+        let open = self.settings_section_open(key, default_open);
+        let binding = self.mount().settings().filter(|_| self.settings_section_ancestor_open(key)).and_then(|tab| self.mount_lease(Mount::Settings(tab)))
+            .map(|mount| SectionLease::new(mount, key, default_open, self.settings_ui.disclosure_epoch(key), open));
+        SectionRead { open, binding }
+    }
+    pub(super) fn admits_section(&self, binding: SectionLease) -> bool {
+        self.settings_section_ancestor_open(binding.key) && binding.admits(self.mount(), self.navigation_epoch(), self.settings_ui.disclosure_epoch(binding.key),
+            self.settings_section_open(binding.key, binding.default_open))
+    }
+    pub(super) fn settings_section_intent(&mut self, binding: SectionLease) {
+        if self.admits_section(binding) { self.set_settings_section_open(binding.key, !binding.open); }
+    }
+    pub(super) fn language_picker_read(&self) -> Option<LanguagePickerRead<'_>> {
+        if self.mount().settings() != Some(Tab::Section(SettingsArea::Language)) { return None; }
+        let binding = self.settings_section_read("language", true).binding?;
+        Some(LanguagePickerRead { binding, picker: &self.settings_ui.language_combo, enabled: binding.open && !self.settings_locked() })
+    }
+    fn language_picker_admits(&self, binding: SectionLease) -> bool {
+        self.mount().settings() == Some(Tab::Section(SettingsArea::Language)) && binding.key == "language"
+            && binding.open && self.admits_section(binding) && !self.settings_locked()
+    }
+    pub(super) fn language_picker_at(&mut self, binding: SectionLease) -> Option<&mut ScopedComboboxState> {
+        if !self.language_picker_admits(binding) { return None; }
+        Some(&mut self.settings_ui.language_combo)
+    }
+    pub(super) fn choose_language_at(&mut self, binding: SectionLease, locale: neuromita::localization::LocaleId) {
+        if self.language_picker_admits(binding) { self.change_language(locale); }
+    }
+    pub(super) fn pending_voice_set(&self) -> Option<&VoiceSetReference> { self.settings_ui.pending_voice_set() }
+    pub(super) fn settings_save_pending(&self) -> bool {
+        self.settings_ui.pending.is_some() || self.pending_language.is_some()
+            || self.settings.as_ref().is_some_and(|snapshot| snapshot.persistence == PersistenceState::Pending)
+    }
+    pub(super) fn set_settings_section_open(&mut self, key: &'static str, open: bool) {
+        let previous = self.settings_ui.expanded.insert(key, open);
+        if previous != Some(open) {
+            let epoch = self.settings_ui.disclosure_epochs.entry(key).or_default();
+            *epoch = epoch.checked_add(1).expect("section generation exhausted");
+            match key {
+                "characters-prompt" | "characters-provider" => self.retire_character_profile_surface(),
+                "models-rag" => self.knowledge_ui.close(),
+                "language" => self.settings_ui.language_combo.retire(),
+                "game-beat" => {
+                    let child = self.settings_ui.disclosure_epochs.entry("beats-cache").or_default();
+                    *child = child.checked_add(1).expect("section generation exhausted");
+                    self.retire_beat_surface();
+                }
+                "updates-native" => self.retire_updater_surface(),
+                "engine-maintenance" if !open => self.engine_ui.close_confirmation(),
+                "beats-cache" => self.retire_beat_cache_actions(),
+                _ => {},
+            }
+        }
+
+        if key == "characters-history" && previous.unwrap_or(false) != open { self.retire_character_data_entry(); }
+        if previous.unwrap_or(false) != open && matches!(key, "api-reserve-keys" | "api-fallbacks" | "api-routing" | "api-advanced") {
+            let draft = &mut self.api_ui.draft;
+            draft.invalidate_bindings();
+            if !open {
+                match key {
+                    "api-reserve-keys" | "api-fallbacks" => draft.resilience.close_popups(),
+                    "api-routing" => draft.routing.close_popups(),
+                    "api-advanced" if draft.pipeline_dialog.is_some() => draft.retire(),
+                    _ => {}
+                }
+            }
+        }
+        self.reconcile_camera_picker_scope();
+    }
+
     pub(super) fn finish_settings_edit(&mut self, ticket: uuid::Uuid, result: Result<u64, String>) -> bool {
         let Some(pending) = self.settings_ui.pending.as_mut().filter(|p| p.ticket == ticket && p.accepted_at.is_none()) else { return false; };
         match result {
             Ok(revision) => {
                 pending.accepted_at = Some(revision);
                 let settled = self.settings.as_ref().is_some_and(|s| self.settings_ui.finish_observed(s.revision));
-                if settled { self.numeric_ui.finish_if_idle(false); }
+                if settled { self.numeric_ui.finish_if_idle(false); self.clear_voice_volume(); }
                 settled
             }
             Err(error) => {
                 self.settings_ui.failed();
+                self.clear_voice_volume();
                 self.numeric_ui.reject();
                 self.error = Some(error);
                 true
@@ -344,22 +424,27 @@ impl State {
         let values = match edit.candidate(&snapshot.values) {
             Ok(v) if v != snapshot.values => v,
             Ok(_) => {
-                self.settings_ui.volume_draft = None;
+                self.clear_voice_volume();
                 return;
             }
             Err(e) => {
                 self.error = Some(e);
                 self.settings_ui.failed();
+                self.clear_voice_volume();
                 return;
             }
         };
         if self.preview {
             let revision = snapshot.revision + 1;
+            let previous_mount = self.mount();
+            let tts_backend_changed = snapshot.values.speech.tts.backend != values.speech.tts.backend;
             self.settings_ui.observe(&values,revision);
+            if tts_backend_changed { self.speech.retire_tts_model_picker(); self.cloud_voice_ui.close_popups(); }
             self.observe_standard(&values);
-            self.telegram_ui.observe(&values.speech.tts);
-            self.asr_ui.observe(&values.speech.asr);
-            self.settings_ui.volume_draft = None;
+            self.observe_telegram_settings(&values.speech.tts);
+            self.speech.observe(&values.speech.asr);
+            self.observe_voice_controls(&values);
+            self.clear_voice_volume();
             self.settings = Some(Arc::new(SettingsSnapshot {
                 closed: false,
                 revision,
@@ -367,6 +452,11 @@ impl State {
                 persisted_revision: Some(revision),
                 persistence: PersistenceState::Saved(revision),
             }));
+            self.reconcile_mount(previous_mount);
+            self.reconcile_speech_picker_scopes();
+            self.reconcile_camera_picker_scope();
+            self.reconcile_voice_picker_scope();
+            self.reconcile_knowledge_pickers();
             return;
         }
         let ticket = uuid::Uuid::new_v4();
@@ -375,9 +465,15 @@ impl State {
                 self.settings_ui.begin_speech_selection(ticket, selector);
             } else {
                 self.settings_ui.begin(ticket);
+                self.invalidate_voice_controls();
             }
+            self.reconcile_speech_picker_scopes();
+            self.reconcile_camera_picker_scope();
+            self.reconcile_voice_picker_scope();
+            self.reconcile_knowledge_pickers();
         } else {
             self.settings_ui.failed();
+            self.clear_voice_volume();
         }
     }
 }
@@ -492,7 +588,7 @@ mod tests {
         );
         assert_eq!(next.speech.asr_model, initial.values.speech.asr_model);
         assert_eq!(next.speech.tts, initial.values.speech.tts);
-        let next2 = Edit::AsrNumbers(vec![(super::super::asr_state::Number::Delay, 3500)])
+        let next2 = Edit::AsrNumbers(vec![(super::super::features::speech::Number::Delay, 3500)])
             .candidate(&next)
             .unwrap();
         assert_eq!(next2.speech.asr.send_delay_ms, 3500);

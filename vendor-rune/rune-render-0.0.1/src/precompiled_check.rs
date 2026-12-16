@@ -105,38 +105,7 @@ pub(crate) fn recorded_list_in(file: &str, name: &str) -> Vec<String> {
     list.split('"').skip(1).step_by(2).map(str::to_owned).collect()
 }
 
-/// Extracts the body of `pub const <name>: &str = r#*"..."#*;` or `const <name>: &str = r#*"..."#*;`
-/// from an inline WGSL Rust module.
-pub(crate) fn extract_const<'a>(src: &'a str, name: &str) -> &'a str {
-    let pub_needle = format!("pub const {name}: &str = r");
-    let priv_needle = format!("const {name}: &str = r");
-    let mut offset = 0;
-    let mut found_rest = None;
-    for line in src.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
-        if trimmed.starts_with(&pub_needle) {
-            found_rest = Some(&src[offset + indent + pub_needle.len()..]);
-            break;
-        }
-        if trimmed.starts_with(&priv_needle) {
-            found_rest = Some(&src[offset + indent + priv_needle.len()..]);
-            break;
-        }
-        offset += line.len();
-    }
-    let rest =
-        found_rest.unwrap_or_else(|| panic!("inline WGSL source missing `const {name}: &str = r`"));
-    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
-    let body = rest[hashes..]
-        .strip_prefix('"')
-        .unwrap_or_else(|| panic!("inline WGSL `{name}` missing opening quote"));
-    let end = format!("\"{};", "#".repeat(hashes));
-    let len = body
-        .find(&end)
-        .unwrap_or_else(|| panic!("inline WGSL `{name}` missing closing `{end}`"));
-    &body[..len]
-}
+pub(crate) use super::wgsl_const::extract_const;
 
 /// Finds the unique top-level `const PINNED_KIND: f32 = ...;` declaration in `shader.wgsl`.
 pub(crate) fn parse_pinned_kind_decl(src: &str) -> String {
@@ -744,25 +713,7 @@ pub(crate) fn check_metallib(
 
     let mut decls = String::new();
     let mut missing_metallibs = Vec::new();
-    let uber_expr = if has_wgpu_metal_fallback {
-        let (ok, expr) = opt_presence_expr(root, "src/shaders/uber.metallib", on_path);
-        if !ok {
-            missing_metallibs.push("src/shaders/uber.metallib");
-        }
-        let (wf_ok, wf_expr) = opt_presence_expr(root, "src/shaders/uber_windfoil.metallib", on_path);
-        if !wf_ok {
-            missing_metallibs.push("src/shaders/uber_windfoil.metallib");
-        }
-        decls.push_str(&format!(
-            "#[cfg(all(target_os = \"macos\", feature = \"wgpu-metal-fallback\"))]\npub(crate) const UBER_WINDFOIL_METALLIB_BYTES: &[u8] = {wf_expr};\n"
-        ));
-        expr
-    } else {
-        opt_file_expr(root, "src/shaders/uber.metallib")
-    };
-    decls.push_str(&format!(
-        "#[cfg(any(any(test, feature = \"test-hooks\"), all(target_os = \"macos\", feature = \"wgpu-metal-fallback\")))]\npub(crate) const UBER_METALLIB_BYTES: &[u8] = {uber_expr};\n"
-    ));
+    let _ = has_wgpu_metal_fallback;
     if has_metal_backend {
         let (nat_ok, nat_expr) = opt_presence_expr(root, "src/shaders/uber_native.metallib", on_path);
         if !nat_ok {

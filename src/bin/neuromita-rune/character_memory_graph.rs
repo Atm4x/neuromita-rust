@@ -17,6 +17,8 @@ pub(super) struct Scope {
     navigation: u64,
 }
 
+pub(super) enum FilterIntent { Search, All, Neighbours(String) }
+
 pub(super) struct GraphBrowser {
     instance: Uuid,
     generation: u64,
@@ -54,13 +56,43 @@ impl GraphBrowser {
     }
     fn select_edge(&mut self, relation: &MemoryRelation) {
         if self.selected.as_ref().is_some_and(|n| n != &relation.subject && n != &relation.object) { return; }
-        if self.page.edges.iter().any(|e| &e.relation == relation) { self.edge = Some(relation.clone()); }
+        if self.edge.as_ref() != Some(relation) && self.page.edges.iter().any(|e| &e.relation == relation) {
+            self.edge = Some(relation.clone());
+            self.advance();
+        }
+    }
+    fn select_node(&mut self, name: &str) {
+        if self.geometry.names.iter().any(|n| n == name) && (self.selected.as_deref() != Some(name) || self.edge.is_some()) {
+            self.selected = Some(name.to_owned());
+            self.edge = None;
+            self.advance();
+        }
+    }
+    fn clear_edge(&mut self) {
+        if self.edge.take().is_some() { self.advance(); }
+    }
+    fn advance(&mut self) {
+        self.generation = self.generation.checked_add(1).expect("graph generation exhausted");
+    }
+    fn filter(&mut self, snapshot: &CharacterMemorySnapshot, revision: u64, intent: FilterIntent) {
+        if self.query.content_revision() != revision { return; }
+        match intent {
+            FilterIntent::Search => self.applied = self.query.text.trim().to_owned(),
+            FilterIntent::All => { self.focus = None; self.query.replace_text(""); self.applied.clear(); }
+            FilterIntent::Neighbours(name) => {
+                if self.selected.as_ref() != Some(&name) { return; }
+                self.focus = Some(name);
+                self.query.replace_text("");
+                self.applied.clear();
+            }
+        }
+        self.rebuild(snapshot, 0);
     }
     fn rebuild(&mut self, snapshot: &CharacterMemorySnapshot, offset: usize) {
         let page = GraphPage::from_snapshot(snapshot, self.as_of, &self.applied, self.focus.as_deref(), offset);
         if !GraphGeometry::same_topology(&self.page, &page) { self.geometry = GraphGeometry::new(&page); }
         self.page = page;
-        self.generation = self.generation.checked_add(1).expect("graph generation exhausted");
+        self.advance();
         self.edge = None;
         self.selected = None;
     }
@@ -73,22 +105,18 @@ impl GraphBrowser {
 }
 fn now() -> u64 { chrono::Utc::now().timestamp_millis().max(0) as u64 }
 fn local(s: &State, ru: &str, en: &str) -> String { if s.locale.as_str() == "ru" { ru.into() } else { en.into() } }
-fn active_dialog(s: &mut State, scope: Scope) -> Option<&mut super::character_memory::MemoryDialog> {
-    use super::{state::Page, settings_state::Tab};
-    if s.page != Page::Settings || s.settings_ui.tab != Tab::Section(neuromita::settings::SettingsArea::Characters)
-        || s.navigation_epoch() != scope.navigation || !s.characters_live() { return None; }
-    s.characters_ui.memory.as_mut().filter(|d| d.browse() && d.graph.as_ref().is_some_and(|g| g.scope(scope.navigation) == scope))
-}
 fn change(s: &mut State, scope: Scope, f: impl FnOnce(&mut GraphBrowser, &CharacterMemorySnapshot)) {
-    let Some(d) = active_dialog(s, scope) else { return; };
-    if let (Some(graph), Some(page)) = (&mut d.graph, &d.page) { f(graph, page.snapshot()); }
+    if let Some((graph, snapshot)) = s.memory_graph_at(scope) { f(graph, snapshot); }
 }
 impl State {
     pub(super) fn select_graph_edge_at(&mut self, scope: Scope, relation: &MemoryRelation) {
         change(self, scope, |g, _| g.select_edge(relation));
     }
+    pub(super) fn graph_filter_at(&mut self, scope: Scope, revision: u64, intent: FilterIntent) {
+        change(self, scope, |g, snapshot| g.filter(snapshot, revision, intent));
+    }
     pub(super) fn graph_query_at(&mut self, scope: Scope) -> Option<&mut TextEdit> {
-        Some(&mut active_dialog(self, scope)?.graph.as_mut()?.query)
+        Some(&mut self.memory_graph_at(scope)?.0.query)
     }
 }
 fn encode_key(value: &str) -> String {
@@ -190,7 +218,7 @@ fn graph_canvas(s: &State, graph: &GraphBrowser, scope: Scope, enabled: bool) ->
         let [x,y]=positions[i]; let selected=graph.selected.as_ref()==Some(&name);
         let related=graph.selected_edge().is_some_and(|e|e.relation.subject==name||e.relation.object==name);
         let visual=el().key(node_key(&name)).absolute((x-NODE_W/2.0)*z,(y-NODE_H/2.0)*z).size(NODE_W*z,NODE_H*z).px(6.0).radius(9.0).border(1.0,c(if selected||related{ACCENT_HOVER}else{SETTINGS_BORDER})).fill(c(if selected{ACCENT_SOFT}else{SETTINGS_FIELD})).hover_fill(c(ACCENT_SOFT)).center().child(label(name.clone(),(11.0*z).clamp(10.0,14.0),600.0,TEXT).truncate());
-        surface=surface.child(rune_kit::headless::Button::new(visual).label(&name).disabled(!enabled).on_press(move|s:&mut State|change(s,scope,|g,_|{if g.geometry.names.contains(&name){g.selected=Some(name.clone());g.edge=None;}})).build());
+        surface=surface.child(rune_kit::headless::Button::new(visual).label(&name).disabled(!enabled).on_press(move|s:&mut State|change(s,scope,|g,_|g.select_node(&name))).build());
     }
     if graph.page.edges.is_empty() { surface=surface.child(col().absolute(0.0,0.0).size(WIDTH*z,HEIGHT*z).center().child(sk::hint(local(s,"Нет доступных связей","No available relations")))); }
     col().key("memory-graph-canvas").grow(1.0).min_w(0.0).h(HEIGHT).radius(9.0).fill(c(BACKGROUND)).border(1.0,c(SETTINGS_BORDER)).scroll_xy().child(surface)
@@ -212,13 +240,14 @@ fn evidence(s:&State, edge:&GraphEdge, snapshot:&CharacterMemorySnapshot)->El {
 }
 pub(super) fn view(s:&State, graph:&GraphBrowser, snapshot:&CharacterMemorySnapshot, enabled:bool)->El {
     let scope=graph.scope(s.navigation_epoch());
+    let revision=graph.query.content_revision();
     let p=&graph.page; let mut list=col().w_full().gap(6.0);
     if let Some(edge)=graph.selected_edge() {
         list=list.child(evidence(s,edge,snapshot));
-        list=list.child(sk::button_enabled("memory-graph-edge-back",local(s,"К списку связей","Back to relations"),None,false,enabled, std::convert::identity).on_press(move|s:&mut State|change(s,scope,|g,_|g.edge=None)).build());
+        list=list.child(sk::button_enabled("memory-graph-edge-back",local(s,"К списку связей","Back to relations"),None,false,enabled, std::convert::identity).on_press(move|s:&mut State|change(s,scope,|g,_|g.clear_edge())).build());
     } else {
-        if let Some(name)=&graph.selected {
-            list=list.child(label(name.clone(),13.0,650.0,TEXT).wrap_anywhere()).child(sk::button_enabled("memory-graph-focus",local(s,"Все соседи","All neighbours"),None,false,enabled, std::convert::identity).on_press(move|s:&mut State|change(s,scope,|g,snapshot|{g.focus=g.selected.clone();g.query.replace_text("");g.applied.clear();g.rebuild(snapshot,0);})).build());
+        if let Some(name)=graph.selected.clone() {
+            list=list.child(label(name.clone(),13.0,650.0,TEXT).wrap_anywhere()).child(sk::button_enabled("memory-graph-focus",local(s,"Все соседи","All neighbours"),None,false,enabled, std::convert::identity).on_press(move|s:&mut State|s.graph_filter_at(scope,revision,FilterIntent::Neighbours(name.clone()))).build());
         }
         for edge in &p.edges {
             let r=&edge.relation;
@@ -231,8 +260,8 @@ pub(super) fn view(s:&State, graph:&GraphBrowser, snapshot:&CharacterMemorySnaps
     }
     let search=local(s,"Сущность или связь","Entity or relation"); let prev=p.offset.saturating_sub(PAGE_EDGES); let next=p.next_offset;
     col().key("memory-graph-view").w_full().gap(9.0)
-        .child(row().w_full().items_center().gap(8.0).child(sk::button_enabled("memory-graph-back",local(s,"Записи памяти","Memory records"),None,false,enabled, std::convert::identity).on_press(move|s:&mut State|{if let Some(d)=active_dialog(s,scope){d.graph=None;}}).build()).child(label(local(s,"Граф связей","Relation graph"),15.0,700.0,TEXT).grow(1.0)).child(sk::hint(local(s,"Только чтение","Read only"))))
-        .child(row().w_full().gap(6.0).items_center().child(col().grow(1.0).min_w(0.0).child(sk::line_edit_opt(&graph.query,"memory-graph-search",&search,search.clone(),enabled,move|s:&mut State|s.graph_query_at(scope)))).child(sk::button_enabled("memory-graph-submit",local(s,"Найти","Search"),None,false,enabled, std::convert::identity).on_press(move|s:&mut State|change(s,scope,|g,snapshot|{g.applied=g.query.text.trim().to_owned();g.rebuild(snapshot,0);})).build()).child(sk::button_enabled("memory-graph-all",local(s,"Все связи","All relations"),None,false,enabled&&(graph.focus.is_some()||graph.selected.is_some()||!graph.applied.is_empty()||!graph.query.text.is_empty()), std::convert::identity).on_press(move|s:&mut State|change(s,scope,|g,snapshot|{g.focus=None;g.query.replace_text("");g.applied.clear();g.rebuild(snapshot,0);})).build()))
+        .child(row().w_full().items_center().gap(8.0).child(sk::button_enabled("memory-graph-back",local(s,"Записи памяти","Memory records"),None,false,enabled, std::convert::identity).on_press(move|s:&mut State|{s.close_memory_graph_at(scope);}).build()).child(label(local(s,"Граф связей","Relation graph"),15.0,700.0,TEXT).grow(1.0)).child(sk::hint(local(s,"Только чтение","Read only"))))
+        .child(row().w_full().gap(6.0).items_center().child(col().grow(1.0).min_w(0.0).child(sk::line_edit_opt(&graph.query,"memory-graph-search",&search,search.clone(),enabled,move|s:&mut State|s.graph_query_at(scope)))).child(sk::button_enabled("memory-graph-submit",local(s,"Найти","Search"),None,false,enabled, std::convert::identity).on_press(move|s:&mut State|s.graph_filter_at(scope,revision,FilterIntent::Search)).build()).child(sk::button_enabled("memory-graph-all",local(s,"Все связи","All relations"),None,false,enabled&&(graph.focus.is_some()||graph.selected.is_some()||!graph.applied.is_empty()||!graph.query.text.is_empty()), std::convert::identity).on_press(move|s:&mut State|s.graph_filter_at(scope,revision,FilterIntent::All)).build()))
         .child(sk::hint(format!("{}: {} · {}: {} · {}: {}{}",local(s,"Сущностей в связях","Linked entities"),p.total_nodes,local(s,"Связей","Relations"),p.total_edges,local(s,"Найдено","Matching"),p.matching_edges,graph.focus.as_ref().map(|f|format!(" · {}: {f}",local(s,"Соседи","Neighbours"))).unwrap_or_default())))
         .child(row().w_full().items_center().gap(8.0).child(label(local(s,"● Явные","● Explicit"),11.0,500.0,SUCCESS)).child(label(local(s,"● Извлечённые","● Extracted"),11.0,500.0,ACCENT_HOVER)).child(spacer()).child(sk::button_enabled("memory-graph-zoom-out","−".into(),None,false,enabled&&graph.zoom>0.75, std::convert::identity).on_press(move|s:&mut State|change(s,scope,|g,_|g.zoom=(g.zoom-0.25).max(0.75))).build()).child(sk::button_enabled("memory-graph-zoom-reset",format!("{}%",(graph.zoom*100.0) as u32),None,false,enabled, std::convert::identity).on_press(move|s:&mut State|change(s,scope,|g,_|g.zoom=1.0)).build()).child(sk::button_enabled("memory-graph-zoom-in","+".into(),None,false,enabled&&graph.zoom<2.0, std::convert::identity).on_press(move|s:&mut State|change(s,scope,|g,_|g.zoom=(g.zoom+0.25).min(2.0))).build()))
         .child(row().w_full().gap(10.0).child(graph_canvas(s,graph,scope,enabled)).child(col().key("memory-graph-details").w(245.0).shrink().h(HEIGHT).padding(7.0).radius(9.0).border(1.0,c(SETTINGS_BORDER)).scroll(ScrollSpec::default()).child(list)))

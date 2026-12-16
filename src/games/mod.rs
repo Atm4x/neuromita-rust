@@ -33,11 +33,32 @@ pub struct GameKey {
     pub revision: u64,
 }
 
+/// The selected timeline branch and exact game slot seen by a caller.
+/// Unlike a key alone, this also identifies the branch of an empty slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GamePosition {
+    pub branch: BranchId,
+    pub key: Option<GameKey>,
+    pub next_generation: u64,
+    pub auto_reactions: bool,
+}
+
 /// Admission against the same owner snapshot the caller inspected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GameExpectation {
     Any,
     Exact(Option<GameKey>),
+    Position(GamePosition),
+}
+
+impl GameExpectation {
+    pub(crate) fn accepts(self, position: GamePosition) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(key) => key == position.key,
+            Self::Position(expected) => expected == position,
+        }
+    }
 }
 
 /// Explicit application gates. `enabled` forbids new matches; the per-match

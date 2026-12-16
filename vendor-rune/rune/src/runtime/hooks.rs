@@ -20,7 +20,7 @@ use super::*;
 mod edit;
 mod grid;
 mod icon;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod overlay;
 mod selection;
 mod shader;
@@ -42,10 +42,8 @@ pub(crate) use edit::{
     a11y_long_field_lines_box_print, a11y_split_lines_for_spelling,
     a11y_split_lines_for_spelling_with, a11y_uses_long_field, register_edit, spell_revision,
 };
-#[cfg_attr(
-    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-    allow(unused_imports)
-)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use edit::{
     host_ime, ime_blur_cleanup, ime_take_direct_commit, ime_take_key_commands,
     key_commands_from_macos_selectors, sync_ime,
@@ -67,7 +65,7 @@ pub(in crate::runtime) use icon::{
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use overlay::overlay;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use overlay::{
     connect_overlay_batch, has_pending_overlays, overlay_registered, register_overlay,
     take_pending_overlays,
@@ -91,7 +89,7 @@ pub(in crate::runtime) use selection::selection;
 pub(in crate::runtime) use selection::{apply_frozen_in_flatten, apply_frozen_offscreen};
 #[cfg(target_os = "macos")]
 pub(crate) use shell::share_forget_native;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use shell::share_show_in_window;
 #[cfg(test)]
 pub(crate) use shell::{clipboard_registered, native_menu_registered, shortcuts_registered};
@@ -420,9 +418,9 @@ pub(crate) struct VideoHooks {
     pub(in crate::runtime) inspect_videos:
         fn(&[types::Node]) -> HashMap<String, crate::video::Snapshot>,
     pub(in crate::runtime) build_gpu_surfaces:
-        fn(&mut crate::render::Renderer, &wgpu::Device, &RuntimeCore),
+        fn(&mut crate::render::Renderer, &rune_gpu::Device, &RuntimeCore),
     pub(in crate::runtime) prepare_gpu_surfaces:
-        fn(&mut crate::render::Renderer, &wgpu::Device, &wgpu::Queue, &RuntimeCore, (u32, u32)),
+        fn(&mut crate::render::Renderer, &rune_gpu::Device, &rune_gpu::Queue, &RuntimeCore, (u32, u32)),
     #[cfg(target_os = "windows")]
     pub(crate) video_layer:
         fn(&Arc<crate::video::Shared>, Option<(u32, u32)>) -> crate::video::LayerStatus,
@@ -438,7 +436,7 @@ static VIDEO_HOOK: HookSlot<VideoHooks> = HookSlot::new();
 #[cfg(feature = "media")]
 fn build_gpu_surfaces_impl(
     renderer: &mut crate::render::Renderer,
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     rt: &RuntimeCore,
 ) {
     renderer.build_surfaces(device, &rt.surfaces, rt.live_notifier());
@@ -447,8 +445,8 @@ fn build_gpu_surfaces_impl(
 #[cfg(feature = "media")]
 fn prepare_gpu_surfaces_impl(
     renderer: &mut crate::render::Renderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     rt: &RuntimeCore,
     size: (u32, u32),
 ) {
@@ -592,7 +590,7 @@ pub(in crate::runtime) fn inspect_videos(
 #[inline]
 pub(crate) fn build_gpu_surfaces(
     renderer: &mut crate::render::Renderer,
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     rt: &RuntimeCore,
 ) {
     let Some(h) = video() else {
@@ -609,8 +607,8 @@ pub(crate) fn build_gpu_surfaces(
 #[inline]
 pub(crate) fn prepare_gpu_surfaces(
     renderer: &mut crate::render::Renderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     rt: &RuntimeCore,
     size: (u32, u32),
 ) {

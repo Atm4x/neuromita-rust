@@ -2,6 +2,7 @@ use super::super::strings;
 use super::super::{
     components::{button, error_message, language_options, primary},
     state::State,
+    features::guide::GuideBinding,
     theme::*,
 };
 use neuromita::{
@@ -23,6 +24,8 @@ fn scroll_candidate(viewport: El, layer: rune::present::RetainedLayerId, candida
 pub fn consent(s: &State) -> El { consent_impl(s,None) }
 
 fn consent_impl(s: &State, candidate: Option<rune::present::RetainedLayerId>) -> El {
+    let lease = s.mount_lease(super::super::shell_route::Mount::Consent);
+    let consent_locale = s.locale.clone();
     let code = if s.locale.as_str() == "ru" {
         "ru"
     } else {
@@ -70,8 +73,14 @@ fn consent_impl(s: &State, candidate: Option<rune::present::RetainedLayerId>) ->
                 .gap(12.0)
                 .child(body(s.t(strings::onboarding_required())).grow(1.0).wrap())
                 .child(
+                    button("decline-eula", s.t(strings::onboarding_decline()), std::convert::identity)
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            if lease.is_some_and(|lease| s.admits_mount(lease)) { tx.quit(); }
+                        }).build(),
+                )
+                .child(
                     primary("accept-eula", s.t(strings::onboarding_accept()), std::convert::identity)
-                        .on_press(|s: &mut State| s.accept_consent()).build(),
+                        .on_press(move |s: &mut State| { if lease.is_some_and(|lease| s.admits_mount(lease)) && s.locale == consent_locale { s.accept_consent(); } }).build(),
                 ),
         );
     content.child(super::super::settings_kit::operation_feedback("onboarding-operation-feedback",
@@ -128,25 +137,29 @@ impl GuideTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::desktop) enum GuideAction {
-    Page(usize), Level(GuideLevel), Language(bool), Open(GuideTarget), Close,
+    Page(usize), Level(GuideLevel), Language(bool), Open(GuideTarget), Retry, Close, WindowClosed,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::desktop) struct GuideSnapshot {
+    pub binding: Option<GuideBinding>,
     level: GuideLevel,
     index: usize,
     russian: bool,
     pending: bool,
+    retry_required: bool,
     available: Vec<GuideTarget>,
     error: Option<String>,
 }
 impl GuideSnapshot {
     pub(in crate::desktop) fn from_state(s: &State, links: bool) -> Self {
         Self {
+            binding: s.guide_binding(links),
             level: s.onboarding.guide_level,
             index: s.guide_index(),
             russian: s.guide_code() == "ru",
             pending: s.guide_pending(),
+            retry_required: s.guide_retry_required(),
             available: if links { GuideTarget::ALL.into_iter().filter(|t| t.available(s)).collect() } else { Vec::new() },
             error: s.error.clone(),
         }
@@ -164,19 +177,22 @@ fn page_title(page: &onboarding::guide::GuidePage, code: &str) -> String {
 }
 
 pub(in crate::desktop) fn guide_view<S: 'static>(
-    model: &GuideSnapshot, logo: El, send: fn(&mut S, GuideAction),
+    model: &GuideSnapshot, logo: El, send: fn(&mut S, Option<GuideBinding>, GuideAction),
 ) -> El {
     guide_view_impl(model,logo,send,(model.level == GuideLevel::Full).then_some(GUIDE_CONTENTS_LAYER))
 }
 fn guide_view_impl<S: 'static>(
-    model: &GuideSnapshot, logo: El, send: fn(&mut S, GuideAction), candidate: Option<rune::present::RetainedLayerId>,
+    model: &GuideSnapshot, logo: El, send: fn(&mut S, Option<GuideBinding>, GuideAction), candidate: Option<rune::present::RetainedLayerId>,
 ) -> El {
+    let binding = model.binding;
+    let send = move |s: &mut S, action| send(s, binding, action);
     let level = model.level;
     let count = onboarding::guide::count(level);
     let index = model.index.min(count.saturating_sub(1));
     let code = model.code();
     let page = onboarding::guide::page(level, index);
     let available = &model.available;
+    let blocked = model.pending || model.retry_required;
     let mut contents = col().w_full().gap(5.0);
     let mut current_section = None;
     for (i, item) in onboarding::guide::pages(level).enumerate() {
@@ -193,7 +209,7 @@ fn guide_view_impl<S: 'static>(
                 .fill(c(if selected { ACCENT_SOFT } else { CONTROL }))
                 .border(1.0, c(if selected { ACCENT_BORDER } else { BORDER }))
                 .child(label(&title, 13.0, 600.0, TEXT).grow(1.0).min_w(0.0).wrap()))
-                .label(title).disabled(model.pending)
+                .label(title).disabled(blocked)
                 .on_press(move |s: &mut S| send(s, GuideAction::Page(i))).build(),
         );
     }
@@ -213,7 +229,7 @@ fn guide_view_impl<S: 'static>(
                         .child(body(if model.russian { step.ru } else { step.en }).wrap())));
             detail = detail.child(if available.contains(&target) {
                 card.child(button(&format!("guide-open-{i}"), title.into(), |visual| visual.w_full())
-                    .disabled(model.pending)
+                    .disabled(blocked)
                     .on_press(move |s: &mut S| send(s, GuideAction::Open(target))).build())
             } else { card });
         }
@@ -229,14 +245,14 @@ fn guide_view_impl<S: 'static>(
                 .on_press(move |s: &mut S| send(s, GuideAction::Language(false))).build())
             .child(label(format!("{} / {}", index + 1, count), 15.0, 600.0, MUTED))
             .child(button("guide-close", model.local("Завершить", "Finish"), std::convert::identity)
-                .disabled(model.pending).on_press(move |s: &mut S| send(s, GuideAction::Close)).build()))
+                .disabled(model.pending || (model.retry_required && model.binding.and_then(GuideBinding::manual_generation).is_none())).on_press(move |s: &mut S| send(s, GuideAction::Close)).build()))
         .child(row().gap(8.0).children([
             (GuideLevel::Basic, model.local("Быстрый старт", "Quick start")),
             (GuideLevel::Advanced, model.local("Голос и ввод", "Voice & input")),
             (GuideLevel::Full, model.local("Все возможности", "Everything")),
         ].into_iter().map(|(l, title)| button(&format!("guide-level-{}", l.index()), title, |visual| visual
             .fill(c(if l == level { ACCENT_SOFT } else { CONTROL })))
-            .disabled(model.pending || l == level)
+            .disabled(blocked || l == level)
             .on_press(move |s: &mut S| send(s, GuideAction::Level(l))).build())))
         .child(row().w_full().grow(1.0).min_h(0.0).gap(12.0)
             .child(panel().w(250.0).min_h(0.0).padding(10.0)
@@ -244,11 +260,15 @@ fn guide_view_impl<S: 'static>(
             .child(panel().grow(1.0).min_w(0.0).min_h(0.0).padding(16.0)
                 .child(scroll_candidate(col().key(format!("guide-detail-{index}")).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(detail),GUIDE_DETAIL_LAYER,candidate))))
         .child(row().items_center().gap(8.0)
-            .child(button("guide-prev", model.local("Назад", "Back"), std::convert::identity).disabled(index == 0 || model.pending)
+            .child(button("guide-prev", model.local("Назад", "Back"), std::convert::identity).disabled(index == 0 || blocked)
                 .on_press(move |s: &mut S| send(s, GuideAction::Page(index.saturating_sub(1)))).build())
             .child(spacer())
             .child(primary("guide-next", if index + 1 >= count { model.local("Завершить", "Finish") } else { model.local("Далее", "Next") }, std::convert::identity)
-                .disabled(model.pending).on_press(move |s: &mut S| send(s, if index + 1 >= count { GuideAction::Close } else { GuideAction::Page(index + 1) })).build()));
+                .disabled(blocked).on_press(move |s: &mut S| send(s, if index + 1 >= count { GuideAction::Close } else { GuideAction::Page(index + 1) })).build()));
+    if model.retry_required {
+        content = content.child(button("guide-retry-save", model.local("Повторить сохранение", "Retry save"), std::convert::identity)
+            .disabled(model.pending).on_press(move |s: &mut S| send(s, GuideAction::Retry)).build());
+    }
     if let Some(error) = &model.error {
         content = content.child(body(error).color(c(DANGER)).wrap());
     }
@@ -256,7 +276,7 @@ fn guide_view_impl<S: 'static>(
 }
 
 pub fn guide(s: &State) -> El {
-    guide_view(&GuideSnapshot::from_state(s, false), s.assets.logo(46.0), State::guide_action)
+    guide_view(&GuideSnapshot::from_state(s, false), s.assets.logo(46.0), State::guide_action_at)
 }
 
 pub(in crate::desktop) fn guide_logo(image: Option<&rune::Image>) -> El {
@@ -287,7 +307,7 @@ mod retained_probe {
     fn consent_candidate(s:&State,_:&mut Cx<State>)->El { consent_impl(s,Some(CONSENT_LAYER)) }
 
     struct GuideFixture { model: GuideSnapshot, logo:rune::Image }
-    fn apply_action(s: &mut GuideFixture, action: GuideAction) {
+    fn apply_action(s: &mut GuideFixture, _: Option<GuideBinding>, action: GuideAction) {
         match action {
             GuideAction::Page(i) => s.model.index=i,
             GuideAction::Language(ru) => s.model.russian=ru,
@@ -384,7 +404,7 @@ mod retained_probe {
                 let index=onboarding::guide::pages(GuideLevel::Full).enumerate().max_by_key(|(_,p)| {
                     guide_content::steps(p.id).iter().map(|s|if russian{s.ru.len()}else{s.en.len()}).sum::<usize>()
                 }).unwrap().0;
-                let fixture=||GuideFixture { model:GuideSnapshot {level:GuideLevel::Full,index,russian,pending:false,available:GuideTarget::ALL.to_vec(),error:None},logo:logo.clone() };
+                let fixture=||GuideFixture { model:GuideSnapshot {binding:None,level:GuideLevel::Full,index,russian,pending:false,retry_required:false,available:GuideTarget::ALL.to_vec(),error:None},logo:logo.clone() };
                 probe(&format!("guide-contents/{russian}"),"guide-contents",GUIDE_CONTENTS_LAYER,size,dpi,fixture,guide_ordinary,contents_candidate,false);
                 probe(&format!("guide-detail/{russian}"),&format!("guide-detail-{index}"),GUIDE_DETAIL_LAYER,size,dpi,fixture,guide_ordinary,detail_candidate,false);
             }
@@ -396,7 +416,7 @@ mod retained_probe {
         let logo=State::fixture().assets.logo.clone();
         for (size,dpi,links) in [((1180.,820.),1.,true),((820.,560.),1.25,true),((1440.,900.),1.,false),((1120.,680.),1.25,false)] {
             for russian in [false,true] {
-                let fixture=||GuideFixture { model:GuideSnapshot {level:GuideLevel::Full,index:0,russian,pending:false,available:if links { GuideTarget::ALL.to_vec() } else { Vec::new() },error:None},logo:logo.clone() };
+                let fixture=||GuideFixture { model:GuideSnapshot {binding:None,level:GuideLevel::Full,index:0,russian,pending:false,retry_required:false,available:if links { GuideTarget::ALL.to_vec() } else { Vec::new() },error:None},logo:logo.clone() };
                 assert!(probe(&format!("production/links={links}/ru={russian}"),"guide-contents",GUIDE_CONTENTS_LAYER,size,dpi,fixture,guide_ordinary,guide_production,true));
                 let mut a=Runtime::new(fixture(),guide_ordinary,size,Env::new(true,dpi));
                 let mut c=Runtime::new(fixture(),guide_production,size,Env::new(true,dpi));

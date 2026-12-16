@@ -50,6 +50,15 @@ impl<S: 'static> App<S> {
         ///     .run();
         /// ```
         keep_awake(keep_awake: bool) => keep_awake;
+        /// Requests that this focused window receive system keyboard shortcuts instead of the
+        /// desktop shell or compositor (default `false`). Toggle at runtime with
+        /// [`Tx::set_inhibit_shortcuts`](crate::Tx::set_inhibit_shortcuts) or
+        /// [`WindowHandle::set_inhibit_shortcuts`](crate::WindowHandle::set_inhibit_shortcuts),
+        /// and observe live state via
+        /// [`Cx::shortcuts_inhibit_status`](crate::Cx::shortcuts_inhibit_status).
+        ///
+        /// Released immediately on blur, hide, minimize, close, drop, or disabling.
+        inhibit_shortcuts(inhibit: bool) => inhibit_shortcuts;
         /// Initial mobile system chrome preferences (supported orientations, status bar visibility
         /// and style, home indicator auto-hide, and deferred screen-edge system gestures). Applied
         /// natively on iOS (`UIViewController`); stored as a zero-overhead no-op on desktop and
@@ -180,10 +189,10 @@ impl<S: 'static> App<S> {
         /// handed-over Close/Minimize keys (including menu clicks and System Settings remaps) still
         /// reach the window. No Quit item.
         /// Existing menus and custom `MenuItem`s are kept; items go into menus of the same title.
-        /// Installed once per process when the first window of an app with it starts. A regular
-        /// (non-accessory) app whose menu bar is still winit's default gets these items without
-        /// asking. No effect on other platforms.
-        standard_menus => standard_menus;
+        /// Installed once per process when the first window of an app with it starts. With the
+        /// default `macos-standard-menus` feature on, regular apps whose bar is still winit's
+        /// default get these items automatically; off, call this or configure menus. macOS only.
+        standard_menus => standard_menus, crate::native_menu::register_native_menu;
     }
 
     app_setters! { @map
@@ -222,7 +231,9 @@ impl<S: 'static> App<S> {
     /// canvas or `RuneView` surface transparent so content behind it shows through; desktop-only
     /// fields (size limits, resizability, placement) are ignored.
     pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
-        options.apply_to(&mut self.window_options, &mut self.macos_window, &mut self.windows_window, &mut self.linux_window, &mut self.resize_edges, &mut self.transient);
+        if let Some(after) = options.apply_to(&mut self.window_options, &mut self.macos_window, &mut self.windows_window, &mut self.linux_window, &mut self.resize_edges, &mut self.transient) {
+            self.rest_after = after;
+        }
         self.placement.override_from_options(&self.window_options);
         self
     }

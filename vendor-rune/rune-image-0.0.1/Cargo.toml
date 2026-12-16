@@ -45,30 +45,39 @@ default = [
     "web-browser",
     "webp",
 ]
-exr = [
-    "dep:image",
-    "image?/exr",
-]
+exr = ["dep:exr"]
 gif = ["dep:gif"]
 heif = ["dep:libc"]
-icc = ["dep:moxcms"]
+icc = []
 ico = ["png"]
 jpeg = [
     "dep:zune-core",
     "dep:zune-jpeg",
 ]
+jpeg-encode = []
 json = ["rune-core/json"]
-jxl = ["dep:jxl-oxide"]
+jxl = [
+    "icc",
+    "dep:jxl-oxide",
+]
+native-svg = ["svg"]
+native-svg-text = ["svg-text"]
 pdf-preview = []
 png = ["dep:png"]
-svg = ["dep:resvg"]
+svg = [
+    "dep:rune-svg",
+    "rune-svg/svg",
+]
 svg-raster = [
     "svg",
-    "resvg/raster-images",
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
 ]
 svg-text = [
     "svg",
-    "resvg/text",
+    "rune-svg/text",
 ]
 test-hooks = []
 web-browser = [
@@ -82,24 +91,15 @@ webp = ["dep:image-webp"]
 name = "rune_image"
 path = "src/lib.rs"
 
-[dependencies.image]
-version = "0.25"
+[dependencies.gif]
+version = "0.14"
+features = ["std"]
 optional = true
 default-features = false
 
 [dependencies.image-webp]
 version = "0.2"
 optional = true
-
-[dependencies.moxcms]
-version = "0.8"
-features = [
-    "lut",
-    "sse_shaper_paths",
-    "neon_shaper_paths",
-]
-optional = true
-default-features = false
 
 [dependencies.png]
 version = "0.18"
@@ -108,26 +108,29 @@ optional = true
 [dependencies.procwatch]
 path = '..\procwatch'
 
-[dependencies.resvg]
-path = '..\..\vendor\resvg'
-optional = true
-default-features = false
-package = "rune-resvg"
-
 [dependencies.rune-core]
 path = '..\rune-core'
 default-features = false
 
-[dev-dependencies.image]
-version = "0.25"
+[dependencies.rune-svg]
+path = '..\rune-svg'
+optional = true
+default-features = false
+
+[dependencies.zune-core]
+version = "0.5"
+features = ["std"]
+optional = true
+default-features = false
+
+[dependencies.zune-jpeg]
+version = "0.5"
 features = [
-    "bmp",
-    "gif",
-    "ico",
-    "jpeg",
-    "png",
-    "webp",
+    "std",
+    "x86",
+    "neon",
 ]
+optional = true
 default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
@@ -142,37 +145,19 @@ optional = true
 version = "0.4"
 optional = true
 
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.gif]
-version = "0.14"
-features = ["std"]
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.exr]
+version = "1.74"
 optional = true
 default-features = false
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.jxl-oxide]
 version = "0.12"
-features = ["moxcms"]
 optional = true
 default-features = false
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.libc]
-version = "0.2.190"
+version = "0.2.191"
 optional = true
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.zune-core]
-version = "0.5"
-features = ["std"]
-optional = true
-default-features = false
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.zune-jpeg]
-version = "0.5"
-features = [
-    "std",
-    "x86",
-    "neon",
-]
-optional = true
-default-features = false
 
 [target.'cfg(not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies.avif-parse]
 version = "2.1"

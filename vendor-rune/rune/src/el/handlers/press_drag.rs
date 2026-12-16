@@ -7,7 +7,7 @@ use super::{
     SwipeEdge, TxHandler, into_press,
 };
 use crate::el::{DragOutFn, El, PointerFn, PressFn, RoleTag, Tx};
-use crate::states::{downcast, downcast_ref};
+use crate::states::{StateRef, downcast, downcast_ref};
 
 impl El {
     /// Installs a primary press handler, replacing any previously installed one and promoting a
@@ -48,7 +48,7 @@ impl El {
     #[inline(never)]
     fn set_on_press_inner(&mut self, handler: PressFn) -> &mut Self {
         self.handlers.on_press = Some(handler);
-        if self.role == RoleTag::GROUP {
+        if self.role.is_group() {
             self.role = RoleTag::BUTTON;
         }
         self
@@ -64,7 +64,7 @@ impl El {
     /// and leaving the element's current role intact.
     pub fn chain_on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
         let promote = into_press::chain_press_into(&mut self.handlers.on_press, handler);
-        if promote && self.role == RoleTag::GROUP {
+        if promote && self.role.is_group() {
             self.role = RoleTag::BUTTON;
         }
         self
@@ -167,6 +167,7 @@ impl El {
 
     #[inline(never)]
     fn on_secondary_press_inner(mut self, handler: PointerFn) -> Self {
+        rune_render::layers::register_layer_effects();
         self.handlers.on_secondary_press = Some(handler);
         self
     }
@@ -231,6 +232,26 @@ impl El {
         f: impl Fn(&S) -> Option<crate::DragItem> + 'static,
     ) -> Self {
         self.drag_out_inner(Rc::new(move |s| f(downcast_ref::<S>(s))))
+    }
+
+    /// [`El::drag_out`] delivering read-only state via [`StateRef`] so non-generic component
+    /// builders can offer OS drag-out items without naming the app's state type `S`.
+    ///
+    /// Call [`StateRef::cast`] inside `f` to return `None` cleanly if a playground stage was
+    /// dropped, or [`StateRef::downcast`] when `S` is required.
+    pub fn drag_out_handler(
+        self,
+        f: impl Fn(StateRef<'_>) -> Option<crate::DragItem> + 'static,
+    ) -> Self {
+        self.drag_out_inner(Rc::new(move |s| f(StateRef::new(s))))
+    }
+
+    /// [`El::drag_out`] for a component that doesn't read the app's state, so it works in any app.
+    pub fn drag_out_any(
+        self,
+        f: impl Fn() -> Option<crate::DragItem> + 'static,
+    ) -> Self {
+        self.drag_out_inner(Rc::new(move |_| f()))
     }
 
     #[inline(never)]

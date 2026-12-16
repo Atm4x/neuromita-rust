@@ -80,9 +80,8 @@ pub fn register_builtin_library(
     }
     let mut libs = EXTRA_LIBRARIES.write();
     if libs.iter().any(|existing| {
-        std::ptr::eq(existing.metallib, metallib)
-            && std::ptr::eq(existing.sources, sources)
-            && std::ptr::eq(existing.functions, functions)
+        (std::ptr::eq(existing.sources, sources) || existing.sources == sources)
+            && (std::ptr::eq(existing.functions, functions) || existing.functions == functions)
     }) {
         return;
     }
@@ -129,10 +128,16 @@ pub fn builtin_misses() -> usize {
 /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` on `device` when it
 /// belongs to Rune's native Metal backend (`Loaded -> Cold`), dropping the Metal object outside
 /// the mutex inside an autoreleasepool. Returns `true` if a loaded library was released.
-pub fn drop_builtin_shader_library(device: &wgpu::Device) -> bool {
-    device
-        .as_custom::<super::MetalDevice>()
-        .is_some_and(super::MetalDevice::drop_builtin_shader_library)
+pub fn drop_builtin_shader_library(device: &crate::Device) -> bool {
+    #[cfg(direct_metal)]
+    {
+        device.0.drop_builtin_shader_library()
+    }
+    #[cfg(not(direct_metal))]
+    {
+        let _ = device;
+        false
+    }
 }
 
 fn capture_dir() -> Option<&'static std::path::Path> {
@@ -268,7 +273,7 @@ pub(super) fn registered_occurrences_for_sources(sources: &'static [&'static str
     EXTRA_LIBRARIES
         .read()
         .iter()
-        .filter(|existing| std::ptr::eq(existing.sources, sources))
+        .filter(|existing| std::ptr::eq(existing.sources, sources) || existing.sources == sources)
         .count()
 }
 
@@ -303,6 +308,11 @@ pub(super) fn key(
         .as_bytes(),
     );
     format!("k{}", short(&hasher.finalize()))
+}
+
+#[cfg(test)]
+pub(super) fn has_function_key(key: &str) -> bool {
+    lookup_entry(key).is_some()
 }
 
 fn lookup_entry(key: &str) -> Option<(usize, &'static [u8], BuiltinMetalFunction)> {

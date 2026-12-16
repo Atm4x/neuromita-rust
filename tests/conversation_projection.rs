@@ -6,7 +6,7 @@ use neuromita::{
     app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
     character::CharacterId,
     generation::{GenerationProvider, ResponseGenerator, gemini::GeminiProvider},
-    presentation::{ChatRoster, ChatScope, ConversationChange, ConversationError, ConversationPresenter, ConversationSnapshot, GroupPhase, GroupTurn},
+    presentation::{ChatRoster, ChatScope, ConversationChange, ConversationError, ConversationPresenter, ConversationSnapshot, GroupAttemptId, GroupPhase, GroupTurn},
     request::UserInput,
     timeline::{EventId, conversation::{ConversationMessage, ConversationSpeaker}, domain::{EventDraft, EventKind, TimelineRepository}, message_actions::MessageAction, storage::SqliteTimelineRepository},
 };
@@ -97,7 +97,7 @@ async fn launcher_scope_projection_reuses_fence_and_fences_group_and_mutations()
     assert!(group_snapshot.actionable_messages.contains(&group_event));
     assert!(!group_snapshot.actionable_messages.contains(&first));
     assert!(!group_snapshot.actionable_messages.contains(&other));
-    let turn = GroupTurn { scope: group, timeline: group_snapshot.selection, input: group_event, speaker: CharacterId::Crazy, request: None, phase: GroupPhase::Waiting, retryable: false };
+    let turn = GroupTurn { attempt: GroupAttemptId::fresh(), scope: group, timeline: group_snapshot.selection, input: group_event, speaker: CharacterId::Crazy, request: None, phase: GroupPhase::Waiting, retryable: false };
     let waiting = p.snapshot_scope(group, Some(turn.clone())).await.unwrap();
     assert_shared(&group_snapshot, &waiting);
     assert!(waiting.group.unwrap().turn.unwrap().busy());
@@ -129,7 +129,7 @@ async fn launcher_scope_projection_reuses_fence_and_fences_group_and_mutations()
     assert!(next.messages.iter().any(|m| m.event_id == group_event), "prior snapshot must remain immutable");
     assert_shared(&hidden, &p.snapshot_scope(group, None).await.unwrap());
     let prior_timeline = hidden.selection;
-    let old_turn = GroupTurn { scope: group, timeline: prior_timeline, input: replacement, speaker: CharacterId::Crazy, request: None, phase: GroupPhase::Waiting, retryable: false };
+    let old_turn = GroupTurn { attempt: GroupAttemptId::fresh(), scope: group, timeline: prior_timeline, input: replacement, speaker: CharacterId::Crazy, request: None, phase: GroupPhase::Waiting, retryable: false };
     assert!(p.snapshot_scope(group, Some(old_turn.clone())).await.unwrap().group.unwrap().turn.is_some());
     let reselected_timeline = app.select_timeline_branch(prior_timeline.branch_id, prior_timeline).unwrap();
     assert!(reselected_timeline.generation > prior_timeline.generation);
@@ -234,7 +234,7 @@ async fn durable_oracle(
     if scope.roster.is_group() {
         let last = expected.iter().rev().find(|row| row.role == MessageRole::User && roster_oracle(scope.roster,row)).map(|row|row.event_id);
         for candidate in last.into_iter().chain(std::iter::once(EventId::new())).chain(expected.first().map(|row|row.event_id)) {
-            let turn = GroupTurn { scope, timeline:snapshot.selection, input:candidate, speaker:scope.selection.character, request:None, phase:GroupPhase::Waiting, retryable:false };
+            let turn = GroupTurn { attempt: GroupAttemptId::fresh(), scope, timeline:snapshot.selection, input:candidate, speaker:scope.selection.character, request:None, phase:GroupPhase::Waiting, retryable:false };
             let observed = p.snapshot_scope(scope,Some(turn)).await.unwrap();
             assert_eq!(observed.group.unwrap().turn.is_some(),Some(candidate)==last);
         }

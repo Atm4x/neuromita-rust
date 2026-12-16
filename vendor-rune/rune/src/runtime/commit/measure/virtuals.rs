@@ -19,15 +19,28 @@ thread_local! {
 }
 
 #[inline]
-fn fixed_uniform_cell_height(row: &El) -> Option<f32> {
+pub(in crate::runtime::commit) fn set_uniform_grid_cell_h(hint: Option<(NodeId, u64, u32)>) { UNIFORM_GRID_CELL_H.set(hint); }
+#[inline]
+fn cold_blocks_fixed_height(c: &crate::el::ElCold) -> bool {
+    c.memo.is_some() || c.input.is_some() || c.rare.get().is_some_and(|r| {
+        r.above.is_some() || r.portal.is_some() || r.span_y_of.is_some() || r.aspect_fit != 0.0
+            || r.ride_bottom.is_some() || r.growth.is_some() || r.sticky.is_some() || !r.live.is_empty()
+            || r.virtual_rows.is_some() || r.virtual_items.is_some() || r.on_path.is_some() || r.matched.is_some()
+    })
+}
+
+#[inline]
+pub(in crate::runtime::commit) fn fixed_uniform_cell_height(row: &El) -> Option<f32> {
     use taffy::style::{BoxSizing, CompactLength, CoreStyle, Display};
     let len = |r: CompactLength| (r.tag() == CompactLength::LENGTH_TAG).then(|| r.value()).filter(|&v| v >= 0.0 && !v.is_sign_negative() && v.is_finite());
-    if !row.cold.is_empty() || row.text.is_some() || row.vis.cold.get().is_some_and(|v| v.border_layout || v.pixels.is_some()) { return None; }
+    if row.text.is_some() || row.vis.cold.get().is_some_and(|v| v.border_layout) || row.cold.get().is_some_and(cold_blocks_fixed_height) { return None; }
     let s = &row.style;
     if s.display() == Display::None || s.position().is_out_of_flow() || s.box_sizing() != BoxSizing::BorderBox
         || s.aspect_ratio().is_some() || s.is_replaced() || s.is_compressible_replaced()
         || !s.min_size().height.is_auto() || !s.max_size().height.is_auto()
     { return None; }
+    let m = s.margin();
+    if len(m.top.into_raw()) != Some(0.0) || len(m.bottom.into_raw()) != Some(0.0) { return None; }
     let h = len(s.size().height.into_raw())?;
     let (p, b) = (s.padding(), s.border());
     let pb_h = len(p.top.into_raw())? + len(b.top.into_raw())? + len(p.bottom.into_raw())? + len(b.bottom.into_raw())?;
@@ -329,7 +342,7 @@ impl Measurement<'_> {
                 .flatten();
             let mut uniform_h: Option<u32> = None;
             let mut uniform_ok = same_grid_id.is_some()
-                && v.pinned_header.is_none()
+                && v.pinned_headers.is_empty()
                 && v.sticky_headers.is_none()
                 && v.grid_full_rows.is_none();
             // What the rows read, so a memo holding the list can keep them while it holds.
@@ -339,16 +352,16 @@ impl Measurement<'_> {
                     if v.append_only_fast {
                         for i in v.mounted_indices() { v.check_append_row_key(path, i, self.commits, &rows, state); }
                     }
-                    let pinned_geom = pinned_header_geom(v);
+                    let pinned_geoms = pinned_headers_geom(v);
                     let sticky_headers = v.sticky_headers.clone();
                     let full_rows = v.grid_full_rows.clone();
                     let full_row_w = v.grid_full_row_width();
                     let key_diagnostics = &mut *self.key_diagnostics;
                     let splice_undo = &mut self.splice_undo;
                     let mut repair_path = String::new();
+                    let list_seed = crate::memo::virtual_list_seed(path);
                     let mut build = |i: usize, key: &str| {
-                        let tag = crate::memo::virtual_row_tag(path, key);
-                        let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
+                        let mut row = crate::memo::in_virtual_row_lazy(list_seed, key, || rows.build_row(state, i));
                         // Memo rows already carry their key. Keep that allocation when it agrees
                         // with the source; the source still wins over any different builder key.
                         if row.key.as_deref() != Some(key) { row.set_key(key); }
@@ -374,7 +387,7 @@ impl Measurement<'_> {
                     let pinned = unmounted_pinned_indices(v);
                     if let Some(i) = focused {
                         let row = build(i, v.keys[i].as_str());
-                        collect_virtual_inputs(&row, path, i, inert || disabled, self.virtual_inputs);
+                        collect_virtual_inputs(&row, path, i, inert || disabled, in_secure, self.virtual_inputs);
                         if pinned.contains(&i) {
                             collect_offscreen_pin(&mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
                         }
@@ -388,16 +401,16 @@ impl Measurement<'_> {
                     let mut row_flags = ElFlags::default();
                     let old_children = std::mem::take(&mut el.children);
                     if old_children.capacity() > 0 { crate::el::pool::recycle_children(old_children); }
-                    let has_special_rows = pinned_geom.is_some() || sticky_headers.is_some() || full_rows.is_some();
+                    let has_special_rows = !pinned_geoms.is_empty() || sticky_headers.is_some() || full_rows.is_some();
                     let mounted = v.mounted_indices();
                     crate::el::pool::extend_children(&mut el.children, mounted.map(|i| {
                         let quiet = v.mounts_quietly(i, commits);
                         let mut row = build(i, v.keys[i].as_str());
                         row_flags.propagate_from(row.flags);
                         if has_special_rows {
-                            let is_sticky = sticky_headers.as_deref().is_some_and(|hs| hs.binary_search(&i).is_ok());
+                            let sticky_depth = sticky_headers.as_deref().and_then(|hs| hs.binary_search_by_key(&i, |&(h, _)| h).ok().map(|p| hs[p].1));
                             let is_full_row = full_rows.as_deref().is_some_and(|fr| fr.binary_search_by_key(&i, |e| e.item).is_ok());
-                            finish_mounted_row(&mut row, i, pinned_geom, is_sticky, is_full_row.then_some(full_row_w), quiet);
+                            finish_mounted_row(&mut row, i, pinned_geoms.as_slice(), sticky_depth, is_full_row.then_some(full_row_w), quiet);
                         } else {
                             row.flags.set(ElFlags::VIRTUAL_MOUNT, quiet);
                         }
@@ -431,7 +444,7 @@ impl Measurement<'_> {
             v.selection.pins.set_source(selectable::virtual_selection::Source::Rebuild(rows));
         } else {
             if self.pass.reveals() && el.cold.focus.reveal_selected {
-                let selected = el.children.iter().find(|c| c.cold.focus.selected).and_then(|c| c.key.to_string_opt());
+                let selected = el.children.iter().find(|c| c.cold.focus.selected).and_then(|c| c.key.as_deref().map(crate::el::virtual_list::RowKey::from));
                 if selected != v.selected_row {
                     v.reveal_selected = selected.clone();
                     v.selected_row = selected;
@@ -447,7 +460,7 @@ impl Measurement<'_> {
                 v.set_row_no_anchor(i, child.cold.scroll_edges.no_anchor);
             }
             v.reanchor_if_excluded();
-            let pinned_geom = pinned_header_geom(v);
+            let pinned_geoms = pinned_headers_geom(v);
             let full_row_w = v.grid_full_row_width();
             // Dev installs the stored source before the children loop, releasing the old indexed
             // builder before the kept rows and copied texts it would overlap with.
@@ -455,7 +468,7 @@ impl Measurement<'_> {
             let mut prev_children = std::mem::take(&mut el.children);
             let prev_len = prev_children.len();
             let mounted_count = v.range.end.min(prev_len).saturating_sub(v.range.start.min(prev_len))
-                + usize::from(v.pinned_header.is_some_and(|h| h < prev_len && !v.range.contains(&h)));
+                + v.pinned_headers.as_slice().iter().filter(|&&h| h < prev_len && !v.range.contains(&h)).count();
             let mut row_flags = ElFlags::default();
             crate::el::pool::extend_children(
                 &mut el.children,
@@ -463,7 +476,7 @@ impl Measurement<'_> {
                     remaining: mounted_count,
                     iter: prev_children.drain(..).enumerate().filter_map(|(i, mut child)| {
                         if !v.is_mounted(i) {
-                            collect_virtual_inputs(&child, path, i, inert || disabled, self.virtual_inputs);
+                            collect_virtual_inputs(&child, path, i, inert || disabled, in_secure, self.virtual_inputs);
                             if pinned.contains(&i) {
                                 collect_offscreen_pin(&mut v.selection.pins, &child, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
                             }
@@ -471,10 +484,10 @@ impl Measurement<'_> {
                             return None;
                         }
                         row_flags.propagate_from(child.flags);
-                        let is_sticky = v.is_sticky_header(i);
+                        let sticky_depth = v.sticky_header_depth(i);
                         let full_row = v.is_grid_full_row(i).then_some(full_row_w);
                         let quiet = v.mounts_quietly(i, self.commits);
-                        finish_mounted_row(&mut child, i, pinned_geom, is_sticky, full_row, quiet);
+                        finish_mounted_row(&mut child, i, pinned_geoms.as_slice(), sticky_depth, full_row, quiet);
                         Some(child)
                     }),
                 },
@@ -516,12 +529,15 @@ fn measure_one_virtual(
 ) -> bool {
     let nodes = ctx.nodes;
     let mut retry = false;
+    let unsettled = if !ctx.pass.forced() && virtuals.len() > 1 {
+        nested_anchor::unsettled_nested_rows(nodes, virtuals, path, ci, ctx.path_ids, ctx.node_index, ctx.scrolls, ctx.scroll_requests, ctx.pin_bottom)
+    } else { Vec::new() };
     let (horizontal, sole_scroll_child, nested, si) = {
         let Some(v) = virtuals.get_mut(path) else { return false };
     if v.is_grid() {
         let same_grid = ctx.splice_undo.is_none() && !v.keys.is_empty() && ctx.node_index.is_same_grid(nodes[ci].id);
         let skip_grid_measure = same_grid && ctx.node_index.last_solve_taffy_visits() == Some(0);
-        let uniform_h = (!skip_grid_measure && same_grid && !v.has_grid_full_rows() && v.pinned_header.is_none() && !nodes[ci].in_whole_rows())
+        let uniform_h = (!skip_grid_measure && ctx.splice_undo.is_none() && !v.keys.is_empty() && !v.has_grid_full_rows() && v.pinned_headers.is_empty() && !nodes[ci].in_whole_rows())
             .then_some(ctx.uniform_grid_hint).flatten()
             .filter(|&(gid, commits, hb)| gid == nodes[ci].id && commits == ctx.commits && nodes.get(ci + 1).is_none_or(|c| c.parent() != Some(ci) || c.local.h.to_bits() == hb))
             .map(|(_, _, hb)| f32::from_bits(hb));
@@ -554,7 +570,7 @@ fn measure_one_virtual(
     } else {
         let mut expected = v.mounted_indices();
         let mut in_lockstep = true;
-        for n in children(nodes, ci).map(|c| &nodes[c]) {
+        for (c, n) in children(nodes, ci).map(|c| (c, &nodes[c])) {
             let Some(key) = n.key.as_deref() else { continue };
             let idx = if in_lockstep
                 && let Some(cand) = expected.next()
@@ -566,11 +582,12 @@ fn measure_one_virtual(
                 v.index_of(key)
             };
             if let Some(idx) = idx {
+                let skip = !unsettled.is_empty() && unsettled.contains(&c);
                 if let Some(undo) = ctx.splice_undo.as_mut() {
-                    undo.record_measured_row(path, v, idx);
+                    if !skip { undo.record_measured_row(path, v, idx); }
                     undo.record_no_anchor(path, v, idx, n.scroll_edges.no_anchor);
                 }
-                v.set_row_height(idx, if v.horizontal { n.local.w } else { n.local.h });
+                if !skip { v.set_row_height(idx, if v.horizontal { n.local.w } else { n.local.h }); }
                 v.set_row_no_anchor(idx, n.scroll_edges.no_anchor);
             }
         }
@@ -650,19 +667,19 @@ fn unmounted_pinned_indices(v: &crate::el::virtual_list::VirtualList) -> Vec<usi
     v.selection.pins.rows().iter().filter_map(|key| v.index_of(key)).filter(|&i| !v.is_mounted(i)).collect()
 }
 
-fn pinned_header_geom(v: &crate::el::virtual_list::VirtualList) -> Option<(usize, (f32, f32, f32))> {
-    v.pinned_header.map(|h| (h, (v.pad_top + (v.item_offset(h) - v.layout_origin) as f32, v.pad_left, v.pad_right)))
+fn pinned_headers_geom(v: &crate::el::virtual_list::VirtualList) -> crate::el::virtual_list::PinnedSlot<(usize, (f32, f32, f32))> {
+    v.pinned_headers.map(|&h| (h, (v.pad_top + (v.item_offset(h) - v.layout_origin) as f32, v.pad_left, v.pad_right)))
 }
 
-fn finish_mounted_row(row: &mut El, i: usize, pinned: Option<(usize, (f32, f32, f32))>, is_sticky: bool, full_row_w: Option<f32>, quiet: bool) {
-    if let Some((h, geom)) = pinned && h == i {
-        crate::el::virtual_rows::prepare_sticky_row(row, Some(geom));
+fn finish_mounted_row(row: &mut El, i: usize, pinned: &[(usize, (f32, f32, f32))], sticky_depth: Option<u8>, full_row_w: Option<f32>, quiet: bool) {
+    if let Some(&(_, geom)) = pinned.iter().find(|&&(h, _)| h == i) {
+        crate::el::virtual_rows::prepare_sticky_row(row, sticky_depth.unwrap_or(0), Some(geom));
     } else {
         if let Some(w) = full_row_w {
             crate::el::virtual_rows::prepare_grid_full_row(row, w);
         }
-        if is_sticky {
-            crate::el::virtual_rows::prepare_sticky_row(row, None);
+        if let Some(depth) = sticky_depth {
+            crate::el::virtual_rows::prepare_sticky_row(row, depth, None);
         }
     }
     row.flags.set(ElFlags::VIRTUAL_MOUNT, quiet);
@@ -676,7 +693,7 @@ fn collect_offscreen_pin(
     state: crate::states::StatesRef<'_>,
 ) {
     let before = pins.texts().len();
-    selectable::virtual_selection::collect_row_into_pins_with_state(pins, row, path, key, index, list_group, inert, selection_off, state);
+    selectable::virtual_selection::collect_row_into_pins_with_state(pins, row, path, key, index, list_group, inert, selection_off, in_secure, state);
     if let Some(fm) = frozen_texts && let Some((texts, _)) = pins.text_buffers() {
         crate::runtime::hooks::apply_frozen_offscreen(row, path, key, freeze_while_selected, in_secure, fm, &mut texts[before..]);
     }

@@ -148,6 +148,15 @@ pub struct NativeDownloadStatus {
     pub failure_code: Option<&'static str>,
 }
 
+impl NativeDownloadStatus {
+    pub fn cancellation_target(&self) -> Option<Uuid> {
+        match self.phase {
+            "starting" | "manifest" | "downloading" | "publishing" => self.operation_id,
+            _ => None,
+        }
+    }
+}
+
 impl Default for NativeDownloadStatus {
     fn default() -> Self {
         Self {
@@ -1785,7 +1794,7 @@ impl AiHubNativeService {
                     {
                         stopped_speech.push((kind, reference.clone()));
                     }
-                    self.stop_matching_worker(service, &reference).await?;
+                    self.stop_matching_worker(service, &reference, None).await?;
                 }
             }
             if self.settings_revision()? != reviewed_revision { return Err("Settings changed during update; review the update again".into()); }
@@ -1849,32 +1858,39 @@ impl AiHubNativeService {
         Ok(enabled && speech.model_for(service).is_some_and(|model| model.model_id == reference.model_id && model.worker_id() == Some(&reference.package_id)))
     }
 
-    async fn stop_matching_worker(&self, service: AiService, model: &InstalledWorkerReference) -> Result<(), String> {
+    async fn stop_matching_worker(&self, service: AiService, model: &InstalledWorkerReference, generation: Option<Uuid>) -> Result<(), String> {
+        let changed = || "Active worker generation changed; refresh AI Hub and try again".to_owned();
         match service {
             AiService::Asr | AiService::Tts => {
                 let kind = if service == AiService::Asr { NativeSpeechKind::Asr } else { NativeSpeechKind::Tts };
                 let session = self.state.lock().await.indexed_speech.get(&kind).filter(|session| session.check(&model.model_id, &model.package_id).is_ok()).cloned();
                 if let Some(session) = session {
+                    if generation.is_some_and(|expected| session.snapshot(kind).worker.is_none_or(|worker| worker.session_id != expected)) { return Err(changed()); }
                     let result = session.stop().await;
                     self.state.lock().await.indexed_speech.remove(&kind);
                     result?;
-                }
+                } else if generation.is_some() { return Err(changed()); }
             }
             AiService::VoiceConversion => {
                 let mut slot = self.rvc.lock().await;
-                if slot.as_ref().is_some_and(|session| {
+                let matches = slot.as_ref().is_some_and(|session| {
                     let active = session.identity();
                     active.model_id == model.model_id && active.source_key() == Some(&model.package_id)
-                }) && let Some(session) = slot.take() { session.stop().await?; }
+                });
+                if matches {
+                    if generation.is_some_and(|expected| slot.as_mut().is_none_or(|session| session.runtime_status().generation != Some(expected))) { return Err(changed()); }
+                    if let Some(session) = slot.take() { session.stop().await?; }
+                } else if generation.is_some() { return Err(changed()); }
             }
+            _ if generation.is_some() => return Err(changed()),
             _ => {}
         }
         Ok(())
     }
 
-    pub async fn stop_service_worker(&self, service: AiService, model: &InstalledWorkerReference) -> Result<(), String> {
+    pub async fn stop_service_worker(&self, service: AiService, model: &InstalledWorkerReference, generation: Uuid) -> Result<(), String> {
         let _transition = self.registry.transition_gate(service).await;
-        self.stop_matching_worker(service, model).await
+        self.stop_matching_worker(service, model, Some(generation)).await
     }
 
     pub async fn remove_worker(
@@ -1928,7 +1944,7 @@ impl AiHubNativeService {
                 self.stop_matching_worker(service, &InstalledWorkerReference {
                     package_id: id.to_owned(),
                     model_id: record.request.model_id,
-                }).await?;
+                }, None).await?;
             }
         }
         let warning = worker_store::remove(&root, &package, model_id).map_err(|error| error.to_string())?;
@@ -3737,50 +3753,60 @@ impl AiHubNativeService {
                     tracing::warn!(%error, "native package install failed");
                 }
                 let terminal = matches!(event, NativeDownloadEvent::Finished { .. });
-                let snapshot = match &event {
-                    NativeDownloadEvent::Progress { id, progress } => NativeDownloadStatus {
-                        revision: updates.borrow().revision.saturating_add(1),
-                        operation_id: Some(*id),
-                        phase: match progress.phase {
-                            NativeTransferPhase::Manifest => "manifest",
-                            NativeTransferPhase::Downloading => "downloading",
-                            NativeTransferPhase::Publishing => "publishing",
+                updates.send_if_modified(|current| {
+                    if current.operation_id != Some(event.id()) || current.succeeded.is_some() {
+                        return false;
+                    }
+                    let snapshot = match &event {
+                        NativeDownloadEvent::Progress { id, progress } => NativeDownloadStatus {
+                            revision: current.revision.saturating_add(1),
+                            operation_id: Some(*id),
+                            phase: if current.phase == "cancel_requested" {
+                                "cancel_requested"
+                            } else {
+                                match progress.phase {
+                                    NativeTransferPhase::Manifest => "manifest",
+                                    NativeTransferPhase::Downloading => "downloading",
+                                    NativeTransferPhase::Publishing => "publishing",
+                                }
+                            },
+                            transferred_bytes: progress.transferred_bytes,
+                            planned_bytes: progress.planned_bytes,
+                            succeeded: None,
+                            reused: None,
+                            failure_code: None,
                         },
-                        transferred_bytes: progress.transferred_bytes,
-                        planned_bytes: progress.planned_bytes,
-                        succeeded: None,
-                        reused: None,
-                        failure_code: None,
-                    },
-                    NativeDownloadEvent::Finished { id, result } => NativeDownloadStatus {
-                        revision: updates.borrow().revision.saturating_add(1),
-                        operation_id: Some(*id),
-                        phase: if result.is_ok() {
-                            "transfer_completed"
-                        } else {
-                            "transfer_failed"
+                        NativeDownloadEvent::Finished { id, result } => NativeDownloadStatus {
+                            revision: current.revision.saturating_add(1),
+                            operation_id: Some(*id),
+                            phase: if result.is_ok() {
+                                "transfer_completed"
+                            } else {
+                                "transfer_failed"
+                            },
+                            transferred_bytes: current.transferred_bytes,
+                            planned_bytes: current.planned_bytes,
+                            succeeded: None,
+                            reused: result.as_ref().ok().map(|result| result.reused_package),
+                            failure_code: result.as_ref().err().map(|error| match error {
+                                NativeHttpsError::Canceled => "cancelled",
+                                NativeHttpsError::Transport(error) if error.is_timeout() => {
+                                    "network_timeout"
+                                }
+                                NativeHttpsError::Transport(_) | NativeHttpsError::HttpStatus => {
+                                    "network_error"
+                                }
+                                NativeHttpsError::Timeout => "transfer_timeout",
+                                NativeHttpsError::Integrity | NativeHttpsError::TooLarge => {
+                                    "integrity_error"
+                                }
+                                _ => "install_failed",
+                            }),
                         },
-                        transferred_bytes: updates.borrow().transferred_bytes,
-                        planned_bytes: updates.borrow().planned_bytes,
-                        succeeded: None,
-                        reused: result.as_ref().ok().map(|result| result.reused_package),
-                        failure_code: result.as_ref().err().map(|error| match error {
-                            NativeHttpsError::Canceled => "cancelled",
-                            NativeHttpsError::Transport(error) if error.is_timeout() => {
-                                "network_timeout"
-                            }
-                            NativeHttpsError::Transport(_) | NativeHttpsError::HttpStatus => {
-                                "network_error"
-                            }
-                            NativeHttpsError::Timeout => "transfer_timeout",
-                            NativeHttpsError::Integrity | NativeHttpsError::TooLarge => {
-                                "integrity_error"
-                            }
-                            _ => "install_failed",
-                        }),
-                    },
-                };
-                updates.send_replace(snapshot);
+                    };
+                    *current = snapshot;
+                    true
+                });
                 if terminal {
                     if let Some(owner) = owner.upgrade()
                         && let Err(error) = owner.finish_download(event.id()).await
@@ -3798,17 +3824,28 @@ impl AiHubNativeService {
         self.cancel_download_if(None).await
     }
 
+    pub async fn cancel_download_at(&self, id: Uuid) -> bool {
+        self.cancel_download_if(Some(id)).await
+    }
+
     async fn cancel_download_if(&self, id: Option<Uuid>) -> bool {
         let state = self.state.lock().await;
         if let Some(operation) = state.download.as_ref().filter(|operation| id.is_none_or(|id| operation.id() == id)) {
+            let admitted = self.download_status.send_if_modified(|status| {
+                if status.cancellation_target() != Some(operation.id()) {
+                    return false;
+                }
+                status.phase = "cancel_requested";
+                status.revision = status.revision.saturating_add(1);
+                true
+            });
+            if !admitted {
+                return false;
+            }
             if let Some(permit) = state.installation.as_ref() {
                 self.installation.cancel(permit.operation());
             }
             operation.cancel();
-            let mut status = self.download_status.borrow().clone();
-            status.phase = "cancel_requested";
-            status.revision = status.revision.saturating_add(1);
-            self.download_status.send_replace(status);
             true
         } else {
             false
@@ -4032,6 +4069,69 @@ mod tests {
         owner.shutdown().await;
         assert!(owner.refresh().await.is_err());
         assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn download_cancel_targets_exact_operation_and_late_progress_cannot_rearm_it() {
+        async fn start(owner: &Arc<AiHubNativeService>) -> (Uuid, tokio::sync::oneshot::Sender<()>) {
+            let mut state = owner.state.lock().await;
+            assert!(state.download.is_none());
+            let permit = owner.installation.begin(InstallationTarget {
+                kind: InstallComponentKind::Bundle,
+                service: None,
+                module_id: "fixture".into(),
+                revision: "ab".repeat(32),
+                component: "package".into(),
+            }).unwrap();
+            let (events, receiver) = mpsc::unbounded_channel();
+            let (release, hold) = tokio::sync::oneshot::channel();
+            let operation = NativeDownloadOperation::spawn(NativeDownloadControl {
+                id: permit.operation(), cancellation: permit.cancellation().clone(), events,
+            }, |cancel, progress| async move {
+                cancel.cancelled().await;
+                progress.send(super::super::native_https::NativeTransferProgress {
+                    phase: NativeTransferPhase::Downloading,
+                    transferred_bytes: 7,
+                    planned_bytes: Some(20),
+                }).unwrap();
+                let _ = hold.await;
+                Err(NativeHttpsError::Canceled)
+            });
+            (owner.track_download(&mut state, permit, operation, receiver), release)
+        }
+        async fn wait(owner: &AiHubNativeService, predicate: impl Fn(&NativeDownloadStatus) -> bool) {
+            let mut updates = owner.observe_download();
+            tokio::time::timeout(Duration::from_secs(5), updates.wait_for(predicate)).await.unwrap().unwrap();
+        }
+        let root = std::env::temp_dir().join(format!("native-cancel-scope-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let owner = AiHubNativeService::new(root.clone());
+        let (first, release) = start(&owner).await;
+        assert_eq!(owner.download_snapshot().cancellation_target(), Some(first));
+        assert!(!owner.cancel_download_at(Uuid::new_v4()).await);
+        assert!(owner.cancel_download_at(first).await);
+        wait(&owner, |s| s.transferred_bytes == 7).await;
+        let cancelled = owner.download_snapshot();
+        assert_eq!(cancelled.phase, "cancel_requested");
+        assert_eq!(cancelled.cancellation_target(), None);
+        assert!(!owner.cancel_download_at(first).await);
+        assert_eq!(owner.download_snapshot().revision, cancelled.revision);
+        release.send(()).unwrap();
+        wait(&owner, |s| s.succeeded == Some(false)).await;
+        assert_eq!(owner.download_snapshot().failure_code, Some("cancelled"));
+
+        let (second, release) = start(&owner).await;
+        assert_ne!(first, second);
+        let before = owner.download_snapshot();
+        assert!(!owner.cancel_download_at(first).await);
+        assert_eq!(owner.download_snapshot().revision, before.revision);
+        assert_eq!(owner.download_snapshot().cancellation_target(), Some(second));
+        assert!(owner.cancel_download_at(second).await);
+        release.send(()).unwrap();
+        wait(&owner, |s| s.operation_id == Some(second) && s.succeeded == Some(false)).await;
+        assert!(!owner.cancel_download_at(second).await);
+        owner.shutdown().await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

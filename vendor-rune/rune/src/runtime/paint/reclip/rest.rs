@@ -112,7 +112,7 @@ fn shrink_tight_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
     floor: usize,
 ) {
     let target = headroom_1_125(m.len(), floor);
-    if m.capacity() > target {
+    if m.capacity() > crate::runtime::hash_usable_cap(target) {
         m.shrink_to(target);
     }
 }
@@ -202,8 +202,16 @@ impl PaintKeep {
         shrink_tight_clear(&mut self.open_starts, 64);
         shrink_twin_clear(&mut self.clip_remap, live_side.0, 32, idle_rest);
         shrink_twin_clear(&mut self.cold_remap, live_side.1, 32, idle_rest);
+        shrink_twin_clear(&mut self.shifted_cold_remap, live_side.1, 32, idle_rest);
         shrink_twin_clear(&mut self.mod_remap, live_side.3, 32, idle_rest);
         shrink_twin_clear(&mut self.sticky_remap, live_side.2, 16, idle_rest);
+        shrink_tight_clear(&mut self.cur_virtual_origins, 8);
+        shrink_tight_clear(&mut self.prev_virtual_origins, 8);
+        shrink_tight_clear(&mut self.stepped_virtual_origins, 8);
+        let cur_stamps_live = if self.cur_scene_stamps.is_empty() { 0 } else { live_nodes };
+        let prev_stamps_live = if self.prev_scene_stamps.is_empty() { 0 } else { live_nodes };
+        shrink_twin_clear(&mut self.cur_scene_stamps, cur_stamps_live, 64, idle_rest);
+        shrink_twin_clear(&mut self.prev_scene_stamps, prev_stamps_live, 64, idle_rest);
         self.fits_stamp = None;
         self.base_cache = None;
         self.cur_nodes_gen = None;
@@ -239,7 +247,9 @@ impl PaintKeep {
             + vb(&self.hits) + vb(&self.wheel) + vb(&self.overlay) + vb(&self.help) + vb(&self.drop)
             + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes()
             + vb(&self.inh) + vb(&self.inh_clips) + vb(&self.inh_cold) + vb(&self.inh_mods) + self.sticky_frame.retained_bytes()
-            + vb(&self.clip_remap) + vb(&self.cold_remap) + vb(&self.mod_remap) + vb(&self.sticky_remap)
+            + vb(&self.clip_remap) + vb(&self.cold_remap) + vb(&self.shifted_cold_remap) + vb(&self.mod_remap) + vb(&self.sticky_remap)
+            + vb(&self.cur_virtual_origins) + vb(&self.prev_virtual_origins) + vb(&self.stepped_virtual_origins)
+            + vb(&self.cur_scene_stamps) + vb(&self.prev_scene_stamps)
             + vb(&self.pages) + vb(&self.prev_pages) + vb(&self.images) + vb(&self.prev_images)
             + vb(&self.dot_cycles) + vb(&self.prev_dot_cycles)
             + vb(&self.moved) + self.prev_focus.as_ref().map_or(0, String::capacity)
@@ -312,7 +322,7 @@ impl PaintState {
             + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
             + vb(&self.row_phase_pt) + vb(&self.row_after_phase_pt) + vb(&self.row_dy_exact)
             + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs)
-            + vb(&self.layer_scroll_fade_blurs) + vb(&self.layer_drop_shadows) + vb(&self.backdrop_filters) + vb(&self.presence_blur_cohort) + vb(&self.open_sfb_exempt)
+            + vb(&self.layer_scroll_fade_blurs) + vb(&self.layer_drop_shadows) + vb(&self.backdrop_filters) + vb(&self.effect_backdrops) + vb(&self.presence_blur_cohort) + vb(&self.open_sfb_exempt)
             + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta)
             + vb(&self.offset_snap_now) + vb(&self.row_lifts)
             + vb(&self.layer_paint_order) + vb(&self.lifted_anchors)
@@ -322,7 +332,7 @@ impl PaintState {
             + vb(&self.piece_spans_scratch) + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch)
             + vb(&self.bare_scratch) + vb(&self.bare_all_scratch) + vb(&self.pages_scratch)
             + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.selection_rect_indices) + vb(&self.layer_scratch)
-            + vb(&self.isolated_node_scratch) + vb(&self.isolated_layers_scratch)
+            + vb(&self.isolated_node_scratch) + vb(&self.isolated_inh_scratch) + vb(&self.isolated_layers_scratch)
             + self.cache_live_scratch.heap_bytes() + self.cache_check_scratch.heap_bytes()
             + vb(&self.cache_paint_scratch) + self.cache_inside_scratch.heap_bytes()
             + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views)
@@ -364,6 +374,7 @@ impl PaintState {
         self.layer_scroll_fade_blurs = Vec::new();
         self.layer_drop_shadows = Vec::new();
         self.backdrop_filters = Vec::new();
+        self.effect_backdrops = Vec::new();
         self.presence_blur_cohort = Vec::new();
         self.open_sfb_exempt = Vec::new();
         self.row_dy = Vec::new();
@@ -455,6 +466,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_live_vec(&mut ps.layer_scroll_fade_blurs, 16, idle_rest);
     shrink_live_vec(&mut ps.layer_drop_shadows, 16, idle_rest);
     shrink_live_vec(&mut ps.backdrop_filters, 16, idle_rest);
+    shrink_live_vec(&mut ps.effect_backdrops, 16, idle_rest);
     shrink_live_vec(&mut ps.presence_blur_cohort, 16, idle_rest);
     shrink_live_vec(&mut ps.open_sfb_exempt, 8, idle_rest);
     for v in [&mut ps.row_dy, &mut ps.row_h, &mut ps.row_mask, &mut ps.drawn_scale] {

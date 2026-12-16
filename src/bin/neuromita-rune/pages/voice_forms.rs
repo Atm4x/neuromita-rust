@@ -1,24 +1,25 @@
 //! Telegram and cloud voice forms, following the original Settings/Voice layout.
 use super::super::{
-    settings_kit as sk, settings_state::Edit, state::State, strings as tr, theme::*,
-    voice_state::Field,
+    settings_kit as sk, state::State, strings as tr, theme::*,
+    features::{telegram::{Field, TelegramEpoch}, cloud_voice::{CloudScope, TextField, Intent}},
+    components::scoped_combobox::View as ScopedCombo,
+    voice_state::{CloudVoiceRead, Picker},
 };
-use crate::desktop_common::contracts::{Command, RemoteVoiceAction};
 use neuromita::{
     character::{CharacterId, character_catalog, character_definition},
     settings::AppSettings,
 };
 use rune::{El, TextStyle, col, el, row};
-use rune_kit::{Combobox, ComboboxOption, TextArea, TextInput};
+use rune_kit::{ComboboxOption, TextArea, TextInput};
 
 fn text_field(
     edit: &rune::TextEdit, key: &str, title: String, hint: String, enabled: bool,
     access: impl for<'a> Fn(&'a mut State) -> Option<&'a mut rune::TextEdit> + 'static,
-    commit: Option<Field>,
+    commit: Option<(TelegramEpoch, Field)>,
 ) -> El {
     let mut input = TextInput::new(edit).label(&title).placeholder(hint).width(None).height(38.0)
         .text_style(TextStyle::new(12.0, 400.0)).disabled(!enabled).on_edit_opt(access);
-    if let Some(f) = commit { input = input.on_submit(move |s: &mut State, _| s.commit_telegram(f)); }
+    if let Some((epoch, f)) = commit { input = input.on_submit(move |s: &mut State, _| s.commit_telegram(Some(epoch), f)); }
     let input = input.build(&sk::form_kit()).key(key);
     sk::field_row(title, row().w_full().gap(8.0).items_center().child(col().grow(1.0).min_w(0.0).child(input)))
 }
@@ -39,22 +40,24 @@ fn secret_field(
     sk::field_row(title, controls)
 }
 fn field(s: &State, key: &str, title: String, hint: String, f: Field, commit: bool, enabled: bool) -> El {
+    let scope = s.telegram_scope();
     if f.secret() {
-        secret_field(s, s.telegram_ui.secret(f), key, title, hint, enabled, f != Field::Code,
-            move |s| Some(s.telegram_ui.secret_mut(f)))
+        secret_field(s, s.telegram().secret(f), key, title, hint, enabled, f != Field::Code,
+            move |s| s.telegram_secret_at(scope, f))
     } else {
-        text_field(s.telegram_ui.field(f), key, title, hint, enabled,
-            move |s| Some(s.telegram_ui.field_mut(f)), commit.then_some(f))
+        text_field(s.telegram().field(f), key, title, hint, enabled,
+            move |s| s.telegram_text_at(scope, f), scope.filter(|_| commit).map(|epoch| (epoch, f)))
     }
 }
 pub fn telegram(s: &State, v: &AppSettings) -> (El, El) {
     let p = &v.speech.tts;
-    let editable = !s.settings_locked();
-    let live = editable && !s.preview;
-    let status = if s.telegram_ui.telegram_status.is_empty() {
+    let scope = s.telegram_scope();
+    let editable = scope.is_some();
+    let live = editable && s.engine_live();
+    let status = if s.telegram().status().is_empty() {
         s.t(tr::ref_voice_telegram_disconnected())
     } else {
-        s.telegram_ui.telegram_status.clone()
+        s.telegram().status().to_owned()
     };
     let mut left = sk::card("settings-telegram", 17.0, 11.0)
         .child(sk::heading(
@@ -63,15 +66,13 @@ pub fn telegram(s: &State, v: &AppSettings) -> (El, El) {
             '\u{f1d8}',
             false,
         ))
-        .child(sk::toggle_row(
-            s,
-            "settings-telegram-auto",
-            s.t(tr::ref_voice_telegram_auto()),
-            None,
-            p.telegram_auto_connect,
-            Edit::TelegramAuto(!p.telegram_auto_connect),
-            true,
-        ))
+        .child(row().w_full().min_h(26.0).items_center().gap(10.0)
+            .child(col().grow(1.0).min_w(0.0).gap(2.0).child(sk::ink(s.t(tr::ref_voice_telegram_auto())).wrap()))
+            .child(sk::switch_control("settings-telegram-auto", s.t(tr::ref_voice_telegram_auto()),
+                p.telegram_auto_connect, editable, {
+                    let expected = p.telegram_auto_connect;
+                    move |s| s.telegram_toggle_auto(scope, expected)
+                })))
         .child(
             sk::button_enabled(
                 "settings-telegram-connect",
@@ -80,14 +81,14 @@ pub fn telegram(s: &State, v: &AppSettings) -> (El, El) {
                 false,
                 live, |visual| visual
             .w_full())
-            .on_press(|s: &mut State| s.telegram_connect()).build(),
+            .on_press(move |s: &mut State| s.telegram_connect(scope)).build(),
         )
         .child(sk::status_pill(
             "settings-telegram-status",
             status.clone(),
             MUTED,
         ));
-    match s.telegram_ui.telegram_phase {
+    match s.telegram().phase() {
         1 => {
             left = left
                 .child(field(
@@ -107,7 +108,7 @@ pub fn telegram(s: &State, v: &AppSettings) -> (El, El) {
                         false,
                         live, |visual| visual
                     .w_full())
-                    .on_press(|s: &mut State| s.telegram_auth(Field::Code)).build(),
+                    .on_press(move |s: &mut State| s.telegram_auth(scope, Field::Code)).build(),
                 );
         }
         2 => {
@@ -129,12 +130,12 @@ pub fn telegram(s: &State, v: &AppSettings) -> (El, El) {
                         false,
                         live, |visual| visual
                     .w_full())
-                    .on_press(|s: &mut State| s.telegram_auth(Field::Password)).build(),
+                    .on_press(move |s: &mut State| s.telegram_auth(scope, Field::Password)).build(),
                 );
         }
         _ => {}
     }
-    if s.telegram_ui.telegram_phase != 0 {
+    if s.telegram().phase() != 0 {
         left = left.child(
             sk::button_enabled(
                 "settings-telegram-disconnect",
@@ -143,9 +144,7 @@ pub fn telegram(s: &State, v: &AppSettings) -> (El, El) {
                 false,
                 live, |visual| visual
             .w_full())
-            .on_press(|s: &mut State| {
-                s.dispatch(Command::TelegramDisconnect);
-            }).build(),
+            .on_press(move |s: &mut State| s.telegram_disconnect(scope)).build(),
         );
     }
     left = left
@@ -220,7 +219,7 @@ pub fn telegram(s: &State, v: &AppSettings) -> (El, El) {
         .child(sk::status_pill(
             "settings-telegram-connection-status",
             status,
-            if s.telegram_ui.telegram_phase == 3 {
+            if s.telegram().phase() == 3 {
                 SUCCESS
             } else {
                 DANGER
@@ -290,30 +289,30 @@ fn portrait_reveal(offset: usize, index: usize, slots: usize, count: usize) -> u
     } else { offset }
 }
 
-fn portrait_scope_active(s: &State, scope: Option<(u64,u64)>) -> bool {
+fn portrait_scope_active(s: &State, scope: Option<CloudScope>) -> bool {
     s.cloud_editable(scope)
 }
 
-fn character_tabs(s: &State, enabled: bool, animate: bool) -> El {
+fn character_tabs(s: &State, read: &CloudVoiceRead<'_>, enabled: bool, animate: bool) -> El {
     use rune_kit::headless::{aria_tab, aria_tab_list, RovingFocus, RovingOutcome};
     let characters: Vec<_> = std::iter::once(None)
         .chain(character_catalog().map(|d| Some(d.id)))
         .collect();
     let count = characters.len();
-    let slots = s.cloud_voice_ui.character_slots.unwrap_or_else(|| portrait_slots(INITIAL_VOICE_WIDTH, count));
-    let offset = s.cloud_voice_ui.character_offset.min(count.saturating_sub(slots));
+    let slots = read.portraits.slots.unwrap_or_else(|| portrait_slots(INITIAL_VOICE_WIDTH, count));
+    let offset = read.portraits.offset.min(count.saturating_sub(slots));
     let selected_index = characters
         .iter()
-        .position(|id| *id == s.cloud_voice_ui.character)
+        .position(|id| *id == read.character)
         .unwrap_or(0);
-    let position = s.cloud_voice_ui.portrait_position().min(count.saturating_sub(slots) as f32);
+    let position = read.portraits.position.min(count.saturating_sub(slots) as f32);
     let first = position.floor() as usize;
     let end = (position.ceil() as usize + slots).min(count);
     let shift = (first as f32 - position) * TAB_PITCH;
     let active_x = (first..end).contains(&selected_index)
         .then(|| 16.0 + (selected_index as f32 - position) * TAB_PITCH);
     let scope = s.cloud_scope();
-    let edited_character = s.cloud_voice_ui.character;
+    let binding = read.portrait_binding;
     let nav_scope = scope;
     let nav_characters = characters.clone();
     let layout_characters = characters.clone();
@@ -324,20 +323,18 @@ fn character_tabs(s: &State, enabled: bool, animate: bool) -> El {
             if !portrait_scope_active(s, nav_scope) { return false; }
             let focused = tx.focused().and_then(|k| nav_characters.iter().position(|&id| portrait_key(id) == k));
             let Some(focused) = focused else { return false; };
-            let slots = s.cloud_voice_ui.character_slots.unwrap_or(slots);
             let outcome = RovingFocus::horizontal().active(Some(focused)).page_size(slots)
                 .space_activates(true).type_ahead_enabled(false)
                 .handle_key(e, tx.key_direction(), tx.clock(), count, |_| "", |_| false);
             match outcome {
                 RovingOutcome::Moved(index) => {
-                    let target = portrait_reveal(s.cloud_voice_ui.character_offset, index, slots, count);
-                    s.cloud_voice_ui.move_portraits(target, false, tx);
+                    let target = portrait_reveal(offset, index, slots, count);
+                    if !s.cloud_portrait_move(binding, target, false, tx) { return false; }
                     tx.focus(portrait_key(nav_characters[index]), true);
                     true
                 }
                 RovingOutcome::Activate(index) => {
-                    s.cloud_voice_ui.select_character(nav_characters[index]);
-                    true
+                    s.cloud_portrait_select(binding, nav_scope, index, nav_characters[index], slots)
                 }
                 _ => false,
             }
@@ -351,8 +348,8 @@ fn character_tabs(s: &State, enabled: bool, animate: bool) -> El {
                 .take(end - first)
                 .map(|(index, id)| {
                     let title = char_name(s, id);
-                    let selected = s.cloud_voice_ui.character == id;
-                    let hovered = s.cloud_voice_ui.character_hover == Some(index);
+                    let selected = read.character == id;
+                    let hovered = read.portraits.hover == Some(index);
                     let size = if selected {
                         56.0
                     } else if hovered {
@@ -410,14 +407,10 @@ fn character_tabs(s: &State, enabled: bool, animate: bool) -> El {
                             .child(portrait),
                     )
                     .on_hover_change(move |s: &mut State, over, _| {
-                        if over {
-                            s.cloud_voice_ui.character_hover = Some(index);
-                        } else if s.cloud_voice_ui.character_hover == Some(index) {
-                            s.cloud_voice_ui.character_hover = None;
-                        }
+                        s.cloud_portrait_hover(binding, index, over, slots);
                     })
                     .on_press(move |s: &mut State| {
-                        if portrait_scope_active(s, item_scope) { s.cloud_voice_ui.select_character(id); }
+                        s.cloud_portrait_select(binding, item_scope, index, id, slots);
                     });
                     aria_tab(visual, index, count, selected, enabled)
                 }),
@@ -427,7 +420,7 @@ fn character_tabs(s: &State, enabled: bool, animate: bool) -> El {
         .size(slots as f32 * TAB_PITCH, 76.0)
         .clip_rounded(0.0)
         .child(tabs.absolute(shift, 0.0).size((end - first) as f32 * TAB_PITCH, 76.0));
-    let viewport = if s.cloud_voice_ui.portraits_moving() {
+    let viewport = if read.portraits.moving {
         viewport.instant_changes()
     } else {
         viewport
@@ -458,19 +451,18 @@ fn character_tabs(s: &State, enabled: bool, animate: bool) -> El {
                         .size(28.0, 32.0)
                         .px(0.0))
                         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            let offset = s.cloud_voice_ui.character_offset;
                             let target = if next {
                                 (offset + 2).min(count.saturating_sub(slots))
                             } else {
                                 offset.saturating_sub(2)
                             };
-                            s.cloud_voice_ui.move_portraits(target, animate, tx);
+                            s.cloud_portrait_move(binding, target, animate, tx);
                         }).build()
                     }),
             ),
         );
     }
-    let name = char_name(s, s.cloud_voice_ui.character);
+    let name = char_name(s, read.character);
     col()
         .gap(0.0)
         .child(row().h(27.0).items_center().child(label(
@@ -487,14 +479,10 @@ fn character_tabs(s: &State, enabled: bool, animate: bool) -> El {
                 .min_w(0.0)
                 .on_layout_tx(move |s: &mut State, [_, _, width, _], tx| {
                     let new_slots = portrait_slots(width, count);
-                    if new_slots == slots {
-                        tx.live_only();
-                        return;
-                    }
-                    s.cloud_voice_ui.character_slots = Some(new_slots);
-                    let preferred = tx.focused().and_then(|k| layout_characters.iter().position(|&id| portrait_key(id) == k)).unwrap_or(selected_index);
-                    let target = portrait_reveal(s.cloud_voice_ui.character_offset, preferred, new_slots, count);
-                    s.cloud_voice_ui.move_portraits(target, false, tx);
+                    let selected = s.cloud_character();
+                    let preferred = tx.focused().and_then(|k| layout_characters.iter().position(|&id| portrait_key(id) == k)).unwrap_or_else(|| layout_characters.iter().position(|&id| id == selected).unwrap_or(0));
+                    let target = portrait_reveal(offset, preferred, new_slots, count);
+                    s.cloud_portrait_layout(binding, new_slots, slots, target, tx);
                 })
                 .child(
                     rune::canvas_with(move |[w, h], _| {
@@ -537,16 +525,14 @@ fn character_tabs(s: &State, enabled: bool, animate: bool) -> El {
                                 .gap(8.0)
                                 .child(
                                     col().grow(1.0).min_w(0.0).child(
-                                        TextInput::new(&s.cloud_voice_ui.voice_id)
+                                        TextInput::new(read.voice_id)
                                             .label(s.t(tr::ref_voice_api_voice_id()))
                                             .placeholder(s.t(tr::ref_voice_api_voice_id()))
                                             .width(None)
                                             .height(38.0)
                                             .disabled(!enabled)
-                                            .on_edit_opt(move |s: &mut State| {
-                                                (s.cloud_editable(scope) && s.cloud_voice_ui.character == edited_character).then_some(&mut s.cloud_voice_ui.voice_id)
-                                            })
-                                            .on_submit(move |s: &mut State, _| { if s.cloud_voice_ui.character == edited_character {s.save_remote(scope);} })
+                                            .on_edit_opt(move |s: &mut State| s.cloud_text_at(scope, TextField::VoiceId))
+                                            .on_submit(move |s: &mut State, _| s.save_remote(scope))
                                             .build(&sk::form_kit())
                                             .key("settings-cloud-voice-id"),
                                     ),
@@ -582,82 +568,35 @@ mod tests {
 }
 
 pub fn cloud(s: &State, layer: &mut Vec<El>, animate: bool) -> (El, El) {
+    let read = s.cloud_read();
     let scope = s.cloud_scope();
     let enabled = s.cloud_editable(scope);
     let live = enabled && s.engine_live();
-    let busy = s.cloud_voice_ui.busy() || s.cloud_voice_ui.pending();
-    let profiles = s
-        .cloud_voice_ui
-        .remote
-        .as_ref()
-        .map(|c| {
-            c.presets
-                .iter()
-                .map(|p| ComboboxOption::new(&p.id, &p.name))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let selected = s.cloud_voice_ui.preset.as_ref();
-    let model = selected.map(|p| p.model.as_str()).unwrap_or("");
+    let busy = read.busy || read.pending;
+    let profiles = read.profiles.iter().map(|&(id, name)| ComboboxOption::new(id, name)).collect::<Vec<_>>();
+    let profile_count = profiles.len();
+    let selected = read.profile;
+    let model = selected.map(|p| p.model).unwrap_or("");
     let speed = selected.map(|p| p.speed_percent).unwrap_or(100);
     let profile_title = s.t(tr::ref_voice_api_profile());
-    let profile = Combobox::new(
-        "settings-cloud-profile",
-        &s.cloud_voice_ui.profile_combo,
-        &profiles,
-        |s: &mut State| &mut s.cloud_voice_ui.profile_combo,
-    )
-    .label(&profile_title)
-    .current(selected.map(|p| p.id.as_str()))
-    .trigger(sk::field_trigger(
-        s,
-        "settings-cloud-profile-value",
-        selected
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| s.t(tr::ref_voice_api_choose())),
-        None,
-    ))
-    .width(360.0)
-    .disabled(!live)
-    .on_choose(move |s: &mut State, id, _| {
-        if s.cloud_editable(scope) && let Some(p) = s.cloud_voice_ui.current_preset() {
-            s.remote_action(scope, RemoteVoiceAction::SelectWithSave(id.to_string(), p));
-        }
-    })
-    .build(&sk::form_kit(), layer);
-    let models = neuromita::remote_voice::MODEL_IDS
-        .iter()
-        .map(|m| ComboboxOption::new(*m, *m))
-        .collect::<Vec<_>>();
+    let search = rune::labels::label(rune::Label::Search(None)).to_owned();
+    let empty = "No results".to_owned();
+    let profile = ScopedCombo {
+        key: "settings-cloud-profile", title: profile_title.clone(), search: search.clone(), empty: empty.clone(),
+        current: selected.map(|p| p.id.to_owned()), options: profiles,
+        trigger: sk::field_trigger(s, "settings-cloud-profile-value", selected.map(|p| p.name.to_owned()).unwrap_or_else(|| s.t(tr::ref_voice_api_choose())), None),
+        width: 360.0, max_height: 192.0, disabled: !live, render_option: None,
+    }.build(read.profile_picker, move |s: &mut State| s.cloud_picker_at(scope, Picker::Profile),
+        move |s: &mut State, id, _| s.remote_action(scope, Intent::Select(id.to_owned())), &sk::form_kit(), layer);
+    let models = neuromita::remote_voice::MODEL_IDS.iter().map(|m| ComboboxOption::new(*m, *m)).collect::<Vec<_>>();
     let model_title = s.t(tr::ref_voice_api_model());
-    let selector = Combobox::new(
-        "settings-cloud-model",
-        &s.cloud_voice_ui.model_combo,
-        &models,
-        |s: &mut State| &mut s.cloud_voice_ui.model_combo,
-    )
-    .label(&model_title)
-    .current(Some(model))
-    .trigger(sk::field_trigger(
-        s,
-        "settings-cloud-model-value",
-        if model.is_empty() {
-            s.t(tr::ref_voice_api_model_choose())
-        } else {
-            model.into()
-        },
-        None,
-    ))
-    .width(360.0)
-    .disabled(!enabled)
-    .on_choose(move |s: &mut State, id, _| {
-        if !s.cloud_editable(scope) || !neuromita::remote_voice::MODEL_IDS.contains(&id) { return; }
-        if let Some(p) = &mut s.cloud_voice_ui.preset {
-            p.model = id.into();
-        }
-        s.save_remote(scope);
-    })
-    .build(&sk::form_kit(), layer);
+    let selector = ScopedCombo {
+        key: "settings-cloud-model", title: model_title.clone(), search, empty,
+        current: Some(model.into()), options: models,
+        trigger: sk::field_trigger(s, "settings-cloud-model-value", if model.is_empty() { s.t(tr::ref_voice_api_model_choose()) } else { model.into() }, None),
+        width: 360.0, max_height: 192.0, disabled: !enabled, render_option: None,
+    }.build(read.model_picker, move |s: &mut State| s.cloud_picker_at(scope, Picker::Model),
+        move |s: &mut State, id, _| s.choose_cloud_model(scope, id), &sk::form_kit(), layer);
     let stepper = row()
         .w_full()
         .h(38.0)
@@ -683,13 +622,7 @@ pub fn cloud(s: &State, layer: &mut Vec<El>, animate: bool) -> (El, El) {
                 false,
                 enabled, |visual| visual
             .w(35.0))
-            .on_press(move |s: &mut State| {
-                if !s.cloud_editable(scope) { return; }
-                if let Some(p) = &mut s.cloud_voice_ui.preset {
-                    p.speed_percent = (i32::from(p.speed_percent) + delta).clamp(50, 200) as u16;
-                }
-                s.save_remote(scope);
-            }).build()
+            .on_press(move |s: &mut State| s.change_cloud_speed(scope, speed, delta)).build()
         }));
     let left = sk::card("settings-cloud", 17.0, 11.0)
         .child(sk::heading(
@@ -717,7 +650,7 @@ pub fn cloud(s: &State, layer: &mut Vec<El>, animate: bool) -> (El, El) {
                         live, |visual| visual
                     .label(s.t(tr::ref_voice_profile_add()))
                     .w(38.0))
-                    .on_press(move |s: &mut State| s.remote_action(scope, RemoteVoiceAction::Add)).build(),
+                    .on_press(move |s: &mut State| s.remote_action(scope, Intent::Add)).build(),
                 )
                 .child(
                     sk::button_enabled(
@@ -725,17 +658,17 @@ pub fn cloud(s: &State, layer: &mut Vec<El>, animate: bool) -> (El, El) {
                         String::new(),
                         Some('\u{f1f8}'),
                         false,
-                        live && profiles.len() > 1, |visual| visual
+                        live && profile_count > 1, |visual| visual
                     .label(s.t(tr::ref_voice_profile_delete()))
                     .w(38.0))
-                    .on_press(move |s: &mut State| s.remote_action(scope, RemoteVoiceAction::Delete)).build(),
+                    .on_press(move |s: &mut State| s.remote_action(scope, Intent::Delete)).build(),
                 ),
         )
-        .child(text_field(&s.cloud_voice_ui.name, "settings-cloud-name", s.t(tr::ref_voice_api_profile_name()),
-            "Fish Audio".into(), enabled, move |s| s.cloud_editable(scope).then_some(&mut s.cloud_voice_ui.name), None))
-        .child(secret_field(s, &s.cloud_voice_ui.api_key, "settings-cloud-key", s.t(tr::ref_voice_api_key()),
+        .child(text_field(read.name, "settings-cloud-name", s.t(tr::ref_voice_api_profile_name()),
+            "Fish Audio".into(), enabled, move |s| s.cloud_text_at(scope, TextField::Name), None))
+        .child(secret_field(s, read.key, "settings-cloud-key", s.t(tr::ref_voice_api_key()),
             s.t(tr::ref_voice_api_key_hint()), enabled, true,
-            move |s| s.cloud_editable(scope).then_some(&mut s.cloud_voice_ui.api_key)))
+            move |s| s.cloud_key_at(scope)))
         .child(sk::field_row(model_title, selector))
         .child(sk::hint(s.t(tr::ref_voice_api_usage())))
         .child(stepper)
@@ -749,14 +682,14 @@ pub fn cloud(s: &State, layer: &mut Vec<El>, animate: bool) -> (El, El) {
             .w_full())
             .on_press(move |s: &mut State| s.save_remote(scope)).build(),
         )
-        .child(character_tabs(s, enabled, animate));
-    let sample = TextArea::new(&s.cloud_voice_ui.sample)
+        .child(character_tabs(s, &read, enabled, animate));
+    let sample = TextArea::new(read.sample)
         .label(s.t(tr::ref_voice_api_sample()))
         .placeholder(s.t(tr::ref_voice_api_sample()))
         .width(None)
         .rows(3)
         .read_only(busy)
-        .on_edit_opt(move |s: &mut State| s.cloud_editable(scope).then_some(&mut s.cloud_voice_ui.sample))
+        .on_edit_opt(move |s: &mut State| s.cloud_text_at(scope, TextField::Sample))
         .build(&sk::form_kit())
         .key("settings-cloud-sample")
         .h(82.0);
@@ -768,7 +701,7 @@ pub fn cloud(s: &State, layer: &mut Vec<El>, animate: bool) -> (El, El) {
             '\u{f04b}',
             false,
         ))
-        .child(sk::hint(char_name(s, s.cloud_voice_ui.character)))
+        .child(sk::hint(char_name(s, read.character)))
         .child(sample)
         .child(
             sk::button_enabled(
@@ -779,15 +712,8 @@ pub fn cloud(s: &State, layer: &mut Vec<El>, animate: bool) -> (El, El) {
                 live, |visual| visual
             .w_full())
             .on_press(move |s: &mut State| {
-                if !s.cloud_editable(scope) { return; }
-                if let Some(p) = s.cloud_voice_ui.current_preset() {
-                    let value = if s.cloud_voice_ui.sample.text.is_empty() {
-                        s.t(tr::ref_voice_api_sample())
-                    } else {
-                        s.cloud_voice_ui.sample.text.clone()
-                    };
-                    s.remote_action(scope, RemoteVoiceAction::Preview(value, s.cloud_voice_ui.character, p));
-                }
+                let fallback = s.t(tr::ref_voice_api_sample());
+                s.remote_action(scope, Intent::Preview(fallback));
             }).build(),
         )
         .child(
@@ -796,11 +722,11 @@ pub fn cloud(s: &State, layer: &mut Vec<El>, animate: bool) -> (El, El) {
                 s.t(tr::ref_voice_api_cancel()),
                 None,
                 false,
-                s.engine_live() && s.cloud_scope_active(scope) && s.cloud_voice_ui.busy(), |visual| visual
+                s.engine_live() && s.cloud_scope_active(scope) && read.busy, |visual| visual
             .w_full())
-            .on_press(move |s: &mut State| s.remote_action(scope, RemoteVoiceAction::Cancel)).build(),
+            .on_press(move |s: &mut State| s.remote_action(scope, Intent::Cancel)).build(),
         )
-        .child(sk::hint(s.cloud_voice_ui.status().to_owned()))
+        .child(sk::hint(read.status.to_owned()))
         .child(sk::hint(s.t(tr::ref_voice_api_paid())));
     (left, right)
 }

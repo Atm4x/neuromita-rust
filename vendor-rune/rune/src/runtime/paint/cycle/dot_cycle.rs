@@ -480,6 +480,8 @@ impl RuntimeCore {
     /// Paints an element's [`crate::DotCycle`] either as a macOS Core Animation candidate (0 GPU
     /// dot instances, 0 wakes) or directly as GPU `KIND_RECT` dot instances with `CyclePaint` and
     /// `PaintKeep` tracking.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint) fn paint_dot_cycle(&mut self, p: DotCyclePaint<'_>) {
         let Some(spec) = self.tree.nodes[p.i].vis.cold.get().and_then(|c| c.dot_cycle.as_deref()).copied() else { return };
         if !(spec.view.is_finite() && spec.view > 0.0 && p.w > 0.0 && p.h > 0.0 && spec.color.a > 0.0) { return; }
@@ -684,11 +686,18 @@ impl RuntimeCore {
 
     /// Resolves pending macOS Core Animation dot-cycle candidates after all normal nodes, modals,
     /// popups, sticky headers, tooltips, and drag previews have emitted their instances.
+    #[inline]
     pub(in crate::runtime::paint) fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
         if let Some(dt) = self.paint.dot_cycle_ambient.take() {
             *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
         }
         if self.paint.ca_dot_candidates.is_empty() { return; }
+        self.resolve_ca_dot_cycles_cold(ambient);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_ca_dot_cycles_cold(&mut self, ambient: &mut Option<f64>) {
         let candidates = std::mem::take(&mut self.paint.ca_dot_candidates);
         let retained_active = self.paint.has_active_retained_layers();
         let retained_busy = self.paint.has_busy_retained_layers();
@@ -742,6 +751,7 @@ impl RuntimeCore {
                 for sfb in &mut self.paint.layer_scroll_fade_blurs { sfb.shift_instances_from(at as u32, count as u32); }
                 for ds in &mut self.paint.layer_drop_shadows { ds.shift_instances_from(at as u32, count as u32); }
                 for bf in &mut self.paint.backdrop_filters { if bf.instance as usize >= at { bf.instance += count as u32; } }
+                for eb in &mut self.paint.effect_backdrops { if eb.at as usize >= at { eb.at += count as u32; } }
                 self.paint.keep.cycles.shift_after(at, count);
                 self.paint.shift_selection_rect_indices_from(at, count);
                 self.paint.keep.off_once = true;

@@ -146,6 +146,11 @@ path = "tests/a11y/main.rs"
 required-features = ["studio"]
 
 [[test]]
+name = "code_editor_gutter_scratch"
+path = "tests/code_editor_gutter_scratch.rs"
+required-features = ["code-editor"]
+
+[[test]]
 name = "integration"
 path = "tests/integration/main.rs"
 required-features = ["studio"]
@@ -182,17 +187,20 @@ required-features = ["markdown"]
 path = '..\rune-kit-core'
 default-features = false
 
+[dev-dependencies.png]
+version = "0.18"
+
 [dev-dependencies.procwatch]
 path = '..\procwatch'
-
-[dev-dependencies.resvg]
-path = '..\..\vendor\resvg'
-default-features = false
-package = "rune-resvg"
 
 [dev-dependencies.rune]
 path = '..\rune'
 default-features = true
+
+[dev-dependencies.rune-svg]
+path = '..\rune-svg'
+features = ["svg"]
+default-features = false
 
 [dev-dependencies.rune-theme-opencode]
 path = '..\..\themes\opencode'

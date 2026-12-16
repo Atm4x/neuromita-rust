@@ -1258,9 +1258,7 @@ impl CharacterHandler {
         let (mut next, _) = timeline
             .game_at(self.character.id, at)
             .map_err(CharacterError::Internal)?;
-        if let GameExpectation::Exact(key) = expected
-            && next.key() != key
-        {
+        if !expected.accepts(next.position(branch)) {
             return Err(CharacterError::InvalidGame(GameError::StaleState));
         }
         let applied = next
@@ -1275,7 +1273,7 @@ impl CharacterHandler {
         let invite = applied
             .invite
             .and_then(|pending| Self::resolve_invite(pending, &events, next.last_event()));
-        let receipt = Self::game_receipt(&next, next.projection(GameSide::Player), events);
+        let receipt = Self::game_receipt(branch, &next, next.projection(GameSide::Player), events);
         Ok(GameReply { receipt, invite })
     }
 
@@ -1288,6 +1286,7 @@ impl CharacterHandler {
             .game_at(self.character.id, timeline.anchor())
             .map_err(CharacterError::Internal)?;
         Ok(Self::game_receipt(
+            timeline.selection().branch_id,
             &game,
             game.projection(GameSide::Player),
             Vec::new(),
@@ -1295,19 +1294,23 @@ impl CharacterHandler {
     }
 
     fn game_receipt(
+        branch: crate::identity::BranchId,
         slot: &GameSlot,
         view: Option<crate::games::GameProjection>,
         events: Vec<EventId>,
     ) -> GameReceipt {
+        let position = slot.position(branch);
         GameReceipt {
             game: slot
                 .active_game()
                 .unwrap_or(crate::games::GameId::SeaBattle),
-            key: slot.key(),
+            branch: position.branch,
+            key: position.key,
+            next_generation: position.next_generation,
             view,
             chess: slot.chess_projection(),
             events,
-            auto_reactions: slot.auto_reactions(),
+            auto_reactions: position.auto_reactions,
         }
     }
     fn view(&self, at: ContextAnchor) -> Result<CharacterView, CharacterError> {

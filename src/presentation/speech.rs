@@ -2,23 +2,27 @@
 
 use tokio::sync::watch;
 
-use crate::audio::controller::SpeechSessionSnapshot;
+use crate::audio::controller::{SpeechSessionObservation, SpeechSessionSnapshot};
 
 #[derive(Clone)]
 pub struct SpeechSessionPresenter {
-    updates: watch::Receiver<SpeechSessionSnapshot>,
+    updates: watch::Receiver<SpeechSessionObservation>,
 }
 
 impl SpeechSessionPresenter {
-    pub(crate) fn new(updates: watch::Receiver<SpeechSessionSnapshot>) -> Self {
+    pub(crate) fn new(updates: watch::Receiver<SpeechSessionObservation>) -> Self {
         Self { updates }
     }
 
     pub fn snapshot(&self) -> SpeechSessionSnapshot {
+        self.updates.borrow().snapshot.clone()
+    }
+
+    pub fn observation(&self) -> SpeechSessionObservation {
         self.updates.borrow().clone()
     }
 
-    pub fn observe(&self) -> watch::Receiver<SpeechSessionSnapshot> {
+    pub fn observe(&self) -> watch::Receiver<SpeechSessionObservation> {
         self.updates.clone()
     }
 }
@@ -34,7 +38,7 @@ mod tests {
         let presenter = SpeechSessionPresenter::new(controller.observe());
         assert_eq!(presenter.snapshot(), SpeechSessionSnapshot::default());
         assert_eq!(
-            presenter.observe().borrow().phase,
+            presenter.observe().borrow().snapshot.phase,
             SpeechSessionPhase::Stopped
         );
     }

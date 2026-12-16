@@ -88,9 +88,15 @@ fn pure_parsing_and_formatting_helpers() {
         recorded_list_in("pub const LIST: [&str; 2] = [\"aa\", \"bb\"];\n", "LIST"),
         vec!["aa".to_owned(), "bb".to_owned()]
     );
-    let src = "const PRIV: &str = r#\"hello \"world\"\"#;\npub const PUB: &str = r\"plain\";\n";
+    let src = "/*\nconst PRIV: &str = r#\"commented\"#;\n*/\n// /* not a block comment\nconst OTHER: &str = r#\"/* raw comment\"#;\nconst PRIV: &str = r#\"hello \"world\"\"#;\npub const PUB: &str = r\"plain\";\npub(crate) const CRATE: &str = r#\"crate_vis\"#;\npub(super) const SUPER: &str = r\"super_vis\";\npub(self) const SELF_VIS: &str = r\"self_vis\";\npub(in crate::foo) const PATH_VIS: &str = r#\"path_vis\"#;\npub(in super::bar) const SUPER_PATH_VIS: &str = r#\"super_path_vis\"#;\npub(in self::baz) const SELF_PATH_VIS: &str = r#\"self_path_vis\"#;\n";
     assert_eq!(extract_const(src, "PRIV"), "hello \"world\"");
     assert_eq!(extract_const(src, "PUB"), "plain");
+    assert_eq!(extract_const(src, "CRATE"), "crate_vis");
+    assert_eq!(extract_const(src, "SUPER"), "super_vis");
+    assert_eq!(extract_const(src, "SELF_VIS"), "self_vis");
+    assert_eq!(extract_const(src, "PATH_VIS"), "path_vis");
+    assert_eq!(extract_const(src, "SUPER_PATH_VIS"), "super_path_vis");
+    assert_eq!(extract_const(src, "SELF_PATH_VIS"), "self_path_vis");
     let decl = parse_pinned_kind_decl("// comment\nconst PINNED_KIND: f32 = -1.0; // trailing\n");
     assert_eq!(decl, "const PINNED_KIND: f32 = -1.0;");
     validate_pinned_marker(&format!("// clip\n{decl}"), &format!("// wf\n{decl}"), &decl);
@@ -101,6 +107,37 @@ fn pure_parsing_and_formatting_helpers() {
     assert!(err.contains("RUNE_REQUIRE_PRECOMPILED_SHADERS"));
     assert!(err.contains("2 precompiled shader check(s) failed"));
     assert!(err.contains("shader A stale") && err.contains("shader B missing"));
+}
+
+#[test]
+#[should_panic(expected = "inline WGSL source missing")]
+fn extract_const_rejects_malformed_visibility() {
+    let _ = extract_const("pub(bogus) const FOO: &str = r#\"bad\"#;\n", "FOO");
+}
+
+#[test]
+#[should_panic(expected = "inline WGSL source missing")]
+fn extract_const_rejects_empty_in_path_visibility() {
+    let _ = extract_const("pub(in crate::) const FOO: &str = r#\"bad\"#;\n", "FOO");
+}
+
+#[test]
+#[should_panic(expected = "inline WGSL source missing")]
+fn extract_const_rejects_bare_in_path_visibility() {
+    let _ = extract_const("pub(in bogus) const FOO: &str = r#\"bad\"#;\n", "FOO");
+}
+
+#[test]
+#[should_panic(expected = "inline WGSL source missing")]
+fn extract_const_rejects_leading_colons_in_path_visibility() {
+    let _ = extract_const("pub(in ::crate::foo) const FOO: &str = r#\"bad\"#;\n", "FOO");
+}
+
+#[test]
+#[should_panic(expected = "inline WGSL source missing")]
+fn extract_const_ignores_multiline_and_nested_block_comments() {
+    let src = "/*\nconst FOO: &str = r#\"outer\"#;\n/* inner */\npub(crate) const FOO: &str = r#\"still_commented\"#;\n*/\n";
+    let _ = extract_const(src, "FOO");
 }
 
 #[test]
@@ -117,7 +154,7 @@ mod fs_tests {
 
     use super::super::precompiled_check::{
         DXBC_PINNED_SPECS, GLYPH_BRANCH, ShaderTexts, StaleReport, blake3_hex, check_dxbc,
-        check_metallib, opt_file_expr, parse_pinned_kind_decl, validate_pinned_marker,
+        check_metallib, parse_pinned_kind_decl, validate_pinned_marker,
     };
 
     static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -220,9 +257,7 @@ mod fs_tests {
         validate_pinned_marker(&uber.classic, &uber.windfoil, &pinned_off);
 
         for rel in [
-            "src/shaders/uber.metallib",
             "src/shaders/uber_native.metallib",
-            "src/shaders/uber_windfoil.metallib",
             "src/shaders/uber_windfoil_native.metallib",
         ] {
             tree.write(rel, b"MTLB");
@@ -444,19 +479,6 @@ mod fs_tests {
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("rect_fast")));
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("k0")));
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("uber.fs-dual.dxbc")));
-
-        tree.write("src/shaders/uber.metallib", b"");
-        assert!(run_metallib(tree.path(), false, true, &[]).0.messages.iter().any(|m| m.contains("uber.metallib")));
-        assert!(run_metallib(tree.path(), true, false, &[]).0.messages.is_empty());
-
-        tree.write("src/shaders/uber_windfoil_native.metallib", b"");
-        assert!(run_metallib(tree.path(), true, false, &[]).0.messages.iter().any(|m| m.contains("uber_windfoil_native.metallib")));
-
-        tree.write(
-            "src/uber/metallib_hash.rs",
-            format!("pub const UBER_WGSL_BLAKE3: &str = \"0000\";\npub const UBER_ABI_FNV64: u64 = {TEST_UBER_ABI:#018x};\n").as_bytes(),
-        );
-        assert!(run_metallib(tree.path(), true, false, &[]).0.messages.iter().any(|m| m.contains("uber.metallib")));
     }
 
     #[test]
@@ -491,23 +513,9 @@ mod fs_tests {
         tree.remove("shaders/dxbc/uber.vs.dxbc");
         tree.remove("shaders/dxbc/alpha.vs.dxbc");
         tree.remove("shaders/dxbc/layer_blur.fs2.dxbc");
-        tree.remove("src/shaders/uber.metallib");
         tree.remove("src/shaders/uber_windfoil_native.metallib");
-
-        assert_eq!(opt_file_expr(tree.path(), "src/shaders/uber.metallib"), "b\"\"");
-        assert!(opt_file_expr(tree.path(), "src/shaders/uber_native.metallib").starts_with("include_bytes!("));
-
-        let (dxbc_report, dxbc_decls) = run_dxbc(tree.path(), &[]);
-        assert!(dxbc_report.messages.iter().any(|m| m.contains("uber.vs.dxbc")));
-        assert!(dxbc_report.messages.iter().any(|m| m.contains("alpha")));
-        assert!(dxbc_report.messages.iter().any(|m| m.contains("layer_blur")));
-        assert!(dxbc_decls.contains("UBER_DXBC_BYTES: [&[u8]; 4] = [b\"\""));
-        assert!(dxbc_decls.contains("ALPHA_DXBC_BYTES: [&[u8]; 2] = [b\"\""));
-
-        let (metal_report, metal_decls) = run_metallib(tree.path(), true, true, &[]);
-        assert!(metal_report.messages.iter().any(|m| m.contains("uber.metallib")));
+        let (metal_report, metal_decls) = run_metallib(tree.path(), true, false, &[]);
         assert!(metal_report.messages.iter().any(|m| m.contains("uber_windfoil_native.metallib")));
-        assert!(metal_decls.contains("UBER_METALLIB_BYTES: &[u8] = b\"\";"));
         assert!(metal_decls.contains("UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = b\"\";"));
     }
 }

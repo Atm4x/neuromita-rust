@@ -13,7 +13,7 @@
 edition = "2024"
 name = "rune-paint"
 version = "0.0.1"
-build = "build.rs"
+build = false
 autolib = false
 autobins = false
 autoexamples = false
@@ -29,7 +29,7 @@ path = "src/lib.rs"
 
 [dependencies.bytemuck]
 version = "1.25"
-features = ["derive"]
+features = ["min_const_generics"]
 
 [dependencies.rune-core]
 path = '..\rune-core'

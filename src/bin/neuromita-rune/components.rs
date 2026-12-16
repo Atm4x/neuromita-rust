@@ -1,3 +1,11 @@
+pub(in crate::desktop) mod control_visuals;
+pub(in crate::desktop) mod worker_diagnostics;
+pub(in crate::desktop) mod speech_surface;
+pub(in crate::desktop) mod ptt_control;
+pub(in crate::desktop) mod scoped_combobox;
+pub(in crate::desktop) mod scoped_slot;
+pub(in crate::desktop) mod scoped_scroll;
+pub(in crate::desktop) mod speech_model_picker;
 use super::strings;
 use super::{
     state::{Connection, Page, State},
@@ -84,19 +92,17 @@ fn nav_item(s: &State, page: Page) -> El {
         item
     }
 }
-pub fn sidebar(s: &State) -> El {
+pub(super) fn sidebar(s: &State, navigation: impl IntoIterator<Item = (Page, super::shell_route::NavigationGroup)>) -> El {
+    use super::shell_route::NavigationGroup;
     let mut nav = col().key("nav").w_full().gap(2.0);
-    for (i, page) in Page::ALL.into_iter().enumerate() {
-        if i == 0 {
-            nav = nav.child(eyebrow(s.t(strings::sidebar_app())).pl(12.0).pb(4.0));
-        }
-        if i == 4 {
-            nav = nav.child(
-                eyebrow(s.t(strings::sidebar_resources()))
-                    .pl(12.0)
-                    .pt(10.0)
-                    .pb(4.0),
-            );
+    let mut previous = None;
+    for (page, group) in navigation {
+        if previous != Some(group) {
+            nav = nav.child(match group {
+                NavigationGroup::Application => eyebrow(s.t(strings::sidebar_app())).pl(12.0).pb(4.0),
+                NavigationGroup::Resources => eyebrow(s.t(strings::sidebar_resources())).pl(12.0).pt(10.0).pb(4.0),
+            });
+            previous = Some(group);
         }
         nav = nav.child(nav_item(s, page));
     }
@@ -184,8 +190,7 @@ pub fn sidebar(s: &State) -> El {
                                 .child(label(s.locale.as_str().to_uppercase(), 11.0, 650.0, MUTED)))
                                 .label(format!("{}: {}", s.t(strings::settings_language()), s.locale.as_str().to_uppercase()))
                                 .on_press(|s: &mut State| {
-                                    s.navigate(Page::Settings);
-                                    s.select_settings_tab(super::settings_state::Tab::Section(
+                                    s.navigate_settings(super::settings_state::Tab::Section(
                                         neuromita::settings::SettingsArea::Language,
                                     ));
                                 }).build(),
@@ -197,6 +202,7 @@ pub fn sidebar(s: &State) -> El {
         )
 }
 pub fn language_options(s: &State) -> El {
+    let lease = s.mount_lease(super::shell_route::Mount::Consent);
     col().key("language-options").gap(7.0).w_full().children(
         s.catalog
             .languages()
@@ -221,7 +227,7 @@ pub fn language_options(s: &State) -> El {
                         el().size(14.0, 14.0)
                     })
                     ).label(title).disabled(!enabled)
-                    .on_press(move |s: &mut State| if s.pending_language.is_none() && s.settings_ui.pending.is_none(){s.change_language(l.locale.clone())}).build()
+                    .on_press(move |s: &mut State| if lease.is_some_and(|lease| s.admits_mount(lease)) && s.pending_language.is_none() && s.settings_ui.pending.is_none(){s.change_language(l.locale.clone())}).build()
             }),
     )
 }

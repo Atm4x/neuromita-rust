@@ -131,9 +131,11 @@ fn status(
         )
 }
 fn releases(s: &State) -> El {
-    let epoch = s.navigation_epoch();
+    use super::super::{features::releases::Surface, release_state::ReleaseIntent};
+    let Some(feed) = s.release_read(Surface::Home) else { return el(); };
+    let binding = feed.binding;
     let mut contents = col().gap(8.0).w_full();
-    for rec in s.release_ui.snapshot().records.iter().take(3) {
+    for rec in feed.records.iter() {
         let id = rec.id.clone();
         contents = contents.child(
             rune_kit::headless::Button::new(
@@ -148,13 +150,13 @@ fn releases(s: &State) -> El {
             )
             .label(&rec.title)
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                s.open_release(Page::Home, epoch, &id, tx);
+                s.release_intent(binding, ReleaseIntent::Open(&id), tx);
             })
             .build(),
         );
     }
-    if s.release_ui.snapshot().records.is_empty() {
-        let message = match &s.release_ui.snapshot().state {
+    if feed.records.is_empty() {
+        let message = match feed.state {
             ReleaseLoadState::Loading => s.t(strings::releases_loading()),
             ReleaseLoadState::Failed(_) => s.t(strings::releases_failed()),
             _ => s.t(strings::releases_empty()),
@@ -191,10 +193,8 @@ fn releases(s: &State) -> El {
                                 .child(s.assets.icon("external", 10.0, ACCENT_HOVER))
                         },
                     )
-                    .on_press(|s: &mut State| {
-                        if s.page == Page::Home {
-                            s.navigate(Page::Releases);
-                        }
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.release_intent(binding, ReleaseIntent::BrowseAll, tx);
                     })
                     .build(),
                 ),
@@ -462,6 +462,20 @@ pub fn view(s: &State, animate_menu: bool) -> El {
                 )
                 .child(label(s.t(strings::home_welcome()), 38.0, 750.0, TEXT).wrap())
                 .child(label(s.t(strings::home_subtitle()), 16.0, 450.0, MUTED).wrap())
+                .children(s.updater().available_version().map(|version| {
+                    use super::super::{settings_state::Tab, shell_route::Mount};
+                    let tab = Tab::Section(neuromita::settings::SettingsArea::Updates);
+                    let lease = s.mount_lease(Mount::Page(Page::Home));
+                    let version = version.to_owned();
+                    let title = s.t(strings::home_update_available().arg("version", version.clone()));
+                    button("home-update-available", title, |visual| visual.self_start())
+                        .disabled(!tab.visible(s.settings.as_ref().map(|settings| &settings.values)))
+                        .on_press(move |s: &mut State| {
+                            if lease.is_some_and(|lease| s.admits_mount(lease)) && s.updater().available_version() == Some(version.as_str()) {
+                                s.navigate_settings(tab);
+                            }
+                        }).build()
+                }))
                 .child(spacer())
                 .child(
                     row()

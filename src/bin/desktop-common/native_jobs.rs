@@ -211,7 +211,7 @@ impl WorkerBrowserSelection {
                 .stop_indexed_worker(session)
                 .await
                 .map(|()| WorkerBrowserUpdate::Stopped),
-            WorkerBrowserCommand::StopService(service, model) => owner.stop_service_worker(service, &model).await.map(|()| WorkerBrowserUpdate::Stopped),
+            WorkerBrowserCommand::StopService(service, model, generation) => owner.stop_service_worker(service, &model, generation).await.map(|()| WorkerBrowserUpdate::Stopped),
             WorkerBrowserCommand::RemoveWorker { id, digest, model } => owner
                 .remove_worker(&id, &digest, model.as_deref())
                 .await
@@ -292,6 +292,8 @@ pub(super) fn publish_native_download(
         summary: view.summary,
         percent: view.percent,
         active: view.active,
+        #[cfg(feature = "rune-ui")]
+        cancel_target: view.cancel_target,
     });
 }
 
@@ -397,9 +399,12 @@ pub(crate) fn native_backend(value: &str) -> Option<NativeBackend> {
 
 
 impl NativeJobs {
-    pub(super) async fn cleanup_runtime(&self, publish: &impl Fn(Update)) {
+    pub(super) async fn cleanup_runtime(&self, #[cfg(feature = "rune-ui")] ticket: uuid::Uuid, publish: &impl Fn(Update)) {
         let result = self.owner.cleanup_runtime().await;
+        #[cfg(not(feature = "rune-ui"))]
         publish(Update::NativeRuntimeCleaned(result));
+        #[cfg(feature = "rune-ui")]
+        publish(Update::NativeRuntimeCleaned(ticket, result));
     }
     pub(super) async fn select_revision(&self, model_id: String, manifest_sha256: String, backend: String, publish: &impl Fn(Update)) {
         let result = match native_backend(&backend) {
@@ -456,8 +461,14 @@ impl NativeJobs {
         };
         publish(Update::NativeInstallPlan(plan));
     }
+    #[cfg(not(feature = "rune-ui"))]
     pub(super) async fn cancel_package(&self, publish: &impl Fn(Update)) {
         self.owner.cancel_download().await;
+        publish_native_download(&self.owner.download_snapshot(), publish);
+    }
+    #[cfg(feature = "rune-ui")]
+    pub(super) async fn cancel_package(&self, operation: Uuid, publish: &impl Fn(Update)) {
+        self.owner.cancel_download_at(operation).await;
         publish_native_download(&self.owner.download_snapshot(), publish);
     }
     pub(super) async fn reconcile_worker(&self, publish: &impl Fn(Update)) {

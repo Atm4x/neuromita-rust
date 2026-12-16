@@ -1,8 +1,10 @@
 //! The model catalog dialog projects only metadata returned by the provider.
-use super::{settings_kit as sk, state::State, strings as tr, theme::*};
+use super::{state::State, strings as tr};
 use neuromita::generation::preset_probe::ProbeModel;
-use rune::{Align, El, TextEdit, TextStyle, col, el, row};
-use rune_kit::{Cell, Dialog, SortDir, Table, TableColumn, TableState, TableStyle, TextInput};
+use rune::TextEdit;
+use rune_kit::{SortDir, TableState};
+mod view;
+pub(super) use view::view;
 use serde_json::Value;
 use std::{cmp::Ordering, collections::BTreeSet};
 
@@ -68,12 +70,25 @@ pub(super) struct ModelsUi {
     indices: Vec<usize>,
     columns: Vec<Column>,
     currency: String,
+    epoch: u64,
+    selection: Option<String>,
+    selection_epoch: u64,
 }
 impl Default for ModelsUi {
-    fn default() -> Self { Self { table:TableState::new().key("api-models-list"),search:TextEdit::new(""),include_paid:false,mixed:false,indices:Vec::new(),columns:Vec::new(),currency:String::new() } }
+    fn default() -> Self { Self { table:TableState::new().key("api-models-list"),search:TextEdit::new(""),include_paid:false,mixed:false,indices:Vec::new(),columns:Vec::new(),currency:String::new(),epoch:0,selection:None,selection_epoch:0 } }
 }
 impl ModelsUi {
+    pub(super) fn epoch(&self) -> u64 { self.epoch }
+    fn selection_epoch(&self) -> u64 { self.selection_epoch }
+    fn selection_at(&self, epoch: u64) -> bool { self.selection_epoch == epoch }
+    fn set_selection(&mut self, selection: Option<String>) {
+        if self.selection != selection {
+            self.selection_epoch = self.selection_epoch.checked_add(1).expect("probe selection epoch exhausted");
+            self.selection = selection;
+        }
+    }
     pub fn rebuild(&mut self, models:&[ProbeModel]) {
+        self.epoch = self.epoch.checked_add(1).expect("probe table epoch exhausted");
         self.mixed=models.iter().any(|m|m.free==Some(true))&&models.iter().any(|m|m.free==Some(false));
         let query=self.search.text.trim().to_lowercase();
         let hide=self.mixed&&!self.include_paid;
@@ -98,14 +113,21 @@ impl ModelsUi {
         self.table=TableState::new().key("api-models-list");
         self.table.set_sort("model",SortDir::Ascending);
         self.sort(models,"model",SortDir::Ascending);
-        if let Some(&i)=self.indices.first(){self.table.select(row_key(&models[i].id));}
+        self.set_selection(self.indices.first().map(|&i| models[i].id.clone()));
+        if let Some(id)=&self.selection { self.table.select(row_key(id)); }
     }
     pub fn sort(&mut self,models:&[ProbeModel],key:&str,dir:SortDir) {
         if let Some(col)=self.columns.iter().find(|c|c.key()==key){self.indices.sort_by(|&a,&b|col.compare(&models[a],&models[b],dir).then_with(||models[a].id.cmp(&models[b].id)));}
     }
-    fn model<'a>(&self,models:&'a[ProbeModel],index:usize)->&'a ProbeModel {&models[self.indices[index]]}
+    fn model<'a>(&self,models:&'a[ProbeModel],index:usize)->Option<&'a ProbeModel> {models.get(*self.indices.get(index)?)}
+    pub(super) fn select_row(&mut self, models: &[ProbeModel], row: &str) -> bool {
+        let Some(id) = row.strip_prefix(ROW_PREFIX) else { return false; };
+        if !self.indices.iter().any(|&i| models[i].id == id) { return false; }
+        self.set_selection(Some(id.to_owned()));
+        true
+    }
     pub fn selected<'a>(&self,models:&'a[ProbeModel])->Option<&'a str> {
-        let key=self.table.selected().next()?.strip_prefix(ROW_PREFIX)?;
+        let key=self.selection.as_deref()?;
         self.indices.iter().map(|&i|&models[i]).find(|m|m.id==key).map(|m|m.id.as_str())
     }
     fn copy(&self,s:&State,models:&[ProbeModel])->String {
@@ -115,41 +137,67 @@ impl ModelsUi {
     }
 }
 fn row_key(id:&str)->String {format!("{ROW_PREFIX}{id}")}
-fn data(s:&State)->&[ProbeModel] {s.api_ui.probe_result.as_ref().and_then(|r|r.as_ref().ok()).map(Vec::as_slice).unwrap_or_default()}
-
-pub(super) fn view(s:&State,layer:&mut Vec<El>){
-    let Some(result)=&s.api_ui.probe_result else{return;};
-    let mut content=col().w_full().min_h(0.0).shrink().padding(16.0).gap(10.0);
-    let title=match result {
-        Err(error)=>{content=content.child(label(error,12.0,400.0,DANGER).wrap()).child(sk::button("api-models-close",s.t(tr::api_close()),None,false, std::convert::identity).on_press(|s:&mut State|s.api_ui.close_probe()).build());s.t(tr::api_check_failed())}
-        Ok(models)=>{
-            let ui=&s.api_ui.models_ui;
-            content=content.child(sk::ink(if s.preview {s.t(tr::models_preview())}else{format!("{} — {}",s.t(tr::api_check_success()),models.len())}));
-            let search=TextInput::new(&ui.search).label(s.t(tr::models_search())).placeholder(s.t(tr::models_search())).height(40.0).width(None)
-                .leading_icon(&rune_kit::glyphs::SEARCH).on_edit(|s:&mut State|&mut s.api_ui.models_ui.search).on_change(|s:&mut State,_|s.api_ui.refresh_model_table()).build(&sk::form_kit()).key("api-models-search");
-            let mut controls=row().w_full().gap(12.0).items_center().child(col().grow(1.0).min_w(0.0).child(search));
-            if ui.mixed {let visual = row().key("api-models-paid").gap(6.0).items_center()
-                .child(el().size(18.0,18.0).radius(4.0).border(1.0,c(SETTINGS_FIELD_BORDER)).fill(c(if ui.include_paid{ACCENT}else{SETTINGS_FIELD})).center().children(ui.include_paid.then(||sk::glyph('\u{f00c}',11.0,TEXT))))
-                .child(sk::ink(s.t(tr::api_include_paid())));
-                controls=controls.child(rune_kit::headless::Checkbox::new(ui.include_paid, visual).label(s.t(tr::api_include_paid())).on_toggle(|s:&mut State|{s.api_ui.models_ui.include_paid=!s.api_ui.models_ui.include_paid;s.api_ui.refresh_model_table();}).build());}
-            let count=ui.indices.len();
-            let mut table=Table::new(|s:&State|&s.api_ui.models_ui.table,|s:&mut State|&mut s.api_ui.models_ui.table,|s:&State|s.api_ui.models_ui.indices.len(),|s:&State,i|row_key(&s.api_ui.models_ui.model(data(s),i).id).into())
-                .name(s.t(tr::api_models_loaded())).scroll_wide(true).zebra(true)
-                .cell(|s:&State,i,key|{let ui=&s.api_ui.models_ui;let m=ui.model(data(s),i);let Some(col)=ui.columns.iter().find(|c|c.key()==key)else{return Cell::text("");};let value=col.value(s,m);if matches!(col,Column::Model)&&m.name!=m.id{Cell::el(label(value,12.0,400.0,TEXT).truncate().help(m.name.clone()).min_w(0.0))}else{Cell::text(value)}})
-                .on_sort(|s:&mut State,key,dir,_|{if let Some(Ok(models))=&s.api_ui.probe_result{s.api_ui.models_ui.sort(models,key,dir);}})
-                .on_open(|s:&mut State,id,_|{s.api_ui.models_ui.table.select(id.to_owned());s.api_ui.choose_checked_model();});
-            for col in &ui.columns {let title=col.title(s,&ui.currency);let column=TableColumn::new(col.key(),title.clone()).sortable();let column=if matches!(col,Column::Model){column.flex(1.0).min(255.0)}else{let width=(title.chars().count() as f32*7.0+34.0).clamp(74.0,185.0);column.width(width).min(64.0).align(Align::End)};table=table.column(column);}
-            let mut kit=sk::form_kit();kit.c.bg_base=c(SETTINGS_FIELD);
-            let style=TableStyle {row_height:30.0,header_height:32.0,cell_pad:8.0,font:TextStyle::new(12.0,400.0),header_font:TextStyle::new(12.0,600.0),header_text:c(TEXT),text:c(TEXT),selected:c(ACCENT_SOFT),stripe:c(SETTINGS_PANEL),rule:c(SETTINGS_BORDER),..TableStyle::from_kit(&kit)};
-            let status=s.t(tr::models_showing().arg("shown",count.to_string()).arg("total",models.len().to_string()));
-            content=content.child(controls).child(sk::hint(status)).child(table.style(style).build(s,&kit).h(410.0).min_h(0.0).shrink().fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)))
-                .child(row().w_full().gap(8.0).child(sk::button_enabled("api-models-use",s.t(tr::api_model_use()),None,true,ui.selected(models).is_some(), std::convert::identity).on_press(|s:&mut State|s.api_ui.choose_checked_model()).build())
-                .child(sk::button_enabled("api-models-copy",s.t(tr::api_models_copy()),None,false,count>0, std::convert::identity).on_press(|s:&mut State,tx: &mut rune::Tx|tx.copy(s.api_ui.models_ui.copy(s,data(s)))).build())
-                .child(spacer()).child(sk::button("api-models-close",s.t(tr::api_close()),None,false, std::convert::identity).on_press(|s:&mut State|s.api_ui.close_probe()).build()));
-            s.t(tr::api_models_loaded())
+#[derive(Clone, Copy)]
+struct ProbeBinding { navigation: u64, probe: u64, table: u64, selection: u64 }
+impl ProbeBinding {
+    fn native_table_key(self) -> String {
+        format!("api-models-publication-{}-{}-{}", self.navigation, self.probe, self.table)
+    }
+}
+struct ProbeRead<'a> {
+    result: &'a Result<Vec<ProbeModel>, String>,
+    ui: &'a ModelsUi,
+    binding: ProbeBinding,
+}
+impl<'a> ProbeRead<'a> {
+    fn models(&self) -> &'a [ProbeModel] { self.result.as_ref().map(Vec::as_slice).unwrap_or_default() }
+    fn model(&self, index: usize) -> Option<&'a ProbeModel> { self.ui.model(self.models(), index) }
+    fn count(&self) -> usize { self.ui.indices.len() }
+    fn selected(&self) -> Option<&'a str> { self.ui.selected(self.models()) }
+}
+enum ProbeIntent<'a> { Close, Refresh, TogglePaid(bool), Sort(&'a str, SortDir), Select(&'a str), Open(&'a str), Use }
+impl State {
+    fn api_probe_read(&self) -> Option<ProbeRead<'_>> {
+        let ui = &self.api_ui.models_ui;
+        Some(ProbeRead { result: self.api_ui.probe_result()?, ui, binding: ProbeBinding { navigation: self.navigation_epoch(), probe: self.api_ui.probe_epoch(), table: ui.epoch(), selection: ui.selection_epoch() } })
+    }
+    fn api_probe_read_at(&self, b: ProbeBinding) -> Option<ProbeRead<'_>> {
+        if !self.api_probe_table_scope(b.navigation, b.probe, b.table) { return None; }
+        self.api_probe_read()
+    }
+    fn api_probe_search_at(&mut self, b: ProbeBinding) -> Option<&mut TextEdit> {
+        self.api_probe_scope(b.navigation, b.probe).then_some(&mut self.api_ui.models_ui.search)
+    }
+    fn api_probe_intent(&mut self, b: ProbeBinding, intent: ProbeIntent<'_>) {
+        if !self.api_probe_scope(b.navigation, b.probe) { return; }
+        match intent {
+            ProbeIntent::Close => self.api_ui.close_probe(),
+            ProbeIntent::Refresh => self.api_ui.refresh_model_table(),
+            intent => {
+                if !self.api_probe_table_scope(b.navigation, b.probe, b.table) { return; }
+                match intent {
+                    ProbeIntent::TogglePaid(observed) => {
+                        if self.api_ui.models_ui.mixed && self.api_ui.models_ui.include_paid == observed {
+                            self.api_ui.models_ui.include_paid = !observed;
+                            self.api_ui.refresh_model_table();
+                        }
+                    }
+                    ProbeIntent::Sort(key, direction) => self.api_ui.sort_model_table(key, direction),
+                    ProbeIntent::Select(row) => { self.api_ui.select_probe_model(row); }
+                    ProbeIntent::Open(row) => { if self.api_ui.select_probe_model(row) { self.api_ui.choose_checked_model(); } }
+                    ProbeIntent::Use => { if self.api_ui.models_ui.selection_at(b.selection) { self.api_ui.choose_checked_model(); } }
+                    _ => unreachable!("handled probe session action"),
+                }
+            }
         }
-    };
-    Dialog::new("api-probe",title).width(if result.is_ok(){1100.0}else{480.0}).fit().open(true).close_label(s.t(tr::api_close())).on_close(|s:&mut State|s.api_ui.close_probe()).child(content).build(&sk::form_kit(),layer);
+    }
+    fn api_probe_copy_at(&self, b: ProbeBinding) -> Option<String> {
+        let read = self.api_probe_read_at(b)?;
+        (read.count() > 0).then(|| read.ui.copy(self, read.models()))
+    }
+    // Publication keys retire ordinary gestures; retired cleanup still reaches Rune's unconditional state lenses.
+    fn api_probe_native_table(&self) -> &TableState { &self.api_ui.models_ui.table }
+    fn api_probe_native_table_mut(&mut self) -> &mut TableState { &mut self.api_ui.models_ui.table }
 }
 
 pub(super) fn preview_models()->Vec<ProbeModel>{
@@ -164,9 +212,30 @@ pub(super) fn preview_models()->Vec<ProbeModel>{
 mod tests {
     use super::*;
     #[test]
+    fn selection_publication_retires_aba_choice() {
+        let models = preview_models();
+        let mut ui = ModelsUi::default();
+        ui.rebuild(&models);
+        let first = ui.selection_epoch();
+        assert!(ui.select_row(&models, &row_key(&models[0].id)));
+        assert!(ui.selection_at(first));
+        assert!(ui.select_row(&models, &row_key(&models[3].id)));
+        assert!(!ui.selection_at(first));
+        assert!(ui.select_row(&models, &row_key(&models[0].id)));
+        assert!(!ui.selection_at(first));
+        assert_eq!(ui.selected(&models), Some(models[0].id.as_str()));
+    }
+    #[test]
     fn dynamic_columns_filter_sort_and_copy_order() {
         let models=preview_models();let mut ui=ModelsUi::default();ui.rebuild(&models);
-        assert_eq!(ui.indices,[0,3]);assert!(ui.columns.contains(&Column::Price("prompt")));assert!(!ui.columns.iter().any(|c|matches!(c,Column::Limit(_))));
+        assert_eq!(ui.indices,[0,3]);
+        let admitted=ui.selected(&models).unwrap().to_owned();
+        ui.table.select(row_key(&models[3].id));
+        assert_eq!(ui.selected(&models),Some(admitted.as_str()));
+        assert!(!ui.select_row(&models,&row_key(&models[1].id)));
+        assert!(ui.select_row(&models,&row_key(&models[3].id)));
+        assert_eq!(ui.selected(&models),Some(models[3].id.as_str()));
+        assert!(ui.columns.contains(&Column::Price("prompt")));assert!(!ui.columns.iter().any(|c|matches!(c,Column::Limit(_))));
         ui.include_paid=true;ui.rebuild(&models);assert!(ui.columns.contains(&Column::Limit("requests_per_minute".into())));assert!(!ui.columns.contains(&Column::Price("prompt")));
         ui.sort(&models,"context",SortDir::Descending);assert_eq!(ui.indices,[2,1,3,0]);
         ui.sort(&models,"limit-requests_per_minute",SortDir::Descending);assert_eq!(ui.indices,[0,1,2,3]);

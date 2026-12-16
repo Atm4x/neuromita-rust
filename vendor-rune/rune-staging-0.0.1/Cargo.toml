@@ -28,36 +28,8 @@ license = "MIT"
 name = "rune_staging"
 path = "src/lib.rs"
 
-[dependencies.wgpu]
-version = "~30.0.1"
-features = [
-    "std",
-    "wgsl",
-]
-default-features = false
-
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["vulkan"]
-default-features = false
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["webgpu"]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["dx12"]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.windows]
-version = "0.62"
-features = ["Win32_Graphics_Direct3D12"]
-
-[target.'cfg(target_vendor = "apple")'.dev-dependencies.wgpu]
-version = "~30.0.1"
-features = ["metal"]
+[dependencies.rune-gpu]
+path = '..\rune-gpu'
 default-features = false
 
 [lints.clippy]

@@ -5,7 +5,7 @@ use neuromita::{
         native_trust::NativeAuthorizedRelease, native_worker_package::{SavedWorkerExecution, WorkerPackagePlan},
         native_worker_weights::{WorkerModelRequest, WorkerWeightsPlan}, native_workflow::NativeWorkflowSnapshot,
         runtime_status::RuntimeSnapshot},
-    audio::{controller::SpeechSessionSnapshot, input_catalog::AudioInputDevice, monitor::MonitorSnapshot},
+    audio::{controller::SpeechSessionObservation, input_catalog::AudioInputDevice, monitor::MonitorSnapshot},
     character::CharacterId, generation::PresetRecord, onboarding::GuideChange,
     presentation::{ChatSelection, ConversationChange, ConversationChangePreview, ConversationSnapshot, PresetSlot},
     remote_voice::RemoteVoicePreset, request::RequestId,
@@ -14,8 +14,13 @@ use neuromita::{
 
 use uuid::Uuid;
 
+#[path = "contracts/capture.rs"]
 pub mod capture;
+#[path = "contracts/dataset.rs"]
 pub mod dataset;
+#[cfg(feature = "rune-ui")]
+#[path = "contracts/game.rs"]
+pub mod game;
 
 pub struct AdministrationSnapshot {
     pub settings: Arc<neuromita::settings::SettingsSnapshot>,
@@ -265,7 +270,10 @@ pub enum Command {
     CheckWorkerUpdates(Option<uuid::Uuid>),
     #[cfg(not(feature = "rune-ui"))]
     BrowseWorkers(WorkerBrowserCommand),
+    #[cfg(not(feature = "rune-ui"))]
     CleanupNativeRuntime,
+    #[cfg(feature = "rune-ui")]
+    CleanupNativeRuntime(uuid::Uuid),
     SelectNativeRevision {
         model_id: String,
         manifest_sha256: String,
@@ -291,16 +299,20 @@ pub enum Command {
         manifest_sha256: String,
         backend: String,
     },
+    #[cfg(not(feature = "rune-ui"))]
     CancelNativePackageInstall,
+    #[cfg(feature = "rune-ui")]
+    CancelNativePackageInstall(uuid::Uuid),
     CancelWorkerRecipe(uuid::Uuid),
     RefreshHardware,
     SectionVisibility(neuromita::settings::SettingsArea, bool),
     HidePrivate(bool),
     StructuredDisplay(neuromita::settings::StructuredDisplayMode),
     SetInterfaceLanguage(neuromita::settings::Language),
+    #[cfg(not(feature = "rune-ui"))]
     Chess(neuromita::presentation::ChessAction),
     #[cfg(feature = "rune-ui")]
-    SeaBattle(CharacterId, Option<(Option<neuromita::games::GameKey>, neuromita::games::UserGameCommand)>),
+    Game(game::Request),
     ChangeGuide {
         request_id: u64,
         change: GuideChange,
@@ -316,9 +328,9 @@ pub enum Command {
     #[cfg(feature = "rune-ui")]
     SelectRoster(uuid::Uuid, ChatOrigin, neuromita::presentation::ChatRoster),
     #[cfg(feature = "rune-ui")]
-    CancelGroup(ChatOrigin),
+    CancelGroup(ChatOrigin, neuromita::presentation::GroupAttemptId),
     #[cfg(feature = "rune-ui")]
-    RetryGroup(ChatOrigin),
+    RetryGroup(ChatOrigin, neuromita::presentation::GroupAttemptId),
     Send(ChatOrigin, String),
     DraftChanged(ChatOrigin, String),
     #[cfg(feature = "rune-ui")]
@@ -342,10 +354,24 @@ pub enum Command {
         usize,
     ),
     Volume(u8),
+    #[cfg(not(feature = "rune-ui"))]
     SpeechSessionEnabled(bool),
+    #[cfg(not(feature = "rune-ui"))]
     ChatSpeechToggle(ChatOrigin, bool),
+    #[cfg(feature = "rune-ui")]
+    ChatSpeechToggle(uuid::Uuid, ChatOrigin, neuromita::audio::controller::SpeechSessionStamp, bool),
+    #[cfg(not(feature = "rune-ui"))]
     SpeechPushToTalk(bool),
+    #[cfg(feature = "rune-ui")]
+    SpeechPushToTalk(SpeechHold),
     MicrophoneTest(bool, String, String),
+}
+
+#[cfg(feature = "rune-ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeechHold {
+    Begin { hold: Uuid, origin: ChatOrigin, session: neuromita::audio::controller::SpeechSessionStamp },
+    End { hold: Uuid },
 }
 
 pub enum WorkerBrowserCommand {
@@ -397,7 +423,7 @@ pub enum WorkerBrowserCommand {
         gpu_luid: Option<String>,
     },
     Stop(uuid::Uuid),
-    StopService(neuromita::ai_runtime::AiService, neuromita::settings::InstalledWorkerReference),
+    StopService(neuromita::ai_runtime::AiService, neuromita::settings::InstalledWorkerReference, uuid::Uuid),
     RemoveWorker { id: String, digest: String, model: Option<String> },
 }
 
@@ -466,20 +492,6 @@ pub enum VoiceSetUpdate {
 }
 
 
-#[cfg(feature = "rune-ui")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SeaBattleView {
-    pub key: Option<neuromita::games::GameKey>,
-    pub board: Option<neuromita::games::GameProjection>,
-}
-
-#[cfg(feature = "rune-ui")]
-impl From<neuromita::games::GameReceipt> for SeaBattleView {
-    fn from(receipt: neuromita::games::GameReceipt) -> Self {
-        Self { key: receipt.key, board: receipt.view }
-    }
-}
-
 pub enum Update {
     #[cfg(feature = "rune-ui")]
     CharacterInspector(uuid::Uuid, CharacterId, Result<InspectorOutcome, String>),
@@ -502,7 +514,12 @@ pub enum Update {
     RemoteVoiceObserved(neuromita::remote_voice::RemoteVoiceConfiguration),
     #[cfg(feature = "rune-ui")]
     RemoteVoiceReceipt(uuid::Uuid, Result<(), String>),
-    SpeechSessionStatus(SpeechSessionSnapshot),
+    #[cfg(not(feature = "rune-ui"))]
+    SpeechSessionStatus(neuromita::audio::controller::SpeechSessionSnapshot),
+    #[cfg(feature = "rune-ui")]
+    SpeechSessionStatus(SpeechSessionObservation),
+    #[cfg(feature = "rune-ui")]
+    ChatSpeechReceipt(uuid::Uuid, ChatOrigin, Result<(), String>),
     MicrophoneTestStatus(MonitorSnapshot),
     SpeechDraft(neuromita::presentation::SpeechDraftSnapshot),
     SpeechPartial(Option<neuromita::audio::transcript_bridge::RoutedPartial>),
@@ -534,12 +551,17 @@ pub enum Update {
     #[cfg(feature = "rune-ui")]
     VoiceSetInventory(Result<Box<neuromita::ai_runtime::voice_set::VoiceSetInventory>, String>),
     NativeError(String),
+    #[cfg(not(feature = "rune-ui"))]
     NativeRuntimeCleaned(Result<usize, String>),
+    #[cfg(feature = "rune-ui")]
+    NativeRuntimeCleaned(uuid::Uuid, Result<usize, String>),
     NativeInstallPlan(Result<neuromita::ai_runtime::native_https::NativeInstallPlan, String>),
     NativeDownloadStatus {
         summary: String,
         percent: i32,
         active: bool,
+        #[cfg(feature = "rune-ui")]
+        cancel_target: Option<uuid::Uuid>,
     },
     Releases(Arc<neuromita::presentation::ReleasesSnapshot>),
     ReleaseError(String),
@@ -578,9 +600,10 @@ pub enum Update {
     RvcSelected(uuid::Uuid, Result<(), String>),
     InterfaceLanguage(neuromita::settings::Language),
     InterfaceLanguageError(String),
+    #[cfg(not(feature = "rune-ui"))]
     Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>, String>),
     #[cfg(feature = "rune-ui")]
-    SeaBattle(CharacterId, bool, Result<(SeaBattleView, Option<String>), String>),
+    Game(game::Scope, game::Observation),
     GuidePersisted {
         request_id: u64,
         change: GuideChange,
@@ -627,6 +650,8 @@ pub enum Update {
     #[cfg(feature = "rune-ui")]
     MessageImage(ChatOrigin, uuid::Uuid, Result<Vec<u8>, String>),
     Error(String),
+    #[cfg(feature = "rune-ui")]
+    GroupActionError(ChatOrigin, neuromita::presentation::GroupAttemptId, String),
     ChatError(ChatOrigin, String),
 }
 
@@ -646,5 +671,14 @@ impl SpeechSelector {
             (Self::VoiceSet(_), Self::VoiceSet(_)) => true,
             _ => false,
         }
+    }
+}
+
+impl Update {
+    pub fn speech_session(observation: SpeechSessionObservation) -> Self {
+        #[cfg(feature = "rune-ui")]
+        { Self::SpeechSessionStatus(observation) }
+        #[cfg(not(feature = "rune-ui"))]
+        { Self::SpeechSessionStatus(observation.snapshot) }
     }
 }

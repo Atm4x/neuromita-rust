@@ -43,6 +43,7 @@ optional = true
 
 [dev-dependencies.rune]
 path = '..\rune'
+features = ["split"]
 default-features = true
 
 [dev-dependencies.serde_json]

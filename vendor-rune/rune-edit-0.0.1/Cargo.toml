@@ -31,11 +31,6 @@ json = ["dep:serde_json"]
 name = "rune_edit"
 path = "src/lib.rs"
 
-[dependencies.parley]
-version = "0.12"
-features = ["std"]
-default-features = false
-
 [dependencies.rune-core]
 path = '..\rune-core'
 default-features = false
