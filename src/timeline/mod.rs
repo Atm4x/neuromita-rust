@@ -283,6 +283,29 @@ impl SessionTimeline {
         self.selection_repository.clone()
     }
 
+    pub(crate) fn unity_session_command(
+        &mut self, command: &str, intent: serde_json::Value,
+    ) -> Result<serde_json::Value, domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &mut self.selection_repository {
+            let response = repository.unity_session_command(command, intent)?;
+            if matches!(command, "prepare" | "reconnect" | "commit") {
+                self.refresh_persistent_timeline(None)?;
+            }
+            return Ok(response);
+        }
+        let _ = (command, intent);
+        Err(domain::TimelineError::Invalid("Unity joint sessions require persistent Timeline storage"))
+    }
+
+    pub(crate) fn assert_gameplay_ready(&self) -> Result<(), domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            repository.unity_gameplay_ready()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn session(&self) -> SessionId {
         self.session
     }
@@ -291,8 +314,8 @@ impl SessionTimeline {
         self.store.owners(self.session)
     }
 
-    /// A session owns one primary instance of every template. Opening a session
-    /// that predates actor identity fails here instead of minting fresh keys.
+    /// Every session must have a persisted primary instance per template.
+    /// Pre-actor SQLite databases are upgraded before the workspace is opened.
     fn require_primary_owners(&self) -> Result<(), domain::TimelineError> {
         let owners = self.store.owners(self.session)?;
         let missing = CharacterId::ALL
@@ -301,7 +324,7 @@ impl SessionTimeline {
         match missing {
             None => Ok(()),
             Some(_) => Err(domain::TimelineError::Storage(
-                "session predates actor identity; open or import a session with primary actors".into(),
+                "session is missing a primary actor".into(),
             )),
         }
     }
@@ -433,6 +456,7 @@ impl SessionTimeline {
         selection: TimelineSelection,
     ) -> Result<TimelineAdmission, domain::TimelineError> {
         self.assert_selection(selection)?;
+        self.assert_gameplay_ready()?;
         Ok(TimelineAdmission {
             selection,
             context_epoch: self.store.context_epoch(self.branch, character)?,
@@ -445,6 +469,7 @@ impl SessionTimeline {
         admission: TimelineAdmission,
     ) -> Result<(), domain::TimelineError> {
         self.assert_selection(admission.selection)?;
+        self.assert_gameplay_ready()?;
         if self.store.context_epoch(self.branch, character)? != admission.context_epoch {
             return Err(domain::TimelineError::ConcurrentWrite);
         }

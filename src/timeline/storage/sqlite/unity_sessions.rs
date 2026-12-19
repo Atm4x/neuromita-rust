@@ -1,0 +1,667 @@
+//! Durable joint Sandbox transitions. Unity owns its world snapshot bytes;
+//! the Timeline owns its snapshot descriptor, branch and decision receipt.
+use super::{
+    BranchId, Connection, EventDraft, EventId, EventKind, IndexedWorld, Receipt,
+    SqliteTimelineRepository, TimelineError, TimelineSelection, TimelineStore, Uuid,
+    advance_revision, branch_info, decode, encode, read_page, read_selection, revision,
+    save_branch, save_indexed_append, select_branch_in_transaction,
+};
+use crate::identity::CharacterId;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub(in crate::timeline) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS timeline_unity_transitions(
+    operation_id TEXT PRIMARY KEY,
+    pending INTEGER NOT NULL CHECK(pending IN (0,1)),
+    receipt_json TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS timeline_one_pending_unity_transition
+    ON timeline_unity_transitions(pending) WHERE pending=1;
+CREATE TABLE IF NOT EXISTS timeline_unity_names(
+    identity TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS timeline_unity_legacy_saves(
+    save_id TEXT PRIMARY KEY,
+    branch_id TEXT NOT NULL REFERENCES timeline_branches(branch_id)
+);
+";
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    snapshot_id: Uuid,
+    sha256: String,
+    version: u8,
+    scene: String,
+}
+impl Snapshot {
+    fn validate(&self) -> Result<(), TimelineError> {
+        if self.version != 1
+            || self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || self.scene.trim().is_empty()
+            || self.scene.chars().count() > 240
+        {
+            return Err(TimelineError::Invalid("invalid Unity snapshot descriptor"));
+        }
+        Ok(())
+    }
+
+    fn wire(&self) -> Value {
+        json!({
+            "version": self.version, "snapshot_id": id(self.snapshot_id), "sha256": self.sha256, "scene": self.scene,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Checkpoint {
+    event: EventId,
+    branch: BranchId,
+    sequence: u64,
+    label: String,
+    snapshot: Snapshot,
+}
+impl Checkpoint {
+    fn wire(&self) -> Value {
+        json!({
+            "checkpoint_id": id(self.event.0), "branch_id": id(self.branch.0),
+            "sequence": self.sequence, "label": self.label, "snapshot": self.snapshot.wire(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Checkpoint,
+    Fork,
+    Resume,
+    SelectBranch,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    Prepared,
+    Committed,
+    Complete,
+    Aborted,
+}
+impl State {
+    fn pending(self) -> bool {
+        matches!(self, Self::Prepared | Self::Committed)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Operation {
+    operation_id: Uuid,
+    intent: Value,
+    kind: Kind,
+    state: State,
+    source: Checkpoint,
+    target: Checkpoint,
+    target_branch: BranchId,
+    target_session: Uuid,
+    staged_generation: u64,
+    source_head: u64,
+    target_head: u64,
+}
+impl Operation {
+    fn wire(&self) -> Value {
+        let mut value = json!({
+            "operation_id": id(self.operation_id), "kind": self.kind, "state": self.state,
+            "source_branch_id": id(self.source.branch.0), "source_snapshot": self.source.snapshot.wire(),
+            "target_branch_id": id(self.target_branch.0), "target_session_id": id(self.target_session),
+            "source": self.source.wire(), "target": self.target.wire(),
+            "reconnect": self.intent["command"] == "reconnect",
+        });
+        if self.kind == Kind::SelectBranch {
+            value["selection_style"] = json!("existing_branch");
+            value["unity_world"] = json!("preserve");
+        }
+        value
+    }
+}
+
+#[derive(Deserialize)]
+struct Prepare {
+    kind: Kind,
+    expected_branch_id: Uuid,
+    snapshot: Snapshot,
+    #[serde(default)]
+    target_branch_id: Option<Uuid>,
+    #[serde(default)]
+    expected_target_session_id: Option<Uuid>,
+    #[serde(default)]
+    checkpoint_id: Option<Uuid>,
+    #[serde(default)]
+    source_kind: Option<String>,
+    #[serde(default)]
+    legacy_save_id: Option<String>,
+    #[serde(default)]
+    runtime_events: BTreeMap<CharacterId, Vec<String>>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn invalid(reason: &'static str) -> TimelineError {
+    TimelineError::Invalid(reason)
+}
+
+fn id(uuid: Uuid) -> String {
+    uuid.simple().to_string()
+}
+
+fn input_id(intent: &Value, field: &str) -> Result<Uuid, TimelineError> {
+    intent
+        .get(field)
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| invalid("invalid Unity operation identity"))
+}
+
+fn current_selection(connection: &Connection) -> Result<TimelineSelection, TimelineError> {
+    read_selection(connection)?.ok_or(TimelineError::NotFound)
+}
+
+fn pending(connection: &Connection) -> Result<Option<Operation>, TimelineError> {
+    let rows = connection.query(
+        "SELECT receipt_json FROM timeline_unity_transitions WHERE pending=1",
+        &[],
+    )?;
+    rows.first().map(|row| decode(&row[0])).transpose()
+}
+
+fn find_operation(
+    connection: &Connection,
+    operation_id: Uuid,
+) -> Result<Option<Operation>, TimelineError> {
+    let rows = connection.query(
+        "SELECT receipt_json FROM timeline_unity_transitions WHERE operation_id=?",
+        &[&id(operation_id)],
+    )?;
+    rows.first().map(|row| decode(&row[0])).transpose()
+}
+
+fn save_operation(connection: &Connection, operation: &Operation) -> Result<(), TimelineError> {
+    connection.write(
+        "INSERT INTO timeline_unity_transitions(operation_id,pending,receipt_json) VALUES(?,?,?)
+         ON CONFLICT(operation_id) DO UPDATE SET pending=excluded.pending,receipt_json=excluded.receipt_json",
+        &[&id(operation.operation_id), if operation.state.pending() { "1" } else { "0" }, &encode(operation)?],
+    )
+}
+
+fn ensure_ready(connection: &Connection) -> Result<(), TimelineError> {
+    let rows = connection.query(
+        "SELECT 1 FROM timeline_unity_transitions WHERE pending=1",
+        &[],
+    )?;
+    if rows.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid("Unity session transition requires reconciliation"))
+    }
+}
+
+pub(super) fn guard_gameplay(connection: &Connection) -> Result<(), TimelineError> {
+    ensure_ready(connection)
+}
+
+fn checkpoint_records(
+    connection: &Connection,
+    branch: BranchId,
+) -> Result<Vec<Checkpoint>, TimelineError> {
+    let rows = connection.query(
+        "SELECT fact_json FROM timeline_events WHERE branch_id=? AND json_extract(fact_json, '$.draft.payload.snapshot_owner')='unity' ORDER BY sequence DESC",
+        &[&branch.0.to_string()],
+    )?;
+    rows.into_iter()
+        .map(|row| {
+            let fact: super::TimelineFact = decode(&row[0])?;
+            if fact.branch_id != branch || fact.draft.kind != EventKind::Checkpoint {
+                return Err(invalid("invalid joint checkpoint record"));
+            }
+            let snapshot: Snapshot = decode(&fact.draft.payload["snapshot"].to_string())?;
+            snapshot.validate()?;
+            let label = fact.draft.payload["label"]
+                .as_str()
+                .ok_or_else(|| invalid("invalid joint checkpoint label"))?;
+            Ok(Checkpoint {
+                event: fact.draft.id,
+                branch,
+                sequence: fact.sequence,
+                label: label.to_owned(),
+                snapshot,
+            })
+        })
+        .collect()
+}
+
+fn write_checkpoint(
+    connection: &Connection,
+    branch: BranchId,
+    name: String,
+    snapshot: Snapshot,
+    events: BTreeMap<CharacterId, Vec<String>>,
+    key: &str,
+) -> Result<Checkpoint, TimelineError> {
+    let previous = branch_info(connection, branch)?;
+    let mut drafts = Vec::new();
+    if events.len() > CharacterId::ALL.len()
+        || events.values().any(|messages| {
+            messages.len() > 30 || messages.iter().any(|text| text.chars().count() > 600)
+        })
+    {
+        return Err(invalid("invalid buffered Unity events"));
+    }
+    for (character, messages) in events {
+        for text in messages {
+            let mut draft = EventDraft::new(EventKind::UnityEvent);
+            draft.observers.insert(character);
+            draft.payload.insert("text".into(), json!(text));
+            drafts.push(draft);
+        }
+    }
+    let mut draft = EventDraft::new(EventKind::Checkpoint);
+    draft.payload.insert("snapshot".into(), json!(snapshot));
+    draft
+        .payload
+        .insert("snapshot_owner".into(), json!("unity"));
+    draft.payload.insert("label".into(), json!(name));
+    let event = draft.id;
+    drafts.push(draft);
+    let world = IndexedWorld::new(connection, branch)?;
+    let facts = TimelineStore::validate_batch(previous, previous.head_sequence, &drafts, &world)?;
+    let sequence = facts.last().ok_or(TimelineError::NotFound)?.sequence;
+    let receipt = Receipt::new(json!({"type": "joint_unity_checkpoint"}), drafts, facts);
+    save_indexed_append(connection, branch, previous.head_sequence, key, &receipt)?;
+    Ok(Checkpoint {
+        event,
+        branch,
+        sequence,
+        label: name,
+        snapshot,
+    })
+}
+
+fn newest_checkpoint(
+    connection: &Connection,
+    branch: BranchId,
+) -> Result<Checkpoint, TimelineError> {
+    checkpoint_records(connection, branch)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| invalid("branch has no joint Unity checkpoint"))
+}
+
+fn validate_name(name: &str) -> Result<&str, TimelineError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err(invalid("session name must contain 1 to 120 characters"));
+    }
+    Ok(name)
+}
+
+fn set_name(connection: &Connection, identity: Uuid, name: &str) -> Result<(), TimelineError> {
+    connection.write(
+        "INSERT INTO timeline_unity_names(identity,value) VALUES(?,?)
+         ON CONFLICT(identity) DO UPDATE SET value=excluded.value",
+        &[&identity.to_string(), validate_name(name)?],
+    )
+}
+
+fn bind_legacy(connection: &Connection, save: &str, branch: BranchId) -> Result<(), TimelineError> {
+    if save.trim().is_empty() || save.len() > 128 || save.chars().any(char::is_control) {
+        return Err(invalid("invalid legacy Unity save id"));
+    }
+    let existing = connection.query(
+        "SELECT branch_id FROM timeline_unity_legacy_saves WHERE save_id=?",
+        &[save],
+    )?;
+    let branch = branch.0.to_string();
+    match existing.as_slice() {
+        [] => connection.write(
+            "INSERT INTO timeline_unity_legacy_saves(save_id,branch_id) VALUES(?,?)",
+            &[save, &branch],
+        ),
+        [row] if row[0] == branch => Ok(()),
+        _ => Err(TimelineError::Conflict),
+    }
+}
+
+impl SqliteTimelineRepository {
+    pub(in crate::timeline) fn unity_gameplay_ready(&self) -> Result<(), TimelineError> {
+        self.read_snapshot(guard_gameplay)
+    }
+
+    pub(in crate::timeline) fn unity_session_command(
+        &mut self,
+        command: &str,
+        mut intent: Value,
+    ) -> Result<Value, TimelineError> {
+        if let Some(fields) = intent.as_object_mut() {
+            fields.remove("req_id");
+            fields.remove("action");
+        }
+        match command {
+            "catalog" => self.read_snapshot(catalog),
+            "hardcore_readiness" => self.read_snapshot(readiness),
+            "status" => {
+                let operation_id = input_id(&intent, "operation_id")?;
+                self.read_snapshot(|connection| {
+                    Ok(match find_operation(connection, operation_id)? {
+                        Some(operation) => operation.wire(),
+                        None => json!({"operation_id": id(operation_id), "state": "unknown"}),
+                    })
+                })
+            }
+            "rename" => {
+                self.unity_write(|connection| {
+                    ensure_ready(connection)?;
+                    let identity = input_id(&intent, "identity")?;
+                    if connection.query(
+                    "SELECT 1 FROM timeline_branches WHERE branch_id=? OR session_id=? LIMIT 1",
+                    &[&identity.to_string(), &identity.to_string()],
+                )?.is_empty() {
+                    return Err(TimelineError::NotFound);
+                }
+                    let name = intent["name"]
+                        .as_str()
+                        .ok_or_else(|| invalid("invalid Unity session name"))?;
+                    set_name(connection, identity, name)?;
+                    Ok((catalog(connection)?, true))
+                })
+            }
+            "prepare" | "reconnect" => {
+                self.unity_write(|connection| prepare(connection, intent, command == "reconnect"))
+            }
+            "commit" | "ack" | "abort" => self.unity_write(|connection| {
+                let operation_id = input_id(&intent, "operation_id")?;
+                advance(connection, operation_id, command)
+            }),
+            _ => Err(invalid("Unity session command is unavailable")),
+        }
+    }
+
+    fn unity_write(
+        &mut self,
+        work: impl FnOnce(&Connection) -> Result<(Value, bool), TimelineError>,
+    ) -> Result<Value, TimelineError> {
+        let connection = self.connection()?;
+        connection.exec("BEGIN IMMEDIATE")?;
+        let result = work(&connection).and_then(|(value, changed)| {
+            if changed {
+                advance_revision(&connection, revision(&connection)?)?;
+            }
+            Ok((value, changed))
+        });
+        match result {
+            Ok((value, changed)) => {
+                self.commit_observed(&connection, changed)?;
+                Ok(value)
+            }
+            Err(error) => {
+                connection.exec("ROLLBACK")?;
+                Err(error)
+            }
+        }
+    }
+}
+
+fn catalog(connection: &Connection) -> Result<Value, TimelineError> {
+    let active = current_selection(connection)?;
+    let names = connection
+        .query("SELECT identity,value FROM timeline_unity_names", &[])?
+        .into_iter()
+        .map(|mut row| (row.remove(0), row.remove(0)))
+        .collect::<BTreeMap<_, _>>();
+    let rows = connection.query(
+        "SELECT branch_id FROM timeline_branches ORDER BY branch_id",
+        &[],
+    )?;
+    let mut branches = Vec::with_capacity(rows.len());
+    for row in rows {
+        let branch = branch_info(connection, BranchId(super::parse_uuid(&row[0])?))?;
+        let checkpoints = checkpoint_records(connection, branch.id)?;
+        let legacy = connection.query(
+            "SELECT save_id FROM timeline_unity_legacy_saves WHERE branch_id=? ORDER BY save_id LIMIT 1",
+            &[&row[0]],
+        )?;
+        let branch_name = names.get(&row[0]).map(String::as_str).unwrap_or_else(|| {
+            if branch.parent.is_none() {
+                "Основная ветка"
+            } else {
+                "Ответвление"
+            }
+        });
+        let session_name = names
+            .get(&branch.session_id.0.to_string())
+            .map_or("Песочница", String::as_str);
+        branches.push(json!({
+            "branch_id": id(branch.id.0), "session_id": id(branch.session_id.0),
+            "parent_branch_id": branch.parent.map(|parent| id(parent.0)),
+            "head_sequence": branch.head_sequence, "fork_sequence": branch.fork_sequence,
+            "checkpoints": checkpoints.iter().map(Checkpoint::wire).collect::<Vec<_>>(),
+            "name": branch_name, "session_name": session_name, "game_mode": "sandbox", "game_over": false,
+            "legacy_save_id": legacy.first().map(|row| &row[0]),
+        }));
+    }
+    Ok(json!({
+        "active_branch_id": id(active.branch_id.0), "branches": branches,
+        "pending": pending(connection)?.as_ref().map(Operation::wire),
+    }))
+}
+
+fn readiness(connection: &Connection) -> Result<Value, TimelineError> {
+    let active = branch_info(connection, current_selection(connection)?.branch_id)?;
+    Ok(json!({
+        "contract_version": 1, "active_session_id": id(active.session_id.0), "active_branch_id": id(active.id.0),
+        "active_mode": "sandbox", "active_game_over": false, "critical_pending": pending(connection)?.is_some(),
+        "capabilities": {}, "memory_state": "unknown",
+    }))
+}
+
+fn prepare(
+    connection: &Connection,
+    intent: Value,
+    reconnect: bool,
+) -> Result<(Value, bool), TimelineError> {
+    let operation_id = input_id(&intent, "operation_id")?;
+    if let Some(operation) = find_operation(connection, operation_id)? {
+        return if operation.intent == intent {
+            Ok((operation.wire(), false))
+        } else {
+            Err(TimelineError::Conflict)
+        };
+    }
+    ensure_ready(connection)?;
+    let request = Prepare::deserialize(&intent).map_err(|_| invalid("invalid Unity transition"))?;
+    request.snapshot.validate()?;
+    let selection = current_selection(connection)?;
+    let active = branch_info(connection, selection.branch_id)?;
+    if active.id.0 != request.expected_branch_id {
+        return Err(TimelineError::ConcurrentWrite);
+    }
+    if request.snapshot.scene == "SceneMenu" || request.source_kind.is_some() {
+        return Err(invalid(
+            "Sandbox transitions require a verified playable world",
+        ));
+    }
+    if let Some(name) = request.name.as_deref() {
+        validate_name(name)?;
+    }
+    let label = request.label.as_deref().unwrap_or("Контрольная точка");
+    let label = validate_name(label)?.to_owned();
+    let source = if reconnect {
+        if !matches!(request.kind, Kind::Resume | Kind::Fork)
+            || request.target_branch_id.is_some()
+            || request.checkpoint_id.is_some()
+            || !request.runtime_events.is_empty()
+        {
+            return Err(invalid(
+                "reconnect requires resume or fork on the active branch",
+            ));
+        }
+        checkpoint_records(connection, active.id)?
+            .into_iter()
+            .find(|item| item.snapshot == request.snapshot)
+            .ok_or_else(|| invalid("the saved world has no joint Rust checkpoint"))?
+    } else {
+        let source = write_checkpoint(
+            connection,
+            active.id,
+            label,
+            request.snapshot,
+            request.runtime_events,
+            &format!("unity:source:{operation_id}"),
+        )?;
+        if let Some(legacy) = request.legacy_save_id.as_deref() {
+            bind_legacy(connection, legacy, active.id)?;
+        }
+        source
+    };
+    let requested = request.target_branch_id.map(BranchId).unwrap_or(active.id);
+    let selected = branch_info(connection, requested)?;
+    if selected.session_id != active.session_id
+        || request
+            .expected_target_session_id
+            .is_some_and(|session| session != selected.session_id.0)
+    {
+        return Err(invalid("target belongs to another session"));
+    }
+    let target = match request.kind {
+        Kind::Checkpoint | Kind::Fork
+            if !reconnect && request.checkpoint_id.is_none() && requested == active.id =>
+        {
+            source.clone()
+        }
+        Kind::Resume | Kind::Fork if reconnect => source.clone(),
+        Kind::Resume | Kind::SelectBranch => {
+            if request.kind == Kind::SelectBranch && requested == active.id {
+                return Err(invalid(
+                    "selecting a branch requires another existing branch",
+                ));
+            }
+            let checkpoint = newest_checkpoint(connection, requested)?;
+            if request
+                .checkpoint_id
+                .is_some_and(|id| checkpoint.event.0 != id)
+            {
+                return Err(invalid("resume requires the last joint checkpoint"));
+            }
+            checkpoint
+        }
+        Kind::Fork => {
+            let expected = request
+                .checkpoint_id
+                .ok_or_else(|| invalid("fork requires a joint checkpoint"))?;
+            checkpoint_records(connection, requested)?
+                .into_iter()
+                .find(|item| item.event.0 == expected)
+                .ok_or_else(|| invalid("unknown joint checkpoint"))?
+        }
+        Kind::Checkpoint => return Err(invalid("checkpoint must target the active branch")),
+    };
+    let target_head = branch_info(connection, target.branch)?.head_sequence;
+    let source_head = branch_info(connection, active.id)?.head_sequence;
+    if request.kind == Kind::Resume
+        && read_page(
+            connection,
+            target.branch,
+            target.sequence,
+            None,
+            i64::MAX as usize,
+            None,
+        )?
+        .iter()
+        .any(|fact| fact.draft.kind != EventKind::Checkpoint)
+    {
+        return Err(invalid(
+            "saved world precedes later events; fork to retain that future",
+        ));
+    }
+    let target_branch = if request.kind == Kind::Fork {
+        BranchId(Uuid::new_v4())
+    } else {
+        target.branch
+    };
+    let staged = select_branch_in_transaction(connection, active.id, Some(selection))?;
+    let operation = Operation {
+        operation_id,
+        intent,
+        kind: request.kind,
+        state: State::Prepared,
+        source,
+        target,
+        target_branch,
+        target_session: active.session_id.0,
+        staged_generation: staged.generation,
+        source_head,
+        target_head,
+    };
+    save_operation(connection, &operation)?;
+    Ok((operation.wire(), true))
+}
+
+fn advance(
+    connection: &Connection,
+    identity: Uuid,
+    command: &str,
+) -> Result<(Value, bool), TimelineError> {
+    let mut operation = find_operation(connection, identity)?.ok_or(TimelineError::NotFound)?;
+    match (command, operation.state) {
+        ("commit", State::Prepared) => {
+            let expected = TimelineSelection {
+                branch_id: operation.source.branch,
+                generation: operation.staged_generation,
+            };
+            if current_selection(connection)? != expected
+                || branch_info(connection, operation.source.branch)?.head_sequence
+                    != operation.source_head
+                || branch_info(connection, operation.target.branch)?.head_sequence
+                    != operation.target_head
+            {
+                return Err(TimelineError::ConcurrentWrite);
+            }
+            if operation.kind == Kind::Fork {
+                let mut store = super::load(connection)?;
+                store.fork(
+                    operation.target.branch,
+                    operation.target.event,
+                    operation.target_branch,
+                )?;
+                save_branch(connection, &store, operation.target_branch)?;
+                write_checkpoint(
+                    connection,
+                    operation.target_branch,
+                    "Начало ветки".into(),
+                    operation.target.snapshot.clone(),
+                    BTreeMap::new(),
+                    &format!("unity:target:{identity}"),
+                )?;
+                let name = operation.intent["name"].as_str().unwrap_or("Ответвление");
+                set_name(connection, operation.target_branch.0, name)?;
+            }
+            select_branch_in_transaction(connection, operation.target_branch, Some(expected))?;
+            operation.state = State::Committed;
+        }
+        ("ack", State::Committed) => operation.state = State::Complete,
+        ("abort", State::Prepared) => operation.state = State::Aborted,
+        ("commit", State::Committed | State::Complete)
+        | ("ack", State::Complete | State::Aborted)
+        | ("abort", State::Aborted) => return Ok((operation.wire(), false)),
+        _ => return Err(TimelineError::Conflict),
+    }
+    save_operation(connection, &operation)?;
+    Ok((operation.wire(), true))
+}

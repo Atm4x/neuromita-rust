@@ -316,6 +316,14 @@ impl StructuredResponse {
         &self,
         policy: ModelMemoryAddPolicy,
     ) -> Result<Vec<ResponseEffect>, GenerationError> {
+        self.proposed_effects_for(policy, crate::game_context::GameExecutor::Native)
+    }
+
+    pub(crate) fn proposed_effects_for(
+        &self,
+        policy: ModelMemoryAddPolicy,
+        executor: crate::game_context::GameExecutor,
+    ) -> Result<Vec<ResponseEffect>, GenerationError> {
         policy.validate()?;
         let change = CharacterStateDelta {
             attitude: self.attitude_change,
@@ -333,9 +341,11 @@ impl StructuredResponse {
         if !memory.is_empty() {
             effects.push(ResponseEffect::MutateMemory(memory));
         }
-        let game = self.game_actions()?;
-        if !game.is_empty() {
-            effects.push(ResponseEffect::Game(game));
+        if executor == crate::game_context::GameExecutor::Native {
+            let game = self.game_actions()?;
+            if !game.is_empty() {
+                effects.push(ResponseEffect::Game(game));
+            }
         }
         let reminders = self.reminder_requests()?;
         if !reminders.is_empty() {
@@ -422,10 +432,17 @@ impl StructuredResponse {
     }
 
     pub fn ensure_supported_effects(&self) -> Result<(), GenerationError> {
-        if self
-            .segments
-            .iter()
-            .any(ResponseSegment::has_unsupported_non_game_content)
+        self.ensure_supported_effects_for(crate::game_context::GameExecutor::Native)
+    }
+
+    pub(crate) fn ensure_supported_effects_for(
+        &self,
+        executor: crate::game_context::GameExecutor,
+    ) -> Result<(), GenerationError> {
+        use crate::game_context::GameExecutor;
+
+        if (executor == GameExecutor::Native
+            && self.segments.iter().any(ResponseSegment::has_unsupported_non_game_content))
             || self.image_description.is_some()
             || self.secret_exposed.is_some()
             || self.entities.is_some()
@@ -436,7 +453,20 @@ impl StructuredResponse {
                 "structured response contains fields without an enabled executor".into(),
             ));
         }
-        self.game_actions()?;
+        match executor {
+            GameExecutor::Native => { self.game_actions()?; }
+            GameExecutor::Unity => {
+                if self.segments.len() > 64
+                    || self.segments.iter().any(|segment| {
+                        segment.intents.len() > 24
+                            || segment.intents.iter().any(|intent| intent.kind.len() > 128)
+                    })
+                    || serde_json::to_vec(&self.segments).map_or(true, |data| data.len() > 64 * 1024)
+                {
+                    return Err(GenerationError::Response("Unity response exceeds action limits".into()));
+                }
+            }
+        }
         self.reminder_requests()?;
         Ok(())
     }

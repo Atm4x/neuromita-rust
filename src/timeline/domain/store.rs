@@ -597,6 +597,9 @@ impl TimelineStore {
                 receipts: HashMap::new(),
             },
         );
+        for template in CharacterId::ALL {
+            self.ensure_primary_owner(session_id, template)?;
+        }
         self.publish_commit();
         Ok(info)
     }

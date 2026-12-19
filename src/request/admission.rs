@@ -227,6 +227,12 @@ impl ChatApiState {
         &self, character: CharacterId, message: ConversationMessage, fence: TimelineFence,
     ) -> Result<RequestHandle, SubmitError> {
         let request = super::ReplyRequest::new(character, message.id, super::RequestSource::Presenter);
+        self.reply_with_input(request, message, fence)
+    }
+
+    pub(crate) fn reply_with_input(
+        &self, request: super::ReplyRequest, message: ConversationMessage, fence: TimelineFence,
+    ) -> Result<RequestHandle, SubmitError> {
         self.submit(request, Submission::NewReply { message, fence })
     }
 

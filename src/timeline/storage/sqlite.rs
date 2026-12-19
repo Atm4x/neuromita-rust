@@ -22,6 +22,7 @@ use crate::timeline::{
 mod backup;
 mod maintenance;
 mod native;
+mod unity_sessions;
 pub use backup::{VerifiedTimelineBackup, VerifiedTimelineRestore};
 pub use maintenance::{DerivedIndexDrift, DerivedIndexPreview};
 use native::Connection;
@@ -31,6 +32,8 @@ enum ForkAnchor<'a> {
     PlayerInput(EventId, CharacterId),
     Regenerate(&'a RegenerateAdmissionReceipt),
 }
+
+const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS timeline_schema(version INTEGER NOT NULL);
@@ -228,7 +231,7 @@ impl SqliteTimelineRepository {
                     let session = SessionId::new();
                     let root = BranchId::new();
                     store.create_session(session, root)?;
-                    save_branch(connection, store, root)?;
+                    save_session_root(connection, store, session, root)?;
                     Ok((session, root))
                 }
                 [row] => Ok((SessionId(parse_uuid(&row[0])?), BranchId(parse_uuid(&row[1])?))),
@@ -250,25 +253,37 @@ impl SqliteTimelineRepository {
         conn.exec("PRAGMA journal_mode = WAL")?;
         conn.exec("BEGIN IMMEDIATE")?;
         let result = (|| {
-            conn.exec(SCHEMA)?;
-            let actor_columns = conn.query("SELECT name FROM pragma_table_info('timeline_actors')", &[])?;
-            if !actor_columns.iter().any(|row| row[0] == "role") {
-                return Err(storage(
-                    "timeline_actors predates actor roles; open a new session instead",
-                ));
+            let actor_columns =
+                conn.query("SELECT name FROM pragma_table_info('timeline_actors')", &[])?;
+            let had_actors = !actor_columns.is_empty();
+            if had_actors && !actor_columns.iter().any(|row| row[0] == "role") {
+                return Err(storage("timeline_actors has no explicit actor roles"));
             }
+            conn.exec(SCHEMA)?;
+            conn.exec(unity_sessions::SCHEMA)?;
             let versions = conn.query("SELECT version FROM timeline_schema", &[])?;
             match versions.as_slice() {
-                [] => conn.write("INSERT INTO timeline_schema(version) VALUES('2')", &[]),
-                [version] if version[0] == "2" => Ok(()),
-                [version] if version[0] == "1" => {
-                    for row in conn.query(
-                        "SELECT fact_json FROM timeline_events ORDER BY branch_id,sequence",
-                        &[],
-                    )? {
-                        index_fact(&conn, &decode::<TimelineFact>(&row[0])?)?;
+                [] => conn.write(
+                    "INSERT INTO timeline_schema(version) VALUES(?)",
+                    &[SCHEMA_VERSION],
+                ),
+                [version] if version[0] == SCHEMA_VERSION && had_actors => Ok(()),
+                [version] if version[0] == SCHEMA_VERSION => {
+                    Err(storage("timeline_actors is missing from an actor-aware database"))
+                }
+                [version] if matches!(version[0].as_str(), "1" | "2") => {
+                    if version[0] == "1" {
+                        for row in conn.query(
+                            "SELECT fact_json FROM timeline_events ORDER BY branch_id,sequence",
+                            &[],
+                        )? {
+                            index_fact(&conn, &decode::<TimelineFact>(&row[0])?)?;
+                        }
                     }
-                    conn.write("UPDATE timeline_schema SET version='2'", &[])
+                    if !had_actors {
+                        migrate_template_sessions_to_actors(&conn)?;
+                    }
+                    conn.write("UPDATE timeline_schema SET version=?", &[SCHEMA_VERSION])
                 }
                 _ => Err(storage("unsupported timeline schema version")),
             }
@@ -479,6 +494,7 @@ impl SqliteTimelineRepository {
         let connection = Connection::open_existing(&self.path)?;
         connection.exec("BEGIN IMMEDIATE")?;
         let validation = (|| {
+            unity_sessions::guard_gameplay(&connection)?;
             if read_selection(&connection)? != Some(turn.selection) {
                 return Err(TimelineError::ConcurrentWrite);
             }
@@ -807,6 +823,33 @@ fn insert_actor(connection: &Connection, owner: CharacterOwner) -> Result<(), Ti
     Ok(())
 }
 
+fn save_session_root(
+    connection: &Connection,
+    store: &TimelineStore,
+    session: SessionId,
+    root: BranchId,
+) -> Result<(), TimelineError> {
+    save_branch(connection, store, root)?;
+    for owner in store.owners(session) {
+        insert_actor(connection, *owner)?;
+    }
+    Ok(())
+}
+
+fn migrate_template_sessions_to_actors(connection: &Connection) -> Result<(), TimelineError> {
+    for row in connection.query(
+        "SELECT session_id FROM timeline_branches WHERE parent_id IS NULL ORDER BY session_id",
+        &[],
+    )? {
+        let session = SessionId(parse_uuid(&row[0])?);
+        for template in CharacterId::ALL {
+            let key = ActorKey::new(session, ActorId::new());
+            insert_actor(connection, CharacterOwner::primary(key, template))?;
+        }
+    }
+    Ok(())
+}
+
 fn revision(connection: &Connection) -> Result<u64, TimelineError> {
     let rows = connection.query("SELECT revision FROM timeline_revision WHERE slot=1", &[])?;
     let [row] = rows.as_slice() else {
@@ -857,7 +900,7 @@ fn branch_info(connection: &Connection, branch: BranchId) -> Result<BranchInfo, 
 }
 
 fn checked_asset_snapshot(connection: &Connection) -> Result<TimelineStore, TimelineError> {
-    if connection.query("SELECT version FROM timeline_schema", &[])? != [vec!["2".to_owned()]] {
+    if connection.query("SELECT version FROM timeline_schema", &[])? != [vec![SCHEMA_VERSION.to_owned()]] {
         return Err(storage("unsupported timeline schema version"));
     }
     backup::verify_sqlite_integrity(connection)?;
@@ -1456,6 +1499,7 @@ impl SqliteTimelineRepository {
             let current_revision = revision(&connection)?;
             let info = branch_info(&connection, branch)?;
             if let Some(guard) = guard {
+                unity_sessions::guard_gameplay(&connection)?;
                 let current = read_selection(&connection)?;
                 if current
                     != Some(TimelineSelection {
@@ -1580,10 +1624,7 @@ impl TimelineRepository for SqliteTimelineRepository {
             let already_exists = store.branch(root).is_ok();
             let info = store.create_session(session, root)?;
             if !already_exists {
-                save_branch(connection, store, root)?;
-                for owner in store.owners(session) {
-                    insert_actor(connection, *owner)?;
-                }
+                save_session_root(connection, store, session, root)?;
             }
             Ok(info)
         })
@@ -3151,6 +3192,105 @@ mod tests {
             reopened.owners(second).unwrap().len(),
             CharacterId::ALL.len()
         );
+    }
+
+    #[test]
+    fn unity_fork_recovers_across_restarts_without_discarding_the_parent_future() {
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (session, root) = repo.open_or_create_session().unwrap();
+        repo.select_branch(root, None).unwrap();
+        let first = Uuid::new_v4();
+        let snapshot = |label: &str| json!({
+            "version": 1, "snapshot_id": Uuid::new_v4(), "sha256": "a".repeat(64), "scene": label,
+        });
+        let sandbox = snapshot("KindHouse");
+        let checkpoint = repo.unity_session_command("prepare", json!({
+            "command":"prepare", "operation_id":first, "kind":"checkpoint",
+            "expected_branch_id":root.0, "snapshot":sandbox,
+        })).unwrap();
+        for command in ["commit", "ack"] {
+            repo.unity_session_command(command, json!({"operation_id":first})).unwrap();
+        }
+        let later = EventDraft::new(EventKind::UnityEvent);
+        let later_id = later.id;
+        let head = repo.branch(root).unwrap().head_sequence;
+        repo.append(root, head, "future", json!({}), vec![later]).unwrap();
+
+        let fork = Uuid::new_v4();
+        let intent = json!({
+            "command":"prepare", "operation_id":fork, "kind":"fork",
+            "expected_branch_id":root.0, "snapshot":snapshot("KindHouse"),
+            "checkpoint_id":checkpoint["target"]["checkpoint_id"],
+        });
+        let prepared = repo.unity_session_command("prepare", intent.clone()).unwrap();
+        let child = BranchId(Uuid::parse_str(prepared["target_branch_id"].as_str().unwrap()).unwrap());
+        assert_eq!(repo.branch(root).unwrap().head_sequence, head + 2);
+        assert!(repo.unity_gameplay_ready().is_err());
+        drop(repo);
+
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(repo.unity_session_command("prepare", intent).unwrap(), prepared);
+        let committed = repo.unity_session_command("commit", json!({"operation_id":fork})).unwrap();
+        assert_eq!(committed["state"], "committed");
+        assert_eq!(repo.selection().unwrap().unwrap().branch_id, child);
+        assert!(repo.event(child, later_id).is_err());
+        assert!(repo.event(root, later_id).is_ok());
+        assert!(repo.unity_gameplay_ready().is_err());
+        let child_head = repo.branch(child).unwrap().head_sequence;
+        drop(repo);
+
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(repo.unity_session_command("status", json!({"operation_id":fork})).unwrap(), committed);
+        assert_eq!(repo.unity_session_command("commit", json!({"operation_id":fork})).unwrap(), committed);
+        assert_eq!(repo.branch(child).unwrap().head_sequence, child_head);
+        repo.unity_session_command("ack", json!({"operation_id":fork})).unwrap();
+        assert!(repo.unity_gameplay_ready().is_ok());
+
+        let select = Uuid::new_v4();
+        let parent_head = repo.branch(root).unwrap().head_sequence;
+        let selecting = repo.unity_session_command("prepare", json!({
+            "command":"prepare", "operation_id":select, "kind":"select_branch",
+            "expected_branch_id":child.0, "target_branch_id":root.0,
+            "expected_target_session_id":session.0, "snapshot":snapshot("KindHouse"),
+        })).unwrap();
+        assert_eq!(selecting["unity_world"], "preserve");
+        for command in ["commit", "ack"] {
+            repo.unity_session_command(command, json!({"operation_id":select})).unwrap();
+        }
+        assert_eq!(repo.selection().unwrap().unwrap().branch_id, root);
+        assert_eq!(repo.branch(root).unwrap().head_sequence, parent_head);
+        assert!(repo.event(root, later_id).is_ok());
+    }
+
+    #[test]
+    fn opening_pre_actor_database_preserves_facts_and_assigns_stable_primary_actors() {
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (session, root) = repo.open_or_create_session().unwrap();
+        assert_eq!(repo.owners(session).unwrap().len(), CharacterId::ALL.len());
+        let selection = repo.select_branch(root, None).unwrap();
+        let facts = repo.append(
+            root, 0, "legacy",
+            json!({}), vec![EventDraft::new(EventKind::UnityEvent)],
+        ).unwrap();
+        let previous_revision = revision(&Connection::open(&db.0).unwrap()).unwrap();
+        drop(repo);
+        Connection::open(&db.0).unwrap().exec(
+            "BEGIN; DROP TABLE timeline_actors; UPDATE timeline_schema SET version=2; COMMIT;",
+        ).unwrap();
+
+        let repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(repo.world(root).unwrap(), facts);
+        assert_eq!(repo.selection().unwrap(), Some(selection));
+        assert_eq!(revision(&Connection::open(&db.0).unwrap()).unwrap(), previous_revision);
+        let owners = repo.owners(session).unwrap();
+        assert_eq!(owners.len(), CharacterId::ALL.len());
+        assert!(owners.iter().all(|owner| owner.is_primary()));
+        drop(repo);
+
+        let reopened = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(reopened.owners(session).unwrap(), owners);
     }
 
     #[test]

@@ -418,6 +418,16 @@ impl ResponseSegment {
         segment.commands.clear();
         segment.start_game = None;
         segment.end_game = None;
+        segment.animations.clear();
+        segment.idle_animations.clear();
+        segment.movement_modes.clear();
+        segment.visual_effects.clear();
+        segment.clothes.clear();
+        segment.music.clear();
+        segment.interactions.clear();
+        segment.face_params.clear();
+        segment.intents.clear();
+        segment.allow_sleep = None;
         segment
     }
 }
