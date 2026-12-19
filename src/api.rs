@@ -42,6 +42,14 @@ impl PresetApi {
             .map_err(|_| PresetCatalogError::Unavailable)
     }
 
+    pub fn select_active(expected: Option<u64>, active: Option<PresetId>) -> Result<u64, PresetCatalogError> {
+        Self::catalog()?.select_active(expected, active)
+    }
+
+    pub fn save_profile(character: crate::identity::CharacterId, expected: u64, profile: crate::settings::CharacterSettings) -> Result<u64, PresetCatalogError> {
+        Self::catalog()?.save_profile(character, Some(expected), profile)
+    }
+
     pub fn list() -> Result<Vec<(PresetId, PresetRecord)>, PresetCatalogError> {
         Ok(Self::catalog()?.list())
     }

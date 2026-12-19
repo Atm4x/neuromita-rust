@@ -109,12 +109,12 @@ impl PresetsView {
         impact
     }
 
-    pub fn deletion(&self, id: PresetId, settings_revision: u64) -> Option<crate::settings::PresetDeletion> {
+    pub fn deletion(&self, id: PresetId) -> Option<crate::settings::PresetDeletion> {
         self.records.iter().find(|record| record.id == id)?;
         let configured = self.records.iter().filter(|record| record.configured).map(|record| record.id);
         Some(crate::settings::PresetDeletion {
             id, replacement: PresetCatalog::replacement_for(id, configured),
-            catalog_revision: self.revision, settings_revision,
+            catalog_revision: self.revision,
         })
     }
 }

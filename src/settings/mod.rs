@@ -2,8 +2,6 @@ mod instance_lease;
 mod mcp;
 mod migration;
 mod model;
-mod catalog_binding;
-pub use catalog_binding::PresetDeletion;
 pub use mcp::McpSettings;
 mod speech;
 pub(crate) mod storage;
@@ -99,13 +97,7 @@ pub struct SettingsConfig {
     pub repository: Arc<dyn SettingsRepository>,
 }
 
-enum EditScope {
-    Section(std::any::TypeId),
-    Character(crate::identity::CharacterId),
-}
-
 struct State {
-    character_versions: [u64; crate::identity::CharacterId::ALL.len()],
     initial_revision: u64,
     sections: model::SectionVersions,
     snapshot: Arc<SettingsSnapshot>,
@@ -114,7 +106,6 @@ struct State {
     asr_policy_epoch: u64,
 }
 pub(crate) struct SettingsOwner {
-    catalog: std::sync::OnceLock<Arc<crate::generation::PresetCatalog>>,
     state: Mutex<State>,
     updates: watch::Sender<Arc<SettingsSnapshot>>,
     save: Notify,
@@ -172,24 +163,12 @@ impl SettingsOwner {
             *settings = imported;
         })
     }
-    pub(crate) fn replace_character(
-        &self,
-        character: crate::identity::CharacterId,
-        expected: u64,
-        profile: CharacterSettings,
-    ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
-        self.try_change_owned(Some(expected), Some(EditScope::Character(character)), false, None, |values| {
-            *values.characters.for_character_mut(character) = profile;
-            Ok(())
-        })
-    }
-
     pub(crate) fn replace<T: SettingsSection>(
         &self,
         expected_revision: u64,
         value: T,
     ) -> Result<SectionSnapshot<T>, SettingsError> {
-        let snapshot = self.try_change_owned(Some(expected_revision), Some(EditScope::Section(std::any::TypeId::of::<T>())), false, None, move |settings| {
+        let snapshot = self.try_change_owned(Some(expected_revision), Some(std::any::TypeId::of::<T>()), false, move |settings| {
             value.replace(settings);
             Ok(())
         })?;
@@ -218,7 +197,7 @@ impl SettingsOwner {
         expected: u64,
         edit: impl FnOnce(&mut T),
     ) -> Result<(), SettingsError> {
-        self.try_change_owned(Some(expected), Some(EditScope::Section(std::any::TypeId::of::<T>())), false, None, move |settings| {
+        self.try_change_owned(Some(expected), Some(std::any::TypeId::of::<T>()), false, move |settings| {
             let mut value = T::read(settings);
             edit(&mut value);
             value.replace(settings);
@@ -401,7 +380,7 @@ impl SettingsOwner {
         expected: Option<NativeKnowledgeSelection>,
         next: Option<NativeKnowledgeSelection>,
     ) -> Result<(), SettingsError> {
-        self.try_change_owned(None, None, true, None, |values| {
+        self.try_change_owned(None, None, true, |values| {
             if values.native_knowledge.0 != expected {
                 return Err(SettingsError::Validation(
                     "Knowledge selection changed; refresh and retry".into(),
@@ -418,15 +397,14 @@ impl SettingsOwner {
         expected: Option<u64>,
         change: impl FnOnce(&mut AppSettings) -> Result<(), SettingsError>,
     ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
-        self.try_change_owned(expected, None, false, None, change)
+        self.try_change_owned(expected, None, false, change)
     }
 
     fn try_change_owned(
         &self,
         expected: Option<u64>,
-        scope: Option<EditScope>,
+        scope: Option<std::any::TypeId>,
         knowledge_owner: bool,
-        deletion: Option<PresetDeletion>,
         change: impl FnOnce(&mut AppSettings) -> Result<(), SettingsError>,
     ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
         let mut state = self.state.lock().expect("settings mutex poisoned");
@@ -435,8 +413,7 @@ impl SettingsOwner {
         }
         let last_change = match scope {
             None => state.snapshot.revision,
-            Some(EditScope::Section(key)) => state.sections.last(key, state.initial_revision),
-            Some(EditScope::Character(character)) => state.character_versions[character.index()],
+            Some(key) => state.sections.last(key, state.initial_revision),
         };
         if let Some(expected) = expected
             && (expected > state.snapshot.revision || expected < last_change)
@@ -455,7 +432,7 @@ impl SettingsOwner {
             ));
         }
         values.validate()?;
-        if deletion.is_none() && values == state.snapshot.values {
+        if values == state.snapshot.values {
             return Ok(Arc::clone(&state.snapshot));
         }
         let revision = state
@@ -468,19 +445,6 @@ impl SettingsOwner {
             .ok_or_else(|| SettingsError::Validation("ASR policy epoch exhausted".into()))?;
         let generation = state.save_generation.checked_add(1)
             .ok_or_else(|| SettingsError::Validation("save generation exhausted".into()))?;
-        let assignments = values.assignments();
-        if deletion.is_some() || assignments != state.snapshot.values.assignments() {
-            if let Some(catalog) = self.catalog.get() {
-                let committed = catalog.commit_assignments(assignments, deletion.map(|p| (p.id,p.replacement,p.catalog_revision)))
-                    .map_err(|error| match error {
-                        crate::generation::PresetCatalogError::Storage(message) => SettingsError::Storage(message),
-                        other => SettingsError::Validation(other.to_string()),
-                    })?;
-                values.project_assignments(&committed);
-            } else {
-                return Err(SettingsError::Uninitialized);
-            }
-        }
         let snapshot = Arc::new(SettingsSnapshot {
             closed: false,
             revision,
@@ -490,11 +454,6 @@ impl SettingsOwner {
         });
         let before = Arc::clone(&state.snapshot);
         state.sections.record(&before.values, &snapshot.values, revision);
-        for character in crate::identity::CharacterId::ALL {
-            if before.values.characters.for_character(character) != snapshot.values.characters.for_character(character) {
-                state.character_versions[character.index()] = revision;
-            }
-        }
         state.save_generation = generation;
         state.asr_policy_epoch = asr_policy_epoch;
         state.snapshot = Arc::clone(&snapshot);
@@ -547,9 +506,7 @@ impl SettingsLifecycle {
         let (updates, _) = watch::channel(Arc::clone(&snapshot));
         Ok(Self {
             owner: Arc::new(SettingsOwner {
-                catalog: Default::default(),
                 state: Mutex::new(State {
-                    character_versions: [stored.revision; crate::identity::CharacterId::ALL.len()],
                     initial_revision: stored.revision,
                     sections: Default::default(),
                     snapshot,
@@ -579,11 +536,7 @@ impl SettingsLifecycle {
         };
         let stored = StoredSettings {
             revision: snapshot.revision,
-            settings: {
-                let mut local = snapshot.values.clone();
-                local.project_assignments(&Default::default());
-                local
-            },
+            settings: snapshot.values.clone(),
         };
         let repository = Arc::clone(&self.repository);
         let result = tokio::task::spawn_blocking(move || repository.save_report(&stored))
@@ -645,22 +598,14 @@ mod tests {
             repository: Arc::new(MemorySettingsRepository::new()),
         }).await.unwrap();
         let owner = lifecycle.owner();
-        let original = owner.snapshot::<CharactersSettings>().unwrap();
+        let original = owner.snapshot::<InterfaceSettings>().unwrap();
         owner.edit::<VoiceSettings>(|voice| voice.volume = Volume::new(31).unwrap()).unwrap();
         let mut draft = original.value.clone();
-        draft.crazy.prompt_set = Some("custom".into());
+        draft.font_size += 1;
         let edited = owner.replace(original.revision, draft.clone()).unwrap();
         owner.replace(edited.revision, original.value).unwrap();
         assert!(matches!(owner.replace(original.revision, draft), Err(SettingsError::Conflict { .. })));
         assert_eq!(owner.snapshot::<VoiceSettings>().unwrap().value.volume.get(), 31);
-        let base = owner.snapshot_all().unwrap().revision;
-        let mut profile = CharacterSettings::default();
-        profile.prompt_set = Some("custom".into());
-        use crate::identity::CharacterId::{Crazy, Kind};
-        owner.replace_character(Kind, base, profile.clone()).unwrap();
-        owner.replace_character(Crazy, base, profile.clone()).unwrap();
-        assert!(matches!(owner.replace_character(Crazy, base, CharacterSettings::default()), Err(SettingsError::Conflict { .. })));
-        assert_eq!(owner.snapshot_all().unwrap().values.characters.kind, profile);
     }
 
     #[tokio::test]

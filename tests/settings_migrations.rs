@@ -8,7 +8,7 @@ use neuromita::{
     },
     migration::{Migration, MigrationError, StartupMigration},
     settings::{
-        AppSettings, JsonSettingsRepository, Language, PresetId,
+        AppSettings, JsonSettingsRepository, Language,
         PythonSettingsMigration, RustSettingsMigration, SettingsApi, SettingsConfig, SettingsError,
         SettingsImportFormat, SettingsRepository, SettingsSource, SettingsTransfer,
         SettingsTransferError, StoredSettings, Volume,
@@ -205,7 +205,6 @@ async fn live_import_uses_cas_not_file_revision_and_updates_bindings_and_restart
     imported.settings.voice.volume = Volume::new(31).unwrap();
     imported.settings.interface.language = Language::English;
     imported.settings.capture.jpeg_quality = 65;
-    imported.settings.presets.active = Some(PresetId(17));
     let prepared = SettingsTransfer::new(imported.clone()).unwrap();
     assert!(matches!(
         SettingsApi::import(8, prepared.clone()),
@@ -214,11 +213,10 @@ async fn live_import_uses_cas_not_file_revision_and_updates_bindings_and_restart
             actual: 9
         })
     ));
-    let mut live = record(9).settings;
-    live.presets.active = Some(PresetId(0));
+    let live = record(9).settings;
     assert_eq!(SettingsApi::snapshot_all().unwrap().values, live);
     // Import cannot retarget the running catalog, even through the typed API.
-    imported.settings.presets.active = Some(PresetId(0));
+    assert_eq!(app.presenter().settings.presets.active.get(), Some(neuromita::generation::PresetId(0)));
     let snapshot = SettingsApi::import(9, prepared.clone()).unwrap();
     assert_eq!(snapshot.revision, 10);
     assert_eq!(snapshot.values, imported.settings);
@@ -315,13 +313,13 @@ fn offline_cli_rejects_rust_envelope_as_python_without_modification() {
 
 #[test]
 fn empty_preset_selection_round_trips_without_consuming_an_id() {
-    use neuromita::settings::{PresetId, PresetSettings};
+    use neuromita::generation::{PresetId, PresetAssignments};
 
     for active in [None, Some(PresetId(0)), Some(PresetId(u32::MAX))] {
-        let value = PresetSettings { active };
+        let value = PresetAssignments { active, ..Default::default() };
         let json = serde_json::to_value(&value).unwrap();
         assert_eq!(json["active"], serde_json::json!(active));
-        assert_eq!(serde_json::from_value::<PresetSettings>(json).unwrap(), value);
+        assert_eq!(serde_json::from_value::<PresetAssignments>(json).unwrap(), value);
     }
-    assert!(serde_json::from_str::<PresetSettings>("{}").is_err());
+    assert!(serde_json::from_str::<PresetAssignments>("{}").is_err());
 }

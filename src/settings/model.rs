@@ -5,7 +5,7 @@ use std::{
 };
 
 use super::{SettingsError, SpeechSettings};
-use crate::generation_contract::{ModelMemoryAddPolicy, PresetId, ToolSettings};
+use crate::generation_contract::{ModelMemoryAddPolicy, ToolSettings};
 use crate::reminder_contract::{LocalTimePolicy, TimeZoneId};
 
 pub use crate::voice::Volume;
@@ -248,84 +248,7 @@ impl From<SettingsVisibility> for BTreeMap<SettingsArea, bool> {
 
 pub use crate::generation_contract::{OperationPresets, PresetSelection};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CharacterSettings {
-    #[serde(skip)]
-    pub presets: OperationPresets,
-    #[serde(default)]
-    pub prompt_set: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CharactersSettings {
-    #[serde(rename = "Crazy")]
-    pub crazy: CharacterSettings,
-    #[serde(rename = "Kind")]
-    pub kind: CharacterSettings,
-    #[serde(rename = "Cappie")]
-    pub cappie: CharacterSettings,
-    #[serde(rename = "ShortHair")]
-    pub short_hair: CharacterSettings,
-    #[serde(rename = "Mila")]
-    pub mila: CharacterSettings,
-    #[serde(rename = "Sleepy")]
-    pub sleepy: CharacterSettings,
-    #[serde(rename = "Ghost")]
-    pub ghost: CharacterSettings,
-    #[serde(rename = "Creepy")]
-    pub creepy: CharacterSettings,
-    #[serde(rename = "GameMaster")]
-    pub game_master: CharacterSettings,
-}
-
-impl CharactersSettings {
-    pub fn for_character(&self, id: crate::identity::CharacterId) -> &CharacterSettings {
-        match id {
-            crate::identity::CharacterId::Crazy => &self.crazy,
-            crate::identity::CharacterId::Kind => &self.kind,
-            crate::identity::CharacterId::Cappie => &self.cappie,
-            crate::identity::CharacterId::ShortHair => &self.short_hair,
-            crate::identity::CharacterId::Mila => &self.mila,
-            crate::identity::CharacterId::Sleepy => &self.sleepy,
-            crate::identity::CharacterId::Ghost => &self.ghost,
-            crate::identity::CharacterId::Creepy => &self.creepy,
-            crate::identity::CharacterId::GameMaster => &self.game_master,
-        }
-    }
-
-    pub fn for_character_mut(
-        &mut self,
-        id: crate::identity::CharacterId,
-    ) -> &mut CharacterSettings {
-        match id {
-            crate::identity::CharacterId::Crazy => &mut self.crazy,
-            crate::identity::CharacterId::Kind => &mut self.kind,
-            crate::identity::CharacterId::Cappie => &mut self.cappie,
-            crate::identity::CharacterId::ShortHair => &mut self.short_hair,
-            crate::identity::CharacterId::Mila => &mut self.mila,
-            crate::identity::CharacterId::Sleepy => &mut self.sleepy,
-            crate::identity::CharacterId::Ghost => &mut self.ghost,
-            crate::identity::CharacterId::Creepy => &mut self.creepy,
-            crate::identity::CharacterId::GameMaster => &mut self.game_master,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PresetSettings {
-    /// Explicit null clears the selection. A missing field is invalid.
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub active: Option<PresetId>,
-}
-
-impl Default for PresetSettings {
-    fn default() -> Self {
-        Self { active: None }
-    }
-}
+pub use crate::generation_contract::{CharacterSettings, PresetDeletion};
 
 /// Model-proposed facts only; manual edits use their explicit MemoryCommand.
 /// Disabled by default to preserve existing Rust memory-write behavior.
@@ -599,11 +522,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub game_link: GameLinkSettings,
     pub mcp: super::McpSettings,
-    #[serde(skip)]
-    pub presets: PresetSettings,
     #[serde(default)]
     pub onboarding: OnboardingSettings,
-    pub characters: CharactersSettings,
     pub voice: VoiceSettings,
     pub capture: CaptureSettings,
     pub interface: InterfaceSettings,
@@ -633,10 +553,8 @@ impl AppSettings {
             beats: BeatSettings::default(),
             game_link: GameLinkSettings::default(),
             minigames: MinigameSettings::default(),
-            presets: PresetSettings::default(),
             mcp: super::McpSettings::default(),
             onboarding: OnboardingSettings::default(),
-            characters: CharactersSettings::default(),
             voice: VoiceSettings {
                 volume: Volume::new(80).expect("valid default volume"),
                 in_launcher: false,
@@ -677,12 +595,6 @@ impl AppSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
         self.beats.validate()?;
         self.mcp.validate()?;
-        for character in crate::identity::CharacterId::ALL {
-            if let Some(name) = &self.characters.for_character(character).prompt_set {
-                crate::prompt_contract::validate_set_name(name)
-                    .map_err(|error| SettingsError::Validation(error.to_string()))?;
-            }
-        }
         self.speech.validate()?;
         self.native_workers.validate()?;
         self.worker_inference.validate()?;
@@ -744,9 +656,7 @@ macro_rules! sections {
 }
 
 sections! {
-    PresetSettings => presets,
     OnboardingSettings => onboarding,
-    CharactersSettings => characters,
     VoiceSettings => voice,
     SpeechSettings => speech,
     super::NativeWorkerSettings => native_workers,

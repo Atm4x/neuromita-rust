@@ -301,8 +301,9 @@ impl State {
             state.observe_standard(&state.settings.as_ref().unwrap().clone().values);
             let catalog=neuromita::prompts::PromptCatalog::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
             let sets=neuromita::character::CharacterId::ALL.into_iter().flat_map(|id|catalog.list(id).unwrap_or_default()).collect();
-            state.characters_ui.observe(state.settings.as_ref().unwrap(),sets);
-            state.api_ui.observe(super::api_state::fixture(), state.settings.as_ref().and_then(|settings| settings.values.presets.active));
+            let catalog = super::api_state::fixture();
+            state.characters_ui.observe(&catalog, sets);
+            state.api_ui.observe(catalog);
             state
                 .speech
                 .observe(&state.settings.as_ref().unwrap().values.speech.asr);
@@ -705,7 +706,7 @@ impl State {
                 return changed;
             }
             Update::PresetChecked(ticket, result) => return self.api_ui.finish_check(ticket, result),
-            Update::CharacterProfileReceipt(ticket,character,result)=>return self.characters_ui.receipt(ticket,character,result,self.settings.as_deref()),
+            Update::CharacterProfileReceipt(ticket,character,result)=>return self.characters_ui.receipt(ticket,character,result,self.api_ui.catalog.as_ref()),
             Update::CharacterDebug { character, fields, error }=>return self.characters_ui.debug_result(character,fields,error),
             Update::CharacterMemory(ticket,character,result)=>return self.character_memory_result(ticket,character,result),
             Update::CharacterInspector(ticket,character,result)=>return self.inspector_result(ticket,character,result),
@@ -3786,7 +3787,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"api-save");
         wait_for(&mut rt,&rx,|s|!s.api_ui.busy() && s.api_ui.record().is_some_and(|p|p.configured));
         rt.update_if(|s,_|{s.dispatch(Command::ActivePreset(preset)); true});
-        wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.values.presets.active==Some(preset)));
+        wait_for(&mut rt,&rx,|s|s.character_active_preset()==Some(preset));
         rt.update_if(|s,_|{s.navigate(Page::Sandbox); true});
         wait_for(&mut rt,&rx,|s|s.chat.conversation().snapshot().is_some_and(|v|!v.preset_setup_required && v.model.is_ok()));
         let origin=rt.state.origin().unwrap();
@@ -4380,7 +4381,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert_eq!(rt.state.characters_ui.profile().effective_prompt().unwrap().author,"Fixture Author");
         assert!(rt.state.characters_ui.profile().dirty());
         tap(&mut rt,"characters-select-Crazy");assert_eq!(rt.state.characters_ui.profile().selected(),CharacterId::Kind);
-        assert_eq!(rt.state.settings.as_ref().unwrap().values.characters.kind.prompt_set,None);
+        assert_eq!(rt.state.api_ui.catalog.as_ref().unwrap().assignments.profile(CharacterId::Kind).prompt_set,None);
         fn scroll(rt:&mut Runtime<State>,key:&'static str){rt.update_if(|_,tx|{tx.scroll_into_view(key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);}
         scroll(&mut rt,"settings-section-characters-provider");tap(&mut rt,"settings-section-characters-provider");
         scroll(&mut rt,"characters-common-trigger");tap(&mut rt,"characters-common-trigger");tap(&mut rt,&format!("characters-common-option-{}",preset.0));
@@ -4393,7 +4394,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"characters-save");assert!(rt.state.characters_ui.profile().pending());
         wait_for(&mut rt,&rx,|s|!s.characters_ui.profile().pending());
         assert!(!rt.state.characters_ui.profile().dirty(),"{:?}",rt.state.characters_ui.profile().error());
-        assert_eq!(rt.state.settings.as_ref().unwrap().values.characters.kind,expected);
+        assert_eq!(rt.state.api_ui.catalog.as_ref().unwrap().assignments.profile(CharacterId::Kind),expected);
         assert_eq!(rt.state.selection,Some(active));
         scroll(&mut rt,"settings-section-characters-history");tap(&mut rt,"settings-section-characters-history");
         scroll(&mut rt,"characters-history-open");tap(&mut rt,"characters-history-open");
@@ -4405,8 +4406,8 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"characters-history-close");assert!(rt.state.characters_ui.data.history().is_none());
         drop(rt);drop(rx);
         let (rt,_rx)=open(&profile);
-        let settings=&rt.state.settings.as_ref().unwrap().values;
-        assert_eq!(settings.characters.kind,expected);assert_eq!(settings.characters.crazy,Default::default());
+        let routes=&rt.state.api_ui.catalog.as_ref().unwrap().assignments;
+        assert_eq!(routes.profile(CharacterId::Kind),expected);assert_eq!(routes.profile(CharacterId::Crazy),Default::default());
     }
 
     #[test]
@@ -5452,7 +5453,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         use neuromita::settings::SettingsArea;
         let mut state=State::fixture();
         state.settings=Some(super::super::settings_state::fixture());
-        state.api_ui.observe(super::super::api_state::fixture(),None);
+        state.api_ui.observe(super::super::api_state::fixture());
         state.api_ui.select(neuromita::generation::PresetId(1));
         state.navigate(Page::Settings);
         state.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Api));
@@ -5852,7 +5853,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     fn operation_feedback_keeps_api_and_hub_geometry() {
         let mut state = State::fixture();
         state.settings = Some(super::super::settings_state::fixture());
-        state.api_ui.observe(super::super::api_state::fixture(), None);
+        state.api_ui.observe(super::super::api_state::fixture());
         state.api_ui.select(neuromita::generation::PresetId(1));
         state.navigate(Page::Settings);
         state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Api));

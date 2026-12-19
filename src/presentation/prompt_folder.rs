@@ -65,13 +65,8 @@ impl PromptFolderPresenter {
             .catalog
             .as_ref()
             .ok_or("prompt catalog is unavailable")?;
-        let snapshot = self.settings.snapshot().map_err(|e| e.to_string())?;
-        let selected = snapshot
-            .values
-            .characters
-            .for_character(character)
-            .prompt_set
-            .as_deref();
+        let profile = self.settings.characters.profile(character).map_err(|e| e.to_string())?;
+        let selected = profile.settings().prompt_set.as_deref();
         let character_root = catalog.root().join(character.to_string());
         let folder = if selected.is_none()
             && catalog.list(character).map_err(|e| e.to_string())?.is_empty()

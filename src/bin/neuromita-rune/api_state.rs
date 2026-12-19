@@ -56,12 +56,6 @@ impl Default for ApiUi {
 impl ApiUi {
     pub fn menu(&self) -> Option<PresetId> { self.menu }
     pub fn delete(&self) -> Option<PresetId> { self.delete }
-    pub(super) fn invalidate_delete_consent(&mut self) {
-        if self.delete.is_some() {
-            self.confirmed_delete = None;
-            self.retire_actions();
-        }
-    }
     pub fn delete_checked(&self) -> bool { self.confirmed_delete.is_some() }
     pub fn target(&self) -> Option<Target> { self.target }
     fn retire_actions(&mut self) {
@@ -194,7 +188,8 @@ impl ApiUi {
         if let Some(c) = &self.catalog { self.load(c.records.first().cloned(), c.revision); }
         self.error = None;
     }
-    pub fn observe(&mut self, catalog: PresetsView, active: Option<PresetId>) -> bool {
+    pub fn observe(&mut self, catalog: PresetsView) -> bool {
+        let active = catalog.assignments.active;
         if self.catalog.as_ref().is_some_and(|c| c.revision >= catalog.revision) { return false; }
         let current = self.selected.and_then(|id| catalog.records.iter().find(|r| r.id == id));
         if !self.busy() {
@@ -271,7 +266,7 @@ impl State {
         self.api_ui.set_menu(None);
         match action {
             PresetMenuAction::Activate => {
-                let active = self.settings.as_ref().and_then(|settings| settings.values.presets.active);
+                let active = self.character_active_preset();
                 if active != Some(id) && self.api_ui.catalog.as_ref().is_some_and(|c| c.records.iter().any(|r| r.id == id && r.configured)) {
                     self.api_mutate(Action::Activate(id));
                 }
@@ -308,7 +303,7 @@ impl State {
     }
 
     pub(super) fn api_deletion_plan(&self, id: PresetId) -> Option<neuromita::settings::PresetDeletion> {
-        self.api_ui.catalog.as_ref()?.deletion(id, self.settings.as_ref()?.revision)
+        self.api_ui.catalog.as_ref()?.deletion(id)
     }
 
     pub(super) fn api_toggle_delete_confirmation(&mut self, scope: ApiActionScope, id: PresetId, observed: bool) {
@@ -430,7 +425,7 @@ mod tests {
 
     fn editor() -> ApiUi {
         let mut ui = ApiUi::default();
-        ui.observe(fixture(), None);
+        ui.observe(fixture());
         ui
     }
 
@@ -473,7 +468,7 @@ mod tests {
         let mut changed = fixture();
         changed.revision = 2;
         changed.records[3].transforms = vec![MessageTransform::EnsureAlternatingRoles];
-        ui.observe(changed,None);
+        ui.observe(changed);
         assert!(ui.draft.pipeline_dialog.is_some());
         ui.accept_pipeline();
         assert!(ui.conflict());
@@ -487,7 +482,7 @@ mod tests {
         let mut catalog = fixture();
         catalog.revision = 2;
         catalog.records[1].name = "other".into();
-        assert!(ui.observe(catalog, None));
+        assert!(ui.observe(catalog));
         assert_eq!(ui.value(Field::Name), "draft");
         assert_eq!(ui.revision, 2);
         assert!(!ui.conflict());
@@ -500,7 +495,7 @@ mod tests {
         let mut catalog = fixture();
         catalog.revision = 2;
         catalog.records[0].name = "external".into();
-        ui.observe(catalog, None);
+        ui.observe(catalog);
         assert!(ui.conflict());
         assert_eq!(ui.value(Field::Name), "draft");
         ui.discard();
@@ -528,7 +523,7 @@ mod tests {
         let mut c = fixture();
         c.revision = 2;
         c.records[0].credential = "env:TEST_API_KEY".into();
-        ui.observe(c, None);
+        ui.observe(c);
         ui.set(Field::Name, "rename");
         let edit = ui.edit().unwrap();
         assert!(edit.key.is_none());

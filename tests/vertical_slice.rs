@@ -43,7 +43,7 @@ async fn explicit_prompt_set_requires_a_catalog_before_provider_invocation() {
     ))
     .await
     .unwrap();
-    use neuromita::settings::{CharactersSettings, SettingsApi, SettingsError};
+    use neuromita::settings::SettingsError;
 
     let settings = &app.presenter().settings.characters;
     let before = settings.profile(CharacterId::Crazy).unwrap();
@@ -54,14 +54,12 @@ async fn explicit_prompt_set_requires_a_catalog_before_provider_invocation() {
     assert_eq!(settings.profile(CharacterId::Crazy).unwrap(), before);
     let mut invalid = before.settings().clone();
     invalid.prompt_set = Some("Default".into());
-    assert!(matches!(settings.save_profile(&before, invalid), Err(SettingsError::Validation(_))));
+    assert!(matches!(settings.save_profile(&before, invalid.clone()), Err(SettingsError::Validation(_))));
     assert_eq!(settings.profile(CharacterId::Crazy).unwrap(), before);
 
     // A low-level or persisted configuration can still refer to a missing catalog.
     // Admission must independently reject it, not fall back to built-in prompts.
-    SettingsApi::edit::<CharactersSettings>(|settings| {
-        settings.crazy.prompt_set = Some("Default".into());
-    }).unwrap();
+    neuromita::api::PresetApi::save_profile(CharacterId::Crazy, before.revision(), invalid).unwrap();
     let result = app
         .presenter()
         .conversation
@@ -3269,7 +3267,6 @@ async fn selected_prompt_post_dsl_persists_only_accepted_changes() {
 async fn queued_prompt_snapshot_survives_hot_reload_and_freezes_post_dsl() {
     use neuromita::{
         prompts::PromptCatalog,
-        settings::{CharactersSettings, SettingsApi},
     };
     let _serial = CORE_TEST_MUTEX.lock().await;
     let mut server = GeminiServer::start().await;
@@ -3331,10 +3328,7 @@ async fn queued_prompt_snapshot_survives_hot_reload_and_freezes_post_dsl() {
     std::fs::write(set.join("Main/identity.txt"), "Changed [{player_name}]").unwrap();
     std::fs::write(set.join("PostScripts/main_rules.postscript"),
         "RULE rewrite\n MATCH TEXT \"hello\"\n ACTIONS\n REPLACE_MATCH WITH \"fresh\"\n END_ACTIONS\nEND_RULE").unwrap();
-    SettingsApi::edit::<CharactersSettings>(|settings| {
-        settings.crazy.prompt_set = Some("Alternative".into());
-    })
-    .unwrap();
+    app.presenter().settings.characters.for_character(CharacterId::Crazy).prompt_set.set(Some("Alternative".into())).unwrap();
     first_call.respond.send(Reply::Text("hello")).unwrap();
     assert!(matches!(
         finished(&first).await.state,
@@ -3363,10 +3357,7 @@ async fn queued_prompt_snapshot_survives_hot_reload_and_freezes_post_dsl() {
         finished(&next).await.state,
         RequestState::Finished(RequestOutcome::Success(_))
     ));
-    SettingsApi::edit::<CharactersSettings>(|settings| {
-        settings.crazy.prompt_set = Some("Default".into());
-    })
-    .unwrap();
+    app.presenter().settings.characters.for_character(CharacterId::Crazy).prompt_set.set(Some("Default".into())).unwrap();
     let changed = app
         .presenter()
         .conversation
@@ -3420,7 +3411,7 @@ async fn preset_is_frozen_at_admission_and_missing_preset_is_rejected_before_que
 
     use neuromita::{
         generation::PresetCatalog,
-        settings::{CharactersSettings, PresetId, PresetSelection, PresetSettings, SettingsApi},
+        settings::{PresetId, PresetSelection, SettingsApi},
     };
 
     let _serial = CORE_TEST_MUTEX.lock().await;
@@ -3461,14 +3452,8 @@ async fn preset_is_frozen_at_admission_and_missing_preset_is_rejected_before_que
         .reply(CharacterId::Crazy, "two".into())
         .unwrap();
 
-    SettingsApi::edit::<PresetSettings>(|settings| {
-        settings.active = Some(PresetId(1));
-    })
-    .unwrap();
-    SettingsApi::edit::<CharactersSettings>(|settings| {
-        settings.crazy.presets.react = PresetSelection::Specific(PresetId(0));
-    })
-    .unwrap();
+    neuromita::api::PresetApi::select_active(None, Some(PresetId(1))).unwrap();
+    app.presenter().settings.characters.for_character(CharacterId::Crazy).react.set(PresetSelection::Specific(PresetId(0))).unwrap();
 
     first_call.respond.send(Reply::Text("first reply")).unwrap();
     assert!(matches!(
@@ -3507,9 +3492,7 @@ async fn preset_is_frozen_at_admission_and_missing_preset_is_rejected_before_que
     ));
 
     let before = SettingsApi::snapshot_all().unwrap();
-    assert!(SettingsApi::edit::<CharactersSettings>(|settings| {
-        settings.crazy.presets.reply = PresetSelection::Specific(PresetId(999));
-    }).is_err());
+    assert!(app.presenter().settings.characters.for_character(CharacterId::Crazy).reply.set(PresetSelection::Specific(PresetId(999))).is_err());
     assert_eq!(SettingsApi::snapshot_all().unwrap().revision, before.revision);
     assert!(server.calls.try_recv().is_err());
 

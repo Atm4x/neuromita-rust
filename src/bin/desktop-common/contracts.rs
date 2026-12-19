@@ -239,8 +239,6 @@ pub enum Command {
     RetryCharacterProfileSave(CharacterId),
     #[cfg(feature = "rune-ui")]
     SaveCharacterProfileAt(uuid::Uuid, CharacterId, u64, neuromita::settings::CharacterSettings),
-    #[cfg(feature = "rune-ui")]
-    RetryCharacterProfileSaveAt(uuid::Uuid, CharacterId, u64, neuromita::settings::CharacterSettings),
     RefreshPromptCatalog,
     ReadCharacterHistory(u64, CharacterId, Option<(neuromita::timeline::ContextAnchor, neuromita::timeline::selection::TimelineSelection)>, usize),
     OpenPromptFolder(CharacterId),

@@ -286,16 +286,11 @@ impl ChatApiState {
         if from_game && (!settings.values.game_link.enabled || settings.values.game_link.ignore_requests) {
             return Err(SubmitError::GameRequestsDisabled);
         }
-        let (id, model) = self.presets.assigned_model(request.character_id(), Some(request.intent()));
+        let (id, prompt_set, model) = self.presets.assigned_model(request.character_id(), Some(request.intent()));
         let preset_id = id.ok_or(SubmitError::PresetUnavailable)?;
         let preset = model.map_err(|_| SubmitError::PresetUnavailable)?
             .ok_or(SubmitError::PresetUnavailable)?;
-        let selected = settings
-            .values
-            .characters
-            .for_character(request.character_id())
-            .prompt_set
-            .as_deref();
+        let selected = prompt_set.as_deref();
         if selected.is_some() && self.prompts.is_none() {
             return Err(SubmitError::PromptUnavailable(
                 "prompt catalog is not configured for the explicitly selected prompt set".into(),

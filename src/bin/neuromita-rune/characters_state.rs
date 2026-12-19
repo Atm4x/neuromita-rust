@@ -1,7 +1,7 @@
 //! Character workspace composition; the profile owner is independent of State and Rune.
 use super::state::{Connection, State};
 use crate::desktop_common::contracts::Command;
-use neuromita::{generation::PresetId, character::CharacterId, presentation::{CharacterDebugField, ConversationHistoryPage}, prompts::PromptSetInfo, settings::{PresetSelection, SettingsSnapshot, SettingsArea}};
+use neuromita::{generation::PresetId, character::CharacterId, presentation::{CharacterDebugField, ConversationHistoryPage}, prompts::PromptSetInfo, settings::{PresetSelection, SettingsArea}};
 use rune::TextEdit;
 use super::features::character_profile::{CharacterProfile, ProfileEpoch};
 pub use super::features::character_profile::Choice;
@@ -31,8 +31,8 @@ impl CharactersUi {
     pub fn profile(&self) -> &CharacterProfile { &self.profile }
     #[cfg(test)]
     pub fn profile_fixture(&mut self) -> &mut CharacterProfile { &mut self.profile }
-    pub fn observe(&mut self, snapshot: &SettingsSnapshot, sets: Vec<PromptSetInfo>) -> bool { self.profile.observe(snapshot, sets) }
-    pub fn receipt(&mut self, ticket: uuid::Uuid, character: CharacterId, result: Result<u64, String>, snapshot: Option<&SettingsSnapshot>) -> bool {
+    pub fn observe(&mut self, snapshot: &neuromita::presentation::PresetsView, sets: Vec<PromptSetInfo>) -> bool { self.profile.observe(snapshot, sets) }
+    pub fn receipt(&mut self, ticket: uuid::Uuid, character: CharacterId, result: Result<u64, String>, snapshot: Option<&neuromita::presentation::PresetsView>) -> bool {
         self.profile.receipt(ticket, character, result, snapshot)
     }
     pub fn close_popups(&mut self) {
@@ -99,7 +99,7 @@ impl State {
             .map(|preset| (preset.id, preset.name.as_str(), preset.configured))
     }
     pub(super) fn character_active_preset(&self) -> Option<PresetId> {
-        self.settings.as_ref().and_then(|settings| settings.values.presets.active)
+        self.api_ui.catalog.as_ref().and_then(|catalog| catalog.assignments.active)
     }
     pub(super) fn character_workspace_current(&self, epoch: (u64, ProfileEpoch)) -> bool {
         self.character_surface_current(epoch) && self.characters_ui.data.is_closed()
@@ -186,7 +186,7 @@ impl State {
         if !self.characters_ui.visited {
             self.characters_ui.visited = true;
             if let Some(selection) = self.selection {
-                self.characters_ui.profile.enter_initial(selection.character, self.settings.as_deref());
+                self.characters_ui.profile.enter_initial(selection.character, self.api_ui.catalog.as_ref());
             }
         }
         if self.characters_live() {
@@ -203,14 +203,14 @@ impl State {
             self.characters_ui.profile.set_error(error);
             return;
         }
-        let Some(snapshot) = self.settings.as_ref() else { return; };
+        let Some(snapshot) = self.api_ui.catalog.as_ref() else { return; };
         if !self.characters_ui.profile.select(id, snapshot) { return; }
         self.characters_ui.close_popups();
         self.characters_ui.debug = None;
         if self.characters_live() { self.dispatch(Command::DebugSelect(id)); }
     }
     pub fn character_discard(&mut self) {
-        if !self.characters_ui.profile.pending() && let Some(snapshot) = &self.settings {
+        if !self.characters_ui.profile.pending() && let Some(snapshot) = &self.api_ui.catalog {
             self.characters_ui.profile.load(snapshot);
         }
     }
@@ -218,9 +218,7 @@ impl State {
         if !self.characters_live() { return; }
         let Some(intent) = self.characters_ui.profile.save_intent(self.settings_locked()) else { return; };
         let ticket = uuid::Uuid::new_v4();
-        let command = if intent.retry {
-            Command::RetryCharacterProfileSaveAt(ticket, intent.character, intent.revision, intent.draft.clone())
-        } else { Command::SaveCharacterProfileAt(ticket, intent.character, intent.revision, intent.draft.clone()) };
+        let command = Command::SaveCharacterProfileAt(ticket, intent.character, intent.revision, intent.draft.clone());
         if self.dispatch(command) {
             let admitted = self.characters_ui.profile.admit_save(ticket, &intent);
             debug_assert!(admitted, "profile state changed during synchronous dispatch");

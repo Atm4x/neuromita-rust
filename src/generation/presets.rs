@@ -19,6 +19,8 @@ pub use crate::generation_contract::PresetId;
 
 #[derive(Debug, Error)]
 pub enum PresetCatalogError {
+    #[error("preset conflict: expected {expected}, actual {actual}")]
+    Conflict { expected: u64, actual: u64 },
     #[error("no generation preset selected")]
     NoSelection,
     #[error("preset catalog is unavailable")]
@@ -653,6 +655,7 @@ pub(crate) struct PresetEditorRecord {
 }
 
 struct CatalogState {
+    profile_versions: [u64; crate::identity::CharacterId::ALL.len()],
     runtime: BTreeMap<PresetId, GenerationPreset>,
     stored: StoredPresets,
     revision: u64,
@@ -688,6 +691,7 @@ impl PresetCatalog {
         }));
         Self {
             state: RwLock::new(CatalogState {
+                profile_versions: Default::default(),
                 runtime: entries,
                 stored,
                 revision: 0,
@@ -735,6 +739,7 @@ impl PresetCatalog {
         }));
         Ok(Self {
             state: RwLock::new(CatalogState {
+                profile_versions: Default::default(),
                 runtime,
                 stored,
                 revision: 0,
@@ -1102,6 +1107,11 @@ impl PresetCatalog {
 
     fn publish(&self, state: &mut CatalogState, stored: StoredPresets) {
         state.revision += 1;
+        for character in crate::identity::CharacterId::ALL {
+            if state.stored.assignments.profile(character) != stored.assignments.profile(character) {
+                state.profile_versions[character.index()] = state.revision;
+            }
+        }
         state.stored = stored;
         self.changes.send_replace(Arc::new(PresetCatalogSnapshot {
             revision: state.revision,
@@ -1263,53 +1273,58 @@ mod tests {
         assert!(fixture.keys().is_empty());
     }
 
+    #[test]
+    fn profile_conflicts_are_per_character_and_reject_aba() {
+        use crate::identity::CharacterId::{Crazy, Kind};
+        use crate::settings::CharacterSettings;
+
+        let fixture = CredentialFixture::new();
+        let catalog = PresetCatalog::open(Default::default(), fixture.repo.clone(), fixture.credentials.clone()).unwrap();
+        let base = catalog.observe().borrow().revision;
+        let profile = CharacterSettings { prompt_set: Some("Custom".into()), ..Default::default() };
+        let saved = catalog.save_profile(Crazy, Some(base), profile.clone()).unwrap();
+        catalog.save_profile(Kind, Some(base), profile.clone()).unwrap();
+        catalog.save_profile(Crazy, Some(saved), CharacterSettings::default()).unwrap();
+        assert!(matches!(
+            catalog.save_profile(Crazy, Some(base), profile),
+            Err(PresetCatalogError::Conflict { .. })
+        ));
+    }
+
     #[tokio::test]
     async fn confirmed_preset_delete_reassigns_and_then_allows_empty_catalog() {
-        use crate::lifecycle::Lifecycle;
-        use crate::presentation::{PresetsPresenter, SettingsPresenter};
-        use crate::settings::{AppSettings, MemorySettingsRepository, PresetSelection, SettingsConfig, SettingsLifecycle, SettingsSource};
-        use tokio_util::sync::CancellationToken;
+        use crate::presentation::PresetsPresenter;
+        use crate::settings::PresetSelection;
 
         let fixture = CredentialFixture::new();
         let repo = Arc::new(FaultRepository { inner: fixture.repo.clone(), fault: Default::default() });
         let catalog = PresetCatalog::open(Default::default(), repo.clone(), fixture.credentials.clone()).unwrap();
         let first = catalog.create(example("first")).unwrap();
         let second = catalog.create(example("second")).unwrap();
-        let mut initial = AppSettings::initial_profile();
-        initial.presets.active = Some(first);
-        let character = crate::identity::CharacterId::Crazy;
-        let slots = &mut initial.characters.for_character_mut(character).presets;
-        slots.reply = PresetSelection::Specific(first);
-        slots.react = PresetSelection::Specific(second);
-        let repository = Arc::new(MemorySettingsRepository::new());
-        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
-            source: SettingsSource::initial(initial),
-            repository: repository.clone(),
-        }).await.unwrap();
-        let owner = lifecycle.owner();
         let catalog = Arc::new(catalog);
-        catalog.commit_assignments(owner.snapshot_all().unwrap().values.assignments(), None).unwrap();
-        owner.bind_catalog(Arc::clone(&catalog));
-        let settings = SettingsPresenter::new(owner.clone(), Arc::clone(&catalog), None);
+        let character = crate::identity::CharacterId::Crazy;
+        let mut profile = crate::settings::CharacterSettings::default();
+        profile.presets.reply = PresetSelection::Specific(first);
+        profile.presets.react = PresetSelection::Specific(second);
+        profile.prompt_set = Some("Custom".into());
+        catalog.select_active(None, Some(first)).unwrap();
+        catalog.save_profile(character, None, profile).unwrap();
         let presets = PresetsPresenter::new(Arc::clone(&catalog));
-        let stop = CancellationToken::new();
-        let worker = tokio::spawn({ let stop = stop.clone(); async move { lifecycle.run(stop).await } });
-
         assert!(presets.delete(first).is_err());
-        let plan = presets.snapshot().deletion(first, owner.snapshot_all().unwrap().revision).unwrap();
+        let plan = presets.snapshot().deletion(first).unwrap();
         assert_eq!(plan.replacement, Some(second));
-        assert!(settings.presets.delete_confirmed(crate::settings::PresetDeletion { replacement: None, ..plan }).await.is_err());
-        assert!(settings.presets.delete_confirmed(crate::settings::PresetDeletion { settings_revision: plan.settings_revision + 1, ..plan }).await.is_err());
-        assert_eq!(owner.snapshot_all().unwrap().values.presets.active, Some(first));
+        assert!(catalog.delete_confirmed(crate::settings::PresetDeletion { replacement: None, ..plan }).is_err());
+        assert!(catalog.delete_confirmed(crate::settings::PresetDeletion { catalog_revision: plan.catalog_revision + 1, ..plan }).is_err());
+        assert_eq!(catalog.observe().borrow().assignments.active, Some(first));
         repo.fault.store(1, std::sync::atomic::Ordering::SeqCst);
-        assert!(settings.presets.delete_confirmed(plan).await.is_err());
+        assert!(catalog.delete_confirmed(plan).is_err());
         assert!(catalog.contains(first));
         let restored = repo.load().unwrap().unwrap().assignments;
         assert_eq!(restored.active, Some(first));
         assert_eq!(restored.characters[&character].reply, PresetSelection::Specific(first));
         repo.fault.store(0, std::sync::atomic::Ordering::SeqCst);
-        let plan = presets.snapshot().deletion(first, owner.snapshot_all().unwrap().revision).unwrap();
-        settings.presets.delete_confirmed(plan).await.unwrap();
+        let plan = presets.snapshot().deletion(first).unwrap();
+        catalog.delete_confirmed(plan).unwrap();
         let saved = repo.load().unwrap().unwrap().assignments;
         assert_eq!(saved.active, Some(second));
         let slots = saved.characters.get(&character).copied().unwrap_or_default();
@@ -1322,16 +1337,15 @@ mod tests {
         assert!(!reopened.contains(first));
         assert!(reopened.delete(second).is_err());
 
-        let plan = presets.snapshot().deletion(second, owner.snapshot_all().unwrap().revision).unwrap();
+        let plan = presets.snapshot().deletion(second).unwrap();
         assert_eq!(plan.replacement, None);
-        settings.presets.delete_confirmed(plan).await.unwrap();
+        catalog.delete_confirmed(plan).unwrap();
         let saved = repo.load().unwrap().unwrap().assignments;
         assert_eq!(saved.active, None);
         assert_eq!(saved.characters.get(&character).copied().unwrap_or_default(), Default::default());
         assert!(!catalog.has_configured());
         assert!(presets.snapshot().records.is_empty());
-        stop.cancel();
-        worker.await.unwrap().unwrap();
+        assert_eq!(saved.prompt_sets[&character], "Custom");
     }
 
     #[test]

@@ -115,9 +115,7 @@ impl CoreViews {
         let presets = old.is_none_or(|old| old.presets_revision != next.presets_revision);
         let requests = old.is_none_or(|old| old.requests_revision != next.requests_revision);
         let scope = old.is_none_or(|old| old.scope != next.scope || old.group != next.group);
-        let debug_selection = old.is_none_or(|old| old.debug_character != next.debug_character
-            || old.settings.values.characters.for_character(next.debug_character).prompt_set
-                != next.settings.values.characters.for_character(next.debug_character).prompt_set);
+        let debug_selection = presets || old.is_none_or(|old| old.debug_character != next.debug_character);
         let mut fence_changed = false;
         if demand.timeline || self.fence.is_none() {
             let fence = read_fence();
@@ -125,8 +123,7 @@ impl CoreViews {
             self.fence = Some(fence);
         }
         let mut prompts_changed = false;
-        let character_settings = old.is_none_or(|old| old.settings.values.characters != next.settings.values.characters);
-        if demand.prompts || character_settings {
+        if demand.prompts || old.is_none() {
             let sets = read_prompts();
             prompts_changed = self.prompt_sets != sets;
             self.prompt_sets = sets;
@@ -277,7 +274,7 @@ mod tests {
         inputs.presets_revision += 1;
         Arc::make_mut(&mut inputs.settings).revision += 1;
         let combined = views.advance(inputs.clone(), ViewDemand::default(), || panic!("settings and presets do not need a timeline read"), || panic!("unrelated settings must not scan prompts"));
-        assert!(combined.settings && combined.administration && combined.conversation && !combined.debug && !combined.games);
+        assert!(combined.settings && combined.administration && combined.conversation && combined.debug && !combined.games);
         fence.at.through += 1;
         let timeline = views.advance(inputs.clone(), ViewDemand { timeline: true, ..Default::default() }, || Ok(fence), || panic!("timeline write must not scan prompts"));
         assert!(timeline.conversation && timeline.debug && timeline.games && !timeline.administration);

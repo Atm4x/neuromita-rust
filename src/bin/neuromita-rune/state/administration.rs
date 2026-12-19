@@ -25,7 +25,7 @@ fn section_values_changed(tab: Tab, old: &SettingsSnapshot, next: &SettingsSnaps
     match tab {
         Tab::General => old.revision != next.revision,
         Tab::Mcp => a.mcp != b.mcp,
-        Tab::Section(Area::Api | Area::Characters) => a.presets.active != b.presets.active,
+        Tab::Section(Area::Api | Area::Characters) => false,
         Tab::Section(Area::Asr) => a.speech.asr != b.speech.asr || a.speech.asr_model != b.speech.asr_model,
         Tab::Section(Area::Voice) => a.speech.tts != b.speech.tts || a.speech.tts_model != b.speech.tts_model
             || a.speech.voice_set != b.speech.voice_set || a.voice != b.voice,
@@ -41,8 +41,8 @@ fn section_values_changed(tab: Tab, old: &SettingsSnapshot, next: &SettingsSnaps
 impl State {
     pub(super) fn observe_administration(&mut self, update: AdministrationSnapshot) -> AdministrationChange {
         let AdministrationSnapshot { settings: next, presets, prompt_sets } = update;
-        let characters_changed = self.characters_ui.observe(&next, prompt_sets);
-        let preset_changed = self.api_ui.observe(presets, next.values.presets.active);
+        let characters_changed = self.characters_ui.observe(&presets, prompt_sets);
+        let preset_changed = self.api_ui.observe(presets);
         let mut locale_changed = false;
         if !self.explicit_language && self.pending_language.is_none() {
             let locale = next.values.interface.language.locale();
@@ -54,7 +54,6 @@ impl State {
         }
         let previous = self.settings.as_deref();
         let values_changed = previous.is_none_or(|s| s.revision != next.revision);
-        if values_changed { self.api_ui.invalidate_delete_consent(); }
         let persistence_changed = previous.is_none_or(|s| {
             s.persisted_revision != next.persisted_revision || s.closed != next.closed || s.persistence != next.persistence
         });
@@ -79,8 +78,7 @@ impl State {
                 || a.speech.asr.confirm_streamed_text!=b.speech.asr.confirm_streamed_text
                 || a.speech.asr.merge_chat!=b.speech.asr.merge_chat;
             use crate::desktop::sandbox_state::InspectorTab;
-            let prompt_changed=self.selection.is_some_and(|selection|
-                a.characters.for_character(selection.character).prompt_set!=b.characters.for_character(selection.character).prompt_set);
+            let prompt_changed=preset_changed;
             let inspector=self.sandbox_ui.inspector_open() && match self.sandbox_ui.inspector_tab() {
                 InspectorTab::Debug => old.revision!=next.revision || prompt_changed,
                 InspectorTab::Session => prompt_changed || a.voice.in_launcher!=b.voice.in_launcher

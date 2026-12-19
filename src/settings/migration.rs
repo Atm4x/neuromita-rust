@@ -110,6 +110,7 @@ impl<'de> Deserialize<'de> for UniqueJson {
 /// Unmapped keys are never interpreted as default values or silently discarded.
 #[derive(Debug, Clone)]
 pub struct PythonSettingsPreview {
+    pub prompt_sets: BTreeMap<crate::identity::CharacterId, Option<String>>,
     pub transfer: SettingsTransfer,
     pub imported_keys: Vec<String>,
     pub skipped_keys: Vec<String>,
@@ -136,6 +137,7 @@ impl PythonSettingsMigration {
             ));
         }
         let mut proposed = current.clone();
+        let mut prompt_sets = BTreeMap::new();
         let mut imported_keys = Vec::new();
         let mut skipped_keys = Vec::new();
         for (key, value) in &object {
@@ -248,19 +250,11 @@ impl PythonSettingsMigration {
                                 .ok_or_else(|| invalid_python(key, "expected prompt-set name"))?
                         };
                         if set.is_empty() {
-                            proposed
-                                .settings
-                                .characters
-                                .for_character_mut(character)
-                                .prompt_set = None;
+                            prompt_sets.insert(character, None);
                         } else {
                             crate::prompt_contract::validate_set_name(set)
                                 .map_err(|_| invalid_python(key, "invalid prompt-set name"))?;
-                            proposed
-                                .settings
-                                .characters
-                                .for_character_mut(character)
-                                .prompt_set = Some(set.into());
+                            prompt_sets.insert(character, Some(set.into()));
                         }
                     } else {
                         skipped_keys.push(key.clone());
@@ -285,6 +279,7 @@ impl PythonSettingsMigration {
             .map_err(|error| SettingsTransferError::InvalidValue(error.to_string()))?;
         let changed = proposed.settings != current.settings;
         Ok(PythonSettingsPreview {
+            prompt_sets,
             transfer: SettingsTransfer::new(proposed)?,
             imported_keys,
             skipped_keys,

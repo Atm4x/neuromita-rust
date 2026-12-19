@@ -380,7 +380,7 @@ fn rune_reactivity_editor_receipts_are_scoped_and_stale_receipts_are_inert() {
     publish(&mut rt, Update::GraphCapability(true));
     publish(&mut rt, Update::CharacterProfileReceipt(uuid::Uuid::new_v4(),CharacterId::Kind, Err("foreign".into())));
     publish(&mut rt, Update::PresetEditor(99, Err("stale".into())));
-    rt.state.api_ui.observe(crate::desktop::api_state::fixture(), None);
+    rt.state.api_ui.observe(crate::desktop::api_state::fixture());
     let check_ticket = rt.state.api_ui.test_begin_check();
     publish(&mut rt, Update::PresetChecked(check_ticket + 1, Err("stale".into())));
     assert_eq!(rt.state.api_ui.checking(), Some(check_ticket));
@@ -427,7 +427,7 @@ fn rune_reactivity_hidden_admin_navigation_still_publishes_shared_dispatch_error
     assert_eq!(rt.state.mount().settings(), Some(Tab::Section(SettingsArea::Api)));
     let mut presets = crate::desktop::api_state::fixture();
     presets.revision = 21;
-    rt.state.api_ui.observe(presets, None);
+    rt.state.api_ui.observe(presets);
     rt.state.api_ui.test_begin_check();
     rt.state.runtime = None;
     let before = rt.stats.rebuilds;
@@ -627,7 +627,7 @@ fn native_provider_select_skips_disabled_and_scrolls_keyboard_focus() {
     let mut state = State::fixture();
     let mut catalog = super::super::api_state::fixture();
     catalog.providers.iter_mut().find(|p| p.id == "mistral").unwrap().supported = false;
-    state.api_ui.observe(catalog, None);
+    state.api_ui.observe(catalog);
     state.api_ui.select(PresetId(3));
     let mut rt = runtime(state);
     tab(&mut rt, Tab::Section(SettingsArea::Api));
@@ -1624,7 +1624,7 @@ fn rune_reactivity_native_sidebar_api_selection_and_secret_controls() {
     use neuromita::generation::PresetId;
     use rune::{Key,KeyEvent};
     let mut state=State::fixture();
-    state.api_ui.observe(super::super::api_state::fixture(),None);
+    state.api_ui.observe(super::super::api_state::fixture());
     let mut rt=runtime(state);
     let press=|rt:&mut Runtime<State>,key|{rt.key(KeyEvent{key,mods:Default::default()});settle(rt);};
     rt.update(|_,tx|tx.focus("nav-settings",true));settle(&mut rt);
@@ -1861,7 +1861,8 @@ fn rune_reactivity_profile_receipts_preserve_hidden_feedback_and_reject_retired_
     let mut rt=runtime(s);
     tab(&mut rt,Tab::Section(SettingsArea::Characters));
     rt.update(|s,_| {
-        s.characters_ui.profile_fixture().load(s.settings.as_ref().unwrap());
+        s.api_ui.observe(crate::desktop::api_state::fixture());
+    s.characters_ui.profile_fixture().load(s.api_ui.catalog.as_ref().unwrap());
         s.characters_ui.profile_fixture().fixture_prompt("fixture-prompt".into());
         s.character_save();
     });settle(&mut rt);
@@ -2542,7 +2543,8 @@ fn character_profile_callbacks_cannot_reenter_after_selection_or_surface_aba() {
     let (mut s, _rx) = State::fixture_with_command_channel();
     s.connection = Connection::Connected("fixture".into());
     s.settings = Some(super::super::settings_state::fixture());
-    s.characters_ui.profile_fixture().load(s.settings.as_ref().unwrap());
+    s.api_ui.observe(crate::desktop::api_state::fixture());
+    s.characters_ui.profile_fixture().load(s.api_ui.catalog.as_ref().unwrap());
     s.navigate(Page::Settings);
     s.select_settings_tab(Tab::Section(SettingsArea::Characters));
     s.set_settings_section_open("characters-provider", true);
@@ -2660,7 +2662,7 @@ fn rune_preset_connection_bindings_reject_selection_provider_tab_and_section_aba
     use crate::desktop::api_state::Field;
     use neuromita::generation::PresetId;
     let mut s=State::fixture();
-    s.api_ui.observe(crate::desktop::api_state::fixture(),None);
+    s.api_ui.observe(crate::desktop::api_state::fixture());
     s.navigate(Page::Settings);
     s.select_settings_tab(Tab::Section(SettingsArea::Api));
     let nav=s.navigation_epoch();
@@ -2698,7 +2700,7 @@ fn rune_preset_operation_callbacks_reject_menu_and_confirmation_aba() {
     use neuromita::generation::PresetId;
     let (mut s, mut commands) = State::fixture_with_command_channel();
     s.connection = Connection::Connected("fixture".into());
-    s.api_ui.observe(crate::desktop::api_state::fixture(), None);
+    s.api_ui.observe(crate::desktop::api_state::fixture());
     s.navigate(Page::Settings);
     s.select_settings_tab(Tab::Section(SettingsArea::Api));
     while commands.try_recv().is_ok() {}
@@ -2715,10 +2717,7 @@ fn rune_preset_operation_callbacks_reject_menu_and_confirmation_aba() {
     let old_confirm = s.api_action_scope();
     assert_eq!(s.api_ui.delete(), Some(id));
     s.api_toggle_delete_confirmation(old_confirm, id, false);
-    assert!(!s.api_ui.delete_checked(), "cannot consent before settings arrive");
-    s.settings = Some(super::super::settings_state::fixture());
-    s.api_toggle_delete_confirmation(s.api_action_scope(), id, false);
-    assert!(s.api_ui.delete_checked());
+    assert!(s.api_ui.delete_checked(), "catalog consent is independent of settings");
     s.api_cancel_delete(s.api_action_scope(), id);
     s.api_open_menu(s.api_action_scope(), id);
     s.api_menu_choose(s.api_action_scope(), id, PresetMenuAction::RequestDelete);
@@ -2745,7 +2744,7 @@ fn rune_preset_save_switch_uses_admitted_target_and_latest_catalog() {
     use neuromita::generation::PresetId;
     let (mut s, mut commands) = State::fixture_with_command_channel();
     s.connection = Connection::Connected("fixture".into());
-    s.api_ui.observe(crate::desktop::api_state::fixture(), None);
+    s.api_ui.observe(crate::desktop::api_state::fixture());
     s.navigate(Page::Settings);
     s.select_settings_tab(Tab::Section(SettingsArea::Api));
     while commands.try_recv().is_ok() {}
@@ -2762,7 +2761,7 @@ fn rune_preset_save_switch_uses_admitted_target_and_latest_catalog() {
     latest.revision = 3;
     latest.records[0].name = "saved draft".into();
     latest.records[1].name = "newest second".into();
-    s.api_ui.observe(latest, None);
+    s.api_ui.observe(latest);
     let mut older = crate::desktop::api_state::fixture();
     older.revision = 2;
     older.records[0].name = "saved draft".into();
@@ -2781,7 +2780,7 @@ fn rune_preset_probe_cancel_and_selection_scopes_reject_reopened_results() {
     use neuromita::generation::preset_probe::ProbeModel;
     let (mut s, mut commands) = State::fixture_with_command_channel();
     s.connection = Connection::Connected("fixture".into());
-    s.api_ui.observe(crate::desktop::api_state::fixture(), None);
+    s.api_ui.observe(crate::desktop::api_state::fixture());
     s.navigate(Page::Settings);
     s.select_settings_tab(Tab::Section(SettingsArea::Api));
     while commands.try_recv().is_ok() {}
@@ -2816,7 +2815,7 @@ fn rune_preset_probe_cancel_and_selection_scopes_reject_reopened_results() {
 #[test]
 fn rune_native_probe_header_press_does_not_cross_publication() {
     let mut state=State::fixture();
-    state.api_ui.observe(crate::desktop::api_state::fixture(),None);
+    state.api_ui.observe(crate::desktop::api_state::fixture());
     let mut rt=runtime(state);
     tab(&mut rt,Tab::Section(SettingsArea::Api));
     rt.update(|s,_|s.api_ui.show_probe(Ok(crate::desktop::api_models::preview_models())));
@@ -3120,7 +3119,8 @@ fn character_sections_and_data_entry_revoke_old_workspace_actions() {
     let (mut s, _rx) = State::fixture_with_command_channel();
     s.connection = Connection::Connected("fixture".into());
     s.settings = Some(crate::desktop::settings_state::fixture());
-    s.characters_ui.profile_fixture().load(s.settings.as_ref().unwrap());
+    s.api_ui.observe(crate::desktop::api_state::fixture());
+    s.characters_ui.profile_fixture().load(s.api_ui.catalog.as_ref().unwrap());
     s.navigate(Page::Settings);
     s.select_settings_tab(Tab::Section(SettingsArea::Characters));
     s.set_settings_section_open("characters-provider", true);
@@ -3148,7 +3148,7 @@ fn character_sections_and_data_entry_revoke_old_workspace_actions() {
 fn api_typed_sections_reject_wrong_and_retired_bindings() {
     use crate::desktop::api_state::{ApiSection, ReserveIntent};
     let mut s = State::fixture();
-    s.api_ui.observe(crate::desktop::api_state::fixture(), None);
+    s.api_ui.observe(crate::desktop::api_state::fixture());
     s.navigate(Page::Settings);
     s.select_settings_tab(Tab::Section(SettingsArea::Api));
     s.set_settings_section_open("api-reserve-keys", true);

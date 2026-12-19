@@ -510,21 +510,6 @@ async fn observe(
                     let result = super::administration::save_character_profile(administration, character, revision, edited);
                     publish(Update::CharacterProfileReceipt(ticket, character, result));
                 },
-                #[cfg(feature = "rune-ui")]
-                Some(Command::RetryCharacterProfileSaveAt(ticket, character, revision, expected)) => {
-                    let result = administration.settings.snapshot().map_err(|e| e.to_string()).and_then(|snapshot| {
-                        if snapshot.values.characters.for_character(character) != &expected
-                            || snapshot.revision < revision {
-                            return Err("Character profile changed before retry".into());
-                        }
-                        if snapshot.persisted_revision.is_some_and(|r| r >= revision) {
-                            return Ok(revision);
-                        }
-                        administration.settings.retry_failed_save().map_err(|e| e.to_string())?;
-                        Ok(revision)
-                    });
-                    publish(Update::CharacterProfileReceipt(ticket, character, result));
-                },
                 Some(command @ Command::SaveCharacterProfile(character, ..)) |
                 Some(command @ Command::RetryCharacterProfileSave(character)) => {
                     match super::administration::execute(administration, command) {

@@ -96,7 +96,6 @@ fn export_is_a_complete_canonical_envelope() {
         [
             "beats",
             "capture",
-            "characters",
             "document_generation",
             "game_link",
             "history_generation",

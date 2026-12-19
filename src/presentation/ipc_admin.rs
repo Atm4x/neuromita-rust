@@ -291,14 +291,6 @@ fn profile_error(error: crate::settings::SettingsError) -> String {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(remote = "CharacterSettings", deny_unknown_fields)]
-struct CharacterProfileInput {
-    presets: crate::settings::OperationPresets,
-    #[serde(default)]
-    prompt_set: Option<String>,
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PresenterWrite {
@@ -309,7 +301,6 @@ pub(crate) enum PresenterWrite {
     CharacterProfile {
         character: CharacterId,
         expected_revision: u64,
-        #[serde(with = "CharacterProfileInput")]
         profile: CharacterSettings,
     },
     CharacterPresetAssignment {

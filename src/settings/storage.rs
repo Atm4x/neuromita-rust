@@ -232,6 +232,12 @@ impl JsonSettingsRepository {
             },
         };
         let mut preview = PythonSettingsMigration.preview(bytes, &baseline)?;
+        for character in preview.prompt_sets.keys() {
+            let key = format!("PROMPT_SET_{character}");
+            preview.imported_keys.retain(|field| field != &key);
+            preview.skipped_keys.push(key);
+        }
+        preview.skipped_keys.sort();
         preview.changed |= original.is_none();
         let review = PythonSettingsFileReview {
             source_sha256: sha256_hex(bytes),

@@ -258,7 +258,7 @@ fn general(s: &State, v: &AppSettings) -> El {
                 ))
                 .child(sk::value_row(
                     s.t(tr::ref_settings_preset_active()),
-                    v.presets.active.map_or_else(|| "—".into(), |id| format!("#{}", id.0)),
+                    s.character_active_preset().map_or_else(|| "—".into(), |id| format!("#{}", id.0)),
                 ))
                 .child(sk::value_row(s.t(tr::ref_settings_saved_state()), saved)),
         ))

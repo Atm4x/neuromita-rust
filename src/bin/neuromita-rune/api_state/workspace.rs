@@ -65,7 +65,7 @@ impl State {
     pub(in crate::desktop) fn api_workspace_read(&self) -> ApiWorkspaceRead<'_> {
         let ui = &self.api_ui;
         ApiWorkspaceRead {
-            ui, selected: ui.selected, active: self.settings.as_ref().and_then(|snapshot| snapshot.values.presets.active),
+            ui, selected: ui.selected, active: self.character_active_preset(),
             busy: ui.busy(), live: self.api_live(), generation: ui.generation, draft_epoch: ui.draft.epoch(),
             template: &ui.draft.template, provider: ui.provider(), providers: ui.catalog.as_ref().map(|c| c.providers.as_slice()).unwrap_or_default(),
             parameters: ui.catalog.as_ref().map(|c| c.parameters.as_slice()).unwrap_or_default(), search: &ui.search, sidebar_ratio: ui.sidebar_ratio,

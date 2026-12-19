@@ -167,7 +167,7 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
 }
 
 fn prompt_name(s: &State) -> String {
-    s.selection.and_then(|selection| s.settings.as_ref().and_then(|snapshot| snapshot.values.characters.for_character(selection.character).prompt_set.clone()))
+    s.selection.and_then(|selection| s.api_ui.catalog.as_ref().and_then(|catalog| catalog.assignments.prompt_sets.get(&selection.character).cloned()))
         .unwrap_or_else(|| if s.selection.is_some() && s.settings.is_some() { local(s,"По умолчанию","Default selection") } else {"—".into()})
 }
 

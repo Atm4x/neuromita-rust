@@ -46,7 +46,6 @@ pub struct SettingsTransfer {
 
 impl super::AppSettings {
     pub(super) fn retain_local(&mut self, local: &Self) {
-        self.project_assignments(&local.assignments());
         self.mcp = local.mcp.clone();
         self.capture.camera.device_id.clone_from(&local.capture.camera.device_id);
         self.native_workers.clone_from(&local.native_workers);

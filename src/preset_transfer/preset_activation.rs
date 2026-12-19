@@ -459,6 +459,7 @@ impl PresetActivation {
             let baseline = SettingsTransfer::decode(&settings_original)
                 .map_err(|_| PresetActivationError::SnapshotConflict)?
                 .into_stored();
+            let mut prompt_sets = Default::default();
             let mut stored = match mode {
                 SettingsActivationMode::ImportSupported(PythonUnmappedPolicy::SkipAfterReview) => {
                     // A boolean approval cannot attest which exact keys or source
@@ -471,6 +472,7 @@ impl PresetActivation {
                     if !expected.skipped_keys.is_empty() {
                         return Err(PresetActivationError::SnapshotConflict);
                     }
+                    prompt_sets = preview.prompt_sets;
                     preview.transfer.into_stored()
                 }
                 SettingsActivationMode::ImportReviewed(approved) => {
@@ -479,6 +481,7 @@ impl PresetActivation {
                     if expected != *approved {
                         return Err(PresetActivationError::SnapshotConflict);
                     }
+                    prompt_sets = preview.prompt_sets;
                     preview.transfer.into_stored()
                 }
                 SettingsActivationMode::PresetsOnly | SettingsActivationMode::WithSelection => {
@@ -489,7 +492,7 @@ impl PresetActivation {
                 .revision
                 .checked_add(1)
                 .ok_or(PresetActivationError::SnapshotConflict)?;
-            new[0] = select_imported_preset(&new[0], PresetId(selected))?;
+            new[0] = select_imported_preset(&new[0], PresetId(selected), prompt_sets)?;
             let encoded = SettingsTransfer::new(stored)
                 .and_then(|value| value.encode())
                 .map_err(|_| PresetActivationError::SnapshotConflict)?;
@@ -668,10 +671,14 @@ impl PresetActivation {
     }
 }
 
-fn select_imported_preset(bytes: &[u8], id: PresetId) -> Result<Vec<u8>, PresetActivationError> {
+fn select_imported_preset(bytes: &[u8], id: PresetId, prompt_sets: std::collections::BTreeMap<crate::identity::CharacterId,Option<String>>) -> Result<Vec<u8>, PresetActivationError> {
     let mut catalog: StoredPresets = serde_json::from_slice(bytes)
         .map_err(|_| PresetActivationError::SnapshotConflict)?;
     catalog.assignments.active = Some(id);
+    for (character, name) in prompt_sets {
+        if let Some(name) = name { catalog.assignments.prompt_sets.insert(character, name); }
+        else { catalog.assignments.prompt_sets.remove(&character); }
+    }
     catalog.validate_for_activation().map_err(|_| PresetActivationError::SnapshotConflict)?;
     serde_json::to_vec_pretty(&catalog).map_err(|_| PresetActivationError::SnapshotConflict)
 }
@@ -1237,7 +1244,7 @@ mod tests {
         let new_settings = SettingsTransfer::new(updated).unwrap().encode().unwrap();
         let old = [old_pair[0].clone(), old_pair[1].clone(), old_settings];
         let next = [
-            select_imported_preset(plan.file(NAMES[0]).unwrap(), PresetId(18)).unwrap(),
+            select_imported_preset(plan.file(NAMES[0]).unwrap(), PresetId(18), Default::default()).unwrap(),
             plan.file(NAMES[1]).unwrap().to_vec(),
             new_settings,
         ];

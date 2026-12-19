@@ -113,6 +113,21 @@ pub trait GenerationObserver: Send {
 #[serde(transparent)]
 pub struct PresetId(pub u32);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresetDeletion {
+    pub id: PresetId,
+    pub replacement: Option<PresetId>,
+    pub catalog_revision: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CharacterSettings {
+    pub presets: OperationPresets,
+    #[serde(default)]
+    pub prompt_set: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PresetSelection {

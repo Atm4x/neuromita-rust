@@ -6,9 +6,9 @@ use crate::{
     character::CharacterId,
     generation::ToolSettings,
     settings::{
-        AppSettings, AsrPreferences, CharacterSettings, CharactersSettings, GuideLevel,
+        AppSettings, AsrPreferences, CharacterSettings, GuideLevel,
         InterfaceSettings, Language, MemorySettings, OnboardingSettings, OperationPresets,
-        PresetId, PresetSelection, PresetSettings, SettingsArea, SettingsError, SettingsOwner,
+        PresetId, PresetSelection, SettingsArea, SettingsError, SettingsOwner,
         SettingsSnapshot, SettingsTransfer, SpeechModelReference, SpeechSettings,
         StructuredDisplayMode, TtsPreferences, VoiceSettings, Volume,
     },
@@ -187,21 +187,9 @@ impl TtsSettingsPresenter {
     }
 }
 
-#[derive(Clone)]
-pub struct PresetsSettingsPresenter {
-    pub active: BoundProperty<Option<PresetId>>,
-}
-
-impl PresetsSettingsPresenter {
-    pub async fn delete_confirmed(&self, plan: crate::settings::PresetDeletion) -> Result<(), String> {
-        self.active.owner.delete_preset(plan).map_err(|error| error.to_string())
-    }
-
-    pub async fn save_active(&self, id: PresetId) -> Result<(), SettingsError> {
-        self.active.set(Some(id))?;
-        self.active.owner.flush().await
-    }
-}
+mod catalog;
+pub use catalog::{CatalogProperty, PresetsSettingsPresenter};
+pub(crate) use catalog::catalog_error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,79 +217,48 @@ pub enum PresetSlot {
 }
 
 pub struct CharacterSettingsPresenter {
-    pub prompt_set: BoundProperty<Option<String>>,
-    pub assignments: BoundProperty<OperationPresets>,
-    pub reply: BoundProperty<PresetSelection>,
-    pub react: BoundProperty<PresetSelection>,
-    pub initiate: BoundProperty<PresetSelection>,
+    pub prompt_set: CatalogProperty<Option<String>>,
+    pub assignments: CatalogProperty<OperationPresets>,
+    pub reply: CatalogProperty<PresetSelection>,
+    pub react: CatalogProperty<PresetSelection>,
+    pub initiate: CatalogProperty<PresetSelection>,
 }
 
 #[derive(Clone)]
 struct CharacterProfileOperation {
-    owner: Arc<SettingsOwner>,
     presets: Arc<crate::generation::PresetCatalog>,
     prompts: Option<Arc<crate::prompts::PromptCatalog>>,
 }
 
 impl CharacterProfileOperation {
     fn profile(&self, character: CharacterId) -> Result<CharacterProfileSnapshot, SettingsError> {
-        let snapshot = self.owner.snapshot::<CharactersSettings>()?;
-        Ok(CharacterProfileSnapshot {
-            character,
-            revision: snapshot.revision,
-            settings: snapshot.value.for_character(character).clone(),
-        })
+        let source = self.presets.observe();
+        let snapshot = source.borrow();
+        Ok(CharacterProfileSnapshot { character, revision: snapshot.revision, settings: snapshot.assignments.profile(character) })
     }
 
-    fn validate(&self, character: CharacterId, profile: &CharacterSettings) -> Result<(), SettingsError> {
-        if let Some(name) = profile.prompt_set.as_deref() {
+    fn change(&self, character: CharacterId, expected: Option<u64>, edit: impl FnOnce(&mut CharacterSettings)) -> Result<CharacterProfileSnapshot, SettingsError> {
+        let mut profile = self.profile(character)?;
+        edit(&mut profile.settings);
+        if let Some(name) = profile.settings.prompt_set.as_deref() {
             self.prompts.as_ref()
                 .ok_or_else(|| SettingsError::Validation("Prompt catalog is not configured".into()))?
                 .resolve_set(character, Some(name))
                 .map_err(|error| SettingsError::Validation(error.to_string()))?;
         }
-        for selection in [profile.presets.reply, profile.presets.react, profile.presets.initiate] {
-            if let PresetSelection::Specific(id) = selection
-                && !self.presets.contains(id)
-            {
-                return Err(SettingsError::Validation(
-                    crate::generation::PresetCatalogError::NotFound(id).to_string(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn change(
-        &self,
-        character: CharacterId,
-        expected_revision: Option<u64>,
-        edit: impl FnOnce(&mut CharacterSettings),
-    ) -> Result<CharacterProfileSnapshot, SettingsError> {
-        let snapshot = self.owner.snapshot::<CharactersSettings>()?;
-        let mut edited = snapshot.value.for_character(character).clone();
-        edit(&mut edited);
-        self.validate(character, &edited)?;
-        let saved = self.owner.replace_character(character, expected_revision.unwrap_or(snapshot.revision), edited)?;
-        Ok(CharacterProfileSnapshot {
-            character,
-            revision: saved.revision,
-            settings: saved.values.characters.for_character(character).clone(),
-        })
+        profile.revision = self.presets.save_profile(character, Some(expected.unwrap_or(profile.revision)), profile.settings.clone()).map_err(catalog_error)?;
+        Ok(profile)
     }
 
     fn property<T: Clone + PartialEq + 'static>(
-        &self,
-        character: CharacterId,
+        &self, character: CharacterId,
         read: impl Fn(&CharacterSettings) -> T + Send + Sync + 'static,
         write: impl Fn(&mut CharacterSettings, T) + Send + Sync + 'static,
-    ) -> BoundProperty<T> {
+    ) -> CatalogProperty<T> {
         let operation = self.clone();
-        BoundProperty::new(
-            Arc::clone(&self.owner),
-            move |settings| read(settings.characters.for_character(character)),
-            move |_, value| operation.change(character, None, |profile| write(profile, value)).map(|_| ()),
-        )
+        CatalogProperty::new(&self.presets,
+            move |routes| read(&routes.profile(character)),
+            move |value| operation.change(character, None, |profile| write(profile, value)).map(|_| ()))
     }
 }
 
@@ -317,8 +274,7 @@ impl CharacterSettingsPresenter {
     }
 }
 
-/// A draft based on one authoritative Settings Owner revision and one stable identity.
-/// It is not a second profile store, and a successful edit is not a disk-save receipt.
+/// Character profile read from one catalog snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharacterProfileSnapshot {
     character: CharacterId,
@@ -824,17 +780,7 @@ impl SettingsPresenter {
                     },
                 ),
             },
-            presets: PresetsSettingsPresenter {
-                active: BoundProperty::new(
-                    Arc::clone(&owner),
-                    |settings| settings.presets.active,
-                    |owner, value| {
-                        owner
-                            .edit::<PresetSettings>(|settings| settings.active = value)
-                            .map(|_| ())
-                    },
-                ),
-            },
+            presets: PresetsSettingsPresenter::new(presets.clone()),
             tools: ToolsSettingsPresenter {
                 state: ObservedProperty::new(&owner, |settings| settings.tools.clone()),
             },
@@ -842,7 +788,7 @@ impl SettingsPresenter {
                 state: ObservedProperty::new(&owner, |settings| settings.memory),
             },
             characters: CharactersSettingsPresenter::new(CharacterProfileOperation {
-                owner: Arc::clone(&owner), presets, prompts,
+                presets, prompts,
             }),
             tts: TtsSettingsPresenter {
                 owner: Arc::clone(&owner),
@@ -1245,7 +1191,6 @@ mod tests {
         std::fs::write(prompt_path.join("main_template.txt"), "fixture").unwrap();
         let catalog = Arc::new(crate::prompts::PromptCatalog::new(&root));
         let presets = SettingsPresenter::test_presets();
-        owner.bind_catalog(Arc::clone(&presets));
         let presenter = SettingsPresenter::new(Arc::clone(&owner), presets.clone(), Some(catalog));
         let original = presenter.characters.profile(CharacterId::Crazy).unwrap();
 
@@ -1310,7 +1255,6 @@ mod tests {
         })
         .await
         .unwrap();
-        restored.owner().bind_catalog(presets.clone());
         let restored = SettingsPresenter::new(restored.owner(), presets, None);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(
@@ -1406,7 +1350,6 @@ mod tests {
         .unwrap();
         let owner = lifecycle.owner();
         let catalog = SettingsPresenter::test_presets();
-        owner.bind_catalog(Arc::clone(&catalog));
         let presenter = SettingsPresenter::new(Arc::clone(&owner), catalog.clone(), None);
 
         let react = &presenter.characters.for_character(CharacterId::Crazy).react;
@@ -1435,11 +1378,7 @@ mod tests {
             PresetSelection::Active
         );
 
-        owner
-            .edit::<CharactersSettings>(|settings| {
-                settings.crazy.presets.react = PresetSelection::Specific(PresetId(9));
-            })
-            .unwrap();
+        react.set(PresetSelection::Specific(PresetId(9))).unwrap();
         assert_eq!(
             updates.next().await.unwrap(),
             PresetSelection::Specific(PresetId(9))

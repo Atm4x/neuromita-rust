@@ -480,7 +480,6 @@ impl State {
 
 pub fn fixture() -> Arc<SettingsSnapshot> {
     let mut values = AppSettings::initial_profile();
-    values.presets.active = Some(neuromita::generation::PresetId(1));
     values.speech.tts.enabled = true;
     values.speech.tts.backend = TtsBackend::Local;
     values

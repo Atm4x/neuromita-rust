@@ -34,7 +34,7 @@ use crate::{
         RequestSnapshot, RequestSource, SubmitError,
     },
     runtime::{self, ApiBindings},
-    settings::{PresetSettings, SettingsError, VoiceSettings, Volume},
+    settings::{SettingsError, VoiceSettings, Volume},
     timeline::conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker},
 };
 
@@ -883,19 +883,18 @@ async fn client(
                                 "eula_accepted":snapshot.values.onboarding.eula_accepted,
                                 "privacy":"read-only settings section; no filesystem or GUI evidence",
                             })).map_err(|_| "settings unavailable"),
-                        DebugScope::Presets => api.settings.snapshot_all()
-                            .map(|snapshot| {
-                                let entries = api.presets.list().into_iter().map(|(id, record)| {
-                                    json!({"id":id.0, "name":record.name})
-                                }).collect::<Vec<_>>();
-                                json!({
-                                    "active_preset_id":snapshot.values.presets.active,
-                                    "settings_revision":snapshot.revision,
-                                    "presets": entries,
-                                    "runtime_bootstrap_preset_id":0,
-                                    "privacy":"no credentials, endpoints or provider configuration",
-                                })
-                            }).map_err(|_| "settings unavailable"),
+                        DebugScope::Presets => {
+                            let source = api.presets.observe();
+                            let snapshot = source.borrow();
+                            let entries = snapshot.order.iter().map(|id| json!({"id":id.0,"name":snapshot.entries[id].name})).collect::<Vec<_>>();
+                            Ok(json!({
+                                "active_preset_id": snapshot.assignments.active,
+                                "catalog_revision": snapshot.revision,
+                                "presets": entries,
+                                "runtime_bootstrap_preset_id":0,
+                                "privacy":"no credentials, endpoints or provider configuration",
+                            }))
+                        },
                         DebugScope::Request => presenter.as_ref()
                             .map(|probe| probe.request_inspect(request_id.expect("validated request ID")))
                             .ok_or("presenter projection unavailable"),
@@ -1037,14 +1036,13 @@ async fn client(
                     let response = if !matches!(api.presets.configured(id), Ok(true)) {
                         error_response(Some(envelope.command_id), ErrorCode::InvalidValue, "preset ID not found in catalog")
                     } else {
-                        let changed = match expected_revision {
-                            Some(expected) => api.settings.replace::<PresetSettings>(expected, PresetSettings { active: Some(id) }),
-                            None => api.settings.edit::<PresetSettings>(|preset| preset.active = Some(id)),
-                        };
-                        match changed {
-                            Ok(snapshot) => json!({"type":"preset_selected","command_id":envelope.command_id,
-                                "active_preset_id":snapshot.value.active,"revision":snapshot.revision}),
-                            Err(error) => error_response(Some(envelope.command_id), settings_code(&error), error),
+                        match api.presets.select_active(expected_revision, Some(id)) {
+                            Ok(revision) => json!({"type":"preset_selected","command_id":envelope.command_id,
+                                "active_preset_id":id,"revision":revision}),
+                            Err(error) => {
+                                let error = crate::presentation::catalog_error(error);
+                                error_response(Some(envelope.command_id), settings_code(&error), error)
+                            }
                         }
                     };
                     send(&outbound, response, &stop).await?;

@@ -138,7 +138,7 @@ fn native_fallback_select_preserves_unique_configured_choices() {
     state.settings = Some(super::settings_state::fixture());
     let mut catalog = super::api_state::fixture();
     catalog.records.iter_mut().find(|r| r.id == PresetId(5)).unwrap().configured = false;
-    state.api_ui.observe(catalog, None);
+    state.api_ui.observe(catalog);
     state.api_ui.select(PresetId(1));
     state.api_ui.draft.resilience.push_fallback(FallbackPreset { preset_id: PresetId(2) });
     state.api_ui.draft.resilience.push_fallback(FallbackPreset { preset_id: PresetId(3) });

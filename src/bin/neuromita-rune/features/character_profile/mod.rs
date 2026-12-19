@@ -2,7 +2,8 @@
 use neuromita::{
     character::CharacterId,
     prompts::PromptSetInfo,
-    settings::{CharacterSettings, OperationPresets, PersistenceState, PresetSelection, SettingsSnapshot},
+    settings::{CharacterSettings, OperationPresets, PresetSelection},
+    presentation::PresetsView,
 };
 use uuid::Uuid;
 
@@ -18,7 +19,7 @@ pub enum Choice {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProfilePending {
     Submitting(uuid::Uuid),
-    Persisting { revision: u64, retry_ticket: Option<uuid::Uuid> },
+    Published(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +30,6 @@ pub struct ProfileSave {
     pub character: CharacterId,
     pub revision: u64,
     pub draft: CharacterSettings,
-    pub retry: bool,
     epoch: ProfileEpoch,
 }
 
@@ -81,13 +81,13 @@ impl CharacterProfile {
     pub fn epoch(&self) -> ProfileEpoch { ProfileEpoch(self.epoch) }
     fn advance(&mut self) { self.epoch = self.epoch.checked_add(1).expect("profile epoch exhausted"); }
 
-    pub fn select(&mut self, character: CharacterId, snapshot: &SettingsSnapshot) -> bool {
+    pub fn select(&mut self, character: CharacterId, snapshot: &PresetsView) -> bool {
         if self.dirty() || self.pending() || self.selected == character { return false; }
         self.selected = character;
         self.load(snapshot);
         true
     }
-    pub fn enter_initial(&mut self, character: CharacterId, snapshot: Option<&SettingsSnapshot>) {
+    pub fn enter_initial(&mut self, character: CharacterId, snapshot: Option<&PresetsView>) {
         if self.dirty() || self.pending() { return; }
         self.selected = character;
         if let Some(snapshot) = snapshot { self.load(snapshot); } else { self.retire_surface(); }
@@ -102,18 +102,12 @@ impl CharacterProfile {
         if self.menu == Some(choice) { self.retire_surface(); }
     }
     pub fn save_intent(&self, locked: bool) -> Option<ProfileSave> {
-        let (revision, retry) = match self.pending {
-            Some(ProfilePending::Persisting { revision, retry_ticket: None }) if self.retry => (revision, true),
-            None if self.dirty() && !self.conflict && !locked => (self.revision, false),
-            _ => return None,
-        };
-        Some(ProfileSave { character: self.selected, revision, draft: self.draft.clone(), retry, epoch: self.epoch() })
+        if self.pending.is_some() || !self.dirty() || self.conflict || locked { return None; }
+        Some(ProfileSave { character: self.selected, revision: self.revision, draft: self.draft.clone(), epoch: self.epoch() })
     }
     pub fn admit_save(&mut self, ticket: Uuid, intent: &ProfileSave) -> bool {
         if self.save_intent(false).as_ref() != Some(intent) { return false; }
-        self.pending = Some(if intent.retry {
-            ProfilePending::Persisting { revision: intent.revision, retry_ticket: Some(ticket) }
-        } else { ProfilePending::Submitting(ticket) });
+        self.pending = Some(ProfilePending::Submitting(ticket));
         self.retry = false;
         self.error = None;
         self.retire_surface();
@@ -131,12 +125,8 @@ impl CharacterProfile {
     pub fn ready(&self) -> bool {
         self.baseline.is_some()
     }
-    pub fn load(&mut self, snapshot: &SettingsSnapshot) {
-        let current = snapshot
-            .values
-            .characters
-            .for_character(self.selected)
-            .clone();
+    pub fn load(&mut self, snapshot: &PresetsView) {
+        let current = snapshot.assignments.profile(self.selected);
         self.split = current.presets.reply != current.presets.react
             || current.presets.reply != current.presets.initiate;
         self.draft = current.clone();
@@ -148,16 +138,16 @@ impl CharacterProfile {
         self.error = None;
         self.retire_surface();
     }
-    pub fn observe(&mut self, snapshot: &SettingsSnapshot, sets: Vec<PromptSetInfo>) -> bool {
+    pub fn observe(&mut self, snapshot: &PresetsView, sets: Vec<PromptSetInfo>) -> bool {
         let sets_changed = self.prompt_sets != sets;
         if sets_changed {
             self.prompt_sets = sets;
         }
-        let current = snapshot.values.characters.for_character(self.selected);
+        let current = snapshot.assignments.profile(self.selected);
         if self.pending.is_some() {
             return self.reconcile_persistence(snapshot) || sets_changed;
         }
-        if self.baseline.as_ref() == Some(current) {
+        if self.baseline.as_ref() == Some(&current) {
             // Rebase the next command's CAS revision without resetting an unrelated local
             // editor or its open menu. This revision is not a displayed value.
             self.revision = snapshot.revision;
@@ -245,82 +235,47 @@ impl CharacterProfile {
         self.retry = false;
         self.retire_surface();
     }
-    fn reconcile_persistence(&mut self, snapshot: &SettingsSnapshot) -> bool {
-        let Some(ProfilePending::Persisting { revision, retry_ticket: None }) = self.pending else { return false; };
+    fn reconcile_persistence(&mut self, snapshot: &PresetsView) -> bool {
+        let Some(ProfilePending::Published(revision)) = self.pending else { return false; };
         if snapshot.revision < revision { return false; }
-        if snapshot.values.characters.for_character(self.selected) != &self.draft {
+        if snapshot.assignments.profile(self.selected) == self.draft {
+            self.load(snapshot);
+        } else {
             self.pending = None;
-            self.retry = false;
             self.conflict = true;
             self.advance();
-            return true;
         }
-        if snapshot.persisted_revision.is_some_and(|r| r >= revision)
-            || matches!(snapshot.persistence, PersistenceState::Saved(r) if r >= revision) {
-            self.load(snapshot);
-            return true;
-        }
-        match &snapshot.persistence {
-            PersistenceState::Failed { revision: failed, error } if *failed >= revision => {
-                let error = error.to_string();
-                let changed = !self.retry || self.error.as_deref() != Some(error.as_str());
-                self.retry = true;
-                self.error = Some(error);
-                if changed { self.advance(); }
-                changed
-            }
-            PersistenceState::Pending if self.retry => {
-                self.retry = false;
-                self.error = None;
-                self.advance();
-                true
-            }
-            _ => false,
-        }
+        true
     }
 
-    pub fn receipt(&mut self, ticket: uuid::Uuid, character: CharacterId, result: Result<u64, String>, snapshot: Option<&SettingsSnapshot>) -> bool {
-        if character != self.selected { return false; }
-        match self.pending {
-            Some(ProfilePending::Submitting(expected)) if expected == ticket => {
-                match result {
-                    Ok(revision) => {
-                        self.pending = Some(ProfilePending::Persisting { revision, retry_ticket: None });
-                        if let Some(snapshot) = snapshot { self.reconcile_persistence(snapshot); }
-                    }
-                    Err(error) => {
-                        self.pending = None;
-                        self.retry = false;
-                        if let Some(snapshot) = snapshot { self.observe(snapshot, self.prompt_sets.clone()); }
-                        self.error = Some(error);
-                    }
-                }
-                self.advance();
-                true
-            }
-            Some(ProfilePending::Persisting { revision, retry_ticket: Some(expected) }) if expected == ticket => {
-                self.pending = Some(ProfilePending::Persisting { revision, retry_ticket: None });
-                if let Err(error) = result {
-                    if let Some(snapshot) = snapshot { self.reconcile_persistence(snapshot); }
-                    if self.pending.is_some() { self.retry = true; }
-                    self.error = Some(error);
-                }
-                // A successful retry must wait for the fresh administration observation
-                // after the command. The preceding Failed snapshot is not the retry result.
-                self.advance();
-                true
-            }
-            _ => false,
+    pub fn receipt(&mut self, ticket: Uuid, character: CharacterId, result: Result<u64, String>, snapshot: Option<&PresetsView>) -> bool {
+        if character != self.selected || !matches!(self.pending, Some(ProfilePending::Submitting(id)) if id == ticket) {
+            return false;
         }
+        match result {
+            Ok(revision) => {
+                self.pending = Some(ProfilePending::Published(revision));
+                if let Some(snapshot) = snapshot { self.reconcile_persistence(snapshot); }
+            }
+            Err(error) => {
+                self.pending = None;
+                if let Some(snapshot) = snapshot { self.observe(snapshot, self.prompt_sets.clone()); }
+                self.retry = !self.conflict;
+                self.error = Some(error);
+            }
+        }
+        self.advance();
+        true
     }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use neuromita::generation::PresetId;
-    fn fixture() -> SettingsSnapshot {
-        SettingsSnapshot { closed: false, revision: 1, values: neuromita::settings::AppSettings::initial_profile(), persisted_revision: Some(1), persistence: PersistenceState::Saved(1) }
+    fn fixture() -> PresetsView {
+        PresetsView { revision: 1, assignments: Default::default(), records: vec![], providers: vec![], parameters: vec![] }
     }
     #[test]
     fn draft_rebases_unrelated_updates_but_never_overwrites_same_profile() {
@@ -329,13 +284,12 @@ mod tests {
         ui.observe(&snapshot, Vec::new());
         ui.choose_preset(Choice::Common, PresetSelection::Specific(PresetId(2)));
         snapshot.revision += 1;
-        snapshot.values.voice.in_game = !snapshot.values.voice.in_game;
         ui.observe(&snapshot, Vec::new());
         assert!(!ui.conflict);
         assert_eq!(ui.revision, snapshot.revision);
         assert!(ui.dirty());
         snapshot.revision += 1;
-        snapshot.values.characters.crazy.prompt_set = Some("external".into());
+        snapshot.assignments.prompt_sets.insert(CharacterId::Crazy, "external".into());
         ui.observe(&snapshot, Vec::new());
         assert!(ui.conflict);
         assert_eq!(ui.draft.prompt_set, None);
@@ -352,13 +306,12 @@ mod tests {
         ui.menu = Some(Choice::Prompt);
         ui.error = Some("local feedback".into());
         snapshot.revision += 1;
-        snapshot.values.voice.in_game = !snapshot.values.voice.in_game;
         assert!(!ui.observe(&snapshot, Vec::new()));
         assert_eq!(ui.revision, snapshot.revision);
         assert_eq!(ui.menu, Some(Choice::Prompt));
         assert_eq!(ui.error.as_deref(), Some("local feedback"));
         snapshot.revision += 1;
-        snapshot.values.characters.crazy.prompt_set = Some("external".into());
+        snapshot.assignments.prompt_sets.insert(CharacterId::Crazy, "external".into());
         assert!(ui.observe(&snapshot, Vec::new()));
         assert!(ui.menu.is_none());
         assert_eq!(ui.draft.prompt_set.as_deref(), Some("external"));
@@ -374,20 +327,10 @@ mod tests {
         let ticket = uuid::Uuid::new_v4();
         ui.pending = Some(ProfilePending::Submitting(ticket));
         snapshot.revision += 1;
-        snapshot.values.characters.crazy = ui.draft.clone();
-        snapshot.persistence = PersistenceState::Pending;
+        snapshot.assignments.characters.insert(CharacterId::Crazy, ui.draft.presets);
         ui.observe(&snapshot, Vec::new());
         assert!(ui.pending());
         assert!(ui.receipt(ticket, ui.selected, Ok(snapshot.revision), Some(&snapshot)));
-        assert!(ui.dirty());
-        snapshot.persistence = PersistenceState::Failed {
-            revision: snapshot.revision,
-            error: neuromita::settings::SettingsError::Storage("fixture".into()),
-        };
-        ui.observe(&snapshot, Vec::new());
-        assert!(ui.pending() && ui.retry);
-        snapshot.persistence = PersistenceState::Saved(snapshot.revision);
-        ui.observe(&snapshot, Vec::new());
         assert!(!ui.pending() && !ui.dirty() && ui.split);
         ui.toggle_split();
         assert_eq!(ui.draft.presets.reply, ui.draft.presets.react);
@@ -402,9 +345,7 @@ mod tests {
         let ticket = uuid::Uuid::new_v4();
         ui.pending = Some(ProfilePending::Submitting(ticket));
         snapshot.revision += 1;
-        snapshot.values.characters.crazy = ui.draft.clone();
-        snapshot.persisted_revision = Some(snapshot.revision);
-        snapshot.persistence = PersistenceState::Saved(snapshot.revision);
+        snapshot.assignments.characters.insert(CharacterId::Crazy, ui.draft.presets);
         ui.observe(&snapshot, vec![]);
         assert!(ui.pending() && ui.dirty(), "matching disk state does not acknowledge the command");
         assert!(!ui.receipt(uuid::Uuid::new_v4(), ui.selected, Ok(snapshot.revision), Some(&snapshot)));
@@ -419,20 +360,9 @@ mod tests {
         assert!(ui.receipt(second, ui.selected, Ok(accepted), Some(&snapshot)));
         assert!(ui.pending());
         snapshot.revision = accepted;
-        snapshot.values.characters.crazy = ui.draft.clone();
-        snapshot.persistence = PersistenceState::Failed { revision: accepted, error: neuromita::settings::SettingsError::Storage("fixture".into()) };
-        ui.observe(&snapshot, vec![]);
-        assert!(ui.retry);
-        let retry = uuid::Uuid::new_v4();
-        ui.pending = Some(ProfilePending::Persisting { revision: accepted, retry_ticket: Some(retry) });
-        ui.retry = false;
-        assert!(!ui.receipt(second, ui.selected, Ok(accepted), Some(&snapshot)));
-        assert!(ui.receipt(retry, ui.selected, Ok(accepted), Some(&snapshot)));
-        assert!(ui.pending() && !ui.retry, "old failure is not a retry observation");
+        snapshot.assignments.characters.insert(CharacterId::Crazy, ui.draft.presets);
         snapshot.revision += 1;
-        snapshot.values.characters.crazy.prompt_set = Some("superseding edit".into());
-        snapshot.persisted_revision = Some(snapshot.revision);
-        snapshot.persistence = PersistenceState::Saved(snapshot.revision);
+        snapshot.assignments.prompt_sets.insert(CharacterId::Crazy, "superseding edit".into());
         ui.observe(&snapshot, vec![]);
         assert!(!ui.pending() && ui.conflict && ui.dirty());
     }
@@ -459,7 +389,6 @@ mod tests {
         ui.toggle_menu(Choice::Prompt);
         let first = ui.epoch();
         snapshot.revision += 1;
-        snapshot.values.voice.in_game = !snapshot.values.voice.in_game;
         assert!(!ui.observe(&snapshot, vec![]));
         assert_eq!(first, ui.epoch());
         ui.close_menu(Choice::Prompt);

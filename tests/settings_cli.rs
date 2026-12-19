@@ -254,7 +254,7 @@ fn python_cli_preview_is_read_only_then_import_is_reversible_and_repeated_import
     let imported = JsonSettingsRepository::new(target.clone()).load().unwrap();
     assert_eq!(imported.revision, starting.revision + 1);
     assert_eq!(imported.settings.voice.volume, Volume::new(45).unwrap());
-    assert_eq!(imported.settings.presets, starting.settings.presets);
+    assert!(serde_json::to_value(&imported.settings).unwrap().get("presets").is_none());
     assert_eq!(
         fs::read_dir(&directory.path)
             .unwrap()

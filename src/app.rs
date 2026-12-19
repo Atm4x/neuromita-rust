@@ -891,7 +891,6 @@ impl ApplicationLifecycle {
         let settings = SettingsLifecycle::prepare(settings).await?;
         let settings_owner = settings.owner();
         let presets = Arc::new(presets);
-        settings_owner.bind_catalog(Arc::clone(&presets));
         let updater_root = download_sources_root.as_deref()
             .map(|root| crate::portable::PortableDataRoot::resolve(Some(root))).transpose()?;
         let (download_sources, release_feed) = if let Some(root) = download_sources_root {

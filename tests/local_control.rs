@@ -2981,7 +2981,7 @@ async fn local_control_presets_inspect_and_select_use_real_catalog_and_revision(
     assert_eq!(first["snapshot"]["active_preset_id"], 0);
     assert_eq!(first["snapshot"]["runtime_bootstrap_preset_id"], 0);
     assert!(first["snapshot"].get("credentials").is_none());
-    let revision = first["snapshot"]["settings_revision"].as_u64().unwrap();
+    let revision = first["snapshot"]["catalog_revision"].as_u64().unwrap();
 
     let mut invalid = command("set_active_preset");
     invalid["preset_id"] = json!(99999);

@@ -1234,7 +1234,7 @@ impl ConversationPresenter {
 
     fn snapshot_metadata(&self, character: CharacterId) -> Result<(Arc<SettingsSnapshot>, Option<PresetId>, Option<String>, Result<String, PresetCatalogError>), ConversationError> {
         let settings = self.settings.snapshot_all()?;
-        let (preset, resolved) = self.presets.assigned_model(character, None);
+        let (preset, _, resolved) = self.presets.assigned_model(character, None);
         let model = resolved.and_then(|model| model.ok_or(PresetCatalogError::NoSelection))
             .map(|resolved| resolved.template().model().to_owned());
         let preset_name = preset.and_then(|id| {

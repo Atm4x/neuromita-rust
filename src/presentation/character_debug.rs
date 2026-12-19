@@ -11,13 +11,8 @@ pub async fn project_character_debug(
     character: CharacterId,
 ) -> Result<Vec<CharacterDebugField>, String> {
     let post_dsl = if let Some(catalog) = catalog {
-        let settings = settings.snapshot().map_err(|error| error.to_string())?;
-        let selected = settings
-            .values
-            .characters
-            .for_character(character)
-            .prompt_set
-            .as_deref();
+        let profile = settings.characters.profile(character).map_err(|e| e.to_string())?;
+        let selected = profile.settings().prompt_set.as_deref();
         if selected.is_none()
             && catalog
                 .list(character)

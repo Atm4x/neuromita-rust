@@ -100,3 +100,5 @@ pub struct GuiPresenter {
     pub telegram: Option<TelegramPresenter>,
     pub remote_voice: Option<RemoteVoicePresenter>,
 }
+
+pub(crate) use settings::catalog_error;

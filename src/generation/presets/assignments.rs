@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    generation_contract::{OperationPresets, PresetSelection},
+    generation_contract::{CharacterSettings, OperationPresets, PresetDeletion, PresetSelection},
     identity::CharacterId,
     interaction::TurnIntent,
 };
@@ -10,10 +10,19 @@ use crate::{
 pub struct PresetAssignments {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub active: Option<PresetId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompt_sets: BTreeMap<CharacterId, String>,
     pub characters: BTreeMap<CharacterId, OperationPresets>,
 }
 
 impl PresetAssignments {
+    pub fn profile(&self, character: CharacterId) -> CharacterSettings {
+        CharacterSettings {
+            presets: self.characters.get(&character).copied().unwrap_or_default(),
+            prompt_set: self.prompt_sets.get(&character).cloned(),
+        }
+    }
+
     pub fn resolve(&self, character: CharacterId, intent: Option<TurnIntent>) -> Option<PresetId> {
         let slots = self.characters.get(&character).copied().unwrap_or_default();
         let selection = match intent {
@@ -66,6 +75,10 @@ impl StoredPresets {
         &self,
         runtime: &BTreeMap<PresetId, GenerationPreset>,
     ) -> Result<(), PresetCatalogError> {
+        for name in self.assignments.prompt_sets.values() {
+            crate::prompt_contract::validate_set_name(name)
+                .map_err(|error| PresetCatalogError::Invalid(error.to_string()))?;
+        }
         for id in self.assignments.ids() {
             if !runtime.contains_key(&id)
                 && !self
@@ -111,12 +124,19 @@ impl PresetCatalog {
         intent: Option<TurnIntent>,
     ) -> (
         Option<PresetId>,
+        Option<String>,
         Result<Option<GenerationPreset>, PresetCatalogError>,
     ) {
         let state = self.state.read().expect("preset catalog poisoned");
         let id = state.stored.assignments.resolve(character, intent);
         (
             id,
+            state
+                .stored
+                .assignments
+                .prompt_sets
+                .get(&character)
+                .cloned(),
             match id {
                 Some(id) => self.materialize(&state, id),
                 None => Ok(None),
@@ -124,36 +144,82 @@ impl PresetCatalog {
         )
     }
 
-    pub(crate) fn commit_assignments(
+    pub fn select_active(
         &self,
-        assignments: PresetAssignments,
-        deletion: Option<(PresetId, Option<PresetId>, u64)>,
-    ) -> Result<PresetAssignments, PresetCatalogError> {
+        expected: Option<u64>,
+        active: Option<PresetId>,
+    ) -> Result<u64, PresetCatalogError> {
+        self.edit_assignments(expected, None, |routes| routes.active = active)
+    }
+
+    pub fn save_profile(
+        &self,
+        character: CharacterId,
+        expected: Option<u64>,
+        profile: CharacterSettings,
+    ) -> Result<u64, PresetCatalogError> {
+        self.edit_assignments(expected, Some(character), |routes| {
+            if profile.presets == OperationPresets::default() {
+                routes.characters.remove(&character);
+            } else {
+                routes.characters.insert(character, profile.presets);
+            }
+            if let Some(name) = profile.prompt_set {
+                routes.prompt_sets.insert(character, name);
+            } else {
+                routes.prompt_sets.remove(&character);
+            }
+        })
+    }
+
+    fn edit_assignments(
+        &self,
+        expected: Option<u64>,
+        character: Option<CharacterId>,
+        edit: impl FnOnce(&mut PresetAssignments),
+    ) -> Result<u64, PresetCatalogError> {
+        let mut state = self.state.write().expect("preset catalog poisoned");
+        let last = character.map_or(state.revision, |c| state.profile_versions[c.index()]);
+        if let Some(expected) = expected
+            && (expected < last || expected > state.revision)
+        {
+            return Err(PresetCatalogError::Conflict {
+                expected,
+                actual: state.revision,
+            });
+        }
+        let mut next = state.stored.clone();
+        edit(&mut next.assignments);
+        if next.assignments != state.stored.assignments {
+            next.check_routes(&state.runtime)?;
+            self.persist(&state.stored, &next, None)?;
+            self.publish(&mut state, next);
+        }
+        Ok(state.revision)
+    }
+
+    pub fn delete_confirmed(&self, plan: PresetDeletion) -> Result<(), PresetCatalogError> {
         let mut state = self.state.write().expect("preset catalog poisoned");
         let mut next = state.stored.clone();
-        if let Some((id, replacement, revision)) = deletion {
-            let configured = next.effective_order().into_iter().filter(|key| {
-                !matches!(next.entries[key].definition, PresetDefinition::Unconfigured)
-            });
-            if revision != state.revision || Self::replacement_for(id, configured) != replacement {
-                return Err(PresetCatalogError::Invalid(
-                    "preset deletion plan is stale".into(),
-                ));
-            }
-            next.assignments.reassign(id, replacement);
-            next.remove(id, &state.runtime)?;
-        } else {
-            next.assignments = assignments;
-            next.check_routes(&state.runtime)?;
+        let configured = next
+            .effective_order()
+            .into_iter()
+            .filter(|key| !matches!(next.entries[key].definition, PresetDefinition::Unconfigured));
+        if plan.catalog_revision != state.revision
+            || Self::replacement_for(plan.id, configured) != plan.replacement
+        {
+            return Err(PresetCatalogError::Invalid(
+                "preset deletion plan is stale".into(),
+            ));
         }
+        next.assignments.reassign(plan.id, plan.replacement);
+        next.remove(plan.id, &state.runtime)?;
         self.persist(&state.stored, &next, None)?;
         self.publish(&mut state, next);
-        if let Some((id, _, _)) = deletion {
-            self.rotations
-                .lock()
-                .expect("preset rotations poisoned")
-                .remove(&id);
-        }
-        Ok(state.stored.assignments.clone())
+        self.rotations
+            .lock()
+            .expect("preset rotations poisoned")
+            .remove(&plan.id);
+        Ok(())
     }
 }
