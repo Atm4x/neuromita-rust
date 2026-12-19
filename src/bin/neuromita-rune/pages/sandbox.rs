@@ -177,13 +177,13 @@ fn confirmation(s: &State) -> Option<El> {
 pub fn view(s: &State) -> El {
     let mut layer=Vec::new();
     let empty = is_empty_conversation(s);
-    let centered = empty && s.media_idle() && s.staged_file().is_none();
+    let centered = empty && !s.all_mitas_history() && s.media_idle() && s.staged_file().is_none();
     let header=header_bar(s,&mut layer);
     let chat=col().key("sandbox-chat-host").w_full().max_w(980.0).grow(1.0).min_w(0.0).min_h(0.0).gap(10.0).items_center()
         .child(chat_history(s,empty,centered))
         .children(confirmation(s))
         .child(sk::operation_feedback("sandbox-operation-feedback", s.group_action_error().or_else(|| error_message(s)).map(|error| (error.to_owned(), DANGER))))
-        .child(composer(s))
+        .children((!s.all_mitas_history()).then(|| composer(s)))
         .children(centered.then(||el().key("sandbox-empty-bottom-space").grow(1.0).min_h(0.0)));
     attachments(s,&mut layer);
     inspector::overlay(s,&mut layer);
@@ -203,6 +203,10 @@ pub fn view(s: &State) -> El {
 }
 
 fn empty_conversation(s: &State, centered: bool) -> El {
+    if s.all_mitas_history() {
+        return col().key("sandbox-empty-state").w_full().grow(1.0).center()
+            .child(label(local(s, "История пуста", "No messages"), 14.0, 450.0, MUTED));
+    }
     let selected = s.selection.map(|selection| selection.character);
     let name = inspector::roster_name(s);
     let portrait = if s.group_mode(){inspector::roster_avatars(s,68.0)}else{el().size(82.0,82.0).radius(41.0).fill(c(ACCENT_SOFT)).border(1.0,c(ACCENT_BORDER)).center().children(selected.map(|id|character_avatar(s,id,72.0)))};
@@ -219,7 +223,8 @@ fn empty_conversation(s: &State, centered: bool) -> El {
 fn is_empty_conversation(s: &State) -> bool {
     s.chat().conversation().snapshot().is_some_and(|snapshot| (snapshot.messages.is_empty() || s.hidden_chat_through().is_some_and(|through|
         snapshot.messages.last().is_some_and(|message| message.sequence <= through)))
-        && s.chat().conversation().request_visual().is_none() && snapshot.group.as_ref().and_then(|g|g.turn.as_ref()).is_none_or(|t|!t.busy()))
+        && (s.all_mitas_history() || (s.chat().conversation().request_visual().is_none()
+            && snapshot.group.as_ref().and_then(|g|g.turn.as_ref()).is_none_or(|t| !t.busy()))))
 }
 
 fn chat_history(s: &State, empty: bool, centered: bool) -> El {

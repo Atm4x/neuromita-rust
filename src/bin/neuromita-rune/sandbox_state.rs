@@ -12,7 +12,7 @@ mod menus;
 mod message_surface;
 pub(super) use menus::{AttachmentIntent, InspectorBinding, InspectorIntent, RosterIntent};
 pub(super) use super::features::chat::disclosure::InspectorTab;
-use super::features::chat::disclosure::{Disclosure, InspectorView, RosterMenu};
+use super::features::chat::disclosure::{Disclosure, InspectorView, Publication, RosterMenu};
 
 pub(super) struct StagedFile {
     pub id: Uuid,
@@ -41,6 +41,7 @@ struct MediaReadiness { capture: usize, file: bool, dialog: bool }
 
 pub(super) struct SandboxUi {
     inspector: Disclosure<InspectorView>,
+    all_mitas_history: Disclosure<bool>,
     pub chat_at_bottom: bool,
     pub stream_region: rune::RetainedRegion,
     pub messages: super::sandbox_messages::MessageUi,
@@ -63,6 +64,7 @@ impl Default for SandboxUi {
     fn default() -> Self {
         Self {
             inspector: Default::default(),
+            all_mitas_history: Default::default(),
             chat_at_bottom: true,
             stream_region: Default::default(),
             messages: Default::default(),
@@ -116,6 +118,7 @@ impl SandboxUi {
     }
 
     pub fn leave_surface(&mut self) {
+        self.set_all_mitas_history(false);
         self.dismiss_menus();
         self.messages.clear_dialogs();
         self.messages.thumbnails = Default::default();
@@ -155,6 +158,7 @@ impl SandboxUi {
     }
 
     pub fn selection_changed(&mut self) {
+        self.set_all_mitas_history(false);
         self.dismiss_menus();
         self.messages.selection_changed();
         self.thumbnail_retry.reset();
@@ -163,6 +167,17 @@ impl SandboxUi {
         self.capture_preview.set(false);
         self.images.clear();
         self.readiness = MediaReadiness::default();
+    }
+
+    pub(in crate::desktop) fn history_publication(&self) -> Publication<bool> {
+        self.all_mitas_history.publication()
+    }
+
+    pub(in crate::desktop) fn set_all_mitas_history(&mut self, enabled: bool) {
+        if self.all_mitas_history.set(enabled) {
+            self.messages.selection_changed();
+            self.chat_at_bottom = true;
+        }
     }
 
     pub fn interrupted(&mut self) {

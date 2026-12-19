@@ -10,6 +10,7 @@ pub(in crate::desktop) struct ChatSurfaceStamp {
     navigation: u64,
     origin: Option<ChatOrigin>,
     timeline: Option<TimelineSelection>,
+    history: crate::desktop::features::chat::disclosure::Publication<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,7 +77,12 @@ impl State {
         self.sandbox_ui.messages.observe_system_visibility(show,is_system);
     }
     pub(in crate::desktop) fn chat_surface_stamp(&self) -> ChatSurfaceStamp {
-        ChatSurfaceStamp { navigation: self.navigation_epoch(), origin: self.origin(), timeline: self.chat.conversation().snapshot().map(|v| v.selection) }
+        ChatSurfaceStamp {
+            navigation: self.navigation_epoch(),
+            origin: self.origin(),
+            timeline: self.chat.conversation().snapshot().map(|v| v.selection),
+            history: self.sandbox_ui.history_publication(),
+        }
     }
     pub(in crate::desktop) fn chat_surface_current(&self, stamp: ChatSurfaceStamp) -> bool {
         self.mount().page() == Some(Page::Sandbox) && self.chat_surface_stamp() == stamp
@@ -214,6 +220,14 @@ impl State {
     }
 
     pub fn sandbox_live(&self) -> bool {
+        self.sandbox_connected() && !self.all_mitas_history()
+    }
+
+    pub(in crate::desktop) fn all_mitas_history(&self) -> bool {
+        self.sandbox_ui.history_publication().value()
+    }
+
+    pub(in crate::desktop) fn sandbox_connected(&self) -> bool {
         !self.preview
             && self.origin().is_some()
             && self.chat.operations().selection_ready()
@@ -237,9 +251,14 @@ impl State {
         self.chat.conversation().snapshot().map(|snapshot|snapshot.group.as_ref().map_or_else(||neuromita::presentation::ChatRoster::single(snapshot.character),|group|group.roster))
     }
     pub fn sandbox_select_roster(&mut self, roster:neuromita::presentation::ChatRoster) {
-        if !self.sandbox_live() || !self.media_idle() || self.sandbox_ui.file.is_some() || self.chat_roster()==Some(roster) {return;}
+        if !self.sandbox_connected() || !self.media_idle() || self.sandbox_ui.file.is_some() { return; }
+        if self.chat_roster() == Some(roster) {
+            self.sandbox_ui.set_all_mitas_history(false);
+            return;
+        }
         let ticket = Uuid::new_v4();
         if let Some(origin)=self.origin() && self.dispatch(Command::SelectRoster(ticket,origin,roster)) {
+            self.sandbox_ui.set_all_mitas_history(false);
             self.chat.operations_mut().record_roster(ticket, origin);
         }
     }

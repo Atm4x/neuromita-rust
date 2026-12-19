@@ -81,6 +81,7 @@ fn action(s: &State, key: &str, title: String, icon: Option<char>, enabled: bool
 }
 
 pub(super) fn roster_name(s:&State)->String {
+    if s.all_mitas_history() { return local(s, "Все Миты", "All Mitas"); }
     if let Some(roster)=s.chat_roster().filter(|r|r.is_group()) {
         let count=roster.len();
         if s.locale.as_str()=="ru" {format!("{count} {}",if count<=4{"Миты"}else{"Мит"})} else {format!("{count} Mitas")}
@@ -114,7 +115,7 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
     let trigger=rune_kit::headless::Button::new(row().key("sandbox-character-trigger")
         .w_full().min_w(0.0).h(32.0).radius(8.0).px(8.0).gap(6.0).items_center()
         .fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_FIELD_BORDER)).hover_fill(c(SETTINGS_BUTTON_HOVER))
-        .child(roster_avatars(s,22.0))
+        .child(if s.all_mitas_history() { sk::glyph('\u{f500}', 18.0, MUTED) } else { roster_avatars(s,22.0) })
         .child(label(&caption,12.0,550.0,TEXT).grow(1.0).min_w(0.0).truncate())
         .child(sk::glyph('\u{f078}',10.0,MUTED)))
         .label(caption).expanded(open).disabled(!enabled)
@@ -143,7 +144,7 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
             .label(local(s,"Персонаж","Character"))
             .container(col().w_full().gap(2.0))
             .items(CharacterId::ALL.into_iter().map(|id| {
-                let checked = selected==Some(id);
+                let checked = !s.all_mitas_history() && selected==Some(id);
                 let title = s.t(character_definition(id).name);
                 ListboxItem::new(id.as_str(),title.clone()).selected(checked)
                     .disabled(!enabled).visual(visual(id,checked,title))
@@ -160,7 +161,10 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
     layer.push(col().key("sandbox-character-menu").role("dialog").label(local(s,"Участники диалога","Dialogue participants"))
         .w(240.0).max_h(400.0).padding(5.0).gap(4.0).radius(10.0).fill(c(PANEL)).border(1.0,c(BORDER)).shadow(5.0,20.0,c("#00000066"))
         .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(list))
-        .child(divider()).child(toggle)
+        .child(divider())
+        .child(sk::button("sandbox-all-mitas", local(s,"Все Миты","All Mitas"), Some('\u{f500}'), s.all_mitas_history(), |visual| visual.w_full())
+            .on_press(move |s: &mut State| s.roster_intent(binding, RosterIntent::AllHistory)).build())
+        .children((!s.all_mitas_history()).then_some(toggle))
         .focus_return("sandbox-character-trigger").modal(true,move |s: &mut State| s.roster_intent(binding, RosterIntent::Finish))
         .anchored_fit("sandbox-character-trigger",Side::Bottom,Align::Center,5.0));
     trigger
@@ -353,7 +357,7 @@ fn actions(s: &State) -> El {
     let can_change=live && !s.group_busy() && s.chat().conversation().snapshot().is_some() && s.media_idle() && s.staged_file().is_none();
     col().w_full().gap(6.0)
         .child(action(s,"sandbox-history",local(s,"История диалога","Conversation history"),Some('\u{f1c0}'),live && !s.group_mode(),InspectorIntent::History))
-        .child(action(s,"sandbox-refresh",local(s,"Обновить диалог","Refresh conversation"),Some('\u{f021}'),live,InspectorIntent::Refresh))
+        .child(action(s,"sandbox-refresh",local(s,"Обновить диалог","Refresh conversation"),Some('\u{f021}'),s.sandbox_connected(),InspectorIntent::Refresh))
         .child(action(s,"sandbox-last-request",local(s,"Последний запрос","Last request"),Some('\u{f188}'),live,InspectorIntent::Diagnostics))
         .child(action(s,"sandbox-header-guide",s.t(super::super::super::strings::ref_sandbox_header_guide()),Some('\u{f05a}'),live && !s.guide_pending(),InspectorIntent::Guide))
         .child(divider())

@@ -3838,6 +3838,22 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert_eq!(rt.state.chat.conversation().snapshot().unwrap().at, original);
         assert_eq!(rt.state.chat.conversation().snapshot().unwrap().messages.len(), count + 1);
         assert!(rt.presented("sandbox-empty-state").is_none());
+        let selected = rt.state.selection.unwrap().character;
+        let editor = rt.state.chat_surface_stamp();
+        tap(&mut rt,"sandbox-character-trigger");
+        tap(&mut rt,"sandbox-all-mitas");
+        assert!(rt.state.all_mitas_history());
+        assert!(!rt.state.sandbox_live());
+        assert!(!rt.state.chat_editor_current(editor));
+        assert!(rt.presented("chat-composer").is_none());
+        assert_eq!(rt.state.chat.conversation().snapshot().unwrap().messages.len(), count + 1);
+
+        tap(&mut rt,"sandbox-character-trigger");
+        tap(&mut rt,&format!("sandbox-character-choice-item-{}", selected.as_str()));
+        assert!(!rt.state.all_mitas_history());
+        assert!(rt.state.sandbox_live());
+        assert!(!rt.state.chat_editor_current(editor));
+        assert!(rt.presented("chat-composer").is_some());
         tap(&mut rt,"nav-home");
         assert_eq!(rt.state.page,Page::Home);
     }
