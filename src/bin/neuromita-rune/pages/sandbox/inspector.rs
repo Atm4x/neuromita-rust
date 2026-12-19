@@ -357,7 +357,7 @@ fn actions(s: &State) -> El {
         .child(action(s,"sandbox-last-request",local(s,"Последний запрос","Last request"),Some('\u{f188}'),live,InspectorIntent::Diagnostics))
         .child(action(s,"sandbox-header-guide",s.t(super::super::super::strings::ref_sandbox_header_guide()),Some('\u{f05a}'),live && !s.guide_pending(),InspectorIntent::Guide))
         .child(divider())
-        .child(action(s,"sandbox-clear",if s.group_mode(){local(s,"Очистить общий диалог","Clear group dialogue")}else{local(s,"Очистить диалог Миты","Clear Mita’s dialogue")},Some('\u{f1f8}'),can_change,InspectorIntent::Change(ChangeKind::Clear)))
+        .child(action(s,"sandbox-clear",local(s,"Убрать сообщения с экрана","Clear messages from the screen"),Some('\u{f1f8}'),s.chat().conversation().snapshot().is_some_and(|snapshot| !snapshot.messages.is_empty()),InspectorIntent::ClearDisplay))
         .child(action(s,"sandbox-reset-character",local(s,"Сбросить контекст","Reset context"),Some('\u{f0e2}'),can_change&&!s.group_mode(),InspectorIntent::Change(ChangeKind::Reset)))
 }
 

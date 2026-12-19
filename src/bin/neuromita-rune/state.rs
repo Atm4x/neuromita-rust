@@ -3687,9 +3687,9 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
-    fn sandbox_workspace_layout_selection_attachment_and_confirmation_use_native_owner() {
+    fn sandbox_workspace_layout_attachment_and_display_clear_use_native_owner() {
         let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
-        use super::super::{sandbox_state::InspectorTab, features::chat::{ChangeKind, ChangePhase}};
+        use super::super::sandbox_state::InspectorTab;
         use neuromita::{character::CharacterId, timeline::domain::parse_message_content};
         let profile=Profile(std::env::temp_dir().join(format!("rune-sandbox-acceptance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
@@ -3824,16 +3824,20 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert_eq!(rt.state.sandbox_ui.inspector_tab(),InspectorTab::Actions);
         for key in ["sandbox-history","sandbox-refresh","sandbox-clear","sandbox-reset-character","sandbox-header-guide"] { assert!(rt.find(key).is_some(),"missing {key}"); }
         screenshots.capture(&mut rt,"sandbox-actions");
+        let original = rt.state.chat.conversation().snapshot().unwrap().at;
         tap(&mut rt,"sandbox-clear");
-        wait_for(&mut rt,&rx,|s|s.chat.operations().change().is_some_and(|v|v.kind==ChangeKind::Clear && matches!(v.phase,ChangePhase::Confirm(_))));
-        tap(&mut rt,"sandbox-change-abort");
-        wait_for(&mut rt,&rx,|s|s.chat.operations().change().is_none());
-        assert_eq!(rt.state.chat.conversation().snapshot().unwrap().messages.len(),count+1);
+        assert_eq!(rt.state.hidden_chat_through(), Some(original.through));
+        assert_eq!(rt.state.chat.conversation().snapshot().unwrap().at, original);
+        assert_eq!(rt.state.chat.conversation().snapshot().unwrap().messages.len(), count + 1);
+        assert!(rt.state.chat.operations().change().is_none());
+        assert!(rt.presented("sandbox-empty-state").is_some());
+
         tap(&mut rt,"sandbox-inspector-toggle");
-        tap(&mut rt,"sandbox-clear");
-        wait_for(&mut rt,&rx,|s|s.chat.operations().change().is_some_and(|v|matches!(v.phase,ChangePhase::Confirm(_))));
-        tap(&mut rt,"sandbox-change-confirm");
-        wait_for(&mut rt,&rx,|s|s.chat.operations().change().is_none() && s.chat.conversation().snapshot().is_some_and(|v|v.messages.is_empty()));
+        tap(&mut rt,"sandbox-refresh");
+        wait_for(&mut rt,&rx,|s|s.hidden_chat_through().is_none());
+        assert_eq!(rt.state.chat.conversation().snapshot().unwrap().at, original);
+        assert_eq!(rt.state.chat.conversation().snapshot().unwrap().messages.len(), count + 1);
+        assert!(rt.presented("sandbox-empty-state").is_none());
         tap(&mut rt,"nav-home");
         assert_eq!(rt.state.page,Page::Home);
     }

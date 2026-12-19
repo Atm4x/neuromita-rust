@@ -36,7 +36,7 @@ pub(in crate::desktop) struct RosterBinding {
 
 #[derive(Clone, Copy)]
 pub(in crate::desktop) enum InspectorIntent {
-    Toggle, Close, Select(InspectorTab), CharacterSettings, History, Refresh, Diagnostics, Guide,
+    Toggle, Close, Select(InspectorTab), CharacterSettings, History, Refresh, ClearDisplay, Diagnostics, Guide,
     Change(ChangeKind), OpenMemory, OpenApi,
 }
 
@@ -118,14 +118,23 @@ impl State {
             InspectorIntent::CharacterSettings if view.open && view.tab == InspectorTab::Session && self.selection.is_some() => self.sandbox_open_character_settings(false),
             InspectorIntent::History if view.open && view.tab == InspectorTab::Actions && self.sandbox_live() && !self.group_mode() => self.sandbox_open_character_settings(true),
             InspectorIntent::Refresh if view.open && view.tab == InspectorTab::Actions && self.sandbox_live() => {
-                if self.dispatch(Command::Refresh) { self.sandbox_ui.set_inspector_open(false); }
+                if self.dispatch(Command::Refresh) {
+                    self.set_hidden_chat_through(None);
+                    self.sandbox_ui.set_inspector_open(false);
+                }
+            }
+            InspectorIntent::ClearDisplay if view.open && view.tab == InspectorTab::Actions => {
+                if let Some(snapshot) = self.chat().conversation().snapshot() {
+                    self.set_hidden_chat_through(Some(snapshot.at.through));
+                    self.sandbox_ui.set_inspector_open(false);
+                }
             }
             InspectorIntent::Diagnostics if view.open && matches!(view.tab, InspectorTab::Actions | InspectorTab::Debug) => self.sandbox_diagnostics(),
             InspectorIntent::Guide if view.open && view.tab == InspectorTab::Actions && self.sandbox_live() && !self.guide_pending() => {
                 self.sandbox_ui.set_inspector_open(false);
                 self.open_guide();
             }
-            InspectorIntent::Change(kind) if view.open && view.tab == InspectorTab::Actions && matches!(kind, ChangeKind::Clear | ChangeKind::Reset) => self.sandbox_change(kind),
+            InspectorIntent::Change(kind) if view.open && view.tab == InspectorTab::Actions && matches!(kind, ChangeKind::Reset) => self.sandbox_change(kind),
             InspectorIntent::OpenMemory if view.open && view.tab == InspectorTab::State => { self.navigate_settings(Tab::Section(SettingsArea::Models)); }
             InspectorIntent::OpenApi if view.open && view.tab == InspectorTab::Debug => { self.navigate_settings(Tab::Section(SettingsArea::Api)); }
             _ => {}

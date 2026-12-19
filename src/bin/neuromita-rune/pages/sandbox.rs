@@ -160,7 +160,7 @@ fn composer(s: &State) -> El {
 fn confirmation(s: &State) -> Option<El> {
     let binding = s.chat_change_read()?;
     let flow = binding.flow;
-    let title=match flow.kind {ChangeKind::Clear=>local(s,"Очистить чат?","Clear chat?"),ChangeKind::Reset=>local(s,"Сбросить контекст персонажа?","Reset character context?"),ChangeKind::Hide(_)=>local(s,"Удалить сообщение?","Delete message?"),ChangeKind::Revise(_)=>local(s,"Сохранить изменения сообщения?","Save message changes?")};
+    let title=match flow.kind {ChangeKind::Reset=>local(s,"Сбросить контекст персонажа?","Reset character context?"),ChangeKind::Hide(_)=>local(s,"Удалить сообщение?","Delete message?"),ChangeKind::Revise(_)=>local(s,"Сохранить изменения сообщения?","Save message changes?")};
     let detail=match flow.phase {
         ChangePhase::Preview=>local(s,"Подготовка операции…","Preparing operation…"),
         ChangePhase::Confirm(count)=>format!("{}: {count}",local(s,"Сообщений в предварительном просмотре","Messages in preview")),
@@ -217,7 +217,9 @@ fn empty_conversation(s: &State, centered: bool) -> El {
 }
 
 fn is_empty_conversation(s: &State) -> bool {
-    s.chat().conversation().snapshot().is_some_and(|snapshot| snapshot.messages.is_empty() && s.chat().conversation().request_visual().is_none() && snapshot.group.as_ref().and_then(|g|g.turn.as_ref()).is_none_or(|t|!t.busy()))
+    s.chat().conversation().snapshot().is_some_and(|snapshot| (snapshot.messages.is_empty() || s.hidden_chat_through().is_some_and(|through|
+        snapshot.messages.last().is_some_and(|message| message.sequence <= through)))
+        && s.chat().conversation().request_visual().is_none() && snapshot.group.as_ref().and_then(|g|g.turn.as_ref()).is_none_or(|t|!t.busy()))
 }
 
 fn chat_history(s: &State, empty: bool, centered: bool) -> El {
@@ -268,13 +270,15 @@ fn messages(s: &State) -> El {
     if let Some(snapshot)=s.chat().conversation().snapshot() {
         let show=show_system(s);
         let history=s.chat().conversation().history();
-        let count=history.len(show);
-        if count>0 {
+        let cutoff = s.hidden_chat_through();
+        let hidden = cutoff.map_or(0, |through| history.row_count_through(show, &snapshot.messages, through));
+        let count = history.len(show) - hidden;
+        if count > 0 {
             list=list.child(col().key("chat-message-rows").w_full().gap(10.0).growth(rune::GrowthSpec::default())
                 .virtual_rows(count,72.0,
-                    move |s:&State,i|s.chat().conversation().history().row(show,i).key.into(),
-                    move |s:&State,i|history_row(s,show,i))
-                .virtual_rows_version(history.version(show)).virtual_rows_append_only());
+                    move |s: &State, index| s.chat().conversation().history().row(show, hidden + index).key.into(),
+                    move |s: &State, index| history_row(s, show, hidden + index))
+                .virtual_rows_version((history.version(show), cutoff, hidden)).virtual_rows_append_only());
         }
         if s.sandbox_live() && let Some(progress)=request_progress::view(s,snapshot) {
             let mut host=col().key("sandbox-request-growth").w_full();

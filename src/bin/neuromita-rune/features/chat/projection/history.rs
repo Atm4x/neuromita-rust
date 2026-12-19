@@ -212,6 +212,21 @@ impl HistoryRows {
         let (pos,entry,_,offset)=self.rows.at_weighted_rank(i,|m|m.counts[show as usize])?;
         Some((*pos,u8::from(entry.marker_key.is_none()||offset!=0)))
     }
+    pub fn row_count_through(&self, show_system: bool, messages: &MessageHistory, through: u64) -> usize {
+        let mut start = 0;
+        let mut end = self.len(show_system);
+        while start < end {
+            let middle = start + (end - start) / 2;
+            let row = self.row(show_system, middle);
+            if messages[row.message].sequence <= through {
+                start = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        start
+    }
+
     pub fn len(&self,show_system:bool)->usize {self.rows.measure().counts[show_system as usize]}
     pub fn version(&self,show_system:bool)->(bool,u64) {(show_system,self.versions[show_system as usize])}
     pub fn row(&self,show:bool,index:usize)->HistoryRow<'_> {

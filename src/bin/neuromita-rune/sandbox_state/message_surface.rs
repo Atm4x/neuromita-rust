@@ -10,6 +10,14 @@ use rune::{Image, PointerPress, TextEdit};
 use uuid::Uuid;
 
 impl State {
+    pub(in crate::desktop) fn hidden_chat_through(&self) -> Option<u64> {
+        self.sandbox_ui.messages.hidden_through()
+    }
+
+    pub(in crate::desktop) fn set_hidden_chat_through(&mut self, through: Option<u64>) {
+        self.sandbox_ui.messages.set_hidden_through(through);
+    }
+
     pub(in crate::desktop) fn message_epoch(&self) -> u64 { self.sandbox_ui.messages.epoch() }
     pub(in crate::desktop) fn system_message_epoch(&self) -> u64 { self.sandbox_ui.messages.system_epoch() }
     pub(in crate::desktop) fn message_timezone(&self) -> Option<chrono_tz::Tz> { self.sandbox_ui.message_timezone }
