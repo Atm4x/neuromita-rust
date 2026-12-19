@@ -1,5 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// Binary tests start the same process-global Core as the desktop code.
+#[cfg(test)]
+static CORE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 mod cli_tools;
 #[cfg(feature = "rune-ui")]
 #[path = "bin/desktop-common/mod.rs"]

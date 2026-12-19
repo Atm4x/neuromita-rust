@@ -58,7 +58,8 @@ fn order_is_persistent_without_changing_ids_or_records() {
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.0.join("presets.json")).unwrap()).unwrap();
     assert_eq!(json["order"], serde_json::json!([c.0, a.0, b.0]));
-    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["schema_version"], 2);
+    assert_eq!(json["assignments"], serde_json::json!({"active":null,"characters":{}}));
     drop(catalog);
     let reopened = open(&dir);
     assert_eq!(ids(&reopened), [c, a, b]);
@@ -82,7 +83,22 @@ fn invalid_reordering_is_rejected_without_changing_storage_or_revision() {
 }
 
 #[test]
-fn legacy_catalog_without_order_uses_ids_until_first_ordered_write() {
+fn old_catalog_is_rejected_without_overwriting_it() {
+    let dir = TestDir::new();
+    let path = dir.0.join("presets.json");
+    let bytes = br#"{"schema_version":1,"next_id":0,"entries":{}}"#;
+    std::fs::write(&path, bytes).unwrap();
+    let result = PresetCatalog::open(
+        BTreeMap::new(),
+        Arc::new(JsonPresetRepository::new(path.clone())),
+        Arc::new(EnvironmentPresetCredentials),
+    );
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn catalog_without_explicit_order_uses_ids_until_first_ordered_write() {
     let dir = TestDir::new();
     let catalog = open(&dir);
     let a = catalog.create(record("first")).unwrap();

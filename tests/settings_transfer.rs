@@ -107,7 +107,6 @@ fn export_is_a_complete_canonical_envelope() {
             "native_knowledge",
             "native_workers",
             "onboarding",
-            "presets",
             "reminders",
             "speech",
             "tensorrt",

@@ -1,12 +1,12 @@
-# Getting Started
+# Getting Started <!-- section:intro -->
 
 [Wiki Home](./index.md)
 
-## What NeuroMita Is
+## What NeuroMita Is <!-- section:overview -->
 
 NeuroMita is a desktop companion app that powers AI-driven characters, connects them to the game/mod environment, and lets you combine text generation, memory, voice, microphone input, screen or camera analysis, and local AI components.
 
-## First Launch Checklist
+## First Launch Checklist <!-- section:first-launch -->
 
 You don't need any prior experience with AI providers or APIs — follow these in order. Gold links open the exact screen in the app.
 
@@ -16,7 +16,7 @@ You don't need any prior experience with AI providers or APIs — follow these i
 4. Optional: enable [voice output](app:settings/voice), [microphone input](app:settings/microphone), [RAG memory](app:settings/models?section=RAG), or [screen/camera capture](app:settings/screen).
 5. Return to the main chat ([Sandbox](app:sandbox)) and send a first message.
 
-## Main Areas of the App
+## Main Areas of the App <!-- section:main-areas -->
 
 - [Home](app:home): install, update, launch, and release feed.
 - [Settings](app:settings): full configuration.
@@ -24,7 +24,7 @@ You don't need any prior experience with AI providers or APIs — follow these i
 - [Logs](app:logs): real-time log tail.
 - [Data Collection](app:settings/data_collection): collect, rate, and export samples for fine-tuning workflows.
 
-## Core Usage Loop
+## Core Usage Loop <!-- section:usage-loop -->
 
 1. You send text, optionally with images or live capture.
 2. The app builds a prompt for the active character and provider.
@@ -32,7 +32,7 @@ You don't need any prior experience with AI providers or APIs — follow these i
 4. The provider returns a response.
 5. The response is shown in chat, can be stored in history, and can optionally trigger voice output.
 
-## Related Pages
+## Related Pages <!-- section:related -->
 
 - Launcher behavior: [Home, News, Updates, and Launch](./home-news-updates-and-launch.md)
 - Provider and character setup: [Chat, Characters, and Prompt Flow](./chat-and-characters.md)

@@ -247,8 +247,8 @@ fn portrait_slots(width: f32, count: usize) -> usize {
 }
 
 /// The selected tab and the voice editor share one continuous quadratic contour.
-fn voice_contour(w: f32, h: f32, active_x: Option<f32>) -> rune_core::shape::Path {
-    use rune_core::shape::Path;
+fn voice_contour(w: f32, h: f32, active_x: Option<f32>) -> rune::shape::Path {
+    use rune::shape::Path;
     let x = active_x.filter(|x| *x >= 16.0 && *x + 104.0 <= w - 19.0);
     let mut path = Path::new().move_to([1.0, 100.0]);
     if let Some(x) = x {
@@ -486,7 +486,7 @@ fn character_tabs(s: &State, read: &CloudVoiceRead<'_>, enabled: bool, animate: 
                 })
                 .child(
                     rune::canvas_with(move |[w, h], _| {
-                        use rune_core::shape::{LineCap, Shape};
+                        use rune::shape::{LineCap, Shape};
                         if w < 40.0 || h < 120.0 {
                             return Shape::new();
                         }

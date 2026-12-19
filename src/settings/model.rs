@@ -246,25 +246,12 @@ impl From<SettingsVisibility> for BTreeMap<SettingsArea, bool> {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PresetSelection {
-    #[default]
-    Active,
-    Specific(PresetId),
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OperationPresets {
-    pub reply: PresetSelection,
-    pub react: PresetSelection,
-    pub initiate: PresetSelection,
-}
+pub use crate::generation_contract::{OperationPresets, PresetSelection};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CharacterSettings {
+    #[serde(skip)]
     pub presets: OperationPresets,
     #[serde(default)]
     pub prompt_set: Option<String>,
@@ -326,10 +313,18 @@ impl CharactersSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PresetSettings {
-    pub active: PresetId,
+    /// Explicit null clears the selection. A missing field is invalid.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub active: Option<PresetId>,
+}
+
+impl Default for PresetSettings {
+    fn default() -> Self {
+        Self { active: None }
+    }
 }
 
 /// Model-proposed facts only; manual edits use their explicit MemoryCommand.
@@ -604,6 +599,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub game_link: GameLinkSettings,
     pub mcp: super::McpSettings,
+    #[serde(skip)]
     pub presets: PresetSettings,
     #[serde(default)]
     pub onboarding: OnboardingSettings,
@@ -678,43 +674,6 @@ impl AppSettings {
             tools: ToolSettings::default(),
         }
     }
-    pub(crate) fn references_preset(&self, id: PresetId) -> bool {
-        self.presets.active == id || crate::identity::CharacterId::ALL.iter().any(|&character| {
-            let p = self.characters.for_character(character).presets;
-            [p.reply, p.react, p.initiate].contains(&PresetSelection::Specific(id))
-        })
-    }
-
-    pub(crate) fn changed_preset_ids<'a>(&'a self, old: &'a Self) -> impl Iterator<Item = PresetId> + 'a {
-        let active = (self.presets.active != old.presets.active).then_some(self.presets.active);
-        active.into_iter().chain(crate::identity::CharacterId::ALL.iter().flat_map(move |&character| {
-            let p = self.characters.for_character(character).presets;
-            let previous = old.characters.for_character(character).presets;
-            [(p.reply, previous.reply), (p.react, previous.react), (p.initiate, previous.initiate)]
-                .into_iter().filter_map(|(next, prior)| match next {
-                    PresetSelection::Specific(id) if next != prior => Some(id),
-                    _ => None,
-                })
-        }))
-    }
-
-    pub fn selected_preset(
-        &self,
-        character: crate::identity::CharacterId,
-        intent: crate::interaction::TurnIntent,
-    ) -> PresetId {
-        let assigned = &self.characters.for_character(character).presets;
-        let selection = match intent {
-            crate::interaction::TurnIntent::Reply(_) => assigned.reply,
-            crate::interaction::TurnIntent::React(_) => assigned.react,
-            crate::interaction::TurnIntent::Initiate => assigned.initiate,
-        };
-        match selection {
-            PresetSelection::Active => self.presets.active,
-            PresetSelection::Specific(id) => id,
-        }
-    }
-
     pub fn validate(&self) -> Result<(), SettingsError> {
         self.beats.validate()?;
         self.mcp.validate()?;
@@ -759,39 +718,53 @@ pub trait SettingsSection: sealed::Sealed + Clone + PartialEq + Send + Sync + 's
     fn replace(self, settings: &mut AppSettings);
 }
 
-macro_rules! section {
-    ($ty:ty, $field:ident) => {
-        impl sealed::Sealed for $ty {}
-        impl SettingsSection for $ty {
-            fn read(settings: &AppSettings) -> Self {
-                settings.$field.clone()
+#[derive(Default)]
+pub(super) struct SectionVersions(std::collections::HashMap<std::any::TypeId, u64>);
+
+macro_rules! sections {
+    ($($ty:ty => $field:ident),* $(,)?) => {
+        $(
+            impl sealed::Sealed for $ty {}
+            impl SettingsSection for $ty {
+                fn read(settings: &AppSettings) -> Self { settings.$field.clone() }
+                fn replace(self, settings: &mut AppSettings) { settings.$field = self; }
             }
-            fn replace(self, settings: &mut AppSettings) {
-                settings.$field = self;
+        )*
+        impl SectionVersions {
+            pub(super) fn record(&mut self, before: &AppSettings, after: &AppSettings, revision: u64) {
+                $(if before.$field != after.$field {
+                    self.0.insert(std::any::TypeId::of::<$ty>(), revision);
+                })*
+            }
+            pub(super) fn last(&self, section: std::any::TypeId, initial: u64) -> u64 {
+                self.0.get(&section).copied().unwrap_or(initial)
             }
         }
     };
 }
-section!(PresetSettings, presets);
-section!(OnboardingSettings, onboarding);
-section!(CharactersSettings, characters);
-section!(VoiceSettings, voice);
-section!(SpeechSettings, speech);
-section!(super::NativeWorkerSettings, native_workers);
-section!(super::WorkerInferenceSettings, worker_inference);
-section!(super::NativeKnowledgeSettings, native_knowledge);
-section!(super::TensorRtSettings, tensorrt);
-section!(MemorySettings, memory);
-section!(HistoryGenerationSettings, history_generation);
-section!(DocumentGenerationSettings, document_generation);
-section!(CaptureSettings, capture);
-section!(InterfaceSettings, interface);
-section!(RemindersSettings, reminders);
-section!(ToolSettings, tools);
-section!(super::McpSettings, mcp);
-section!(GameLinkSettings, game_link);
-section!(MinigameSettings, minigames);
-section!(BeatSettings, beats);
+
+sections! {
+    PresetSettings => presets,
+    OnboardingSettings => onboarding,
+    CharactersSettings => characters,
+    VoiceSettings => voice,
+    SpeechSettings => speech,
+    super::NativeWorkerSettings => native_workers,
+    super::WorkerInferenceSettings => worker_inference,
+    super::NativeKnowledgeSettings => native_knowledge,
+    super::TensorRtSettings => tensorrt,
+    MemorySettings => memory,
+    HistoryGenerationSettings => history_generation,
+    DocumentGenerationSettings => document_generation,
+    CaptureSettings => capture,
+    InterfaceSettings => interface,
+    RemindersSettings => reminders,
+    ToolSettings => tools,
+    super::McpSettings => mcp,
+    GameLinkSettings => game_link,
+    MinigameSettings => minigames,
+    BeatSettings => beats,
+}
 
 #[derive(Debug, Clone)]
 pub struct SectionSnapshot<T> {

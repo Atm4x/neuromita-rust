@@ -131,6 +131,10 @@ pub struct AsrSettingsPresenter {
 }
 
 impl AsrSettingsPresenter {
+    pub(crate) fn policy_stamp(&self) -> (AsrPreferences, u64) {
+        self.preferences.owner.asr_policy()
+    }
+
     /// A preference edit does not replace the independently selected model.
     /// The caller explicitly requests an enabled-state edit or leaves it unchanged.
     pub fn save_preferences(
@@ -185,12 +189,16 @@ impl TtsSettingsPresenter {
 
 #[derive(Clone)]
 pub struct PresetsSettingsPresenter {
-    pub active: BoundProperty<PresetId>,
+    pub active: BoundProperty<Option<PresetId>>,
 }
 
 impl PresetsSettingsPresenter {
+    pub async fn delete_confirmed(&self, plan: crate::settings::PresetDeletion) -> Result<(), String> {
+        self.active.owner.delete_preset(plan).map_err(|error| error.to_string())
+    }
+
     pub async fn save_active(&self, id: PresetId) -> Result<(), SettingsError> {
-        self.active.set(id)?;
+        self.active.set(Some(id))?;
         self.active.owner.flush().await
     }
 }
@@ -271,20 +279,14 @@ impl CharacterProfileOperation {
         edit: impl FnOnce(&mut CharacterSettings),
     ) -> Result<CharacterProfileSnapshot, SettingsError> {
         let snapshot = self.owner.snapshot::<CharactersSettings>()?;
-        if let Some(expected) = expected_revision
-            && snapshot.revision != expected
-        {
-            return Err(SettingsError::Conflict { expected, actual: snapshot.revision });
-        }
-        let mut values = snapshot.value;
-        let edited = values.for_character_mut(character);
-        edit(edited);
-        self.validate(character, edited)?;
-        let saved = self.owner.replace::<CharactersSettings>(snapshot.revision, values)?;
+        let mut edited = snapshot.value.for_character(character).clone();
+        edit(&mut edited);
+        self.validate(character, &edited)?;
+        let saved = self.owner.replace_character(character, expected_revision.unwrap_or(snapshot.revision), edited)?;
         Ok(CharacterProfileSnapshot {
             character,
             revision: saved.revision,
-            settings: saved.value.for_character(character).clone(),
+            settings: saved.values.characters.for_character(character).clone(),
         })
     }
 
@@ -1242,7 +1244,9 @@ mod tests {
         std::fs::create_dir_all(&prompt_path).unwrap();
         std::fs::write(prompt_path.join("main_template.txt"), "fixture").unwrap();
         let catalog = Arc::new(crate::prompts::PromptCatalog::new(&root));
-        let presenter = SettingsPresenter::new(Arc::clone(&owner), SettingsPresenter::test_presets(), Some(catalog));
+        let presets = SettingsPresenter::test_presets();
+        owner.bind_catalog(Arc::clone(&presets));
+        let presenter = SettingsPresenter::new(Arc::clone(&owner), presets.clone(), Some(catalog));
         let original = presenter.characters.profile(CharacterId::Crazy).unwrap();
 
         let mut edited = original.settings().clone();
@@ -1306,7 +1310,8 @@ mod tests {
         })
         .await
         .unwrap();
-        let restored = SettingsPresenter::for_test(restored.owner());
+        restored.owner().bind_catalog(presets.clone());
+        let restored = SettingsPresenter::new(restored.owner(), presets, None);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(
             restored
@@ -1400,7 +1405,9 @@ mod tests {
         .await
         .unwrap();
         let owner = lifecycle.owner();
-        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
+        let catalog = SettingsPresenter::test_presets();
+        owner.bind_catalog(Arc::clone(&catalog));
+        let presenter = SettingsPresenter::new(Arc::clone(&owner), catalog.clone(), None);
 
         let react = &presenter.characters.for_character(CharacterId::Crazy).react;
         let mut updates = react.observe();
@@ -1439,23 +1446,19 @@ mod tests {
         );
 
         let mut active = presenter.presets.active.observe();
-        assert_eq!(active.next().await.unwrap(), PresetId(0));
-        presenter.presets.active.set(PresetId(5)).unwrap();
-        assert_eq!(active.next().await.unwrap(), PresetId(5));
+        assert_eq!(active.next().await.unwrap(), Some(PresetId(0)));
+        presenter.presets.active.set(Some(PresetId(5))).unwrap();
+        assert_eq!(active.next().await.unwrap(), Some(PresetId(5)));
         assert_eq!(
-            owner
-                .snapshot_all()
-                .unwrap()
-                .values
-                .selected_preset(CharacterId::Crazy, crate::interaction::TurnIntent::Initiate),
-            PresetId(5)
+            catalog.observe().borrow().assignments.resolve(CharacterId::Crazy, Some(crate::interaction::TurnIntent::Initiate)),
+            Some(PresetId(5))
         );
         assert_eq!(
-            owner.snapshot_all().unwrap().values.selected_preset(
+            catalog.observe().borrow().assignments.resolve(
                 CharacterId::Crazy,
-                crate::interaction::TurnIntent::React(crate::identity::EventId::new())
+                Some(crate::interaction::TurnIntent::React(crate::identity::EventId::new()))
             ),
-            PresetId(9)
+            Some(PresetId(9))
         );
     }
 }

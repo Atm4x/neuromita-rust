@@ -284,6 +284,21 @@ impl ConversationEdit {
     }
 }
 
+fn profile_error(error: crate::settings::SettingsError) -> String {
+    match error {
+        crate::settings::SettingsError::Conflict { .. } => format!("stale character settings revision ({error})"),
+        _ => error.to_string(),
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "CharacterSettings", deny_unknown_fields)]
+struct CharacterProfileInput {
+    presets: crate::settings::OperationPresets,
+    #[serde(default)]
+    prompt_set: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PresenterWrite {
@@ -294,6 +309,7 @@ pub(crate) enum PresenterWrite {
     CharacterProfile {
         character: CharacterId,
         expected_revision: u64,
+        #[serde(with = "CharacterProfileInput")]
         profile: CharacterSettings,
     },
     CharacterPresetAssignment {
@@ -574,7 +590,7 @@ impl PresenterProbe {
                     "chat_revision": state.requests.revision,
                     "character_request_count": requests_for_character,
                     "settings_revision": state.settings.revision,
-                    "preset_id": state.preset.0,
+                    "preset_id": state.preset,
                     "refresh_completed": true,
                     "gui_window_rendered": false,
                     "content_included": false,
@@ -1456,12 +1472,12 @@ impl PresenterProbe {
                 if text.len() > 65536 {
                     return Err("attachment text exceeds 64 KiB".into());
                 }
-                let id = self.conversation.attach_file(
+                let id = self.conversation.attach_file_async(
                     character,
                     text,
-                    std::path::Path::new(&source),
+                    std::path::PathBuf::from(source),
                     version.fence(),
-                )?;
+                ).await?;
                 Ok(
                     json!({"source":"conversation_presenter","event_id":id.0,"character":character,
                     "attachment_committed":true}),
@@ -1599,7 +1615,7 @@ impl PresenterProbe {
             } => {
                 let saved = self.settings.characters
                     .save_profile_at(character, expected_revision, profile)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(profile_error)?;
                 Ok(
                     json!({"source":"characters_settings_presenter","character":character,"revision":saved.revision()}),
                 )
@@ -1615,9 +1631,6 @@ impl PresenterProbe {
                     .characters
                     .profile(character)
                     .map_err(|e| e.to_string())?;
-                if current.revision() != expected_revision {
-                    return Err("stale character settings revision".into());
-                }
                 let mut edited = current.settings().clone();
                 match slot {
                     CharacterPresetSlot::Reply => edited.presets.reply = selection,
@@ -1632,8 +1645,8 @@ impl PresenterProbe {
                 let saved = self
                     .settings
                     .characters
-                    .save_profile(&current, edited)
-                    .map_err(|e| e.to_string())?;
+                    .save_profile_at(character, expected_revision, edited)
+                    .map_err(profile_error)?;
                 Ok(
                     json!({"source":"characters_settings_presenter","character":character,
                     "slot":slot,"revision":saved.revision(),"presets":saved.settings().presets}),
@@ -1649,16 +1662,13 @@ impl PresenterProbe {
                     .characters
                     .profile(character)
                     .map_err(|e| e.to_string())?;
-                if current.revision() != expected_revision {
-                    return Err("stale character settings revision".into());
-                }
                 let mut edited = current.settings().clone();
                 edited.prompt_set = prompt_set;
                 let saved = self
                     .settings
                     .characters
-                    .save_profile(&current, edited)
-                    .map_err(|e| e.to_string())?;
+                    .save_profile_at(character, expected_revision, edited)
+                    .map_err(profile_error)?;
                 Ok(
                     json!({"source":"characters_settings_presenter","character":character,
                     "revision":saved.revision(),"prompt_set":saved.settings().prompt_set}),

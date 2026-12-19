@@ -55,6 +55,7 @@ impl ConversationUi {
             old.character != next.character || !same_group(old, &next)
                 || old.state != next.state || old.preset_name != next.preset_name
                 || old.model.as_ref().ok() != next.model.as_ref().ok()
+                || old.preset_setup_required != next.preset_setup_required
         });
         let changed = other_changed || !self.request.same_view(&request);
         // The narrow invalidation is valid only for a proven immutable history and

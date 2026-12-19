@@ -286,13 +286,9 @@ impl ChatApiState {
         if from_game && (!settings.values.game_link.enabled || settings.values.game_link.ignore_requests) {
             return Err(SubmitError::GameRequestsDisabled);
         }
-        let preset_id = settings
-            .values
-            .selected_preset(request.character_id(), request.intent());
-        let preset = self
-            .presets
-            .get(preset_id)
-            .map_err(|_| SubmitError::PresetUnavailable)?
+        let (id, model) = self.presets.assigned_model(request.character_id(), Some(request.intent()));
+        let preset_id = id.ok_or(SubmitError::PresetUnavailable)?;
+        let preset = model.map_err(|_| SubmitError::PresetUnavailable)?
             .ok_or(SubmitError::PresetUnavailable)?;
         let selected = settings
             .values

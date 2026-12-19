@@ -454,7 +454,7 @@ mod lifecycle_tests {
         }
     }
 
-    static CORE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::CORE_TEST_MUTEX;
 
     #[tokio::test]
     async fn real_terminal_operator_activates_persists_inspects_and_deactivates_after_restart() {

@@ -1,5 +1,5 @@
 //! Scoped Wiki view/actions; canonical link resolution stays in onboarding.
-use super::{features::wiki::block_keys, shell_route::{Mount, MountLease}, settings_state::Tab, state::{Page, State}};
+use super::{features::wiki::section_target, shell_route::{Mount, MountLease}, settings_state::Tab, state::{Page, State}};
 use neuromita::{onboarding::wiki::{self, WikiLink, WikiSettingsSection}, settings::SettingsArea};
 use rune::Tx;
 
@@ -63,14 +63,9 @@ fn article_language(s: &State) -> &'static str {
     if s.wiki_ui.russian(s.locale.as_str().eq_ignore_ascii_case("ru")) { "ru" } else { "en" }
 }
 
-fn anchor_target(article: &wiki::WikiArticle, language: &str, anchor: &str) -> Option<String> {
-    let target = format!("wiki-anchor-{anchor}");
-    block_keys(article.markdown(language)).iter().any(|(_, key)| *key == target).then_some(target)
-}
-
 fn restore_position(s: &State, tx: &mut Tx) {
     let target = s.wiki_ui.anchor()
-        .and_then(|anchor| anchor_target(s.wiki_ui.current(), article_language(s), anchor))
+        .and_then(|anchor| section_target(s.wiki_ui.current(), article_language(s), anchor))
         .unwrap_or_else(|| "wiki-article-top".into());
     tx.scroll_into_view_in("wiki-scroll", target);
 }
@@ -81,8 +76,11 @@ fn show_article(
     article: &'static wiki::WikiArticle,
     anchor: Option<&str>,
 ) {
-    let target = if let Some(anchor) = anchor {
-        let Some(target) = anchor_target(article, article_language(s), anchor) else {
+    let (section, target) = if let Some(anchor) = anchor {
+        let language = article_language(s);
+        let Some((section, target)) = article.document(language).section(anchor)
+            .map(|section| (section.id, format!("wiki-anchor-{}", section.anchor)))
+        else {
             s.wiki_ui.set_error(Some(local(
                 s,
                 "Раздел в этой статье не найден.",
@@ -90,11 +88,11 @@ fn show_article(
             )));
             return;
         };
-        target
+        (Some(section), target)
     } else {
-        "wiki-article-top".into()
+        (None, "wiki-article-top".into())
     };
-    s.wiki_ui.select(article, anchor);
+    s.wiki_ui.select(article, section);
     tx.scroll_into_view_in("wiki-scroll", target);
 }
 

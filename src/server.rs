@@ -4,15 +4,17 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     sync::Arc,
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
     task::JoinSet,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -42,6 +44,8 @@ pub struct ServerConfig {
     pub outbound_capacity: NonZeroUsize,
     pub max_command_bytes: NonZeroUsize,
     pub receipt_capacity: NonZeroUsize,
+    pub partial_frame_timeout: Duration,
+    pub write_timeout: Duration,
 }
 
 impl ServerConfig {
@@ -52,6 +56,8 @@ impl ServerConfig {
             outbound_capacity: NonZeroUsize::new(64).expect("positive"),
             max_command_bytes: NonZeroUsize::new(65536).expect("positive"),
             receipt_capacity: NonZeroUsize::new(128).expect("positive"),
+            partial_frame_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -96,6 +102,17 @@ impl ServerLifecycle {
                 io::ErrorKind::InvalidInput,
                 "LocalControl requires a loopback bind address",
             ));
+        }
+        for deadline in [config.partial_frame_timeout, config.write_timeout] {
+            if deadline.is_zero()
+                || Instant::now().checked_add(deadline).is_none()
+                || u64::try_from(deadline.as_millis()).is_err()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "LocalControl deadlines must be positive and representable",
+                ));
+            }
         }
         let listener = TcpListener::bind(config.bind).await?;
         let address = listener.local_addr()?;
@@ -490,12 +507,25 @@ async fn send(
 }
 
 async fn read_command(
-    reader: &mut BufReader<OwnedReadHalf>,
+    reader: &mut (impl AsyncBufRead + Unpin),
     limit: usize,
+    partial_timeout: Duration,
 ) -> io::Result<Option<String>> {
     let mut result = Vec::new();
+    let mut deadline = None;
     loop {
-        let buffer = reader.fill_buf().await?;
+        let buffer = match deadline {
+            Some(deadline) => {
+                let buffer = timeout_at(deadline, reader.fill_buf())
+                    .await
+                    .map_err(|_| partial_frame_expired())??;
+                if Instant::now() >= deadline {
+                    return Err(partial_frame_expired());
+                }
+                buffer
+            }
+            None => reader.fill_buf().await?,
+        };
         if buffer.is_empty() {
             return if result.is_empty() {
                 Ok(None)
@@ -507,6 +537,9 @@ async fn read_command(
             };
         }
         let newline = buffer.iter().position(|byte| *byte == b'\n');
+        if newline.is_none() && deadline.is_none() {
+            deadline = Some(Instant::now() + partial_timeout);
+        }
         let count = newline.map_or(buffer.len(), |index| index + 1);
         if result.len() + count > limit {
             return Err(io::Error::new(
@@ -524,6 +557,41 @@ async fn read_command(
     }
 }
 
+fn partial_frame_expired() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "partial command deadline exceeded")
+}
+
+async fn write_messages(
+    mut writer: impl AsyncWrite + Unpin,
+    mut messages: mpsc::Receiver<Value>,
+    stop: CancellationToken,
+    write_timeout: Duration,
+) -> io::Result<()> {
+    let _writer_guard = stop.clone().drop_guard();
+    loop {
+        let message = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            message = messages.recv() => match message {
+                Some(message) => message,
+                None => break,
+            },
+        };
+        let mut bytes = serde_json::to_vec(&message).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            result = timeout(write_timeout, writer.write_all(&bytes)) => {
+                result.map_err(|_| io::Error::new(
+                    io::ErrorKind::TimedOut, "client write deadline exceeded",
+                ))??;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn client(
     stream: TcpStream,
     config: Arc<ServerConfig>,
@@ -534,20 +602,10 @@ async fn client(
 ) -> io::Result<()> {
     let stop = parent_stop.child_token();
     let client_id = Uuid::new_v4();
-    let (read, mut write) = stream.into_split();
+    let (read, write) = stream.into_split();
     let mut reader = BufReader::new(read);
-    let (outbound, mut messages) = mpsc::channel::<Value>(config.outbound_capacity.get());
-    let writer_stop = stop.clone();
-    let writer = tokio::spawn(async move {
-        let _writer_guard = writer_stop.clone().drop_guard();
-        loop {
-            let message = tokio::select! { biased; _ = writer_stop.cancelled() => break, message = messages.recv() => match message { Some(message) => message, None => break } };
-            let mut bytes = serde_json::to_vec(&message).map_err(io::Error::other)?;
-            bytes.push(b'\n');
-            tokio::select! { biased; _ = writer_stop.cancelled() => break, result = write.write_all(&bytes) => result? }
-        }
-        Ok::<(), io::Error>(())
-    });
+    let (outbound, messages) = mpsc::channel::<Value>(config.outbound_capacity.get());
+    let writer = tokio::spawn(write_messages(write, messages, stop.clone(), config.write_timeout));
     let mut observers = JoinSet::new();
     let mut receipts: VecDeque<Receipt> = VecDeque::new();
     let result = async {
@@ -570,7 +628,7 @@ async fn client(
             let line = tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
-                line = read_command(&mut reader, config.max_command_bytes.get()) => match line? { Some(line) => line, None => break },
+                line = read_command(&mut reader, config.max_command_bytes.get(), config.partial_frame_timeout) => match line? { Some(line) => line, None => break },
             };
             let mut envelope = match decode(&line) {
                 Ok(envelope) => envelope,
@@ -619,7 +677,7 @@ async fn client(
                         "connected_clients":snapshot.connected_clients, "accepted_connections":snapshot.accepted_connections,
                         "has_error":snapshot.last_error.is_some(),
                         "limits":{"max_clients":config.max_clients, "outbound_capacity":config.outbound_capacity,
-                            "max_command_bytes":config.max_command_bytes, "receipt_capacity":config.receipt_capacity}}), &stop).await?;
+                            "max_command_bytes":config.max_command_bytes, "receipt_capacity":config.receipt_capacity, "partial_frame_timeout_ms":config.partial_frame_timeout.as_millis(), "write_timeout_ms":config.write_timeout.as_millis()}}), &stop).await?;
                 }
                 Command::PresenterAction { action } => {
                     let result = match &presenter {
@@ -831,7 +889,7 @@ async fn client(
                                     json!({"id":id.0, "name":record.name})
                                 }).collect::<Vec<_>>();
                                 json!({
-                                    "active_preset_id":snapshot.values.presets.active.0,
+                                    "active_preset_id":snapshot.values.presets.active,
                                     "settings_revision":snapshot.revision,
                                     "presets": entries,
                                     "runtime_bootstrap_preset_id":0,
@@ -980,12 +1038,12 @@ async fn client(
                         error_response(Some(envelope.command_id), ErrorCode::InvalidValue, "preset ID not found in catalog")
                     } else {
                         let changed = match expected_revision {
-                            Some(expected) => api.settings.replace::<PresetSettings>(expected, PresetSettings { active: id }),
-                            None => api.settings.edit::<PresetSettings>(|preset| preset.active = id),
+                            Some(expected) => api.settings.replace::<PresetSettings>(expected, PresetSettings { active: Some(id) }),
+                            None => api.settings.edit::<PresetSettings>(|preset| preset.active = Some(id)),
                         };
                         match changed {
                             Ok(snapshot) => json!({"type":"preset_selected","command_id":envelope.command_id,
-                                "active_preset_id":snapshot.value.active.0,"revision":snapshot.revision}),
+                                "active_preset_id":snapshot.value.active,"revision":snapshot.revision}),
                             Err(error) => error_response(Some(envelope.command_id), settings_code(&error), error),
                         }
                     };
@@ -1005,9 +1063,104 @@ async fn client(
     while observers.join_next().await.is_some() {}
     drop(outbound);
     let written = writer.await.map_err(io::Error::other)?;
-    result.and(written)
+    // A write timeout cancels the client, so an interrupted send must not hide its cause.
+    if written.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::TimedOut) {
+        written
+    } else {
+        result.and(written)
+    }
 }
 
 pub fn status(snapshot: &RequestSnapshot) -> Value {
     crate::request_wire::status_with_audio(snapshot, true)
+}
+
+#[cfg(test)]
+mod transport_deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_frame_write_expires_and_cancels_connection() {
+        let (writer, _unread) = tokio::io::duplex(8);
+        let (send, messages) = mpsc::channel(1);
+        let stop = CancellationToken::new();
+        send.send(json!({"data": "x".repeat(64)})).await.unwrap();
+        let error = write_messages(writer, messages, stop.clone(), Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "client write deadline exceeded");
+        assert!(stop.is_cancelled());
+        assert!(send.is_closed());
+    }
+
+    #[tokio::test]
+    async fn connection_stop_interrupts_stalled_frame_write() {
+        let (writer, _unread) = tokio::io::duplex(8);
+        let (send, messages) = mpsc::channel(1);
+        let stop = CancellationToken::new();
+        send.send(json!({"data": "x".repeat(64)})).await.unwrap();
+        let (result, ()) = tokio::join!(
+            write_messages(writer, messages, stop.clone(), Duration::from_secs(10)),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                stop.cancel();
+            },
+        );
+        result.unwrap();
+        assert!(send.is_closed());
+    }
+
+    #[tokio::test]
+    async fn partial_frame_deadline_does_not_restart_on_more_bytes() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader);
+        let feeder = async {
+            writer.write_all(b"a").await.unwrap();
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                writer.write_all(b"b").await.unwrap();
+            }
+        };
+        let read = async {
+            let error = read_command(&mut reader, 64, Duration::from_millis(100))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        };
+        tokio::select! {
+            _ = read => {},
+            _ = feeder => panic!("a trickle of bytes extended the deadline"),
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_frames_reset_the_deadline_and_preserve_buffered_frames() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader);
+        let deadline = Duration::from_millis(100);
+        writer.write_all(b"first\r\nsecond\n").await.unwrap();
+        assert_eq!(
+            read_command(&mut reader, 64, deadline)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            read_command(&mut reader, 64, deadline)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("second")
+        );
+        let ((), read) = tokio::join!(
+            async {
+                tokio::time::sleep(deadline * 2).await;
+                writer.write_all(b"third\n").await.unwrap();
+            },
+            read_command(&mut reader, 64, deadline)
+        );
+        assert_eq!(read.unwrap().as_deref(), Some("third"));
+    }
 }

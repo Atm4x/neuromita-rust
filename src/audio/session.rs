@@ -364,6 +364,8 @@ fn append_turn_text(prefix: &mut Transcript, next: Transcript) {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum AsrCaptureHealth { Recovering, Healthy, Unavailable }
 
+pub(crate) const STREAM_RECOVERY_ATTEMPT_LIMIT: u8 = 1;
+
 #[derive(Clone)]
 pub struct SpeechInputHandler {
     transcriber: Arc<dyn SpeechTranscriber>,
@@ -430,7 +432,7 @@ impl SpeechInputHandler {
         let active_turn = Arc::new(Mutex::new(None::<CancellationToken>));
         let worker_active_turn = Arc::clone(&active_turn);
         let worker = tokio::spawn(async move {
-            let mut restart_used = false;
+            let mut restart_attempts = 0;
             let mut pending_turn: Option<(uuid::Uuid, Transcript)> = None;
             while let Some(QueuedSegment { input, ticket, rollover }) = receive.recv().await {
                 if worker_stop.is_cancelled() {
@@ -464,11 +466,11 @@ impl SpeechInputHandler {
                             pending_turn = None;
                             worker_stream.invalidate();
                             if worker_stop.is_cancelled() { return Ok(()); }
-                            if restart_used {
+                            if restart_attempts >= STREAM_RECOVERY_ATTEMPT_LIMIT {
                                 let _ = health_tx.try_send(AsrCaptureHealth::Unavailable);
                                 continue;
                             }
-                            restart_used = true;
+                            restart_attempts += 1;
                             let _ = health_tx.try_send(AsrCaptureHealth::Recovering);
                             let recovery = tokio::select! {
                                 biased;

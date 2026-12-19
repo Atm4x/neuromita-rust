@@ -168,9 +168,10 @@ struct ConversationVersion {
     requests_revision: u64,
     group: Option<(neuromita::presentation::ChatRoster, Option<neuromita::presentation::GroupTurn>)>,
     state: neuromita::character::CharacterState,
-    preset: neuromita::settings::PresetId,
+    preset: Option<neuromita::settings::PresetId>,
     preset_name: Option<String>,
     model: Result<String, String>,
+    preset_setup_required: bool,
 }
 
 impl ConversationPublication {
@@ -184,6 +185,7 @@ impl ConversationPublication {
             state: snapshot.state.clone(),
             preset: snapshot.preset,
             preset_name: snapshot.preset_name.clone(),
+            preset_setup_required: snapshot.preset_setup_required,
             model: snapshot.model.as_ref().map(Clone::clone).map_err(ToString::to_string),
         };
         // History, actionability, participants and accepted effects are immutable
@@ -193,7 +195,8 @@ impl ConversationPublication {
             || !Arc::ptr_eq(&last.settings, &next.settings)
             || last.requests_revision != next.requests_revision || last.group != next.group
             || last.state != next.state || last.preset != next.preset
-            || last.preset_name != next.preset_name || last.model != next.model);
+            || last.preset_name != next.preset_name || last.model != next.model
+            || last.preset_setup_required != next.preset_setup_required);
         if changed { self.last = Some(next); }
         changed
     }
@@ -297,7 +300,7 @@ mod tests {
             participants: Default::default(), accepted_replies: Default::default(),
             requests: Arc::new(ChatModel { closed: false, revision: 0, requests: vec![], discovery_error: None }),
             settings: Arc::new(SettingsSnapshot { closed: false, revision: 0, values: AppSettings::initial_profile(), persisted_revision: None, persistence: PersistenceState::Pending }),
-            preset: Default::default(), preset_name: None, model: Ok("model".into()),
+            preset: Default::default(), preset_name: None, model: Ok("model".into()), preset_setup_required: false,
         };
         let mut publication = ConversationPublication::default();
         let pending = snapshot.settings.clone();
@@ -327,6 +330,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_views_publish_connection_changes_without_unrelated_snapshots() {
+        let _serial = crate::CORE_TEST_MUTEX.lock().await;
         let count = NonZeroUsize::new(32).unwrap();
         let preset = GenerationPreset::new(ProviderTemplate::Gemini(GeminiTemplate::new(
             "http://127.0.0.1:1", "fixture", "fixture", GenerationSettings::new(0.7, 512, Duration::from_secs(10)).unwrap(),

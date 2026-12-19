@@ -71,10 +71,52 @@ pub struct PresetView {
 
 #[derive(Debug, Clone)]
 pub struct PresetsView {
+    pub assignments: crate::generation::PresetAssignments,
     pub revision: u64,
     pub records: Vec<PresetView>,
     pub providers: Vec<ProviderOption>,
     pub parameters: Vec<PresetParameterOption>,
+}
+
+pub struct PresetImpact {
+    pub global: bool,
+    pub direct: [Vec<crate::identity::CharacterId>; 3],
+    pub inherited: [Vec<crate::identity::CharacterId>; 3],
+    pub fallback_sources: Vec<String>,
+}
+
+impl PresetsView {
+    pub fn deletion_impact(&self, id: PresetId) -> PresetImpact {
+        use crate::generation_contract::PresetSelection;
+        let mut impact = PresetImpact {
+            global: self.assignments.active == Some(id),
+            direct: Default::default(),
+            inherited: Default::default(),
+            fallback_sources: self.records.iter()
+                .filter(|record| record.fallbacks.iter().any(|route| route.preset_id == id))
+                .map(|record| record.name.clone()).collect(),
+        };
+        for character in crate::identity::CharacterId::ALL {
+            let slots = self.assignments.characters.get(&character).copied().unwrap_or_default();
+            for (index, slot) in [slots.reply, slots.react, slots.initiate].into_iter().enumerate() {
+                match slot {
+                    PresetSelection::Specific(target) if target == id => impact.direct[index].push(character),
+                    PresetSelection::Active if impact.global => impact.inherited[index].push(character),
+                    _ => {}
+                }
+            }
+        }
+        impact
+    }
+
+    pub fn deletion(&self, id: PresetId, settings_revision: u64) -> Option<crate::settings::PresetDeletion> {
+        self.records.iter().find(|record| record.id == id)?;
+        let configured = self.records.iter().filter(|record| record.configured).map(|record| record.id);
+        Some(crate::settings::PresetDeletion {
+            id, replacement: PresetCatalog::replacement_for(id, configured),
+            catalog_revision: self.revision, settings_revision,
+        })
+    }
 }
 
 pub trait PresetsApi: Send + Sync {
@@ -118,13 +160,10 @@ impl PresetsPresenter {
     }
 
     pub fn snapshot(&self) -> PresetsView {
-        let catalog = self.catalog.observe();
-        let snapshot = catalog.borrow();
-        let records = snapshot
-            .order
-            .iter()
-            .filter_map(|id| snapshot.entries.get(id).map(|record| (*id, record)))
-            .map(|(id, record)| {
+        let (revision, assignments, records) = self.catalog.editor_snapshot();
+        let records = records.into_iter().map(|editor| {
+                let id = editor.id;
+                let record = &editor.record;
                 let (
                     configured,
                     provider,
@@ -182,7 +221,7 @@ impl PresetsPresenter {
                         (definition.options.stream, definition.options.max_retries)
                     }
                 };
-                let key = self.catalog.editor_key(id);
+                let key = editor.primary;
                 PresetView {
                     parameters: match &record.definition {
                         PresetDefinition::OpenAi(c) => c.options.parameters.clone(),
@@ -190,7 +229,7 @@ impl PresetsPresenter {
                         PresetDefinition::Unconfigured => None,
                     },
                     api_key: key.as_ref().ok().cloned().flatten(),
-                    reserve_keys: record.resilience.reserve_keys.iter().map(|reference| ReserveKeyView { reference: reference.clone(), key: self.catalog.resolve_editor_key(reference) }).collect(),
+                    reserve_keys: record.resilience.reserve_keys.iter().cloned().zip(editor.reserve_keys).map(|(reference, key)| ReserveKeyView { reference, key }).collect(),
                     distribute_keys: record.resilience.distribute,
                     fallbacks: record.resilience.fallbacks.clone(),
                     routing: match &record.definition {
@@ -246,7 +285,8 @@ impl PresetsPresenter {
             })
             .collect();
         PresetsView {
-            revision: snapshot.revision,
+            assignments,
+            revision,
             records,
             providers: Self::providers(),
             parameters: Self::parameters(),

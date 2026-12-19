@@ -1,7 +1,7 @@
 use neuromita::onboarding::wiki;
 use rune::{El, ScrollSpec, col, row};
 use rune_kit::Markdown;
-use super::super::{components::button, features::wiki::block_keys, state::{Page, State}, theme::*, wiki_state::WikiIntent};
+use super::super::{components::button, state::{Page, State}, theme::*, wiki_state::WikiIntent};
 
 fn local(s: &State, ru: &str, en: &str) -> String {
     if s.locale.as_str() == "ru" {
@@ -16,7 +16,7 @@ pub(in crate::desktop) fn view(s: &State) -> El {
     let binding = read.binding;
     let code = if read.russian { "ru" } else { "en" };
     let current = read.current;
-    let markdown = current.markdown(code);
+    let document = current.document(code);
     let picker = col()
         .w(225.0)
         .gap(8.0)
@@ -56,8 +56,8 @@ pub(in crate::desktop) fn view(s: &State) -> El {
         ));
     }
     article = article.child(
-        Markdown::new(markdown)
-            .block_keys(block_keys(markdown))
+        Markdown::new(document.markdown.as_str())
+            .block_keys(document.sections.iter().map(|s| (s.offset, format!("wiki-anchor-{}", s.anchor))).collect::<Vec<_>>())
             .on_link_tx(move |s: &mut State, target, tx| s.wiki_intent(binding, WikiIntent::Open(target), tx))
             .link_menu(false)
             .selectable(true)

@@ -110,8 +110,11 @@ async fn finish(handle: &RequestHandle) -> Arc<neuromita::request::RequestSnapsh
         .unwrap()
 }
 
+static CORE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn owner_transactions_reject_partial_stale_and_cancelled_model_moves() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
     let (app, mut calls) = start(GamePolicy {
         enabled: true,
         auto_reactions: false,
@@ -228,6 +231,7 @@ async fn owner_transactions_reject_partial_stale_and_cancelled_model_moves() {
 
 #[tokio::test]
 async fn live_minigame_permissions_gate_owner_and_model_starts_without_closing_matches() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (app, mut calls) = start(GamePolicy { enabled: true, auto_reactions: false }).await;
     let character = CharacterId::Crazy;
@@ -290,6 +294,7 @@ async fn live_minigame_permissions_gate_owner_and_model_starts_without_closing_m
 
 #[tokio::test]
 async fn presenter_and_static_api_share_game_owner_and_exact_revision() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
     let (app, _calls) = start(GamePolicy { enabled: true, auto_reactions: false }).await;
     let character = CharacterId::Crazy;
     let games = &app.presenter().games;
@@ -308,6 +313,7 @@ async fn presenter_and_static_api_share_game_owner_and_exact_revision() {
 
 #[tokio::test]
 async fn desktop_game_position_rejects_empty_aba_foreign_branch_and_stale_chess() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
     use neuromita::{character::CharacterError, presentation::ChessAction, timeline::domain::BranchId};
     let (app, _calls) = start(GamePolicy { enabled: true, auto_reactions: false }).await;
     let games = &app.presenter().games;
@@ -356,6 +362,7 @@ mod game_tasks;
 #[cfg(feature = "rune-ui")]
 #[tokio::test]
 async fn desktop_game_transport_keeps_target_and_recovers_current_snapshot() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
     use contracts::{Update, game::{Action, Completion, Observation, Request, Scope, WatchOwner}};
     use neuromita::{games::GameId, presentation::ChessAction};
     use std::cell::RefCell;

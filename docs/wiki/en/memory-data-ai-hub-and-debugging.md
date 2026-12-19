@@ -1,8 +1,8 @@
-# Memory, Data, AI Hub, and Debugging
+# Memory, Data, AI Hub, and Debugging <!-- section:intro -->
 
 [Wiki Home](./index.md)
 
-## RAG, Memory, and Knowledge Graph
+## RAG, Memory, and Knowledge Graph <!-- section:memory -->
 
 NeuroMita can augment replies with stored context rather than relying only on the live chat window.
 
@@ -18,7 +18,7 @@ Most of this lives in `Settings > RAG / memory`.
 
 For a deeper RAG explanation, also see the separate document: [RAG Guide](../../RAG_Guide.md)
 
-## What Users Can Tune
+## What Users Can Tune <!-- section:settings -->
 
 - whether RAG is enabled
 - which sources are searched
@@ -29,7 +29,7 @@ For a deeper RAG explanation, also see the separate document: [RAG Guide](../../
 - cross-encoder reranking
 - detailed RAG logging
 
-## Data Collection
+## Data Collection <!-- section:data -->
 
 The app can locally store request/response samples for later analysis or fine-tuning workflows.
 
@@ -42,7 +42,7 @@ This area covers:
 
 Open it from [Settings > Data Collection](app:settings/data_collection).
 
-## AI Hub and Local Components
+## AI Hub and Local Components <!-- section:hub -->
 
 The `AI Hub` is the maintenance surface for installable local AI assets and dependencies. From a user perspective, this is where you manage model downloads, removals, and related component state.
 
@@ -52,7 +52,7 @@ This is especially relevant for:
 - local embedding or reranker models
 - system dependencies needed by specific AI features
 
-## Logs, Sandbox, and Request Context
+## Logs, Sandbox, and Request Context <!-- section:logs -->
 
 There are three main diagnostic surfaces:
 
@@ -67,7 +67,7 @@ Use the context viewer when you need to answer questions like:
 - which provider and model were used
 - whether a response was cleaned or transformed
 
-## Related Pages
+## Related Pages <!-- section:related -->
 
 - General workflow: [Getting Started](./getting-started.md)
 - Provider and character setup: [Chat, Characters, and Prompt Flow](./chat-and-characters.md)

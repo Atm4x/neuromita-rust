@@ -66,10 +66,33 @@ pub(crate) fn prepare_local_file(
     store: &TimelineAssetStore,
     path: &Path,
 ) -> Result<(TimelineMessagePart, Option<VisualProvenance>), LocalAttachmentError> {
+    prepare_local_file_cancellable(store, path, &tokio_util::sync::CancellationToken::new())
+}
+
+pub(crate) fn prepare_local_file_cancellable(
+    store: &TimelineAssetStore,
+    path: &Path,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<(TimelineMessagePart, Option<VisualProvenance>), LocalAttachmentError> {
+    struct Cancellable<'a>(File, &'a tokio_util::sync::CancellationToken);
+    impl io::Read for Cancellable<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            check(self.1)?;
+            let read = self.0.read(buffer)?;
+            check(self.1)?;
+            Ok(read)
+        }
+    }
+    fn check(stop: &tokio_util::sync::CancellationToken) -> io::Result<()> {
+        if stop.is_cancelled() { Err(io::Error::other("attachment cancelled")) } else { Ok(()) }
+    }
+    check(stop)?;
     let media_type = file_media_type(path);
-    let file = File::open(path)?;
+    let file = Cancellable(open_regular_source(path)?, stop);
+    check(stop)?;
     if media_type.starts_with("image/") {
         let bytes = visual_assets::read_visual_file(store, file).map_err(visual_error)?;
+        check(stop)?;
         let mut prepared = visual_assets::prepare(
             store,
             VisualSource::File,
@@ -94,6 +117,25 @@ pub(crate) fn prepare_local_file(
         TimelineMessagePart::File { asset: reference }
     };
     Ok((part, None))
+}
+
+fn open_regular_source(path: &Path) -> Result<File, io::Error> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "attachment source is not a regular file");
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(invalid());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    Ok(file)
 }
 
 fn visual_error(error: VisualError) -> LocalAttachmentError {
@@ -145,4 +187,31 @@ pub(crate) fn compose_attachment_message(
     message.audience = ConversationAudience::player_to(character);
     message.visual_provenance = provenance;
     Ok(message)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regular_sources_allow_file_symlinks_but_reject_fifos_and_directories() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let root = std::env::temp_dir().join(format!("nm-attachment-kind-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let normal = root.join("regular.txt");
+        let linked = root.join("linked.txt");
+        let fifo = root.join("pipe.txt");
+        let linked_fifo = root.join("linked-pipe.txt");
+        std::fs::write(&normal, b"hello").unwrap();
+        symlink(&normal, &linked).unwrap();
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        symlink(&fifo, &linked_fifo).unwrap();
+        assert!(open_regular_source(&normal).is_ok());
+        assert!(open_regular_source(&linked).is_ok());
+        for invalid in [&root, &fifo, &linked_fifo] {
+            assert_eq!(open_regular_source(invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

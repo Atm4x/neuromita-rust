@@ -47,6 +47,9 @@ static SLOT: Mutex<Slot> = Mutex::new(Slot {
 });
 static CHANGED: Notify = Notify::const_new();
 
+#[cfg(test)]
+pub(crate) static CORE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) enum ApiUnavailable {
     Uninitialized,
     Stopped,

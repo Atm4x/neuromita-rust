@@ -1,11 +1,7 @@
 //! Shared atomic no-clobber publication of explicitly selected export files.
 use std::io::{self, Write};
 
-#[derive(Debug)]
-pub enum ExportPublication {
-    Durable,
-    PublishedDurabilityUnconfirmed(String),
-}
+pub use crate::portable::PublicationDurability as ExportPublication;
 
 #[test]
 fn export_preserves_a_destination_created_during_preflight() {
@@ -81,59 +77,12 @@ pub fn publish_with_preflight(
         .and_then(|_| file.sync_all())
         .and_then(|_| before_publish());
     drop(file);
-    let publication = prepublish.and_then(|_| publish_staged(&temp, path));
+    let publication = prepublish.and_then(|_| crate::portable::file_publication::publish_staged(&temp, path, false));
     publication.or_else(|error| match std::fs::remove_file(&temp) {
         Ok(()) => Err(error),
         Err(cleanup) => Err(io::Error::other(format!(
             "export not published ({error}); private staging cleanup failed at {}: {cleanup}",
             temp.display()
         ))),
-    })
-}
-
-#[cfg(windows)]
-fn publish_staged(temp: &std::path::Path, path: &std::path::Path) -> io::Result<ExportPublication> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-
-    fn wide(path: &std::path::Path) -> io::Result<Vec<u16>> {
-        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
-        if units.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "NUL in export path",
-            ));
-        }
-        units.push(0);
-        Ok(units)
-    }
-
-    let from = wide(temp)?;
-    let to = wide(path)?;
-    // Both buffers are live and NUL-terminated. No replace or cross-volume copy flags.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(ExportPublication::Durable)
-}
-
-#[cfg(not(windows))]
-fn publish_staged(temp: &std::path::Path, path: &std::path::Path) -> io::Result<ExportPublication> {
-    let parent = temp.parent().expect("staging file has a parent");
-    std::fs::hard_link(temp, path)?;
-    let mut warnings = Vec::new();
-    if let Err(error) = std::fs::remove_file(temp) {
-        warnings.push(format!(
-            "private staging cleanup failed at {}: {error}",
-            temp.display()
-        ));
-    }
-    if let Err(error) = std::fs::File::open(parent).and_then(|directory| directory.sync_all()) {
-        warnings.push(format!("directory sync unavailable: {error}"));
-    }
-    Ok(if warnings.is_empty() {
-        ExportPublication::Durable
-    } else {
-        ExportPublication::PublishedDurabilityUnconfirmed(warnings.join("; "))
     })
 }

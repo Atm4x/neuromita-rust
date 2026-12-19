@@ -91,6 +91,16 @@ fn attachments(s: &State, layer: &mut Vec<El>) {
     layer.push(menu);
 }
 
+fn preset_setup(s: &State) -> Option<El> {
+    if !s.sandbox_requires_preset_setup() { return None; }
+    let stamp = s.chat_surface_stamp();
+    Some(panel().key("sandbox-preset-setup").w_full().padding(10.0).gap(6.0)
+        .child(label(local(s, "Настройте сначала пресет", "Configure a preset first"), 14.0, 700.0, TEXT).wrap())
+        .child(sk::hint(local(s, "Без API-пресета отправка недоступна.", "Create and select an API preset to send messages.")))
+        .child(row().child(sk::button("sandbox-open-preset-settings", local(s, "Открыть API-настройки", "Open API settings"),
+            None, false, std::convert::identity).on_press(move |s: &mut State| s.sandbox_open_preset_setup(stamp)).build())))
+}
+
 fn composer(s: &State) -> El {
     let read = s.chat_composer_read();
     let stamp = read.stamp;
@@ -144,7 +154,7 @@ fn composer(s: &State) -> El {
         input_box
     };
     col().key("sandbox-composer-stack").w_full().max_w(780.0).min_w(0.0).gap(6.0)
-        .children(speech_surface::transcript_strip(s, border)).child(composer)
+        .children(preset_setup(s)).children(speech_surface::transcript_strip(s, border)).child(composer)
 }
 
 fn confirmation(s: &State) -> Option<El> {

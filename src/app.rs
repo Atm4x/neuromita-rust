@@ -84,6 +84,10 @@ impl PresetRepository for LeasedPresetRepository {
     fn save(&self, value: &crate::generation::StoredPresets) -> Result<(), PresetCatalogError> {
         self.inner.save(value)
     }
+
+    fn save_report(&self, value: &crate::generation::StoredPresets) -> Result<crate::portable::PublicationDurability, PresetCatalogError> {
+        self.inner.save_report(value)
+    }
 }
 
 pub struct RuntimeLimits {
@@ -258,13 +262,11 @@ impl ApplicationConfig {
             inner: JsonPresetRepository::new(data_directory.join("presets.json")),
             _lease: preset_lease,
         });
-        config.presets = PresetCatalog::open(
-            runtime,
-            repository,
-            Arc::new(crate::generation::ApplicationPresetCredentials::new(
-                data_directory.join("preset-credentials.json"),
-            )),
-        )?;
+        let credentials = crate::generation::ApplicationPresetCredentials::new(
+            data_directory.join("preset-credentials.json"),
+        );
+        credentials.secure_existing()?;
+        config.presets = PresetCatalog::open(runtime, repository, Arc::new(credentials))?;
         config.settings = SettingsConfig {
             source,
             repository: Arc::new(LeasedJsonSettingsRepository::new(
@@ -888,6 +890,8 @@ impl ApplicationLifecycle {
         migrated?;
         let settings = SettingsLifecycle::prepare(settings).await?;
         let settings_owner = settings.owner();
+        let presets = Arc::new(presets);
+        settings_owner.bind_catalog(Arc::clone(&presets));
         let updater_root = download_sources_root.as_deref()
             .map(|root| crate::portable::PortableDataRoot::resolve(Some(root))).transpose()?;
         let (download_sources, release_feed) = if let Some(root) = download_sources_root {
@@ -1063,14 +1067,6 @@ impl ApplicationLifecycle {
         }
         let generator = Arc::new(generator);
         let knowledge = Arc::new(knowledge);
-        let assignments = settings_owner.subscribe();
-        let presets = Arc::new(presets.with_usage(Arc::clone(&settings_owner.preset_gate), move |id| {
-            assignments.borrow().values.references_preset(id)
-        }));
-        let lookup = Arc::downgrade(&presets);
-        settings_owner.bind_preset_lookup(Box::new(move |id| {
-            lookup.upgrade().is_some_and(|catalog| matches!(catalog.configured(id), Ok(true)))
-        }));
         for id in CharacterId::ALL {
             let (memory_updates, context_updates) = {
                 let timeline = timeline.lock().expect("timeline lock poisoned");
@@ -1996,6 +1992,7 @@ mod settings_instance_tests {
 
     #[tokio::test]
     async fn startup_refuses_retargeted_settings_root_without_releasing_original_owner() {
+        let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
         let root = std::env::temp_dir().join(format!("nm-app-retarget-{}", Uuid::new_v4()));
         let foreign = std::env::temp_dir().join(format!("nm-app-foreign-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&foreign).unwrap();

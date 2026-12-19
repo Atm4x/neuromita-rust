@@ -256,6 +256,40 @@ async fn execute_settings_mutation(
     api.settings.snapshot().map(|snapshot| snapshot.revision).map_err(|e| e.to_string())
 }
 
+async fn await_desktop_command_until_stop(
+    stop: &CancellationToken,
+    command: impl std::future::Future<Output = ()>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => false,
+        () = command => true,
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stopping_desktop_drops_an_admitted_attachment_command_without_late_publication() {
+    let stop = CancellationToken::new();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (late_tx, late_rx) = tokio::sync::oneshot::channel::<()>();
+    let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_stop = stop.clone();
+    let publish = published.clone();
+    let task = tokio::spawn(async move {
+        await_desktop_command_until_stop(&task_stop, async move {
+            started_tx.send(()).unwrap();
+            late_rx.await.unwrap();
+            publish.store(true, std::sync::atomic::Ordering::SeqCst);
+        }).await
+    });
+    started_rx.await.unwrap();
+    stop.cancel();
+    assert!(!task.await.unwrap());
+    assert!(late_tx.send(()).is_err());
+    assert!(!published.load(std::sync::atomic::Ordering::SeqCst));
+}
+
 async fn observe(
     app: &ApplicationLifecycle,
     directory: &std::path::Path,
@@ -734,11 +768,19 @@ async fn observe(
                 #[cfg(feature = "rune-ui")]
                 Some(Command::ResolveSpeechReview(origin, revision, text)) => conversation.resolve_speech_review(origin, revision, text, publish).await,
                 #[cfg(feature = "rune-ui")]
-                Some(Command::SubmitChat(ticket, origin, submission)) => conversation.submit_chat(ticket, origin, submission, publish).await,
+                Some(Command::SubmitChat(ticket, origin, submission)) => {
+                    if !await_desktop_command_until_stop(stop, conversation.submit_chat(ticket, origin, submission, publish)).await {
+                        return Ok(());
+                    }
+                },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::CaptureAt(ticket, origin, action)) => media.capture_at(ticket, origin, action, conversation.scope().selection, publish).await,
                 Some(Command::Send(origin, text)) => conversation.send(origin, text, publish).await,
-                Some(Command::AttachFile(origin, text, source)) => conversation.attach_file(origin, text, source, publish).await,
+                Some(Command::AttachFile(origin, text, source)) => {
+                    if !await_desktop_command_until_stop(stop, conversation.attach_file(origin, text, source, publish)).await {
+                        return Ok(());
+                    }
+                },
                 Some(Command::Capture(origin, action)) => media.capture(origin, action, conversation.scope().selection, publish).await,
                 Some(Command::Cancel(origin, id)) => conversation.cancel(origin, id, publish),
                 #[cfg(feature = "rune-ui")]

@@ -50,8 +50,11 @@ async fn assert_scope_oracle(p: &ConversationPresenter, scope: ChatScope, snapsh
     assert_eq!(snapshot.actionable_messages.iter().copied().collect::<std::collections::HashSet<_>>(), expected);
 }
 
+static CORE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launcher_scope_projection_reuses_fence_and_fences_group_and_mutations() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
     let profile = Profile(std::env::temp_dir().join(format!("neuromita-shared-snapshot-{}", uuid::Uuid::new_v4())));
     let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
     let limit = NonZeroUsize::new(16).unwrap();
@@ -244,6 +247,7 @@ async fn durable_oracle(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launcher_incremental_prefix_matches_full_replay_across_effects_knowledge_and_forks() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
     use neuromita::{character::{state::{CharacterBehavior, CharacterStateDelta}, AcceptedReplyEffect}, timeline::domain::{BranchId, CausalLink, CausalRelation}};
     use serde_json::json;
     let profile = Profile(std::env::temp_dir().join(format!("neuromita-prefix-oracle-{}", uuid::Uuid::new_v4())));

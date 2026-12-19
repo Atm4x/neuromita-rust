@@ -489,7 +489,7 @@ impl PresetActivation {
                 .revision
                 .checked_add(1)
                 .ok_or(PresetActivationError::SnapshotConflict)?;
-            stored.settings.presets.active = PresetId(selected);
+            new[0] = select_imported_preset(&new[0], PresetId(selected))?;
             let encoded = SettingsTransfer::new(stored)
                 .and_then(|value| value.encode())
                 .map_err(|_| PresetActivationError::SnapshotConflict)?;
@@ -666,6 +666,14 @@ impl PresetActivation {
         finish_journal(active, &journal)?;
         Ok(kind)
     }
+}
+
+fn select_imported_preset(bytes: &[u8], id: PresetId) -> Result<Vec<u8>, PresetActivationError> {
+    let mut catalog: StoredPresets = serde_json::from_slice(bytes)
+        .map_err(|_| PresetActivationError::SnapshotConflict)?;
+    catalog.assignments.active = Some(id);
+    catalog.validate_for_activation().map_err(|_| PresetActivationError::SnapshotConflict)?;
+    serde_json::to_vec_pretty(&catalog).map_err(|_| PresetActivationError::SnapshotConflict)
 }
 
 fn validate_pair(catalog: &[u8], credentials: &[u8]) -> Result<(), PresetActivationError> {
@@ -1225,11 +1233,11 @@ mod tests {
             .unwrap()
             .into_stored();
         updated.revision += 1;
-        updated.settings.presets.active = PresetId(18);
+
         let new_settings = SettingsTransfer::new(updated).unwrap().encode().unwrap();
         let old = [old_pair[0].clone(), old_pair[1].clone(), old_settings];
         let next = [
-            plan.file(NAMES[0]).unwrap().to_vec(),
+            select_imported_preset(plan.file(NAMES[0]).unwrap(), PresetId(18)).unwrap(),
             plan.file(NAMES[1]).unwrap().to_vec(),
             new_settings,
         ];

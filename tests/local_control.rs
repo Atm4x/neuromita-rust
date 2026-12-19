@@ -790,7 +790,7 @@ async fn diagnostics_report_actual_listener_clients_limits_and_sanitized_error_s
         assert_eq!(frame["accepted_connections"], 2);
         assert_eq!(
             frame["limits"],
-            json!({"max_clients":3,"receipt_capacity":2,"outbound_capacity":64,"max_command_bytes":65536})
+            json!({"max_clients":3,"receipt_capacity":2,"outbound_capacity":64,"max_command_bytes":65536,"partial_frame_timeout_ms":10000,"write_timeout_ms":10000})
         );
         assert_eq!(frame["has_error"], false);
         assert!(frame.get("last_error").is_none());
@@ -1278,6 +1278,37 @@ async fn invalid_frames_close_connections_and_shutdown_interrupts_partial_reads(
     assert!(TcpStream::connect(server.address()).await.is_err());
 }
 
+#[tokio::test]
+async fn partial_frame_deadline_releases_slot_without_expiring_idle_observer() {
+    let fixture = Fixture::start(|config| {
+        config.max_clients = positive(2);
+        config.partial_frame_timeout = Duration::from_millis(200);
+    })
+    .await;
+    let mut observer = fixture.connect().await;
+    let mut stalled = fixture.connect().await;
+    stalled.bytes(b"{\"command_id\":").await;
+    stalled.closed().await;
+    server_state(fixture.app.server(), |state| {
+        state.connected_clients == 1
+            && state
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("partial command deadline exceeded"))
+    })
+    .await;
+    let mut replacement = fixture.connect().await;
+    replacement.send(command("ping")).await;
+    replacement.until(|frame| frame["type"] == "pong").await;
+    SettingsApi::edit::<VoiceSettings>(|voice| voice.volume = Volume::new(37).unwrap()).unwrap();
+    observer
+        .until(|frame| frame["type"] == "settings" && frame["settings"]["voice"]["volume"] == 37)
+        .await;
+    fixture.shutdown().await;
+    observer.closed().await;
+    replacement.closed().await;
+}
+
 #[cfg(feature = "mcp")]
 async fn embedded_session(http: &reqwest::Client, endpoint: &str) -> reqwest::header::HeaderValue {
     let response = http.post(endpoint)
@@ -1378,6 +1409,129 @@ async fn embedded_mcp_http_follows_settings_and_uses_the_same_core() {
     })
     .await;
     assert!(TcpStream::connect(address).await.is_err());
+    fixture.shutdown().await;
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn embedded_mcp_header_deadline_reclaims_slots_and_preserves_active_sse() {
+    use neuromita::settings::McpSettings;
+    use tokio::io::AsyncReadExt;
+
+    let fixture = Fixture::start(|_| {}).await;
+    let mut status = fixture.app.mcp_status();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let endpoint = format!("http://{address}/qa-mcp");
+    fixture
+        .app
+        .presenter()
+        .settings
+        .set_mcp(McpSettings {
+            enabled: true,
+            endpoint: endpoint.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    bounded(async {
+        while !status.borrow_and_update().active {
+            status.changed().await.unwrap();
+        }
+    })
+    .await;
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let session = embedded_session(&http, &endpoint).await;
+    let mut sse = bounded(
+        http.get(&endpoint)
+            .header("Accept", "text/event-stream")
+            .header("mcp-session-id", session.clone())
+            .header("MCP-Protocol-Version", "2025-03-26")
+            .send(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sse.status(), reqwest::StatusCode::OK);
+    assert!(
+        sse.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let started = tokio::time::Instant::now();
+    let active_stream = async {
+        loop {
+            let chunk = sse
+                .chunk()
+                .await
+                .unwrap()
+                .expect("active SSE ended at the header deadline");
+            if started.elapsed() >= Duration::from_secs(10) {
+                assert!(!chunk.is_empty());
+                break;
+            }
+        }
+    };
+    let stalled_connections = async {
+        let mut stalled = Vec::new();
+        for _ in 0..31 {
+            let mut socket = bounded(TcpStream::connect(address)).await.unwrap();
+            socket
+                .write_all(b"GET /qa-mcp HTTP/1.1\r\nHost: local")
+                .await
+                .unwrap();
+            stalled.push(socket);
+        }
+        let request = http.get(format!("http://{address}/wrong-path")).send();
+        tokio::pin!(request);
+        assert!(
+            timeout(Duration::from_millis(100), &mut request)
+                .await
+                .is_err(),
+            "connection limit was not exercised"
+        );
+        let result = timeout(Duration::from_secs(18), &mut request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status(), reqwest::StatusCode::NOT_FOUND);
+        for mut socket in stalled {
+            let mut bytes = Vec::new();
+            match bounded(socket.read_to_end(&mut bytes)).await {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                Err(error) => panic!("stalled HTTP socket: {error}"),
+            }
+        }
+    };
+    timeout(Duration::from_secs(25), async {
+        tokio::join!(active_stream, stalled_connections);
+    })
+    .await
+    .unwrap();
+    let response = bounded(
+        http.post(&endpoint)
+            .header("Accept", "application/json, text/event-stream")
+            .header("mcp-session-id", session)
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}))
+            .send(),
+    )
+    .await
+    .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    assert!(
+        bounded(response.text())
+            .await
+            .unwrap()
+            .contains("inspect_presenter")
+    );
     fixture.shutdown().await;
 }
 
@@ -4745,7 +4899,7 @@ async fn conversation_refresh_reads_gui_snapshot_without_creating_another_owner(
         before["snapshot"]["settings_revision"],
         before_gui.settings.revision
     );
-    assert_eq!(before["snapshot"]["preset_id"], before_gui.preset.0);
+    assert_eq!(before["snapshot"]["preset_id"], serde_json::json!(before_gui.preset));
     assert_eq!(
         before["snapshot"]["chat_revision"],
         before_gui.requests.revision

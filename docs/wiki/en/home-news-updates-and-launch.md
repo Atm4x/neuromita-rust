@@ -1,19 +1,19 @@
-# Home, News, Updates, and Launch
+# Home, News, Updates, and Launch <!-- section:intro -->
 
 [Wiki Home](./index.md)
 
-## Purpose
+## Purpose <!-- section:purpose -->
 
 The `Home` page is the operational entry point for the packaged app. It is where users see installation state, update state, launch actions, and recent release news.
 
-## What You Can Do Here
+## What You Can Do Here <!-- section:actions -->
 
 - Install the Unity/game-side package when it is missing.
 - Update the Python/backend side, the Unity side, or both.
 - Launch the installed Unity/game-side executable.
 - Read the latest release feed and open the full news page.
 
-## Status Cards
+## Status Cards <!-- section:status -->
 
 The main status cards summarize whether the backend and Unity parts are installed, outdated, or ready to launch.
 
@@ -22,7 +22,7 @@ The main status cards summarize whether the backend and Unity parts are installe
 - If updates are available, the page can expose checkboxes so users choose which part to update.
 - Available updates are never selected automatically. The `NEW` badge is informational; only the checkbox opts a component into the next operation.
 
-## Primary Action Button
+## Primary Action Button <!-- section:primary-action -->
 
 The primary button changes meaning depending on state:
 
@@ -40,21 +40,21 @@ The right side of the split button opens contextual maintenance actions while id
 
 If the automatic Unity installation ends with an error, use the [manual Unity installation guide](../../TROUBLESHOOTING_EN.md#manual-unity-installation).
 
-## Recoverable Installation
+## Recoverable Installation <!-- section:recoverable-install -->
 
 Both components download through a resumable `.part` cache, are checked against the release size and SHA-256 digest when available, and are extracted outside the live install directory. Each explicitly authorized operation has a durable journal. The staged tree receives a per-file manifest, so a launcher restart can verify and reuse it instead of downloading again.
 
 Unity activation uses a same-volume directory swap with a temporary backup. If activation or post-activation verification fails, the previous directory is restored. Python uses a durable external stage that remains intact until its overlay or full application completes, allowing an interrupted write to be repeated after restart. Interrupted authorized operations are recovered on the next launcher start; completed archives, staging directories, and rollback backups are removed only after successful application and verification.
 
-## News and Release Feed
+## News and Release Feed <!-- section:news -->
 
 The home page also surfaces release notes. If the remote feed is unavailable, the app falls back to a local state instead of blocking the rest of the UI.
 
-## When to Use the News Page
+## When to Use the News Page <!-- section:news-page -->
 
 Use the dedicated `News` page when you want the fuller release stream instead of the short dashboard summary.
 
-## Related Pages
+## Related Pages <!-- section:related -->
 
 - Basic app orientation: [Getting Started](./getting-started.md)
 - Full configuration: [Chat, Characters, and Prompt Flow](./chat-and-characters.md)

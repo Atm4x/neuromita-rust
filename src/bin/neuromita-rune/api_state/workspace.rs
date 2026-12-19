@@ -46,6 +46,7 @@ impl<'a> ApiWorkspaceRead<'a> {
     pub fn can_save(&self) -> bool { !self.ui.conflict() && self.ui.edit().is_ok() }
     pub fn menu(&self) -> Option<PresetId> { self.ui.menu() }
     pub fn delete(&self) -> Option<PresetId> { self.ui.delete() }
+    pub fn delete_checked(&self) -> bool { self.ui.delete_checked() }
     pub fn target(&self) -> Option<Target> { self.ui.target() }
     pub fn preset_cards(&self) -> impl ExactSizeIterator<Item = PresetCardRead<'a>> + 'a {
         let records = self.ui.catalog.as_ref().map(|catalog| catalog.records.as_slice()).unwrap_or_default();
@@ -64,7 +65,7 @@ impl State {
     pub(in crate::desktop) fn api_workspace_read(&self) -> ApiWorkspaceRead<'_> {
         let ui = &self.api_ui;
         ApiWorkspaceRead {
-            ui, selected: ui.selected, active: self.settings.as_ref().map(|snapshot| snapshot.values.presets.active),
+            ui, selected: ui.selected, active: self.settings.as_ref().and_then(|snapshot| snapshot.values.presets.active),
             busy: ui.busy(), live: self.api_live(), generation: ui.generation, draft_epoch: ui.draft.epoch(),
             template: &ui.draft.template, provider: ui.provider(), providers: ui.catalog.as_ref().map(|c| c.providers.as_slice()).unwrap_or_default(),
             parameters: ui.catalog.as_ref().map(|c| c.parameters.as_slice()).unwrap_or_default(), search: &ui.search, sidebar_ratio: ui.sidebar_ratio,

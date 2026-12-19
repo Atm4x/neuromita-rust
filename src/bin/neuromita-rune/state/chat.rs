@@ -115,9 +115,25 @@ impl State {
             self.sandbox_decide_change(confirm);
         }
     }
+    pub(in crate::desktop) fn sandbox_requires_preset_setup(&self) -> bool {
+        self.chat.conversation().snapshot().is_some_and(|snapshot| snapshot.preset_setup_required)
+    }
+
+    pub(in crate::desktop) fn sandbox_open_preset_setup(&mut self, stamp: ChatSurfaceStamp) {
+        if self.chat_surface_current(stamp) && self.sandbox_requires_preset_setup() {
+            if !self.navigate_settings(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Api)) {
+                let message = if self.locale.as_str() == "ru" {
+                    "Раздел API скрыт. Включите его в общих настройках."
+                } else { "API settings are hidden. Enable that section in General settings." };
+                self.error = Some(message.into());
+            }
+        }
+    }
+
     pub(in crate::desktop) fn submit_binding(&self) -> Option<SubmitBinding> {
         let surface = self.chat_surface_stamp();
-        if !self.chat_surface_current(surface) || !self.sandbox_live() || self.group_busy() || self.chat.conversation().active_request().is_some()
+        if !self.chat_surface_current(surface) || !self.sandbox_live() || self.sandbox_requires_preset_setup()
+            || self.group_busy() || self.chat.conversation().active_request().is_some()
             || self.inline_speech_partial().is_some() || self.chat.composer().rejected() || self.chat.operations().message_pending() || self.chat.operations().change().is_some() {
             return None;
         }
@@ -278,6 +294,7 @@ impl State {
 
     pub fn can_send_draft(&self) -> bool {
         self.sandbox_live()
+            && !self.sandbox_requires_preset_setup()
             && self.inline_speech_partial().is_none()
             && !self.group_busy()
             && self.media_idle()
@@ -299,7 +316,7 @@ impl State {
 
 
     pub fn commit_file(&mut self) {
-        if self.group_busy() || !self.sandbox_live() || !self.media_idle() || self.chat.composer().rejected() {
+        if self.group_busy() || !self.sandbox_live() || self.sandbox_requires_preset_setup() || !self.media_idle() || self.chat.composer().rejected() {
             return;
         }
         let Some((id, path)) = self.sandbox_ui.file.as_ref().map(|file|(file.id,file.path.clone())) else {
@@ -314,6 +331,7 @@ impl State {
         if self.group_busy() || !self.sandbox_live()
             || self.chat.operations().message_pending()
             || self.chat.operations().change().is_some()
+            || self.sandbox_requires_preset_setup()
             || self.capture_busy()
             || !self.sandbox_ui.decoded()
             || self.chat.composer().rejected()

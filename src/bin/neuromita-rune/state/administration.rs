@@ -42,7 +42,7 @@ impl State {
     pub(super) fn observe_administration(&mut self, update: AdministrationSnapshot) -> AdministrationChange {
         let AdministrationSnapshot { settings: next, presets, prompt_sets } = update;
         let characters_changed = self.characters_ui.observe(&next, prompt_sets);
-        let preset_changed = self.api_ui.observe(presets, Some(next.values.presets.active));
+        let preset_changed = self.api_ui.observe(presets, next.values.presets.active);
         let mut locale_changed = false;
         if !self.explicit_language && self.pending_language.is_none() {
             let locale = next.values.interface.language.locale();
@@ -54,6 +54,7 @@ impl State {
         }
         let previous = self.settings.as_deref();
         let values_changed = previous.is_none_or(|s| s.revision != next.revision);
+        if values_changed { self.api_ui.invalidate_delete_consent(); }
         let persistence_changed = previous.is_none_or(|s| {
             s.persisted_revision != next.persisted_revision || s.closed != next.closed || s.persistence != next.persistence
         });

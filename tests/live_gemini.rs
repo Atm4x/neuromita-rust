@@ -66,7 +66,7 @@ async fn live_presenter_to_gemini() {
         .settings
         .presets
         .active
-        .set(preset_id)
+        .set(Some(preset_id))
         .unwrap();
     let request = app
         .presenter()

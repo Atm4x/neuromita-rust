@@ -317,12 +317,44 @@ fn generation(s: &State, wide: bool, layer: &mut Vec<El>) -> El {
     content = content.child(rows);
     content
 }
+fn delete_consent(s: &State, scope: super::super::api_state::ApiActionScope, id: PresetId) -> El {
+    let checked = s.api_workspace_read().delete_checked();
+    let title = if s.locale.as_str() == "ru" { "Я подтверждаю удаление" } else { "I confirm deletion" }.to_owned();
+    let mark = el().size(18.0,18.0).radius(4.0).center()
+        .fill(c(if checked { ACCENT } else { SETTINGS_FIELD }))
+        .border(1.0,c(SETTINGS_FIELD_BORDER))
+        .children(checked.then(|| sk::glyph('\u{f00c}',11.0,TEXT)));
+    let visual = row().key("api-delete-consent").min_h(32.0).items_center().gap(8.0)
+        .child(mark).child(label(&title,12.0,550.0,TEXT).wrap());
+    rune_kit::headless::Checkbox::new(checked, visual).label(title)
+        .disabled(!live(s))
+        .on_toggle(move |s: &mut State| s.api_toggle_delete_confirmation(scope,id,checked)).build()
+}
+
 fn confirmation(s: &State) -> Option<El> {
     let scope = s.api_action_scope();
     if let Some(id) = s.api_workspace_read().delete() {
         let name = s.api_workspace_read().preset_cards().find(|p| p.id == id)?.name.to_owned();
+        let plan = s.api_deletion_plan(id)?;
+        let replacement = plan.replacement.and_then(|next| {
+            s.api_workspace_read().preset_cards().find(|p| p.id == next)
+                .map(|p| format!("{} (#{})", p.name, next.0))
+        });
+        let mut impact: String = match (s.locale.as_str(), replacement) {
+            ("ru", Some(name)) => format!("Назначения этого пресета перейдут на {name}."),
+            ("ru", None) => "Для замены нет настроенных пресетов. Назначения будут сброшены.".into(),
+            (_, Some(name)) => format!("Assignments for this preset will move to {name}."),
+            (_, None) => "No configured replacement is available. Assignments will be cleared.".into(),
+        };
+        let details = s.api_deletion_details(id)?;
+        if !details.is_empty() {
+            impact.push('\n');
+            impact.push_str(&details);
+        }
         return Some(sk::card("api-delete-confirm",12.0,8.0).child(sk::ink(format!("{} — {name}",s.t(tr::api_delete_confirm()))).wrap())
-            .child(row().gap(8.0).child(sk::button_enabled("api-delete-yes",s.t(tr::api_delete()),None,false,live(s), std::convert::identity).on_press(move |s: &mut State| s.api_confirm_delete(scope,id)).build())
+            .child(sk::ink(impact).wrap())
+            .child(delete_consent(s, scope, id))
+            .child(row().gap(8.0).child(sk::button_enabled("api-delete-yes",s.t(tr::api_delete()),None,false,live(s) && s.api_workspace_read().delete_checked(), std::convert::identity).on_press(move |s: &mut State| s.api_confirm_delete(scope,id)).build())
                 .child(sk::button("api-delete-no",s.t(tr::api_cancel()),None,false, std::convert::identity).on_press(move |s: &mut State| s.api_cancel_delete(scope,id)).build())));
     }
     if let Some(target) = s.api_workspace_read().target() {

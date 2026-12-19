@@ -37,6 +37,7 @@ pub struct ApiUi {
     pub sidebar_ratio: f32,
     menu: Option<PresetId>,
     delete: Option<PresetId>,
+    confirmed_delete: Option<neuromita::settings::PresetDeletion>,
     target: Option<Target>,
     action_epoch: u64,
     pub error: Option<String>,
@@ -47,7 +48,7 @@ impl Default for ApiUi {
     fn default() -> Self {
         Self {
             catalog: None, selected: None, search: TextEdit::new(""),
-            draft: Default::default(), revision: 0, generation: false, sidebar_ratio: 1.0 / 3.0, menu: None, delete: None, target: None, action_epoch: 0,
+            draft: Default::default(), revision: 0, generation: false, sidebar_ratio: 1.0 / 3.0, menu: None, delete: None, confirmed_delete: None, target: None, action_epoch: 0,
             error: None, operations: Default::default(), models_ui: Default::default(),
         }
     }
@@ -55,6 +56,13 @@ impl Default for ApiUi {
 impl ApiUi {
     pub fn menu(&self) -> Option<PresetId> { self.menu }
     pub fn delete(&self) -> Option<PresetId> { self.delete }
+    pub(super) fn invalidate_delete_consent(&mut self) {
+        if self.delete.is_some() {
+            self.confirmed_delete = None;
+            self.retire_actions();
+        }
+    }
+    pub fn delete_checked(&self) -> bool { self.confirmed_delete.is_some() }
     pub fn target(&self) -> Option<Target> { self.target }
     fn retire_actions(&mut self) {
         self.action_epoch = self.action_epoch.checked_add(1).expect("preset action epoch exhausted");
@@ -63,7 +71,7 @@ impl ApiUi {
         if self.menu != menu { self.menu = menu; self.retire_actions(); }
     }
     fn set_delete(&mut self, delete: Option<PresetId>) {
-        if self.delete != delete { self.delete = delete; self.retire_actions(); }
+        if self.delete != delete { self.delete = delete; self.confirmed_delete = None; self.retire_actions(); }
     }
     fn set_target(&mut self, target: Option<Target>) {
         if self.target != target { self.target = target; self.retire_actions(); }
@@ -162,7 +170,7 @@ impl ApiUi {
             self.close_probe();
         }
     }
-    pub fn close_popups(&mut self) { self.draft.retire(); self.menu = None; self.retire_actions(); }
+    pub fn close_popups(&mut self) { self.draft.retire(); self.menu = None; self.confirmed_delete = None; self.retire_actions(); }
     pub fn open_pipeline(&mut self) { if !self.busy() && self.selected.is_some() { self.draft.open_pipeline(); if self.draft.pipeline_dialog.is_some() { self.set_menu(None); } } }
     pub fn reset_pipeline(&mut self) { self.draft.reset_pipeline() }
     pub fn accept_pipeline(&mut self) { self.draft.accept_pipeline() }
@@ -196,6 +204,7 @@ impl ApiUi {
             } else if current == self.draft.record() { self.revision = catalog.revision; }
         }
         self.catalog = Some(catalog);
+        self.confirmed_delete = None;
         self.retire_actions();
         if self.menu.is_some_and(|id| !self.contains(id)) { self.menu = None; }
         if self.delete.is_some_and(|id| !self.contains(id)) { self.delete = None; }
@@ -262,7 +271,7 @@ impl State {
         self.api_ui.set_menu(None);
         match action {
             PresetMenuAction::Activate => {
-                let active = self.settings.as_ref().map(|settings| settings.values.presets.active);
+                let active = self.settings.as_ref().and_then(|settings| settings.values.presets.active);
                 if active != Some(id) && self.api_ui.catalog.as_ref().is_some_and(|c| c.records.iter().any(|r| r.id == id && r.configured)) {
                     self.api_mutate(Action::Activate(id));
                 }
@@ -272,8 +281,52 @@ impl State {
             _ => {}
         }
     }
+    pub(super) fn api_deletion_details(&self, id: PresetId) -> Option<String> {
+        let impact = self.api_ui.catalog.as_ref()?.deletion_impact(id);
+        let ru = self.locale.as_str() == "ru";
+        let roles = if ru { ["Ответ", "Реакция", "Инициатива"] } else { ["Reply", "Reaction", "Initiative"] };
+        let mut lines = Vec::new();
+        if impact.global {
+            lines.push(if ru { "Выбран по умолчанию" } else { "Selected by default" }.to_owned());
+        }
+        for (i, role) in roles.iter().enumerate() {
+            for (group, people) in [
+                (if ru { "напрямую" } else { "direct" }, &impact.direct[i]),
+                (if ru { "по умолчанию" } else { "inherited" }, &impact.inherited[i]),
+            ] {
+                if !people.is_empty() {
+                    let names = people.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ");
+                    lines.push(format!("{role} ({group}) — {names}"));
+                }
+            }
+        }
+        if !impact.fallback_sources.is_empty() {
+            let label = if ru { "Удалится из резервных маршрутов" } else { "Removed from fallback routes" };
+            lines.push(format!("{label} — {}", impact.fallback_sources.join(", ")));
+        }
+        Some(lines.join("\n"))
+    }
+
+    pub(super) fn api_deletion_plan(&self, id: PresetId) -> Option<neuromita::settings::PresetDeletion> {
+        self.api_ui.catalog.as_ref()?.deletion(id, self.settings.as_ref()?.revision)
+    }
+
+    pub(super) fn api_toggle_delete_confirmation(&mut self, scope: ApiActionScope, id: PresetId, observed: bool) {
+        if self.api_action_current(scope) && self.api_live() && self.api_ui.delete() == Some(id)
+            && self.api_ui.delete_checked() == observed && self.api_ui.can_delete(id)
+        {
+            self.api_ui.confirmed_delete = if observed { None } else { self.api_deletion_plan(id) };
+            self.api_ui.retire_actions();
+        }
+    }
     pub(super) fn api_confirm_delete(&mut self, scope: ApiActionScope, id: PresetId) {
-        if self.api_action_current(scope) && self.api_live() && self.api_ui.delete() == Some(id) && self.api_ui.can_delete(id) { self.api_mutate(Action::Delete(id)); }
+        if self.api_action_current(scope) && self.api_live() && self.api_ui.delete() == Some(id)
+            && self.api_ui.delete_checked() && self.api_ui.can_delete(id)
+        {
+            if let Some(plan) = self.api_ui.confirmed_delete && Some(plan) == self.api_deletion_plan(id) {
+                self.api_mutate(Action::Delete(plan));
+            }
+        }
     }
     pub(super) fn api_cancel_delete(&mut self, scope: ApiActionScope, id: PresetId) {
         if self.api_action_current(scope) && self.api_ui.delete() == Some(id) { self.api_ui.set_delete(None); }
@@ -329,7 +382,7 @@ impl State {
         let kind = match &action {
             Action::Save(id, ..) => Mutation::Save { id: *id, follow_up: self.api_ui.target },
             Action::Create => Mutation::Create,
-            Action::Delete(id) => Mutation::Delete(*id),
+            Action::Delete(plan) => Mutation::Delete(plan.id),
             Action::Move(id, step) => Mutation::Move(*id, *step),
             Action::Activate(id) => Mutation::Activate(*id),
         };
@@ -367,7 +420,7 @@ pub fn fixture() -> PresetsView {
         let t = PresetsPresenter::template(template_id).expect("preview provider");
         PresetView { parameters: None, id: PresetId(id), configured: true, name: name.into(), model: model.into(), provider, endpoint: t.endpoint, credential: "none".into(), api_key: None, reserve_keys: Vec::new(), distribute_keys: false, fallbacks: Vec::new(), routing: (template_id == "openrouter").then(Default::default), credential_error: None, output_token_wire_key: match template_id { "gemini" => "maxOutputTokens", _ => "max_tokens" }, template_id, send_temperature: t.send_temperature, send_max_output_tokens: t.send_max_output_tokens, temperature: t.temperature, max_output_tokens: t.max_output_tokens, timeout_ms: t.timeout_ms, stream: false, max_retries: 2, transforms: t.protocol.base_transforms(), advanced_values: Default::default() }
     }).collect();
-    PresetsView { revision: 1, records, providers: PresetsPresenter::providers(), parameters: PresetsPresenter::parameters() }
+    PresetsView { assignments: Default::default(), revision: 1, records, providers: PresetsPresenter::providers(), parameters: PresetsPresenter::parameters() }
 }
 
 #[cfg(test)]

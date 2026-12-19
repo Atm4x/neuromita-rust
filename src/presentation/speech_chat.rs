@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -49,6 +49,7 @@ pub struct SpeechChatPresenter {
     state: Arc<Mutex<DraftState>>,
     updates: watch::Sender<SpeechDraftSnapshot>,
     reviews: watch::Sender<Option<SpeechReview>>,
+    review_slot: Arc<Notify>,
     selection: Arc<ChatSelectionPresenter>,
     chat: ChatPresenter,
     conversation: super::ConversationPresenter,
@@ -84,6 +85,7 @@ impl SpeechChatPresenter {
             state: Arc::new(Mutex::new(DraftState::default())),
             updates,
             reviews: watch::channel(None).0,
+            review_slot: Arc::new(Notify::new()),
             selection: selection.clone(),
             chat,
             conversation,
@@ -92,7 +94,7 @@ impl SpeechChatPresenter {
             playback,
             group:GroupDialogue::new(),
         };
-        let mut incoming = transcripts.subscribe();
+        let mut incoming = transcripts.bind_final_consumer();
         let mut selected = selection.observe();
         let worker = presenter.clone();
         tokio::spawn(async move {
@@ -100,11 +102,8 @@ impl SpeechChatPresenter {
                 tokio::select! {
                     _ = stop.cancelled() => break,
                     event = incoming.recv() => match event {
-                        Ok(transcript) => worker.ingest(transcript).await,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!(dropped=n, "speech transcript receiver lagged");
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Some(transcript) => worker.ingest(transcript).await,
+                        None => break,
                     },
                     changed = selected.changed() => {
                         if changed.is_err() { break; }
@@ -179,6 +178,7 @@ impl SpeechChatPresenter {
             }
             state.reviews.pop_front();
             self.publish_review_locked(&state);
+            self.review_slot.notify_waiters();
             Ok(())
         }).await
     }
@@ -267,6 +267,7 @@ impl SpeechChatPresenter {
     }
 
     fn start_group(&self, scope: ChatScope, publish: impl FnOnce() -> Result<(crate::identity::EventId, TimelineFence), String>) -> Result<crate::identity::EventId, String> {
+        self.conversation.require_configured_preset()?;
         self.group.start(scope, self.chat.clone(), self.conversation.clone(), self.selection.clone(), self.stop.clone(), self.playback.clone(), publish)
     }
 
@@ -276,21 +277,26 @@ impl SpeechChatPresenter {
         self.selection.run_fenced(expected, || self.group.cancel(self.selection.scope(), attempt)).await
     }
     pub async fn retry_group(&self, expected: ChatSelection, attempt: super::GroupAttemptId) -> Result<(), String> {
-        self.selection.run_fenced(expected, || self.group.retry(self.selection.scope(), attempt, self.chat.clone(), self.conversation.clone(), self.selection.clone(), self.stop.clone(), self.playback.clone())).await
+        self.selection.run_fenced(expected, || {
+            self.conversation.require_configured_preset()?;
+            self.group.retry(self.selection.scope(), attempt, self.chat.clone(), self.conversation.clone(), self.selection.clone(), self.stop.clone(), self.playback.clone())
+        }).await
     }
 
     pub async fn attach_file(&self, expected: ChatSelection, text: String, source: &std::path::Path) -> Result<crate::identity::EventId, String> {
-        self.submit_attachment(expected, text, AttachmentSource::File(source)).await
+        self.submit_attachment(expected, text, AttachmentSource::File(source.to_owned())).await
     }
 
     pub async fn commit_capture(&self, expected: ChatSelection, preview: &super::CapturePreview, text: String) -> Result<crate::identity::EventId, String> {
-        self.submit_attachment(expected, text, AttachmentSource::Capture(preview)).await
+        self.submit_attachment(expected, text, AttachmentSource::Capture(preview.clone())).await
     }
 
     async fn submit_attachment(
-        &self, expected: ChatSelection, text: String, source: AttachmentSource<'_>,
+        &self, expected: ChatSelection, text: String, source: AttachmentSource,
     ) -> Result<crate::identity::EventId, String> {
-        self.selection.run_fenced(expected, || {
+        let (scope, fence, revision) = self.selection.run_fenced(expected, || {
+            if self.stop.is_cancelled() { return Err("Application is stopping".into()); }
+            self.conversation.require_configured_preset()?;
             let scope = self.selection.scope();
             let fence = match &source {
                 AttachmentSource::File(_) => self.conversation.current_fence()?,
@@ -301,18 +307,30 @@ impl SpeechChatPresenter {
                     preview.fence()
                 }
             };
-            let prepare = || self.conversation.prepare_attachment(scope.roster, text.clone(), source, fence);
+            let revision = self.state.lock().expect("speech draft mutex poisoned").revision;
+            Ok((scope, fence, revision))
+        }).await?;
+        let prepared = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => return Err("Application is stopping".into()),
+            result = self.conversation.prepare_attachment_async(scope.roster, text.clone(), source, fence) => result?,
+        };
+        self.selection.run_fenced(expected, || {
+            if self.stop.is_cancelled() || self.selection.scope() != scope {
+                return Err("Attachment submission is no longer current".into());
+            }
+            self.conversation.require_configured_preset()?;
             let event = if scope.roster.is_group() {
-                self.start_group(scope, || self.conversation.commit_attachment(prepare()?))?
+                self.start_group(scope, || self.conversation.commit_attachment(prepared))?
             } else {
-                let (event, reply) = self.conversation.submit_single_attachment(expected.character, prepare()?)?;
+                let (event, reply) = self.conversation.submit_single_attachment(expected.character, prepared)?;
                 if let Some(reply) = reply {
                     self.play_admitted_reply(scope.selection, &reply);
                 }
                 event
             };
             let mut state = self.state.lock().expect("speech draft mutex poisoned");
-            self.clear_sent_draft(&mut state, scope, &text);
+            if state.revision == revision { self.clear_sent_draft(&mut state, scope, &text); }
             Ok(event)
         }).await
     }
@@ -350,19 +368,37 @@ impl SpeechChatPresenter {
         if text.is_empty() || text.len() > 65_536 || self.stop.is_cancelled() {
             return;
         }
-        let preferences = self.settings.asr.preferences.get();
+        let (preferences, policy_epoch) = self.settings.asr.policy_stamp();
         if event.streamed && preferences.confirm_streamed_text {
-            let result = self.selection.run_fenced(expected, || {
-                let mut state = self.state.lock().expect("speech draft mutex poisoned");
-                state.reviews.retain(|review| review.selection == expected);
-                if state.reviews.len() >= MAX_PENDING_SPEECH_REVIEWS {
-                    return Err("Speech review queue is full".into());
+            let mut selected = self.selection.observe();
+            loop {
+                // Register before checking capacity so a concurrent resolve cannot
+                // lose the wakeup. No selection fence or mutex is held while waiting.
+                let available = self.review_slot.notified();
+                tokio::pin!(available);
+                available.as_mut().enable();
+                let result = self.selection.run_fenced(expected, || {
+                    if self.stop.is_cancelled() {
+                        return Ok(true);
+                    }
+                    let mut state = self.state.lock().expect("speech draft mutex poisoned");
+                    state.reviews.retain(|review| review.selection == expected);
+                    if state.reviews.len() >= MAX_PENDING_SPEECH_REVIEWS {
+                        return Ok(false);
+                    }
+                    state.reviews.push_back(SpeechReview { selection: expected, revision: event.revision, text: text.to_owned() });
+                    self.publish_review_locked(&state);
+                    Ok(true)
+                }).await;
+                if !matches!(result, Ok(false)) { break; }
+                tokio::select! {
+                    _ = self.stop.cancelled() => break,
+                    changed = selected.changed() => {
+                        if changed.is_err() || selected.borrow_and_update().selection != expected { break; }
+                    }
+                    _ = &mut available => {}
                 }
-                state.reviews.push_back(SpeechReview { selection: expected, revision: event.revision, text: text.to_owned() });
-                self.publish_review_locked(&state);
-                Ok(())
-            }).await;
-            if let Err(error) = result { tracing::warn!(%error, "speech review was not queued"); }
+            }
             return;
         }
         let outcome = self
@@ -385,21 +421,21 @@ impl SpeechChatPresenter {
             tokio::spawn(async move {
                 tokio::select! {
                     _ = owner.stop.cancelled() => {},
-                    _ = tokio::time::sleep(delay) => owner.send_if_unchanged(expected, revision, combined, preferences).await,
+                    _ = tokio::time::sleep(delay) => owner.send_if_unchanged(expected, revision, combined, policy_epoch).await,
                 }
             });
         }
     }
 
-    async fn send_if_unchanged(&self, expected: ChatSelection, revision: u64, text: String, scheduled: crate::settings::AsrPreferences) {
+    async fn send_if_unchanged(&self, expected: ChatSelection, revision: u64, text: String, policy_epoch: u64) {
         let outcome = self
             .selection
             .run_fenced(expected, || {
                 let mut state = self.state.lock().expect("speech draft mutex poisoned");
                 let scope = self.selection.scope();
-                let current = self.settings.asr.preferences.get();
+                let (current, current_epoch) = self.settings.asr.policy_stamp();
                 if !current.instant_send
-                    || current != scheduled
+                    || current_epoch != policy_epoch
                     || state.revision != revision
                     || state.per_roster.get(&scope.roster) != Some(&text)
                     || self.group.snapshot().is_some_and(|turn| turn.busy())
@@ -615,6 +651,7 @@ mod tests {
     #[cfg(feature = "sqlite-system")]
     #[tokio::test]
     async fn streamed_review_adds_edited_text_to_the_draft_without_sending() {
+        let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
         use crate::{
             ai_runtime::speech::Transcript,
             app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
@@ -633,6 +670,10 @@ mod tests {
         let solo = gui.selection.snapshot();
         let roster = ChatRoster::new([solo.character, CharacterId::Kind]).unwrap();
         let group = gui.selection.select_roster(solo, roster).await.unwrap().selection;
+        let error = gui.speech_chat.send(group, "no provider".into()).await.unwrap_err();
+        assert!(error.contains("Settings > API"));
+        assert!(gui.speech_chat.group_snapshot().is_none());
+        assert!(gui.conversation.snapshot(group.character).await.unwrap().messages.is_empty());
         let mut review = gui.speech_chat.observe_review();
         let mut prefs = gui.settings.asr.preferences.get();
         assert!(!prefs.confirm_streamed_text);
@@ -684,6 +725,34 @@ mod tests {
         assert_eq!(gui.speech_chat.snapshot().draft, "ready to edit");
         assert!(gui.conversation.snapshot(next.character).await.unwrap().messages.is_empty());
         assert!(gui.chat.snapshot().requests.is_empty());
+
+        {
+            for revision in 100..100 + MAX_PENDING_SPEECH_REVIEWS as u64 {
+                gui.speech_chat.ingest(event(next, revision, "queued for review", true)).await;
+            }
+            let overflow_revision = 100 + MAX_PENDING_SPEECH_REVIEWS as u64;
+            let overflow = gui.speech_chat.ingest(event(next, overflow_revision, "overflow review", true));
+            tokio::pin!(overflow);
+            assert!(tokio::time::timeout(Duration::from_millis(25), &mut overflow).await.is_err());
+            gui.speech_chat.resolve_review(next, 100, None).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), &mut overflow).await.unwrap();
+            for revision in 101..=overflow_revision {
+                assert_eq!(review.borrow().as_ref().unwrap().revision, revision);
+                gui.speech_chat.resolve_review(next, revision, None).await.unwrap();
+            }
+            assert!(review.borrow().is_none());
+
+            for revision in 200..200 + MAX_PENDING_SPEECH_REVIEWS as u64 {
+                gui.speech_chat.ingest(event(next, revision, "old selection", true)).await;
+            }
+            let stale = gui.speech_chat.ingest(event(next, 999, "must not cross selection", true));
+            tokio::pin!(stale);
+            assert!(tokio::time::timeout(Duration::from_millis(25), &mut stale).await.is_err());
+            let again = gui.selection.select_roster(next, roster).await.unwrap().selection;
+            tokio::time::timeout(Duration::from_secs(3), &mut stale).await.unwrap();
+            gui.speech_chat.ingest(event(again, 1000, "new selection", true)).await;
+            assert_eq!(review.borrow().as_ref().unwrap().revision, 1000);
+        }
         app.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
@@ -691,12 +760,16 @@ mod tests {
     #[cfg(feature = "sqlite-system")]
     #[tokio::test]
     async fn group_transcript_and_history_actions_are_audience_fenced() {
-        use crate::{app::{ApplicationConfig,ApplicationLifecycle,RuntimeLimits}, generation::{GenerationProvider,ResponseGenerator,gemini::GeminiProvider}, ai_runtime::speech::Transcript};
+        let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
+        use crate::{app::{ApplicationConfig,ApplicationLifecycle,RuntimeLimits}, generation::{GenerationPreset,GenerationProvider,PresetCatalog,ProviderTemplate,ResponseGenerator,gemini::{GeminiProvider,GeminiTemplate,GenerationSettings}}, ai_runtime::speech::Transcript};
         use super::super::{ConversationChange, GroupPhase};
         let root=std::env::temp_dir().join(format!("group-transcript-{}",uuid::Uuid::new_v4()));
         let limit=std::num::NonZeroUsize::new(8).unwrap();
         let provider:Arc<dyn GenerationProvider>=Arc::new(GeminiProvider::new().unwrap());
-        let config=ApplicationConfig::persistent_unconfigured(ResponseGenerator::new([provider]).unwrap(),RuntimeLimits{request_queue:limit,discovery_buffer:limit,character_commands:limit,presenter_updates:limit,retained_finished:limit},"127.0.0.1:0".parse().unwrap(),&root).unwrap();
+        let mut config=ApplicationConfig::persistent_unconfigured(ResponseGenerator::new([provider]).unwrap(),RuntimeLimits{request_queue:limit,discovery_buffer:limit,character_commands:limit,presenter_updates:limit,retained_finished:limit},"127.0.0.1:0".parse().unwrap(),&root).unwrap();
+        let template = GeminiTemplate::new("http://127.0.0.1:1", "fixture", "fixture",
+            GenerationSettings::new(0.7, 64, Duration::from_secs(2)).unwrap()).unwrap();
+        config.presets = PresetCatalog::single(GenerationPreset::new(ProviderTemplate::Gemini(template)));
         let app=ApplicationLifecycle::start(config).await.unwrap();
         let gui=app.presenter();
         let previous=gui.selection.snapshot();
@@ -708,16 +781,28 @@ mod tests {
         gui.speech_chat.ingest(transcript(previous,"stale private transcript")).await;
         gui.speech_chat.ingest(transcript(scope.selection,"group voice")).await;
         let draft=gui.speech_chat.snapshot();assert_eq!(draft.draft,"group voice");
-        let mut scheduled = gui.settings.asr.preferences.get();
-        scheduled.instant_send = true;
-        gui.speech_chat.send_if_unchanged(scope.selection,draft.revision,draft.draft.clone(),scheduled.clone()).await;
+        let (inactive, inactive_epoch) = gui.settings.asr.policy_stamp();
+        gui.speech_chat.send_if_unchanged(scope.selection, draft.revision, draft.draft.clone(), inactive_epoch).await;
         assert_eq!(gui.speech_chat.snapshot().draft, "group voice");
         assert!(gui.speech_chat.observe_group().borrow().is_none());
-        gui.settings.asr.preferences.set(scheduled.clone()).unwrap();
-        gui.speech_chat.send_if_unchanged(scope.selection,draft.revision,draft.draft.clone(),scheduled).await;
+        let mut active = inactive.clone();
+        active.instant_send = true;
+        gui.settings.asr.preferences.set(active.clone()).unwrap();
+        let (_, scheduled_epoch) = gui.settings.asr.policy_stamp();
+        gui.settings.asr.preferences.set(inactive).unwrap();
+        gui.settings.asr.preferences.set(active.clone()).unwrap();
+        gui.speech_chat.send_if_unchanged(scope.selection, draft.revision, draft.draft.clone(), scheduled_epoch).await;
+        assert_eq!(gui.speech_chat.snapshot().draft, "group voice");
+        assert!(gui.speech_chat.observe_group().borrow().is_none());
+        let (current, current_epoch) = gui.settings.asr.policy_stamp();
+        assert_eq!(current, active);
+        assert_ne!(scheduled_epoch, current_epoch);
+        gui.settings.voice.volume.set(crate::settings::Volume::new(31).unwrap()).unwrap();
+        assert_eq!(gui.settings.asr.policy_stamp().1, current_epoch);
+        gui.speech_chat.send_if_unchanged(scope.selection, draft.revision, draft.draft.clone(), current_epoch).await;
         let mut watch=gui.speech_chat.observe_group();
         let turn=tokio::time::timeout(Duration::from_secs(15),async{loop{if let Some(turn)=watch.borrow_and_update().clone(){if !turn.busy(){break turn;}}watch.changed().await.unwrap();}}).await.unwrap();
-        assert!(matches!(turn.phase,GroupPhase::Failed(_)),"unconfigured provider should not generate a reply");
+        assert!(matches!(turn.phase,GroupPhase::Failed(_)),"unreachable fixture provider should not generate a reply");
         assert!(gui.speech_chat.snapshot().draft.is_empty());
         for member in roster.members(){let messages=gui.conversation.snapshot(member).await.unwrap().messages;assert_eq!(messages.iter().filter(|m|m.event_id==turn.input&&m.content=="group voice").count(),1);}
         assert!(!gui.conversation.snapshot(CharacterId::Cappie).await.unwrap().messages.iter().any(|m|m.event_id==turn.input));

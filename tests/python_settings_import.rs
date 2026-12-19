@@ -30,7 +30,6 @@ fn source(value: serde_json::Value) -> Vec<u8> {
 
 fn baseline() -> StoredSettings {
     let mut settings = AppSettings::initial_profile();
-    settings.presets.active = neuromita::settings::PresetId(88);
     settings.voice.voice = "existing-rust-voice".to_string();
     settings.interface.hide_private = false;
     StoredSettings {

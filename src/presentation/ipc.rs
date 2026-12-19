@@ -450,7 +450,7 @@ impl PresenterProbe {
             "character":character,"timeline_anchor":state.at,
             "selection":{"branch_id":state.selection.branch_id.0,"generation":state.selection.generation},
             "total_visible_messages":total,"returned":messages.len(),"messages":messages,
-            "preset_id":state.preset.0,"preset_name":state.preset_name,
+            "preset_id":state.preset,"preset_name":state.preset_name,
             "content_included":include_content,"evidence_level":"presenter_snapshot",
             "full_stack_e2e_verified":false}),
         )
@@ -607,7 +607,7 @@ impl PresenterProbe {
                 self.presets.require_configured(id).map_err(|e| e.to_string())?;
                 self.preset_selection
                     .active
-                    .set(id)
+                    .set(Some(id))
                     .map_err(|e| e.to_string())?;
                 json!({"action":"preset_select","preset_id":preset_id})
             }
@@ -1464,7 +1464,7 @@ impl PresenterProbe {
                     .collect::<Vec<_>>();
                 Ok(
                     json!({"schema_version":1,"surface":"presets","source":"presets_presenter",
-                    "active_preset_id":self.preset_selection.active.get().0,"revision":revision,"records":records,
+                    "active_preset_id":self.preset_selection.active.get(),"revision":revision,"records":records,
                     "privacy":"no provider credentials or prompt templates"}),
                 )
             }

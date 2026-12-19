@@ -263,7 +263,7 @@ fn administration(rt: &mut Runtime<State>, snapshot: &SettingsSnapshot, preset_r
     use neuromita::presentation::PresetsView;
     publish(rt, Update::Administration(Box::new(AdministrationSnapshot {
         settings: Arc::new(snapshot.clone()),
-        presets: PresetsView { revision: preset_revision, records: vec![], providers: vec![], parameters: vec![] },
+        presets: PresetsView { assignments: Default::default(), revision: preset_revision, records: vec![], providers: vec![], parameters: vec![] },
         prompt_sets,
     })));
 }
@@ -1200,7 +1200,7 @@ fn rune_reactivity_numeric_asr_step_does_not_publish_rejected_rounded_value() {
     assert!(state.settings_ui.pending.is_some());
     assert_eq!(state.speech.number(field).text, "0,345000");
     state.apply(Update::Administration(Box::new(crate::desktop_common::contracts::AdministrationSnapshot {
-        settings: Arc::new(next), presets: neuromita::presentation::PresetsView { revision: 1, records: vec![], providers: vec![], parameters: vec![] }, prompt_sets: vec![],
+        settings: Arc::new(next), presets: neuromita::presentation::PresetsView { assignments: Default::default(), revision: 1, records: vec![], providers: vec![], parameters: vec![] }, prompt_sets: vec![],
     })));
     assert!(state.settings_ui.pending.is_none());
     assert_eq!(state.speech.number(field).text, field.format(395));
@@ -2374,7 +2374,15 @@ fn rune_reactivity_character_dialog_receipts_are_scoped_by_ticket_and_operation(
     assert!(contains(&rt,"History result identity mismatch"));
     let before=rt.stats.rebuilds;
     publish(&mut rt,Update::CharacterHistoryAction(action,character,Err("duplicate action".into())));
+
+
     assert_eq!(rt.stats.rebuilds,before);
+    click(&mut rt,"history-export");
+    rt.resolve_file_dialog(Some(std::env::temp_dir().join("fixture-history-uncertain.json"))).unwrap();settle(&mut rt);
+    let uncertain=std::iter::from_fn(||rx.try_recv().ok()).find_map(|c|match c{Command::CharacterHistoryAction(t,target,CharacterHistoryAction::Export(..)) if target==character=>Some(t),_=>None}).unwrap();
+    publish(&mut rt,Update::CharacterHistoryAction(uncertain,character,Ok(CharacterHistoryOutcome::Exported(ExportPublication::PublishedDurabilityUnconfirmed("fixture durability".into())))));settle(&mut rt);
+    assert!(contains(&rt,"Export published; durability unconfirmed: fixture durability"));
+    assert!(rt.state.characters_ui.data.history().unwrap().page().is_some());
     rt.update(|s,_|s.character_history(0,true));settle(&mut rt);
     let next=std::iter::from_fn(||rx.try_recv().ok()).find_map(|c|match c{Command::ReadCharacterHistory(t,..)=>Some(t),_=>None}).unwrap();
     let before=rt.stats.rebuilds;
@@ -2706,14 +2714,28 @@ fn rune_preset_operation_callbacks_reject_menu_and_confirmation_aba() {
     s.api_menu_choose(s.api_action_scope(), id, PresetMenuAction::RequestDelete);
     let old_confirm = s.api_action_scope();
     assert_eq!(s.api_ui.delete(), Some(id));
-    s.api_cancel_delete(old_confirm, id);
+    s.api_toggle_delete_confirmation(old_confirm, id, false);
+    assert!(!s.api_ui.delete_checked(), "cannot consent before settings arrive");
+    s.settings = Some(super::super::settings_state::fixture());
+    s.api_toggle_delete_confirmation(s.api_action_scope(), id, false);
+    assert!(s.api_ui.delete_checked());
+    s.api_cancel_delete(s.api_action_scope(), id);
     s.api_open_menu(s.api_action_scope(), id);
     s.api_menu_choose(s.api_action_scope(), id, PresetMenuAction::RequestDelete);
     s.api_confirm_delete(old_confirm, id);
     assert!(commands.try_recv().is_err());
     assert_eq!(s.api_ui.delete(), Some(id));
+    assert!(!s.api_ui.delete_checked(), "reopened confirmation must not inherit consent");
+    let unchecked = s.api_action_scope();
+    s.api_confirm_delete(unchecked, id);
+    assert!(commands.try_recv().is_err());
+    s.api_toggle_delete_confirmation(old_confirm, id, false);
+    assert!(!s.api_ui.delete_checked(), "stale checkbox may not give consent");
+    s.api_toggle_delete_confirmation(unchecked, id, false);
+    s.api_confirm_delete(unchecked, id);
+    assert!(commands.try_recv().is_err(), "stale button may not delete");
     s.api_confirm_delete(s.api_action_scope(), id);
-    assert!(matches!(commands.try_recv(), Ok(Command::PresetEditor(_, PresetEditorAction::Delete(target))) if target == id));
+    assert!(matches!(commands.try_recv(), Ok(Command::PresetEditor(_, PresetEditorAction::Delete(plan))) if plan.id == id));
 }
 
 #[test]
@@ -3246,7 +3268,7 @@ fn speech_pilot_ime_preserves_local_draft_and_scope() {
     next.revision += 1;
     next.values.voice.volume = neuromita::settings::Volume::new(if next.values.voice.volume.get() == 21 { 22 } else { 21 }).unwrap();
     publish(&mut rt, Update::Administration(Box::new(AdministrationSnapshot {
-        settings: Arc::new(next), presets: neuromita::presentation::PresetsView { revision: 1, records: vec![], providers: vec![], parameters: vec![] }, prompt_sets: vec![],
+        settings: Arc::new(next), presets: neuromita::presentation::PresetsView { assignments: Default::default(), revision: 1, records: vec![], providers: vec![], parameters: vec![] }, prompt_sets: vec![],
     })));
     assert_eq!(rt.state.speech.number(field).text, before);
     assert!(rt.state.speech.number(field).preedit().is_some());
@@ -3304,7 +3326,7 @@ fn speech_pilot_voice_slider_rejects_replaced_drag() {
         next.revision += 1;
         next.values.speech.asr.enabled = !next.values.speech.asr.enabled;
         publish(&mut rt, Update::Administration(Box::new(AdministrationSnapshot {
-            settings: Arc::new(next), presets: neuromita::presentation::PresetsView { revision: 1, records: vec![], providers: vec![], parameters: vec![] }, prompt_sets: vec![],
+            settings: Arc::new(next), presets: neuromita::presentation::PresetsView { assignments: Default::default(), revision: 1, records: vec![], providers: vec![], parameters: vec![] }, prompt_sets: vec![],
         })));
         assert_eq!(rt.state.voice_scope(), old);
         assert_eq!(rt.state.voice_volume_draft(), draft);
@@ -3315,7 +3337,7 @@ fn speech_pilot_voice_slider_rejects_replaced_drag() {
         next.revision += 1;
         next.values.voice.volume = neuromita::settings::Volume::new(12).unwrap();
         publish(&mut rt, Update::Administration(Box::new(AdministrationSnapshot {
-            settings: Arc::new(next), presets: neuromita::presentation::PresetsView { revision: 1, records: vec![], providers: vec![], parameters: vec![] }, prompt_sets: vec![],
+            settings: Arc::new(next), presets: neuromita::presentation::PresetsView { assignments: Default::default(), revision: 1, records: vec![], providers: vec![], parameters: vec![] }, prompt_sets: vec![],
         })));
         assert_ne!(rt.state.voice_scope(), old);
         assert_eq!(rt.state.voice_volume_draft(), None);

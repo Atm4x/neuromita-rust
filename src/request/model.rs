@@ -410,7 +410,7 @@ pub enum SubmitError {
     CharacterUnavailable,
     #[error("timeline could not accept the request input")]
     TimelineUnavailable,
-    #[error("assigned generation preset is unavailable")]
+    #[error("assigned generation preset is unavailable; configure or select a preset in Settings > API")]
     PresetUnavailable,
     #[error("prompt set unavailable: {0}")]
     PromptUnavailable(String),

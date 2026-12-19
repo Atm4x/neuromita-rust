@@ -1,17 +1,21 @@
 //! Read-only, bundled articles from the historical Python Wiki revision 5f3d061f.
 //! All navigation targets are resolved against this explicit inventory, not the filesystem.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+mod document;
+pub use document::{WikiDocument, WikiSection};
+use std::sync::LazyLock;
+
+#[derive(Debug)]
 pub struct WikiArticle {
     pub id: &'static str,
     pub title_ru: &'static str,
     pub title_en: &'static str,
-    pub markdown_ru: &'static str,
-    pub markdown_en: &'static str,
+    markdown_ru: LazyLock<WikiDocument>,
+    markdown_en: LazyLock<WikiDocument>,
 }
 
 impl WikiArticle {
-    pub fn title(self, locale: &str) -> &'static str {
+    pub fn title(&self, locale: &str) -> &'static str {
         if locale.eq_ignore_ascii_case("ru") {
             self.title_ru
         } else {
@@ -19,11 +23,15 @@ impl WikiArticle {
         }
     }
 
-    pub fn markdown(self, locale: &str) -> &'static str {
+    pub fn markdown(&self, locale: &str) -> &str {
+        &self.document(locale).markdown
+    }
+
+    pub fn document(&self, locale: &str) -> &WikiDocument {
         if locale.eq_ignore_ascii_case("ru") {
-            self.markdown_ru
+            &self.markdown_ru
         } else {
-            self.markdown_en
+            &self.markdown_en
         }
     }
 }
@@ -100,48 +108,49 @@ pub const HOME_CARDS: &[WikiHomeCardInfo] = &[
     },
 ];
 
-pub const ARTICLES: &[WikiArticle] = &[
+pub const ARTICLES: &[WikiArticle] = &BUNDLED;
+static BUNDLED: [WikiArticle; 6] = [
     WikiArticle {
         id: "index.md",
         title_ru: "Главная",
         title_en: "Home",
-        markdown_ru: include_str!("../../docs/wiki/ru/index.md"),
-        markdown_en: include_str!("../../docs/wiki/en/index.md"),
+        markdown_ru: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/ru/index.md"))),
+        markdown_en: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/en/index.md"))),
     },
     WikiArticle {
         id: "getting-started.md",
         title_ru: "Быстрый старт",
         title_en: "Getting started",
-        markdown_ru: include_str!("../../docs/wiki/ru/getting-started.md"),
-        markdown_en: include_str!("../../docs/wiki/en/getting-started.md"),
+        markdown_ru: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/ru/getting-started.md"))),
+        markdown_en: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/en/getting-started.md"))),
     },
     WikiArticle {
         id: "chat-and-characters.md",
         title_ru: "Чат и персонажи",
         title_en: "Chat & characters",
-        markdown_ru: include_str!("../../docs/wiki/ru/chat-and-characters.md"),
-        markdown_en: include_str!("../../docs/wiki/en/chat-and-characters.md"),
+        markdown_ru: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/ru/chat-and-characters.md"))),
+        markdown_en: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/en/chat-and-characters.md"))),
     },
     WikiArticle {
         id: "voice-microphone-camera-and-screen.md",
         title_ru: "Голос, микрофон и экран",
         title_en: "Voice, microphone & screen",
-        markdown_ru: include_str!("../../docs/wiki/ru/voice-microphone-camera-and-screen.md"),
-        markdown_en: include_str!("../../docs/wiki/en/voice-microphone-camera-and-screen.md"),
+        markdown_ru: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/ru/voice-microphone-camera-and-screen.md"))),
+        markdown_en: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/en/voice-microphone-camera-and-screen.md"))),
     },
     WikiArticle {
         id: "memory-data-ai-hub-and-debugging.md",
         title_ru: "Память и AI Hub",
         title_en: "Memory & AI Hub",
-        markdown_ru: include_str!("../../docs/wiki/ru/memory-data-ai-hub-and-debugging.md"),
-        markdown_en: include_str!("../../docs/wiki/en/memory-data-ai-hub-and-debugging.md"),
+        markdown_ru: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/ru/memory-data-ai-hub-and-debugging.md"))),
+        markdown_en: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/en/memory-data-ai-hub-and-debugging.md"))),
     },
     WikiArticle {
         id: "home-news-updates-and-launch.md",
         title_ru: "Главная и обновления",
         title_en: "Home & updates",
-        markdown_ru: include_str!("../../docs/wiki/ru/home-news-updates-and-launch.md"),
-        markdown_en: include_str!("../../docs/wiki/en/home-news-updates-and-launch.md"),
+        markdown_ru: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/ru/home-news-updates-and-launch.md"))),
+        markdown_en: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/en/home-news-updates-and-launch.md"))),
     },
 ];
 
@@ -259,6 +268,14 @@ mod tests {
             for locale in ["ru", "en"] {
                 assert!(page.markdown(locale).starts_with("# "));
                 assert!(!page.title(locale).is_empty());
+                let doc = page.document(locale);
+                assert!(!doc.markdown.contains("<!-- section:"));
+                let mut ids = std::collections::BTreeSet::new();
+                for section in &doc.sections {
+                    assert!(!section.id.is_empty() && ids.insert(section.id));
+                    assert_eq!(doc.section(&section.anchor).unwrap().id, section.id);
+                    assert!(doc.markdown[section.offset..].starts_with('#'));
+                }
             }
             assert!(article(page.id).is_some());
         }

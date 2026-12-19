@@ -130,8 +130,11 @@ fn config(root: &Temp) -> ApplicationConfig {
     config
 }
 
+static CORE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn game_link_really_delivers_beats_and_blocks_out_of_root_media() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
     let root = Temp::new();
     std::fs::create_dir_all(root.0.join("music")).unwrap();
     std::fs::write(root.0.join("music").join("song.wav"), wav_fixture()).unwrap();
@@ -196,6 +199,7 @@ async fn game_link_really_delivers_beats_and_blocks_out_of_root_media() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_beat_scope_live_settings_shared_index_and_tcp() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
     use neuromita::settings::{BeatSettings, SettingsApi};
     use tokio_util::sync::CancellationToken;
     let root = Temp::new();
@@ -254,6 +258,7 @@ async fn profile_beat_scope_live_settings_shared_index_and_tcp() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopped_game_link_revokes_fixed_beat_scope_and_clears_connected_sessions() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
     let root = Temp::new();
     std::fs::create_dir_all(root.0.join("music")).unwrap();
     std::fs::write(root.0.join("music/song.wav"), wav_fixture()).unwrap();

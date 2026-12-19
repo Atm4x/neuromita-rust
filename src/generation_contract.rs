@@ -113,6 +113,22 @@ pub trait GenerationObserver: Send {
 #[serde(transparent)]
 pub struct PresetId(pub u32);
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresetSelection {
+    #[default]
+    Active,
+    Specific(PresetId),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationPresets {
+    pub reply: PresetSelection,
+    pub react: PresetSelection,
+    pub initiate: PresetSelection,
+}
+
 /// Selected by the request owner before converting model-proposed memory writes.
 /// The manual editor and prompt seeding do not use this policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -17,7 +17,7 @@ pub async fn edit_preset(
             api.presets.update_connection_checked(id, revision, edit).map_err(|e| e.to_string())?;
             Some(id)
         }
-        Action::Delete(id) => { execute(api, Command::DeletePreset(id))?; None }
+        Action::Delete(plan) => { api.settings.presets.delete_confirmed(plan).await?; None }
         Action::Move(id, step) => { execute(api, Command::MovePreset(id, step))?; None }
         Action::Activate(id) => {
             api.presets.require_configured(id).map_err(|e| e.to_string())?;
@@ -153,7 +153,7 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
             api.settings
                 .presets
                 .active
-                .set(id)
+                .set(Some(id))
                 .map_err(|e| e.to_string())?;
         }
         Command::AssignAllPresets(character, selection) => {

@@ -3520,13 +3520,22 @@ impl AiHubNativeService {
         let session = self.state.lock().await.indexed_speech.get(&NativeSpeechKind::Asr)
             .cloned().ok_or("There is no indexed ASR session to recover")?;
         session.check(&model.model_id, revision)?;
-        let prepared = self.prepare_indexed_speech(NativeSpeechKind::Asr, &model.model_id, revision)
-            .await?.ok_or("Selected ASR worker is unavailable for recovery")?;
-        let (worker, _) = self.launch_prepared_worker(
-            prepared.model, &prepared.request, prepared.execution.backend,
-            prepared.execution.gpu_luid.as_deref(), None,
-        ).await?;
-        session.replace_asr_worker(worker).await
+        let mut attempt = session.begin_asr_recovery();
+        let result = async {
+            let prepared = self.prepare_indexed_speech(NativeSpeechKind::Asr, &model.model_id, revision)
+                .await?.ok_or("Selected ASR worker is unavailable for recovery")?;
+            let (worker, _) = self.launch_prepared_worker(
+                prepared.model, &prepared.request, prepared.execution.backend,
+                prepared.execution.gpu_luid.as_deref(), None,
+            ).await?;
+            let generation = worker.snapshot().session_id;
+            session.replace_asr_worker(worker).await?;
+            Ok::<_, String>(generation)
+        }.await;
+        match result {
+            Ok(generation) => { attempt.recovered_with(generation); Ok(()) }
+            Err(error) => { attempt.failed(); Err(error) }
+        }
     }
 
     pub(crate) async fn transcribe_speech_stream(

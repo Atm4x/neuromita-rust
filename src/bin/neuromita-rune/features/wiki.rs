@@ -1,5 +1,4 @@
 //! Bundled Wiki article history and stable heading identities.
-use std::collections::BTreeMap;
 use neuromita::onboarding::wiki;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,64 +72,35 @@ impl WikiUi {
     }
 }
 
-pub fn block_keys(markdown: &str) -> Vec<(usize, String)> {
-    let mut keys = Vec::new();
-    let mut duplicates = BTreeMap::<String, usize>::new();
-    let mut fence = None;
-    let mut offset = 0;
-    for line in markdown.split_inclusive('\n') {
-        let start = offset;
-        offset += line.len();
-        if let Some(ch) = line
-            .trim_start()
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '\u{60}' | '~'))
-        {
-            if line.trim_start().chars().take_while(|c| *c == ch).count() >= 3 {
-                if fence == Some(ch) {
-                    fence = None;
-                } else if fence.is_none() {
-                    fence = Some(ch);
-                }
-                continue;
-            }
-        }
-        let count = line.bytes().take_while(|c| *c == b'#').count();
-        if fence.is_some() || !(1..=6).contains(&count) {
-            continue;
-        }
-        let Some(title) = line[count..].strip_prefix(' ') else {
-            continue;
-        };
-        let mut slug = String::new();
-        for ch in title.trim().chars().flat_map(char::to_lowercase) {
-            if ch.is_alphanumeric() {
-                slug.push(ch);
-            } else if (ch.is_whitespace() || ch == '-') && !slug.is_empty() && !slug.ends_with('-')
-            {
-                slug.push('-');
-            }
-        }
-        let base = slug.trim_end_matches('-').to_owned();
-        if base.is_empty() {
-            continue;
-        }
-        let count = duplicates.entry(base.clone()).or_default();
-        let anchor = if *count == 0 {
-            base
-        } else {
-            format!("{base}-{count}")
-        };
-        *count += 1;
-        keys.push((start, format!("wiki-anchor-{anchor}")));
-    }
-    keys
+// Explicit article-local identities; translated sections can be reordered
+// and a section can exist in only one language.
+pub fn section_target(article: &wiki::WikiArticle, language: &str, id: &str) -> Option<String> {
+    article.document(language).sections.iter().find(|section| section.id == id)
+        .map(|section| format!("wiki-anchor-{}", section.anchor))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn localized_headings_share_explicit_visit_identity() {
+        let article = wiki::article("getting-started.md").unwrap();
+        let ru_anchor = "первый-запуск";
+        let id = article.document("ru").section(ru_anchor).unwrap().id;
+        assert_eq!(id, "first-launch");
+        let mut history = WikiUi::default();
+        history.select(article, Some(id));
+        history.set_language(false);
+        assert!(history.back());
+        assert!(history.forward());
+        assert_eq!(section_target(history.current(), "en", history.anchor().unwrap()).as_deref(),
+                   Some("wiki-anchor-first-launch-checklist"));
+        assert_eq!(section_target(article, "ru", id), Some(format!("wiki-anchor-{ru_anchor}")));
+        let home = wiki::article("home-news-updates-and-launch.md").unwrap();
+        assert_eq!(section_target(home, "ru", "news-page"), None);
+        assert!(section_target(home, "ru", "related").is_some());
+    }
+
     #[test]
     fn history_preserves_same_page_anchors_and_replaces_forward_branch() {
         let mut ui = WikiUi::default();
@@ -153,21 +123,5 @@ mod tests {
         assert!(!ui.russian(true));
         assert_eq!(ui.anchor(), Some("first"));
         assert!(!ui.set_language(false));
-    }
-
-    #[test]
-    fn headings_have_stable_unicode_anchors_and_ignore_code() {
-        let markdown =
-            "# Быстрый старт!\n\n## Test title\n~~~\n## not a heading\n~~~\n## Test title\n";
-        let keys = block_keys(markdown);
-        assert_eq!(
-            keys.iter().map(|(_, key)| key.as_str()).collect::<Vec<_>>(),
-            [
-                "wiki-anchor-быстрый-старт",
-                "wiki-anchor-test-title",
-                "wiki-anchor-test-title-1"
-            ]
-        );
-        assert_eq!(keys[0].0, 0);
     }
 }

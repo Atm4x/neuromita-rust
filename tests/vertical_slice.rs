@@ -137,7 +137,7 @@ async fn factory_preset_is_saved_selected_generated_and_reloaded_through_present
         )
         .unwrap();
     app.presenter().presets.update(id, record).unwrap();
-    app.presenter().settings.presets.active.set(id).unwrap();
+    app.presenter().settings.presets.active.set(Some(id)).unwrap();
     let request = app
         .presenter()
         .conversation
@@ -155,7 +155,7 @@ async fn factory_preset_is_saved_selected_generated_and_reloaded_through_present
     assert!(stored.contains("FIXTURE_GEMINI_KEY"));
     assert!(!stored.contains("test-key"));
     let reopened = ApplicationLifecycle::start(setup()).await.unwrap();
-    assert_eq!(reopened.presenter().settings.presets.active.get(), id);
+    assert_eq!(reopened.presenter().settings.presets.active.get(), Some(id));
     assert!(
         reopened
             .presenter()
@@ -3462,7 +3462,7 @@ async fn preset_is_frozen_at_admission_and_missing_preset_is_rejected_before_que
         .unwrap();
 
     SettingsApi::edit::<PresetSettings>(|settings| {
-        settings.active = PresetId(1);
+        settings.active = Some(PresetId(1));
     })
     .unwrap();
     SettingsApi::edit::<CharactersSettings>(|settings| {
@@ -3837,7 +3837,7 @@ async fn persistent_bootstrap_and_preset_presenter_survive_restart() {
         .reply
         .set(PresetSelection::Specific(id))
         .unwrap();
-    app.presenter().settings.presets.active.set(id).unwrap();
+    app.presenter().settings.presets.active.set(Some(id)).unwrap();
     app.shutdown().await.unwrap();
 
     assert!(directory.join("settings.json").exists());
@@ -3860,7 +3860,7 @@ async fn persistent_bootstrap_and_preset_presenter_survive_restart() {
     assert_eq!(restored.memories[0].content, "Player likes green tea");
     assert_eq!(app.presenter().presets.list()[0].0, id);
     assert_eq!(app.presenter().presets.list()[0].1.name, "second-model");
-    assert_eq!(app.presenter().settings.presets.active.get(), id);
+    assert_eq!(app.presenter().settings.presets.active.get(), Some(id));
     assert_eq!(
         app.presenter()
             .settings
@@ -3875,7 +3875,7 @@ async fn persistent_bootstrap_and_preset_presenter_survive_restart() {
     app.shutdown().await.unwrap();
     let app = ApplicationLifecycle::start(setup()).await.unwrap();
     app.presenter().presets.require_configured(id).unwrap();
-    assert_eq!(app.presenter().settings.presets.active.get(), id);
+    assert_eq!(app.presenter().settings.presets.active.get(), Some(id));
     app.shutdown().await.unwrap();
     server.shutdown().await;
     std::fs::remove_dir_all(&directory).unwrap();
@@ -3914,7 +3914,7 @@ async fn unconfigured_core_administers_settings_and_reloads_without_fallback() {
     assert!(view.messages.is_empty());
     assert!(matches!(
         view.model,
-        Err(PresetCatalogError::NotFound(PresetId(0)))
+        Err(PresetCatalogError::NoSelection)
     ));
     assert!(app.presenter().presets.require(PresetId(0)).is_err());
     let id = app
@@ -3935,7 +3935,7 @@ async fn unconfigured_core_administers_settings_and_reloads_without_fallback() {
         })
         .unwrap();
     app.presenter().presets.require(id).unwrap();
-    app.presenter().settings.presets.active.set(id).unwrap();
+    app.presenter().settings.presets.active.set(Some(id)).unwrap();
     app.presenter()
         .settings
         .characters
@@ -3981,10 +3981,10 @@ async fn unconfigured_core_administers_settings_and_reloads_without_fallback() {
         PresetSelection::Specific(id)
     );
     let (draft, _) = app.presenter().presets.create_unconfigured().unwrap();
-    assert!(app.presenter().settings.presets.active.set(draft).is_err());
+    assert!(app.presenter().settings.presets.active.set(Some(draft)).is_err());
     app.presenter().presets.delete(draft).unwrap();
     assert!(app.presenter().presets.delete(id).is_err());
-    assert_eq!(app.presenter().settings.presets.active.get(), id);
+    assert_eq!(app.presenter().settings.presets.active.get(), Some(id));
     assert!(matches!(app.presenter().conversation.snapshot(CharacterId::Crazy).await.unwrap().model,
         Err(PresetCatalogError::MissingCredential(_))));
     app.shutdown().await.unwrap();

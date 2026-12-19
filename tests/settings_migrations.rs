@@ -8,7 +8,7 @@ use neuromita::{
     },
     migration::{Migration, MigrationError, StartupMigration},
     settings::{
-        AppSettings, JsonSettingsRepository, Language, PresetId, PresetSelection,
+        AppSettings, JsonSettingsRepository, Language, PresetId,
         PythonSettingsMigration, RustSettingsMigration, SettingsApi, SettingsConfig, SettingsError,
         SettingsImportFormat, SettingsRepository, SettingsSource, SettingsTransfer,
         SettingsTransferError, StoredSettings, Volume,
@@ -37,10 +37,7 @@ impl Drop for Directory {
 }
 
 fn record(revision: u64) -> StoredSettings {
-    let mut settings = AppSettings::initial_profile();
-    settings.presets.active = PresetId(3);
-    settings.characters.crazy.presets.react = PresetSelection::Specific(PresetId(7));
-    settings.characters.kind.presets.reply = PresetSelection::Specific(PresetId(11));
+    let settings = AppSettings::initial_profile();
     StoredSettings { revision, settings }
 }
 
@@ -208,7 +205,7 @@ async fn live_import_uses_cas_not_file_revision_and_updates_bindings_and_restart
     imported.settings.voice.volume = Volume::new(31).unwrap();
     imported.settings.interface.language = Language::English;
     imported.settings.capture.jpeg_quality = 65;
-    imported.settings.presets.active = PresetId(17);
+    imported.settings.presets.active = Some(PresetId(17));
     let prepared = SettingsTransfer::new(imported.clone()).unwrap();
     assert!(matches!(
         SettingsApi::import(8, prepared.clone()),
@@ -217,10 +214,11 @@ async fn live_import_uses_cas_not_file_revision_and_updates_bindings_and_restart
             actual: 9
         })
     ));
-    assert_eq!(
-        SettingsApi::snapshot_all().unwrap().values,
-        record(9).settings
-    );
+    let mut live = record(9).settings;
+    live.presets.active = Some(PresetId(0));
+    assert_eq!(SettingsApi::snapshot_all().unwrap().values, live);
+    // Import cannot retarget the running catalog, even through the typed API.
+    imported.settings.presets.active = Some(PresetId(0));
     let snapshot = SettingsApi::import(9, prepared.clone()).unwrap();
     assert_eq!(snapshot.revision, 10);
     assert_eq!(snapshot.values, imported.settings);
@@ -313,4 +311,17 @@ fn offline_cli_rejects_rust_envelope_as_python_without_modification() {
             .contains("this is a Rust settings envelope, not Python settings")
     );
     assert_eq!(fs::read(target).unwrap(), before);
+}
+
+#[test]
+fn empty_preset_selection_round_trips_without_consuming_an_id() {
+    use neuromita::settings::{PresetId, PresetSettings};
+
+    for active in [None, Some(PresetId(0)), Some(PresetId(u32::MAX))] {
+        let value = PresetSettings { active };
+        let json = serde_json::to_value(&value).unwrap();
+        assert_eq!(json["active"], serde_json::json!(active));
+        assert_eq!(serde_json::from_value::<PresetSettings>(json).unwrap(), value);
+    }
+    assert!(serde_json::from_str::<PresetSettings>("{}").is_err());
 }

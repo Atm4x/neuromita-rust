@@ -987,6 +987,9 @@ impl ServerHandler for NeuroMita {
             command["query"]["authorization"] = json!(key.simple().to_string());
         }
         if request.name == "presenter_speech_review" {
+            if !self.allow_content {
+                return Err(ErrorData::invalid_params("speech review requires --allow-content", None));
+            }
             let key = self.diagnostic_key.ok_or_else(|| ErrorData::invalid_params(
                 "speech review requires embedded MCP content access", None))?;
             command["change"]["authorization"] = json!(key.simple().to_string());

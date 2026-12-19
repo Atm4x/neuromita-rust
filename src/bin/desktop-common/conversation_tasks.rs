@@ -539,6 +539,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_change_requires_exact_ticket_origin_and_fence() {
+        let _serial = crate::CORE_TEST_MUTEX.lock().await;
         let count = NonZeroUsize::new(32).unwrap();
         let preset = GenerationPreset::new(ProviderTemplate::Gemini(
             GeminiTemplate::new(

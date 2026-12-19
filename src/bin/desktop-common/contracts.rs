@@ -65,7 +65,7 @@ impl From<ChatSelection> for ChatOrigin {
 pub enum PresetEditorAction {
     Create,
     Save(PresetId, u64, neuromita::generation::PresetConnectionEdit),
-    Delete(PresetId),
+    Delete(neuromita::settings::PresetDeletion),
     Move(PresetId, i32),
     Activate(PresetId),
 }

@@ -474,6 +474,42 @@ mod tests {
     }
 
     #[test]
+    fn sse_decoding_is_independent_of_utf8_and_crlf_chunk_boundaries() {
+        let wire = ": keepalive\r\ndata: привет\r\ndata:\r\ndata: 🌟\r\n\r\ndata: last\n\n".as_bytes();
+        let expected = ["привет\n\n🌟", "last"];
+        for split in 0..=wire.len() {
+            let mut decoder = SseDecoder::default();
+            let mut events = decoder.feed(&wire[..split]).unwrap();
+            events.extend(decoder.feed(&wire[split..]).unwrap());
+            assert_eq!(events, expected, "split at {split}");
+            assert!(decoder.complete());
+        }
+        for width in 1..=wire.len() {
+            let mut decoder = SseDecoder::default();
+            let events = wire.chunks(width).flat_map(|chunk| decoder.feed(chunk).unwrap()).collect::<Vec<_>>();
+            assert_eq!(events, expected, "chunk width {width}");
+            assert!(decoder.complete());
+        }
+    }
+
+    #[test]
+    fn sse_many_short_events_are_not_a_single_large_line() {
+        let wire = "data: {\"ok\":true}\n\n".repeat(70_000);
+        assert!(wire.len() > MAX_SSE_EVENT_BYTES);
+        for width in [4096, wire.len()] {
+            let mut decoder = SseDecoder::default();
+            let mut count = 0;
+            for chunk in wire.as_bytes().chunks(width) {
+                let events = decoder.feed(chunk).unwrap();
+                assert!(events.iter().all(|event| event == "{\"ok\":true}"));
+                count += events.len();
+            }
+            assert_eq!(count, 70_000);
+            assert!(decoder.complete());
+        }
+    }
+
+    #[test]
     fn sse_rejects_oversized_unterminated_frame() {
         assert!(
             SseDecoder::default()

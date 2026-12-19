@@ -302,7 +302,7 @@ impl State {
             let catalog=neuromita::prompts::PromptCatalog::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
             let sets=neuromita::character::CharacterId::ALL.into_iter().flat_map(|id|catalog.list(id).unwrap_or_default()).collect();
             state.characters_ui.observe(state.settings.as_ref().unwrap(),sets);
-            state.api_ui.observe(super::api_state::fixture(), state.settings.as_ref().map(|settings| settings.values.presets.active));
+            state.api_ui.observe(super::api_state::fixture(), state.settings.as_ref().and_then(|settings| settings.values.presets.active));
             state
                 .speech
                 .observe(&state.settings.as_ref().unwrap().values.speech.asr);
@@ -943,7 +943,6 @@ mod api_acceptance {
     use std::{io::{Read, Write}, net::TcpListener, sync::mpsc, time::{Duration, Instant}};
     use rune::{Env, Runtime};
 
-    static DESKTOP_ACCEPTANCE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct Profile(std::path::PathBuf);
     impl Drop for Profile { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
@@ -1132,7 +1131,7 @@ mod api_acceptance {
     #[test]
     fn rune_reactivity_recipe_progress_updates_card_dialog_background_and_accessibility() {
         use super::super::hub_state::{Category, Pending, RecipeSession, RecipeStage};
-        fn keyed<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        fn keyed<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
             if node["key"].as_str() == Some(key) { return Some(node); }
             node["children"].as_array()?.iter().find_map(|child| keyed(child, key))
         }
@@ -1390,7 +1389,7 @@ mod api_acceptance {
         let publish = |rt: &mut Runtime<State>, settings: Arc<SettingsSnapshot>| {
             let update = Update::Administration(Box::new(AdministrationSnapshot {
                 settings,
-                presets: PresetsView { revision: 1, records: vec![], providers: vec![], parameters: vec![] },
+                presets: PresetsView { assignments: Default::default(), revision: 1, records: vec![], providers: vec![], parameters: vec![] },
                 prompt_sets: vec![],
             }));
             rt.update_if(|s, tx| s.apply_rendered(update, tx));
@@ -1436,7 +1435,7 @@ mod api_acceptance {
         let settle = |rt: &mut Runtime<State>| {rt.frame(0.016); rt.settle_all(); rt.frame(0.016);};
         let publish = |rt: &mut Runtime<State>, settings: &SettingsSnapshot| {
             rt.update_if(|s, tx| s.apply_rendered(Update::Administration(Box::new(AdministrationSnapshot {
-                settings: Arc::new(settings.clone()), presets: PresetsView { revision: 1, records: vec![], providers: vec![], parameters: vec![] }, prompt_sets: vec![],
+                settings: Arc::new(settings.clone()), presets: PresetsView { assignments: Default::default(), revision: 1, records: vec![], providers: vec![], parameters: vec![] }, prompt_sets: vec![],
             })), tx));
             rt.frame(0.016);
         };
@@ -1500,7 +1499,7 @@ mod api_acceptance {
             next.revision+=1;
             next.values.interface.visibility.set_visible(SettingsArea::Asr,false);
             let changed=s.apply_rendered(Update::Administration(Box::new(AdministrationSnapshot {
-                settings:Arc::new(next),presets:PresetsView{revision:1,records:vec![],providers:vec![],parameters:vec![]},prompt_sets:vec![],
+                settings:Arc::new(next),presets:PresetsView{assignments:Default::default(),revision:1,records:vec![],providers:vec![],parameters:vec![]},prompt_sets:vec![],
             })),tx);
             assert!(!changed);
             assert_eq!(s.settings_ui.tab,Tab::General);
@@ -1522,7 +1521,7 @@ mod api_acceptance {
         let publish = |s: &mut State, snapshot: &SettingsSnapshot| {
             s.apply(Update::Administration(Box::new(AdministrationSnapshot {
                 settings: Arc::new(snapshot.clone()),
-                presets: PresetsView { revision: 1, records: vec![], providers: vec![], parameters: vec![] },
+                presets: PresetsView { assignments: Default::default(), revision: 1, records: vec![], providers: vec![], parameters: vec![] },
                 prompt_sets: vec![],
             })))
         };
@@ -1565,7 +1564,7 @@ mod api_acceptance {
 
     #[test]
     fn rune_reactivity_external_settings_reach_the_presenter_without_erasing_other_drafts() {
-        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::settings::{InterfaceSettings, SettingsApi, SettingsArea, SpeechSettings};
         use super::super::{features::speech::Number, settings_state::Tab, features::telegram::Field};
         let profile = Profile(std::env::temp_dir().join(format!("rune-external-settings-{}", uuid::Uuid::new_v4())));
@@ -1907,7 +1906,7 @@ mod api_acceptance {
         tap(&mut rt, "wiki-back");
         assert!(rt.find("wiki-document-getting-started.md").is_some());
         tap(&mut rt, "wiki-forward");
-        assert_eq!(rt.state.wiki_ui.anchor(), Some("ai-hub-and-local-components"));
+        assert_eq!(rt.state.wiki_ui.anchor(), Some("hub"));
         let target = rt.presented("wiki-anchor-ai-hub-and-local-components").unwrap().0;
         let scroll = rt.presented("wiki-scroll").unwrap().0;
         assert!(target[1] >= scroll[1]-1.0 && target[1]+target[3] <= scroll[1]+scroll[3]+1.0);
@@ -1915,8 +1914,13 @@ mod api_acceptance {
         tap(&mut rt, "wiki-language-ru");
         assert!(rt.state.wiki_read().unwrap().russian);
         assert_eq!(rt.state.locale, LocaleId::english());
+        settle(&mut rt);
+        let target = rt.presented("wiki-anchor-ai-hub-и-локальные-компоненты").unwrap().0;
+        let scroll = rt.presented("wiki-scroll").unwrap().0;
+        assert!(target[1] >= scroll[1]-1.0 && target[1]+target[3] <= scroll[1]+scroll[3]+1.0,
+                "localized anchor not scrolled into view");
         rt.update(|s, tx| s.wiki_intent(stale, WikiIntent::Back, tx));
-        assert_eq!(rt.state.wiki_ui.anchor(), Some("ai-hub-and-local-components"));
+        assert_eq!(rt.state.wiki_ui.anchor(), Some("hub"));
         tap(&mut rt, "wiki-language-en");
         assert!(!rt.state.wiki_read().unwrap().russian);
         tap(&mut rt, "wiki-back");
@@ -2083,7 +2087,7 @@ mod api_acceptance {
 
     #[test]
     fn desktop_publishes_settings_before_worker_catalog() {
-        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
         let profile = Profile(std::env::temp_dir().join(format!(
             "neuromita-settings-before-catalog-{}", uuid::Uuid::new_v4()
         )));
@@ -2111,7 +2115,7 @@ mod api_acceptance {
     #[test]
     fn desktop_independent_sqlite_writer_reaches_rune_without_commands() {
         use neuromita::timeline::{domain::{EventDraft, EventKind, TimelineRepository}, storage::SqliteTimelineRepository};
-        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
         let profile = Profile(std::env::temp_dir().join(format!("neuromita-external-timeline-{}", uuid::Uuid::new_v4())));
         let (send, receive) = mpsc::channel();
         let owner = DesktopRuntime::spawn(profile.0.clone(), None, move |update| { let _ = send.send(update); }).unwrap();
@@ -2153,7 +2157,7 @@ mod api_acceptance {
     #[test]
     fn desktop_debug_selection_does_not_refresh_other_read_models() {
         use neuromita::character::CharacterId;
-        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
         let profile = Profile(std::env::temp_dir().join(format!("neuromita-debug-scope-{}", uuid::Uuid::new_v4())));
         let (send, receive) = mpsc::channel();
         let runtime = DesktopRuntime::spawn(profile.0.clone(), None, move |update| {
@@ -2508,7 +2512,7 @@ mod api_acceptance {
     fn manual_guide_is_nonmodal_and_never_changes_onboarding_completion() {
         use super::super::{guide_window::GuideWindow, pages::onboarding::{GuideAction, GuideTarget, GuideSnapshot}, settings_state::Tab};
         use neuromita::settings::{GuideLevel, SettingsArea};
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         let profile=Profile(std::env::temp_dir().join(format!("rune-guide-native-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
         onboarding::accept(&profile.0,"ru").unwrap();
@@ -2559,7 +2563,7 @@ mod api_acceptance {
 
     #[test]
     fn cloud_voice_real_desktop_commands_use_observed_revision() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::settings::{SettingsApi,SpeechSettings,SettingsArea,TtsBackend};
         use super::super::settings_state::Tab;
         use crate::desktop_common::contracts::RemoteVoiceAction;
@@ -2599,7 +2603,7 @@ mod api_acceptance {
 
     #[test]
     fn sandbox_asr_review_layout_and_edited_button_dispatch() {
-        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::audio::{controller::{SpeechSessionPhase, SpeechSessionSnapshot}, transcript_bridge::RoutedPartial};
         use neuromita::presentation::SpeechReview;
 
@@ -2746,7 +2750,7 @@ mod api_acceptance {
 
     fn run_stream_scenario(fail_first: bool, group:bool, image:bool) {
         let media_retry = group && image;
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use super::super::api_state::Field;
         use neuromita::{request::{ProcessingStage,RequestOutcome,RequestState},timeline::domain::MessageRole};
         use std::{io::{BufRead,BufReader,BufWriter},sync::Arc};
@@ -3063,7 +3067,7 @@ mod api_acceptance {
 
     #[test]
     fn sandbox_message_design_and_native_mutations() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{api::ChatApi, request::UserInput, character::CharacterId, settings::StructuredDisplayMode, timeline::domain::MessageRole, turn::ResponseSegment};
         use super::super::{features::chat::ChangePhase,settings_state::Edit};
         let profile=Profile(std::env::temp_dir().join(format!("rune-message-{}",uuid::Uuid::new_v4())));
@@ -3159,7 +3163,7 @@ mod api_acceptance {
     fn capture_settings_select_stable_device_and_apply_independent_encoding() {
         use std::os::unix::fs::PermissionsExt;
         use neuromita::{settings::SettingsArea,video_capture::VideoCapture};
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         let profile=Profile(std::env::temp_dir().join(format!("rune-capture-settings-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
         let executable=profile.0.join("capture-fixture.sh");
@@ -3272,7 +3276,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         use super::super::api_state::Field;
         use std::io::{BufRead,BufReader};
         use base64::Engine;
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         let profile=Profile(std::env::temp_dir().join(format!("rune-capture-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
         let executable=profile.0.join("capture-fixture.sh");
@@ -3436,7 +3440,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn sandbox_image_series_loads_visible_parts_and_fences_hidden_or_foreign_receipts() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{api::ChatApi,character::CharacterId,timeline::{conversation::{ConversationAudience,ConversationMessage,ConversationSpeaker},domain::TimelineMessagePart,storage::assets::TimelineAssetStore}};
         use super::super::{features::chat::ChangePhase,features::chat::media::ThumbnailKey};
         let profile=Profile(std::env::temp_dir().join(format!("rune-series-{}",uuid::Uuid::new_v4())));
@@ -3683,7 +3687,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn sandbox_workspace_layout_selection_attachment_and_confirmation_use_native_owner() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use super::super::{sandbox_state::InspectorTab, features::chat::{ChangeKind, ChangePhase}};
         use neuromita::{character::CharacterId, timeline::domain::parse_message_content};
         let profile=Profile(std::env::temp_dir().join(format!("rune-sandbox-acceptance-{}",uuid::Uuid::new_v4())));
@@ -3770,7 +3774,29 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|!s.chat.operations().message_pending());
         assert!(rt.state.sandbox_ui.file.is_some());
         assert_eq!(rt.state.chat.composer().editor().text,"Проверка вложения");
-        assert!(rt.state.error.is_some());
+        assert!(rt.state.error.is_none(), "blocked send should not reach file I/O");
+        assert_eq!(rt.state.chat.conversation().snapshot().unwrap().messages.len(),count);
+        assert!(rt.find("sandbox-preset-setup").is_some());
+        tap(&mut rt,"sandbox-open-preset-settings");
+        tap(&mut rt,"api-add");
+        wait_for(&mut rt,&rx,|s|s.api_ui.selected.is_some() && !s.api_ui.busy());
+        let preset=rt.state.api_ui.selected.unwrap();
+        tap(&mut rt,"api-provider-trigger");
+        tap_select_option(&mut rt,"api-provider-option-ollama");
+        tap(&mut rt,"api-save");
+        wait_for(&mut rt,&rx,|s|!s.api_ui.busy() && s.api_ui.record().is_some_and(|p|p.configured));
+        rt.update_if(|s,_|{s.dispatch(Command::ActivePreset(preset)); true});
+        wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.values.presets.active==Some(preset)));
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox); true});
+        wait_for(&mut rt,&rx,|s|s.chat.conversation().snapshot().is_some_and(|v|!v.preset_setup_required && v.model.is_ok()));
+        let origin=rt.state.origin().unwrap();
+        rt.update_if(|s,_|{
+            if s.sandbox_ui.file.is_none() { s.stage_file(origin,path.clone()); }
+            s.commit_file();
+            true
+        });
+        wait_for(&mut rt,&rx,|s|!s.chat.operations().message_pending());
+        assert!(rt.state.error.is_some(), "unreadable file must fail once sending is available");
         screenshots.capture(&mut rt,"sandbox-staged");
         rt.set_viewport((1120.0,680.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         for key in ["chat-input","chat-send","sandbox-file-discard","chat-scroll"] {
@@ -3888,7 +3914,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     #[test]
     fn native_update_review_fences_receipt_and_reports_preflight_failure() {
         use neuromita::updater::check::{NativeDownloadResult as D, NativeUpdateResult as U};
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         let profile=Profile(std::env::temp_dir().join(format!("rune-update-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&profile.0).unwrap();
         let (mut rt,rx)=open(&profile);
@@ -3927,7 +3953,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn beat_settings_index_shared_profile_cache_and_persist() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         let profile=Profile(std::env::temp_dir().join(format!("rune-beats-{}",uuid::Uuid::new_v4())));
         let music=profile.0.join("music");std::fs::create_dir_all(&music).unwrap();
         let sr=16000u32;let frames=sr*2;let mut wav=Vec::new();
@@ -3979,7 +4005,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn standard_games_and_reminders_use_durable_core_owners() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{games::{UserGameCommand,seabattle::Phase}, reminders::{AmbiguousPolicy,NonexistentPolicy}};
         let profile=Profile(std::env::temp_dir().join(format!("rune-standard-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&profile.0).unwrap();
@@ -4104,7 +4130,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     #[test]
     fn dataset_browser_pages_filters_exports_and_deletes_native_records() {
         use neuromita::finetune::{FineTuneSettings,FineTuneStore,FineTuneSample,UtcTimestamp,Retention,Rating,RatingFilter,SampleMessage,MessageRole};
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         let profile=Profile(std::env::temp_dir().join(format!("rune-data-browser-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&profile.0).unwrap();let directory=profile.0.join("datasets");
         FineTuneSettings::create_new(&profile.0.join("finetune.json"),&FineTuneSettings::new(directory.clone(),false,Retention::Unlimited).unwrap()).unwrap();
@@ -4146,7 +4172,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn chat_presentation_settings_apply_to_sandbox_and_persist() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{api::ChatApi, request::UserInput,timeline::domain::MessageRole};
         let profile=Profile(std::env::temp_dir().join(format!("rune-chat-presentation-{}",uuid::Uuid::new_v4())));std::fs::create_dir_all(&profile.0).unwrap();
         let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.settings.is_some());
@@ -4170,7 +4196,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn data_and_mcp_settings_use_native_owners() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         let profile=Profile(std::env::temp_dir().join(format!("rune-data-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&profile.0).unwrap();
         let (mut rt,rx)=open(&profile);
@@ -4242,7 +4268,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn engine_hardware_refresh_and_managed_cleanup_use_real_desktop_owner() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use super::super::engine_state::Maintenance;
         let profile=Profile(std::env::temp_dir().join(format!("rune-engine-acceptance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&profile.0).unwrap();
@@ -4326,7 +4352,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn character_workspace_saves_independent_profile_and_refreshes_prompt_inventory() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{character::CharacterId,settings::PresetSelection};
         let profile=Profile(std::env::temp_dir().join(format!("rune-character-acceptance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
@@ -4385,7 +4411,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn character_memory_editor_commits_and_transfers_without_switching_chat() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{character::CharacterId,memory::MemoryState};
         let profile=Profile(std::env::temp_dir().join(format!("rune-memory-acceptance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
@@ -4437,7 +4463,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn character_inspector_reads_filters_exports_and_previews_scoped_data() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{character::CharacterId,api::{ChatApi,VariableTransferApi},timeline::domain::TimelineMessagePart,presentation::character_inspector::InspectorKind};
         use neuromita::timeline::storage::assets::TimelineAssetStore;
         let profile=Profile(std::env::temp_dir().join(format!("rune-inspector-{}",uuid::Uuid::new_v4())));
@@ -4494,7 +4520,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn character_history_editor_exports_and_commits_scoped_changes() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{character::CharacterId,api::ChatApi,request::UserInput};
         let profile=Profile(std::env::temp_dir().join(format!("rune-history-acceptance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
@@ -4535,7 +4561,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn character_maintenance_reviews_capacity_graph_and_rejects_stale_plans() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{character::CharacterMemorySnapshot,memory::{MemoryCommand,MemoryId,MemoryKind,MemoryPriority,MemoryRecord,MemoryRelation,MemoryState}};
         let profile=Profile(std::env::temp_dir().join(format!("rune-maintenance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
@@ -5783,7 +5809,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn operation_feedback_keeps_asr_geometry_during_real_save_and_rapid_clicks() {
-        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
         let profile = Profile(std::env::temp_dir().join(format!("rune-asr-stable-status-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
         let (mut rt, rx) = open(&profile);
@@ -5861,7 +5887,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn schema_files_editor_and_disabled_values_survive_real_core() {
-        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::generation::parameter_schema::{Schema,Dialect};
         use serde_json::json;
         let profile=Profile(std::env::temp_dir().join(format!("rune-schema-acceptance-{}",uuid::Uuid::new_v4())));
@@ -5929,7 +5955,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn routing_controls_save_and_reopen_through_real_core() {
-        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::generation::openrouter_routing::{ProviderSort, DataCollection};
         let profile = Profile(std::env::temp_dir().join(format!("rune-routing-acceptance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
@@ -5984,7 +6010,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn click_check_and_save_reopens_persisted_draft() {
-        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
         use super::super::api_state::Field;
         let profile = Profile(std::env::temp_dir().join(format!("rune-api-acceptance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();

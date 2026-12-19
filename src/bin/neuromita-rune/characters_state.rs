@@ -99,7 +99,7 @@ impl State {
             .map(|preset| (preset.id, preset.name.as_str(), preset.configured))
     }
     pub(super) fn character_active_preset(&self) -> Option<PresetId> {
-        self.settings.as_ref().map(|settings| settings.values.presets.active)
+        self.settings.as_ref().and_then(|settings| settings.values.presets.active)
     }
     pub(super) fn character_workspace_current(&self, epoch: (u64, ProfileEpoch)) -> bool {
         self.character_surface_current(epoch) && self.characters_ui.data.is_closed()

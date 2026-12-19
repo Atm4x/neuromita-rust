@@ -25,7 +25,7 @@ fn snapshot(revision: u64, head: u64, requests: Vec<RequestView>, messages: Vec<
         actionable_messages: Arc::new(messages.iter().map(|m| m.event_id).collect()), messages: Arc::new(messages.into_iter().map(Arc::new).collect()),
         participants: Default::default(), accepted_replies: Default::default(),
         requests: Arc::new(ChatModel { closed: false, revision, requests, discovery_error: None }),
-        settings: crate::desktop::settings_state::fixture(), preset: Default::default(), preset_name: Some("fixture".into()), model: Ok("model".into()),
+        settings: crate::desktop::settings_state::fixture(), preset: Default::default(), preset_name: Some("fixture".into()), model: Ok("model".into()), preset_setup_required: false,
     })
 }
 
@@ -37,7 +37,7 @@ fn request_tick(previous: &ConversationSnapshot, revision: u64, requests: Vec<Re
         accepted_replies: Arc::clone(&previous.accepted_replies),
         requests: Arc::new(ChatModel { closed: false, revision, requests, discovery_error: None }),
         settings: Arc::clone(&previous.settings), preset: previous.preset,
-        preset_name: previous.preset_name.clone(), model: Ok("model".into()),
+        preset_name: previous.preset_name.clone(), model: Ok("model".into()), preset_setup_required: previous.preset_setup_required,
     })
 }
 
@@ -54,6 +54,43 @@ fn text(rt: &Runtime<State>, key: &str) -> Option<String> {
 
 fn frame(rt: &mut Runtime<State>) {
     for _ in 0..4 { rt.frame(0.016); }
+}
+
+#[test]
+fn sandbox_empty_preset_catalog_blocks_send_until_available_and_offers_settings() {
+    let (mut state, mut commands) = State::fixture_with_command_channel();
+    state.connection = Connection::Connected("fixture".into());
+    state.settings = Some(crate::desktop::settings_state::fixture());
+    state.selection = Some(ChatSelection { character: CharacterId::Crazy, revision: 1 });
+    state.navigate(Page::Sandbox);
+    let origin = state.origin().unwrap();
+    let mut rt = Runtime::new(state, crate::desktop::view, (1440.0, 900.0), Env::new(true, 1.0));
+    let publish = |rt: &mut Runtime<State>, rev, blocked| {
+        let mut next = snapshot(rev, 0, vec![], vec![]);
+        next.preset_setup_required = blocked;
+        if blocked { next.model = Err(neuromita::generation::PresetCatalogError::NotFound(neuromita::generation::PresetId(0))); }
+        rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+        rt.settle_all();
+        frame(rt);
+    };
+    publish(&mut rt, 1, true);
+    assert!(rt.find("sandbox-preset-setup").is_some());
+    rt.state.chat.composer_mut().editor_mut().replace_text("pending draft");
+    while commands.try_recv().is_ok() {}
+    assert!(rt.state.submit_binding().is_none());
+    rt.state.submit_current();
+    assert!(commands.try_recv().is_err());
+    publish(&mut rt, 2, false);
+    assert!(rt.find("sandbox-preset-setup").is_none());
+    assert!(rt.state.submit_binding().is_some(), "configured preset restores send");
+    publish(&mut rt, 3, true);
+    assert_eq!(rt.state.chat.composer().editor().text, "pending draft");
+    let (x, y) = rt.find("sandbox-open-preset-settings").unwrap();
+    rt.pointer_down(x,y);
+    rt.pointer_up(x,y);
+    frame(&mut rt);
+    assert_eq!(rt.state.page, Page::Settings);
+    assert_eq!(rt.state.settings_ui.tab, crate::desktop::settings_state::Tab::Section(neuromita::settings::SettingsArea::Api));
 }
 
 #[test]
@@ -764,7 +801,7 @@ fn rune_reactivity_structured_memo_tracks_payload_expansion_and_scope() {
     assert!(rt.state.sandbox_ui.messages.menu.as_ref().is_some_and(|m|m.0==system));
     let mut settings=rt.state.settings.as_deref().unwrap().clone();
     let update=|settings:&neuromita::settings::SettingsSnapshot|Update::Administration(Box::new(crate::desktop_common::contracts::AdministrationSnapshot{
-        settings:Arc::new(settings.clone()),presets:neuromita::presentation::PresetsView{revision:20,records:vec![],providers:vec![],parameters:vec![]},prompt_sets:vec![],
+        settings:Arc::new(settings.clone()),presets:neuromita::presentation::PresetsView{assignments:Default::default(),revision:20,records:vec![],providers:vec![],parameters:vec![]},prompt_sets:vec![],
     }));
     settings.revision+=1;settings.values.interface.chat_presentation.show_system_messages=false;
     rt.update_if(|s,tx|s.apply_rendered(update(&settings),tx));frame(&mut rt);rt.settle_all();frame(&mut rt);
@@ -1319,7 +1356,7 @@ fn system_message_filter_retires_only_system_callbacks_and_previews() {
     let Command::ReadMessageImage(_,_,_,_,pending)=commands.try_recv().unwrap() else {panic!("thumbnail read")};
     let mut settings=state.settings.as_deref().unwrap().clone();
     let update=|settings:&neuromita::settings::SettingsSnapshot|Update::Administration(Box::new(crate::desktop_common::contracts::AdministrationSnapshot{
-        settings:Arc::new(settings.clone()),presets:neuromita::presentation::PresetsView{revision:20,records:vec![],providers:vec![],parameters:vec![]},prompt_sets:vec![],
+        settings:Arc::new(settings.clone()),presets:neuromita::presentation::PresetsView{assignments:Default::default(),revision:20,records:vec![],providers:vec![],parameters:vec![]},prompt_sets:vec![],
     }));
     settings.revision+=1;settings.values.interface.chat_presentation.show_system_messages=false;
     state.apply(update(&settings));

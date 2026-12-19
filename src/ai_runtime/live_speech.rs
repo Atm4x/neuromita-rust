@@ -150,8 +150,12 @@ impl LiveSpeechRuntime {
         });
     }
 
-    async fn publish_worker(&self, service: AiService, worker: &NativeModelSnapshot, revision: String) {
+    async fn publish_worker(
+        &self, service: AiService, worker: &NativeModelSnapshot, revision: String,
+        recovery: Option<super::runtime_status::RecoveryAttempts>,
+    ) {
         let mut status = ServiceRuntimeStatus::from_native(worker, Some(revision.clone()));
+        status.recovery = recovery.filter(|count| Some(count.generation) == status.generation);
         if service == AiService::Asr && status.phase == RuntimePhase::ModelReady {
             let model = SpeechModelReference::rust(worker.model_id.clone(), revision);
             status.asr_capabilities = self.native.asr_capabilities(&model).await.ok();
@@ -347,6 +351,7 @@ impl LiveSpeechRuntime {
                     .as_ref()
                     .and_then(|model| model.source_key().map(str::to_owned))
                     .expect("validated revision"),
+                None,
             ).await,
             Ok(None) => self.set_status(service, ServiceRuntimeStatus::default()),
             Err(error) => {
@@ -389,6 +394,7 @@ impl LiveSpeechRuntime {
                         service,
                         &worker,
                         model.source_key().map(str::to_owned).expect("validated revision"),
+                        session.recovery,
                     ).await;
                 } else if self.snapshot().service(service).phase == RuntimePhase::ModelReady {
                     self.set_status(
@@ -514,6 +520,39 @@ mod tests {
         drop(live);
         assert_eq!(observed.changed().await, RuntimeSnapshot::default());
         assert!(tokio::time::timeout(std::time::Duration::from_millis(10), observed.changed()).await.is_err());
+        native.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn presenter_receives_only_current_worker_recovery_receipts() {
+        use crate::ai_runtime::{native_model::{NativeBackend, NativeFailure, NativePhase}, runtime_status::RecoveryAttempts};
+        let root = std::env::temp_dir().join(format!("runtime-recovery-{}", uuid::Uuid::new_v4()));
+        let native = AiHubNativeService::new(root);
+        let live = Arc::new(LiveSpeechRuntime::new(native.clone(), ServiceWorkerRegistry::new()));
+        let presenter = crate::presentation::RuntimeStatePresenter::new(Arc::downgrade(&live));
+        let mut observed = presenter.observe();
+        assert_eq!(observed.sample(), Some(RuntimeSnapshot::default()));
+        let failed_id = uuid::Uuid::new_v4();
+        let replacement_id = uuid::Uuid::new_v4();
+        let mut worker = NativeModelSnapshot {
+            model_id: "fixture".into(), backend: NativeBackend::Cpu, session_id: failed_id,
+            phase: NativePhase::Failed, last_failure: Some(NativeFailure::Timeout),
+        };
+        let count = RecoveryAttempts { generation: failed_id, attempted: 1, maximum: 1, exhausted: true };
+        live.publish_worker(AiService::Asr, &worker, "fixture".into(), Some(count.clone())).await;
+        let observed_failed = observed.changed().await.service(AiService::Asr);
+        assert_eq!(observed_failed.generation, Some(failed_id));
+        assert_eq!(observed_failed.recovery, Some(count.clone()));
+        worker.session_id = replacement_id;
+        worker.phase = NativePhase::Ready;
+        worker.last_failure = None;
+        live.publish_worker(AiService::Asr, &worker, "fixture".into(), Some(count)).await;
+        let observed_new = observed.changed().await.service(AiService::Asr);
+        assert_eq!(observed_new.generation, Some(replacement_id));
+        assert_eq!(observed_new.recovery, None);
+        let healthy = RecoveryAttempts { generation: replacement_id, attempted: 1, maximum: 1, exhausted: false };
+        live.publish_worker(AiService::Asr, &worker, "fixture".into(), Some(healthy.clone())).await;
+        assert_eq!(observed.changed().await.service(AiService::Asr).recovery, Some(healthy));
         native.shutdown().await;
     }
 

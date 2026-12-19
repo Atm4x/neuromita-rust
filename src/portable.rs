@@ -12,6 +12,14 @@ use uuid::Uuid;
 
 pub(crate) mod file_publication;
 
+/// Publication has happened in both cases. An unconfirmed durability result
+/// must not be interpreted as permission to roll back dependent state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicationDurability {
+    Durable,
+    PublishedDurabilityUnconfirmed(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortableDataRoot {
     path: PathBuf,
