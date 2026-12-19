@@ -11,7 +11,7 @@ impl Windows {
             crate::marks::mark("loop.resumed");
             #[cfg(all(feature = "accessibility", target_os = "macos"))]
             if !crate::a11y::env_a11y_disabled() {
-                crate::a11y::install_macos_app_accessibility();
+                crate::a11y_host::install_macos_app_accessibility();
             }
             let wayland = is_wayland(event_loop);
             let displays = displays::collect(event_loop);
@@ -61,7 +61,7 @@ impl Windows {
             this.connect_overlays(overlays, event_loop);
             // A launch with no window makes its menu bar now; a window's first frame made it.
             #[cfg(target_os = "macos")]
-            crate::native_menu::hooks::bar_ready();
+            crate::overlay::runtime_hooks::shell_presenters::native_menu_bar_ready();
             #[cfg(target_os = "macos")]
             {
                 let proxy = this.proxy.clone();
@@ -75,12 +75,12 @@ impl Windows {
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             if takes_launches {
                 let proxy = this.proxy.clone();
-                crate::open_url::instance::on_relaunch(move || proxy.send_event(WakeEvent::Reopen).is_ok());
+                crate::window::shell_hooks::instance_on_relaunch(move || proxy.send_event(WakeEvent::Reopen).is_ok());
             }
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             {
                 let proxy = this.proxy.clone();
-                crate::system_material::windows::set_policy_waker(std::sync::Arc::new(move || {
+                crate::window::shell_hooks::system_material_set_policy_waker(std::sync::Arc::new(move || {
                     proxy.send_event(WakeEvent::MaterialPolicyChanged).ok();
                 }));
             }
@@ -97,7 +97,7 @@ impl Windows {
             this.memory_pressure.start(&this.proxy);
             this.network_watch.sync(&this.hosts, &this.proxy);
             this.clock_watch.sync(&mut this.hosts, &this.proxy);
-            crate::open_url::incoming::settle();
+            crate::window::shell_hooks::incoming_settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
             this.cleanup(event_loop);
@@ -114,10 +114,10 @@ impl Windows {
             // the app goes on with a window shown. One that came as the app ended (its last window
             // already closing, the quit not started) isn't: the process starts the app again for it.
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-            if crate::open_url::instance::launches_waiting() && !event_loop.exiting() && !crate::quit::quitting() {
+            if crate::window::shell_hooks::instance_launches_waiting() && !event_loop.exiting() && !crate::quit::quitting() {
                 let windows: Vec<_> = this.hosts.iter().map(|h| h.as_ref().map(|h| h.reopen_candidate()).unwrap_or_default()).collect();
                 if crate::platform::reopen::has_visible(&windows) {
-                    crate::open_url::instance::served();
+                    crate::window::shell_hooks::instance_served();
                 }
             }
             if !event_loop.exiting() {
@@ -139,7 +139,7 @@ impl Windows {
             }
             crate::marks::loop_waits();
             #[cfg(target_os = "macos")]
-            crate::native_menu::hooks::settle_standard_menus();
+            crate::overlay::runtime_hooks::shell_presenters::native_menu_settle_standard_menus();
             #[cfg(target_os = "macos")]
             crate::platform::macos::launch::settle();
             #[cfg(target_os = "macos")]
@@ -308,7 +308,7 @@ impl Windows {
         if self.display_error.is_none()
             && let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
         {
-            self.display_error = crate::platform::layer_shell::display_error(display.as_raw());
+            self.display_error = crate::platform::wayland::teardown::display_error(display.as_raw());
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let has_display_error = self.display_error.is_some();
@@ -392,8 +392,8 @@ impl Windows {
             || {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    crate::tray::remove_all();
-                    crate::native_menu::hooks::shutdown();
+                    crate::window::shell_hooks::tray_remove_all();
+                    crate::overlay::runtime_hooks::shell_presenters::native_menu_shutdown();
                 }
             },
             || {
@@ -401,12 +401,12 @@ impl Windows {
                 app_events::finish_wayland_teardown(event_loop, has_display_error);
                 crate::marks::mark("windows.dropped");
                 crate::app::service::shutdown();
-                crate::clipboard::shutdown();
+                crate::overlay::runtime_hooks::shell_presenters::clipboard_shutdown();
             },
             crate::relaunch::spawn,
             || {
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-                crate::open_url::instance::exited();
+                crate::window::shell_hooks::instance_exited();
             },
         );
     }

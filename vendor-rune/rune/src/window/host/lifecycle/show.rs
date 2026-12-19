@@ -65,7 +65,7 @@ impl Host {
         // Always read and clear the process's initial startup token env on the first window so
         // child processes and later windows never inherit it, while letting an explicit token win.
         let env_token = self.startup_token(event_loop);
-        let token = resolve_open_token(token, env_token, || crate::open_url::instance::handed_token(None));
+        let token = resolve_open_token(token, env_token, || crate::window::shell_hooks::instance_handed_token(None));
         self.reveal(event_loop, Reveal::Open, token);
     }
 
@@ -131,7 +131,7 @@ impl Host {
                     if reveal == Reveal::Open && let Some(w) = &self.win {
                         restore_maximized = crate::platform::win32::is_minimized_from_maximized(&w.window);
                     }
-                    #[cfg(x11)]
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                     if !self.wayland
                         && self.linux_window.skip_taskbar
                         && let Some(w) = &self.win
@@ -146,7 +146,7 @@ impl Host {
                     if let Some(w) = &mut self.win { w.show(focus); }
                     #[cfg(target_os = "macos")]
                     self.sync_metal_surface_host_occluded(false);
-                    #[cfg(x11)]
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                     if !self.wayland
                         && self.linux_window.skip_taskbar
                         && self.options.always_on_top
@@ -247,7 +247,7 @@ impl Host {
             self.wayland_activate(token);
             return;
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Some(token) = token.as_deref()
             && let Some(w) = self.win.as_ref()
             && crate::platform::x11::activation::activate(&w.window, token)
@@ -323,7 +323,7 @@ impl Host {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn wayland_activate(&mut self, token: Option<String>) {
         let allow_async = !self.gpu_loss_failed();
-        let app_id = crate::windows::effective_app_id(self.app_id.as_deref(), crate::tooling::app_id());
+        let app_id = crate::windows::effective_app_id(self.app_id.as_deref(), crate::app::app_id());
         let Some(w) = self.win.as_mut() else { return };
         let input = if token.is_none() && allow_async {
             crate::platform::wayland::serial::wire::latest_activation_input(&w.window)
@@ -402,7 +402,7 @@ impl Host {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn launch_external_links(
         &mut self,
-        links: Vec<(crate::open_url::Link, Option<String>)>,
+        links: Vec<(rune_el::open_url::Link, Option<String>)>,
         event_loop: Option<&ActiveEventLoop>,
     ) {
         if links.is_empty() {
@@ -411,7 +411,7 @@ impl Host {
         let mut queued_callbacks = false;
         for (link, token) in links {
             let result = self.app.rt_mut().host.open_link_with_token(&link, token.as_deref());
-            if let Some(f) = link.opened.as_ref().and_then(crate::open_url::Opened::take) {
+            if let Some(f) = link.opened.as_ref().and_then(rune_el::open_url::Opened::take) {
                 self.app.rt_mut().url_opened(f, result);
                 queued_callbacks = true;
             }

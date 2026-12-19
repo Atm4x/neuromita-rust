@@ -20,7 +20,9 @@ use rune_gpu::vk;
 use rune_gpu::vulkan::descriptors::{VulkanBindGroupEntry, VulkanBindResource};
 use rune_gpu::vulkan::device::supports_dedicated_allocation;
 use rune_gpu::vulkan::pipeline::is_valid_pipeline_cache_blob;
-use rune_gpu::vulkan::swapchain::select_present_mode;
+use rune_gpu::vulkan::swapchain::{
+    compute_swapchain_extent_for, select_pre_transform, select_present_mode,
+};
 use rune_gpu::vulkan::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
     DeviceDescriptor, Extent3d, InstanceFlags, LoadOp, MapMode, Operations, Origin3d, PollType,
@@ -228,6 +230,154 @@ fn retained_resources_fifo_serial_retirement_and_present_modes() {
     assert_eq!(select_present_mode(PresentMode::Mailbox, &[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX]), vk::PresentModeKHR::MAILBOX);
     assert_eq!(select_present_mode(PresentMode::Immediate, &[vk::PresentModeKHR::FIFO]), vk::PresentModeKHR::FIFO);
     with_direct_drivers(vec![PathBuf::from("/nonexistent/icd.so")], || {});
+}
+
+#[test]
+fn select_pre_transform_prefers_identity_and_preserves_vuid_01279() {
+    type T = vk::SurfaceTransformFlagsKHR;
+
+    // Android rotated surface: request IDENTITY so the compositor rotates on present.
+    let android_all = T::IDENTITY | T::ROTATE_90 | T::ROTATE_180 | T::ROTATE_270 | T::INHERIT;
+    for current in [T::IDENTITY, T::ROTATE_90, T::ROTATE_180, T::ROTATE_270] {
+        assert_eq!(select_pre_transform(android_all, current), T::IDENTITY);
+    }
+
+    // Surface without IDENTITY support: keep a valid single-bit current transform.
+    let rotated_only = T::ROTATE_90 | T::ROTATE_270;
+    assert_eq!(select_pre_transform(rotated_only, T::ROTATE_270), T::ROTATE_270);
+    assert_eq!(select_pre_transform(rotated_only, T::ROTATE_90), T::ROTATE_90);
+
+    // Malformed multi-bit or empty current without IDENTITY: isolate lowest supported bit.
+    let picked_multi = select_pre_transform(rotated_only, T::ROTATE_90 | T::ROTATE_270);
+    assert_eq!(picked_multi, T::ROTATE_90);
+    assert_eq!(picked_multi.as_raw().count_ones(), 1);
+    assert!(rotated_only.contains(picked_multi));
+
+    let picked_empty_cur = select_pre_transform(T::ROTATE_180 | T::HORIZONTAL_MIRROR, T::empty());
+    assert_eq!(picked_empty_cur, T::ROTATE_180);
+    assert_eq!(picked_empty_cur.as_raw().count_ones(), 1);
+
+    // Unsupported single-bit current without IDENTITY: isolate lowest supported bit.
+    let supported_hi = T::ROTATE_180 | T::INHERIT;
+    let picked_unsup = select_pre_transform(supported_hi, T::ROTATE_90);
+    assert_eq!(picked_unsup, T::ROTATE_180);
+    assert_eq!(picked_unsup.as_raw().count_ones(), 1);
+    assert!(supported_hi.contains(picked_unsup));
+
+    // Degenerate empty or high-bit-only supported mask: never panic, always single bit.
+    let picked_empty = select_pre_transform(T::empty(), T::ROTATE_90);
+    assert_eq!(picked_empty, T::IDENTITY);
+    assert_eq!(picked_empty.as_raw().count_ones(), 1);
+    let high_bit = T::from_raw(0x8000_0000);
+    assert_eq!(select_pre_transform(high_bit, T::ROTATE_90), high_bit);
+}
+
+#[test]
+fn compute_swapchain_extent_for_honors_android_rotation_and_vuid_01274() {
+    let ext = |width, height| vk::Extent2D { width, height };
+    let portrait_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(1200, 2670),
+        min_image_extent: ext(1, 1),
+        max_image_extent: ext(4096, 4096),
+        ..Default::default()
+    };
+
+    // Android in-place portrait -> landscape over stale portrait `current_extent` (Adreno 750).
+    assert_eq!(
+        compute_swapchain_extent_for(2670, 1200, &portrait_caps, true).unwrap(),
+        Some(ext(2670, 1200)),
+    );
+
+    // Android in-place landscape -> portrait over stale landscape `current_extent`.
+    let landscape_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(2670, 1200),
+        ..portrait_caps
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(1200, 2670, &landscape_caps, true).unwrap(),
+        Some(ext(1200, 2670)),
+    );
+
+    // Desktop (`honor_requested_extent = false`) keeps a fixed non-sentinel `current_extent`.
+    assert_eq!(
+        compute_swapchain_extent_for(2670, 1200, &portrait_caps, false).unwrap(),
+        Some(ext(1200, 2670)),
+    );
+    let desktop_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(800, 600),
+        ..portrait_caps
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(1280, 720, &desktop_caps, false).unwrap(),
+        Some(ext(800, 600)),
+    );
+
+    // `VUID-VkSwapchainCreateInfoKHR-imageExtent-01274` clamping below min and above max.
+    let bounded_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(1200, 2670),
+        min_image_extent: ext(64, 32),
+        max_image_extent: ext(1920, 1080),
+        ..Default::default()
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(16, 4000, &bounded_caps, true).unwrap(),
+        Some(ext(64, 1080)),
+    );
+    let portrait_capped = vk::SurfaceCapabilitiesKHR {
+        max_image_extent: ext(1200, 2670),
+        ..portrait_caps
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(2670, 1200, &portrait_capped, true).unwrap(),
+        Some(ext(1200, 1200)),
+    );
+    let sentinel_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(u32::MAX, u32::MAX),
+        ..bounded_caps
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(16, 4000, &sentinel_caps, false).unwrap(),
+        Some(ext(64, 1080)),
+    );
+
+    // Inverted `min_image_extent > max_image_extent` and zero `min_image_extent` never panic.
+    let inverted_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(1200, 2670),
+        min_image_extent: ext(2048, 0),
+        max_image_extent: ext(1024, 512),
+        ..Default::default()
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(500, 1, &inverted_caps, true).unwrap(),
+        Some(ext(1024, 1)),
+    );
+
+    // Zero `current_extent` or `max_image_extent` reports an occluded surface (`Ok(None)`).
+    for honor in [false, true] {
+        for occluded in [
+            vk::SurfaceCapabilitiesKHR { current_extent: ext(0, 0), ..portrait_caps },
+            vk::SurfaceCapabilitiesKHR { current_extent: ext(0, 2670), ..portrait_caps },
+            vk::SurfaceCapabilitiesKHR { current_extent: ext(1200, 0), ..portrait_caps },
+            vk::SurfaceCapabilitiesKHR { max_image_extent: ext(0, 2670), ..portrait_caps },
+            vk::SurfaceCapabilitiesKHR { max_image_extent: ext(1200, 0), ..portrait_caps },
+        ] {
+            assert_eq!(compute_swapchain_extent_for(2670, 1200, &occluded, honor).unwrap(), None);
+        }
+
+        // Zero requested dimensions are rejected with `InvalidArgument`.
+        assert!(matches!(
+            compute_swapchain_extent_for(0, 1200, &portrait_caps, honor),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            compute_swapchain_extent_for(2670, 0, &portrait_caps, honor),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            compute_swapchain_extent_for(0, 0, &portrait_caps, honor),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+    }
 }
 
 #[test]
@@ -442,13 +592,13 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
         view_formats: &[],
     }).expect("rt");
-    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::UNDEFINED);
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
     {
         let mut abandoned = device.create_command_encoder().expect("abandoned");
         abandoned.transition_texture(&tex, vk::ImageLayout::TRANSFER_SRC_OPTIMAL).expect("trans");
         drop(abandoned);
     }
-    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::UNDEFINED);
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
 
     // P2-2: mismatched render-pass attachment extents must be rejected.
     let small_tex = device.create_texture(&TextureDescriptor {
@@ -464,8 +614,8 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
         let mut bad_rp = device.create_command_encoder().expect("bad_rp");
         let res = bad_rp.begin_render_pass(&RenderPassDesc {
             color_attachments: &[
-                ColorAttachment { view: &view, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store } },
-                ColorAttachment { view: &small_view, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store } },
+                Some(ColorAttachment { view: &view, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store } }),
+                Some(ColorAttachment { view: &small_view, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store } }),
             ],
             depth_stencil_attachment: None,
         });
@@ -480,10 +630,10 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
     let mut enc = device.create_command_encoder().expect("enc");
     {
         let _rp = enc.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment {
+            color_attachments: &[Some(ColorAttachment {
                 view: &view, resolve_target: None,
                 ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
-            }],
+            })],
             depth_stencil_attachment: None,
         }).expect("begin_render_pass");
     }
@@ -560,14 +710,24 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
 fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
     let Some((_inst, _adapter, device, queue)) = try_open_device() else { return };
     let extent = Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
-    let tex = device.create_texture(&TextureDescriptor {
+    let desc: TextureDescriptor<_, &[TextureFormat]> = TextureDescriptor {
         label: Some("reordered_undef"),
         size: extent,
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
         format: TextureFormat::Rgba8Unorm,
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
         view_formats: &[],
-    }).expect("tex");
+    };
+    let backing = device.create_texture(&desc).expect("backing");
+    queue.submit(vec![]).expect("flush init");
+    device.poll(PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(5)) }).expect("poll init");
+    // SAFETY: `backing` stays alive for this test and is idle after the poll above.
+    #[allow(unsafe_code)]
+    let tex = unsafe {
+        device.texture_from_raw_with_layout(
+            backing.raw(), &desc, None, vk::ComponentMapping::default(), vk::ImageLayout::UNDEFINED,
+        )
+    };
     let view = tex.create_view(&TextureViewDescriptor::default()).expect("view");
     let readback = device.create_buffer(&BufferDescriptor {
         label: Some("reordered_rb"), size: 16 * 16 * 4,
@@ -579,10 +739,10 @@ fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
     let mut enc_later = device.create_command_encoder().expect("enc_later");
     {
         let _rp = enc_later.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment {
+            color_attachments: &[Some(ColorAttachment {
                 view: &view, resolve_target: None,
                 ops: Operations { load: LoadOp::Clear(Color::GREEN), store: StoreOp::Store },
-            }],
+            })],
             depth_stencil_attachment: None,
         }).expect("rp_later");
     }
@@ -595,10 +755,10 @@ fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
     let mut enc_earlier = device.create_command_encoder().expect("enc_earlier");
     {
         let _rp = enc_earlier.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment {
+            color_attachments: &[Some(ColorAttachment {
                 view: &view, resolve_target: None,
                 ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
-            }],
+            })],
             depth_stencil_attachment: None,
         }).expect("rp_earlier");
     }
@@ -644,10 +804,10 @@ fn live_vulkan_interleaved_multi_cb_batch_layout_fixups() {
     let mut enc0 = device.create_command_encoder().expect("enc0");
     {
         let _rp = enc0.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment {
+            color_attachments: &[Some(ColorAttachment {
                 view: &view, resolve_target: None,
                 ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
-            }],
+            })],
             depth_stencil_attachment: None,
         }).expect("rp0");
     }

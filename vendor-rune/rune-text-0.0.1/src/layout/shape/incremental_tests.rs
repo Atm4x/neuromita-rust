@@ -10,14 +10,15 @@
 use std::rc::Rc;
 
 use rune_core::tok::TextStyle;
-use skrifa::FontRef;
+use rune_font::{FontRef, Tag};
 
 use super::take_incremental_hits;
 use crate::atlas::AtlasGlyph;
 use crate::engine::breaker::splice::last_rebuilt_lines;
 use crate::engine::breaker::{MASK_PLACED, MaskEpochStamp, PackedMask};
-use crate::fonts::system_fonts::tests::make_test_font;
-use crate::fonts::trak::Trak;
+use crate::fonts::blob::FontBlob;
+use crate::fonts_tests::system_fonts::tests::make_test_font;
+use crate::fonts::trak::Traks;
 use crate::layout::cache::{CACHES_GAUGE, LAYOUTS_GAUGE};
 use crate::paragraphs::ParagraphLayout;
 use crate::paragraphs::keying::hints::fx_hash_bytes;
@@ -147,7 +148,11 @@ fn make_trak_font_system() -> TextSystem {
         &[(*b"STAT", minimal_stat_table()), (*b"trak", system_like_trak_table())],
     );
     let fr = FontRef::from_index(&bytes, 0).expect("valid synthetic trak SFNT");
-    assert!(Trak::of(&fr).is_some(), "synthetic font must carry STAT + trak");
+    assert!(fr.table_data(Tag::new(*b"STAT")).is_some() && fr.table_data(Tag::new(*b"trak")).is_some());
+    assert!(
+        Traks::new().has_trak(&FontBlob::from_vec(bytes.clone()), 0),
+        "synthetic font must carry STAT + trak"
+    );
     TextSystem::with_config(
         FontConfig::new()
             .with_font(bytes)
@@ -427,7 +432,7 @@ fn scaling_2k_vs_32k_bounded_work_and_warm_mask_preservation() {
 
         let mid = text.len() / 2;
         let mut next = text.clone();
-        next.insert_str(mid, "q");
+        next.insert(mid, 'q');
         let l1 = ts.layout_rich(&next, &[], style, 1.0, max_w);
         let (inc_hits, _) = take_incremental_hits();
         let d_analyzed = ts.engine_scratch.analyzer.analyzed_bytes() - before_analyzed;
@@ -494,7 +499,7 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
 
         let _ = take_incremental_hits();
         let mut edited = base.clone();
-        edited.insert_str(edited.len() / 2, "m");
+        edited.insert(edited.len() / 2, 'm');
         ts.supersede(sk0);
         // Pass 1: Taffy MinContent probe (Some(0.0)).
         let min_l = ts.layout_rich(&edited, &[], style, 1.0, Some(0.0));
@@ -558,7 +563,7 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
 
         let _ = take_incremental_hits();
         let mut p1_edit = p1.clone();
-        p1_edit.insert_str(p1_edit.len() / 2, "m");
+        p1_edit.insert(p1_edit.len() / 2, 'm');
         let doc1 = format!("{p0}\n{p1_edit}\n{p2}");
         let h1 = fx_hash_bytes(doc1.as_bytes());
         let edit_at = p0.len() + 1 + p1.len() / 2;
@@ -585,8 +590,18 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
         assert_eq!(inc_hits, 1, "ParagraphLayout mid-paragraph edit must hit incremental path");
 
         let mut cold = isolated_inter();
-        let l_cold = cold.layout_rich(&p1_edit, &[], style, 1.0, Some(280.0));
-        assert_layout_0ulp("paragraph_layout_mid_edit", &pl1.paragraphs[1].layout, &l_cold, &p1_edit, style.size);
+        let TextLayout::Paragraphs(cold_pl) =
+            cold.layout_text(&in1, true, 1.0, Some(280.0), Alignment::Start, None)
+        else {
+            panic!("expected cold ParagraphLayout");
+        };
+        assert_layout_0ulp(
+            "paragraph_layout_mid_edit",
+            &pl1.paragraphs[1].layout,
+            &cold_pl.paragraphs[1].layout,
+            &p1_edit,
+            style.size,
+        );
     }
 }
 
@@ -623,7 +638,7 @@ fn changing_text_or_hanging_indent_alongside_edit_never_reuses_stale_positions()
     // Subsequent edit at the new indentation hits incremental with 0-ULP parity.
     ts.end_commit();
     let mut edited2 = edited.clone();
-    edited2.insert_str(edited2.len() / 2, "m");
+    edited2.insert(edited2.len() / 2, 'm');
     let in2 = TextInput {
         text_indent: 4.0,
         hanging_indent: HangingIndent::Points(24.0),
@@ -752,7 +767,7 @@ fn make_calt_long_lookahead_system() -> TextSystem {
     let gsub = build_calt_long_lookahead_gsub(gid(b'A'), gid(b'Z'), gid(b'b'), gid(b'd'));
     let bytes = rebuild_sfnt(&base, &[*b"GPOS", *b"GDEF"], &[(*b"GSUB", gsub)]);
     let fr = FontRef::from_index(&bytes, 0).expect("valid synthetic calt SFNT");
-    assert!(fr.table_data(skrifa::Tag::new(b"GSUB")).is_some());
+    assert!(fr.table_data(Tag::new(*b"GSUB")).is_some());
     assert!(!crate::engine::incremental::face_is_window_safe(&bytes, 0), "calt ChainContext font must fail window-safe audit");
     let kerx_bytes = rebuild_sfnt(&base, &[*b"GSUB", *b"GPOS", *b"GDEF"], &[(*b"kerx", vec![0u8; 8])]);
     assert!(!crate::engine::incremental::face_is_window_safe(&kerx_bytes, 0), "AAT kerx font must fail window-safe audit");

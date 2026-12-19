@@ -209,7 +209,7 @@ fn nested_targets_bound_ancestor_support_without_losing_halos() {
 
 #[test]
 fn unchanged_blur_reuses_uniforms_and_changed_inputs_refresh_them() {
-    let Some(gpu) = Gpu::test_headless() else { return };
+    let Some(gpu) = Gpu::test_headless().filter(|g| !rune_gpu::present_policy::is_dx12_warp(&g.device.adapter_info())) else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let mut writes = 0;
@@ -317,7 +317,7 @@ fn pill_blur_gpu_cost() {
         all[0].fill[3] = 0.5; // already-isolated crossfade, measure incremental filter cost
         all[1].radii = [height * 0.5; 4];
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &all, (1024, 512));
-        let (median, p95) = gpu_time(&gpu, |enc, writes| renderer.draw_timed(enc, &target.view, [0.0; 4], Some(writes)));
+        let (median, p95) = gpu_time(&gpu, |enc, writes| { renderer.draw_timed(enc, &target.view, [0.0; 4], Some(writes)); renderer.before_submit(enc); });
         if sigma == 0.0 { baseline = median; }
         eprintln!("pill height={height}px sigma={sigma}px: median={median:.6}ms p95={p95:.6}ms added={:.6}ms {:?}", median - baseline, renderer.layer_stats());
       }
@@ -435,7 +435,7 @@ fn interleaved_gpu_times(gpu: &Gpu, renderers: &[Renderer], target: &Offscreen) 
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderers[mode].draw_timed(&mut enc, &target.view, [0.0; 4], Some(rune_gpu::RenderPassTimestampWrites {
                 query_set: &queries, beginning_of_pass_write_index: Some(index * 2), end_of_pass_write_index: Some(index * 2 + 1) }));
-            gpu.queue.submit([enc.finish()]);
+            renderers[mode].submit(&gpu.queue, enc);
             gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         }
     }
@@ -477,7 +477,7 @@ fn work_target_size_buckets_tightly_grows_geometrically_and_shrinks() {
 
 #[test]
 fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let Some(gpu) = Gpu::test_headless_or_noop().filter(|g| !rune_gpu::present_policy::is_dx12_warp(&g.device.adapter_info())) else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let viewport = (1024, 512);

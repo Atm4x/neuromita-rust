@@ -169,7 +169,7 @@ impl Host {
             let scale = l.window.scale_factor() as f32;
             begin_host_drag_out(self.gpu.as_ref(), l, self.app.rt(), &self.native_handle, scale, start);
         } else {
-            self.app.rt().drag_end_sink().borrow_mut().push((start.path, crate::DragOutcome::Cancelled));
+            self.app.rt().drag_end_sink().borrow_mut().push((start.path, rune_transfer::drag_out::DragOutcome::Cancelled));
         }
     }
 
@@ -203,13 +203,13 @@ pub(super) fn begin_host_drag_out(
     rt: &crate::runtime::RuntimeCore,
     native_handle: &crate::window::handle::WindowHandle,
     scale: f32,
-    start: crate::drag_out::DragOutStart,
+    start: rune_transfer::drag_out::DragOutStart,
 ) {
-    let source = gpu.map(|(gpu, renderer)| crate::drag_out::SnapshotSource {
+    let source = gpu.map(|(gpu, renderer)| crate::overlay::runtime_hooks::shell_presenters::SnapshotSource {
         gpu, renderer, size: (l.config.width, l.config.height), scale,
     });
     let handle = native_handle.clone();
-    crate::drag_out::begin_from(&l.window, rt, start, source, move || handle.send(WakeEvent::App));
+    crate::overlay::runtime_hooks::shell_presenters::drag_out_begin_from(&l.window, rt, start, source, move || handle.send(WakeEvent::App));
     l.apply_cursor_core(rt, false);
 }
 

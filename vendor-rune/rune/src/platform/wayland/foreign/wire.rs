@@ -12,13 +12,13 @@ use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
 use rune_core::fx::FxHashMap;
-use wayland_backend::client::{Backend, ObjectId};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-use wayland_protocols::xdg::foreign::zv2::client::zxdg_exported_v2::{self, ZxdgExportedV2};
-use wayland_protocols::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
+use rune_wayland::backend::{Backend, ObjectId};
+use rune_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_registry::WlRegistry;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_wayland::xdg::foreign::zv2::client::zxdg_exported_v2::{self, ZxdgExportedV2};
+use rune_wayland::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
 use winit::window::Window;
 
 use super::{Effect, Event, State, step};
@@ -236,6 +236,17 @@ impl Drop for Export {
     }
 }
 
+fn register_teardown() {
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Foreign,
+        mark_display_dead,
+    );
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Foreign,
+        shutdown,
+    );
+}
+
 pub(in crate::platform::wayland) fn window_focus_raw(
     display: RawDisplayHandle,
     window: RawWindowHandle,
@@ -247,6 +258,7 @@ pub(in crate::platform::wayland) fn window_focus_raw(
         FOCUSED.with(|f| if f.get() == Some(key) { f.set(None) });
         return;
     }
+    register_teardown();
     FOCUSED.with(|f| f.set(Some(key)));
     EXPORTS.with(|exports| {
         let mut exports = exports.borrow_mut();

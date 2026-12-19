@@ -32,25 +32,25 @@ use rune_core::com::{
     ComInterface, ComPtr, ComServer, Guid, HResult, base_from_slot, co_create,
     iunknown_vtbl_for_slot,
 };
-use windows_sys::Win32::Foundation::{
+use rune_win32::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HGLOBAL, TRUE,
 };
 #[cfg(feature = "png")]
-use windows_sys::Win32::Foundation::{POINT, SIZE};
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::Foundation::{POINT, SIZE};
+use rune_win32::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows_sys::Win32::System::Ole::{
+use rune_win32::Win32::System::Ole::{
     CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
     DROPEFFECT_NONE, DoDragDrop, OleInitialize, OleUninitialize,
 };
-use windows_sys::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows_sys::Win32::UI::Shell::{
+use rune_win32::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use rune_win32::Win32::UI::Shell::Common::ITEMIDLIST;
+use rune_win32::Win32::UI::Shell::{
     DSH_ALLOWDROPDESCRIPTIONTEXT, ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILIsParent,
     ILRemoveLastID, SHDRAGIMAGE,
 };
-use windows_sys::core::BOOL;
+use rune_win32::core::BOOL;
 
 use super::ole_com::{
     CLSID_DRAG_DROP_HELPER, IDragSourceHelper, IDragSourceHelper2, IDropSource, IDropSourceVtbl,
@@ -200,11 +200,11 @@ fn session(p: &Pending) -> Option<DragOutcome> {
                         data.as_raw(),
                     );
                     if hr.is_err() {
-                        windows_sys::Win32::Graphics::Gdi::DeleteObject(shdi.hbmpDragImage);
+                        rune_win32::Win32::Graphics::Gdi::DeleteObject(shdi.hbmpDragImage);
                     }
                 }
                 // The shell's own picture of the files, under the pointer.
-                None if !item.paths().is_empty() => {
+                None if !clean_win_paths(item.paths()).is_empty() => {
                     let _ = (helper.vtbl().InitializeFromWindow)(
                         helper.as_raw(),
                         ptr::null_mut(),
@@ -293,9 +293,10 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<ComPtr<IDataObject
             set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(text))?);
             has_text = true;
         }
+        let paths = clean_win_paths(item.paths());
         let mut has_url = false;
         let mut fallback_url: Option<String> = None;
-        if item.paths().is_empty()
+        if paths.is_empty()
             && let Some(url) = item.url_str()
             && write_url_formats(&data, url)
         {
@@ -306,7 +307,7 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<ComPtr<IDataObject
         let mut has_rtf = false;
         for (mime, bytes) in item.custom_data() {
             if !has_url
-                && item.paths().is_empty()
+                && paths.is_empty()
                 && mime_to_win_format(mime) == WinFormatKind::HDrop
                 && let Some(url) = crate::clipboard::uri_list::parse_first_url(bytes)
                 && write_url_formats(&data, &url)
@@ -361,8 +362,8 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<ComPtr<IDataObject
             }
         }
         if !has_text {
-            if let Some(first) = item.paths().first() {
-                set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(&native(first)))?);
+            if let Some(first) = paths.first() {
+                set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(first))?);
             } else if let Some(url) = &fallback_url {
                 set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(url))?);
             }
@@ -379,8 +380,9 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<ComPtr<IDataObject
 unsafe fn data_object(item: &DragItem) -> Option<ComPtr<IDataObject>> {
     // SAFETY: each ID list made here is freed before returning; the data object copies them.
     unsafe {
+        let paths = clean_win_paths(item.paths());
         let full: Vec<*mut ITEMIDLIST> =
-            item.paths().iter().map(|f| ILCreateFromPathW(wide(&native(f)).as_ptr())).collect();
+            paths.iter().map(|f| ILCreateFromPathW(wide(f).as_ptr())).collect();
         let shell = if !full.is_empty() && full.iter().all(|p| !p.is_null()) {
             let parent = ILClone(full[0]);
             let ok = !parent.is_null()
@@ -395,28 +397,33 @@ unsafe fn data_object(item: &DragItem) -> Option<ComPtr<IDataObject>> {
         for f in full.into_iter().filter(|p| !p.is_null()) { ILFree(f); }
         if let Some(data) = shell { return Some(data); }
         let data = create_shell_data_object(ptr::null(), &[])?;
-        if !item.paths().is_empty() { set(&data, CF_HDROP, drop_files(item)?); }
+        if !paths.is_empty() { set(&data, CF_HDROP, drop_files(item)?); }
         Some(data)
     }
 }
 
-/// A `CF_HDROP` medium: `DROPFILES` and the paths, each NUL-terminated, then one more NUL.
+/// A `CF_HDROP` medium: `DROPFILES` and the sanitized paths, each NUL-terminated, then one more
+/// NUL. Returns `None` if no valid paths remain.
 fn drop_files(item: &DragItem) -> Option<HGLOBAL> {
+    let paths = clean_win_paths(item.paths());
+    if paths.is_empty() {
+        return None;
+    }
     // DROPFILES: pFiles, pt, fNC, fWide.
     let header: [u32; 5] = [20, 0, 0, 0, 1];
     let mut bytes: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
     // Encode each path's UTF-16 units straight into the medium, with no per-path or whole-list
     // `u16` buffer in between.
-    for f in item.paths() {
-        bytes.extend(native(f).encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    for f in &paths {
+        bytes.extend(f.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
     }
     bytes.extend_from_slice(&0u16.to_le_bytes());
     hglobal(&bytes)
 }
 
 pub(super) fn hglobal(bytes: &[u8]) -> Option<HGLOBAL> {
-    use windows_sys::Win32::Foundation::GlobalFree;
-    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use rune_win32::Win32::Foundation::GlobalFree;
+    use rune_win32::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock};
     // SAFETY: a new zeroed movable block of at least 1 byte (Windows refuses to lock a 0-byte
     // GMEM_MOVEABLE handle), filled while locked and freed if locking fails.
     unsafe {
@@ -453,8 +460,55 @@ unsafe fn set(data: &ComPtr<IDataObject>, format: u16, medium: HGLOBAL) {
     // SAFETY: a valid format and an HGLOBAL medium the call takes ownership of on success.
     if unsafe { (data.vtbl().SetData)(data.as_raw(), &format, &stg, TRUE) }.is_err() {
         // SAFETY: `SetData` failed, so ownership of `medium` remained with the caller.
-        unsafe { windows_sys::Win32::Foundation::GlobalFree(medium); }
+        unsafe { rune_win32::Win32::Foundation::GlobalFree(medium); }
     }
+}
+
+/// Maximum byte size accepted for a 32-bit BGRA Win32 drag-image DIB section (64 MiB).
+#[cfg(any(test, feature = "png"))]
+const MAX_DRAG_IMAGE_DIB_BYTES: usize = 64 * 1024 * 1024;
+
+/// Validates `width` x `height` for a top-down 32-bit BGRA DIB section and computes its clamped
+/// pointer hotspot offset.
+///
+/// Returns `(bi_width, height, bi_height, byte_len, (offset_x, offset_y))`, where `bi_height` is
+/// `-height` for a top-down DIB.
+#[cfg(any(test, feature = "png"))]
+fn drag_image_dib_layout(
+    width: u32,
+    height: u32,
+    picture: &DragImage,
+    bounds: [f32; 4],
+    press: (f32, f32),
+    scale: f32,
+) -> Option<(i32, i32, i32, usize, (i32, i32))> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w = i32::try_from(width).ok()?;
+    let h = i32::try_from(height).ok()?;
+    let neg_h = h.checked_neg()?;
+    let w_usize = usize::try_from(w).ok()?;
+    let h_usize = usize::try_from(h).ok()?;
+    let byte_len = w_usize.checked_mul(h_usize)?.checked_mul(4)?;
+    if byte_len > MAX_DRAG_IMAGE_DIB_BYTES {
+        return None;
+    }
+    let eff_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let [fx, fy, fw, fh] = picture.frame(bounds, press, (w as f32 / eff_scale, h as f32 / eff_scale));
+    let clamp_axis = |origin: f32, extent: f32, cursor: f32, limit: i32| -> i32 {
+        if !origin.is_finite() || !extent.is_finite() || !cursor.is_finite() {
+            return 0;
+        }
+        let scaled = ((cursor - origin) / extent.max(1.0)) * limit as f32;
+        if scaled.is_finite() {
+            (scaled.round().clamp(0.0, limit as f32) as i32).clamp(0, limit)
+        } else {
+            0
+        }
+    };
+    let offset = (clamp_axis(fx, fw, press.0, w), clamp_axis(fy, fh, press.1, h));
+    Some((w, h, neg_h, byte_len, offset))
 }
 
 /// The picture as the drag image manager takes it: a top-down 32-bit DIB of premultiplied BGRA,
@@ -462,22 +516,28 @@ unsafe fn set(data: &ComPtr<IDataObject>, format: u16, medium: HGLOBAL) {
 #[cfg(feature = "png")]
 fn drag_image(picture: &DragImage, start: &DragOutStart, scale: f32) -> Option<SHDRAGIMAGE> {
     let rgba = rune_image::png_rgba8(picture.png_data()).ok()?;
-    let (w, h) = (rgba.width() as i32, rgba.height() as i32);
-    let [fx, fy, fw, fh] = picture.frame(start.bounds, start.press, (w as f32 / scale, h as f32 / scale));
-    let offset = POINT {
-        x: (((start.press.0 - fx) / fw.max(1.0)) * w as f32).round().clamp(0.0, w as f32) as i32,
-        y: (((start.press.1 - fy) / fh.max(1.0)) * h as f32).round().clamp(0.0, h as f32) as i32,
-    };
-    use windows_sys::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS};
+    let (w, h, neg_h, byte_len, (ox, oy)) =
+        drag_image_dib_layout(rgba.width(), rgba.height(), picture, start.bounds, start.press, scale)?;
+    if rgba.as_raw().len() != byte_len {
+        return None;
+    }
+    let offset = POINT { x: ox, y: oy };
+    use rune_win32::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject};
     // SAFETY: a plain C struct, all zeroes valid.
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
-    info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
+    info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: neg_h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
     let mut bits: *mut c_void = ptr::null_mut();
-    // SAFETY: a DIB section of w x h 32-bit pixels, which `bits` then points into.
+    // SAFETY: a DIB section of validated w x h 32-bit pixels (top-down via neg_h), which `bits` then points into.
     let bitmap = unsafe { CreateDIBSection(ptr::null_mut(), &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0) };
-    if bitmap.is_null() || bits.is_null() { return None; }
-    // SAFETY: the section holds exactly w * h * 4 bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize) };
+    if bitmap.is_null() { return None; }
+    if bits.is_null() {
+        // SAFETY: `CreateDIBSection` returned a non-null `HBITMAP` without a backing pixel buffer.
+        unsafe { DeleteObject(bitmap); }
+        return None;
+    }
+    // SAFETY: `drag_image_dib_layout` validated `byte_len == w * h * 4 <= MAX_DRAG_IMAGE_DIB_BYTES`,
+    // matching the backing buffer of the 32-bit `CreateDIBSection` returned above.
+    let out = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), byte_len) };
     for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(rgba.pixels()) {
         let a = u32::from(p[3]);
         let pre = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
@@ -542,6 +602,19 @@ pub(super) fn wide(s: &str) -> Vec<u16> { rune_core::text::encode_wide_nul(s) }
 
 /// A path as the shell parses it: backslashes.
 fn native(path: &std::path::Path) -> String { path_text(path).replace('/', "\\") }
+
+/// Converts `paths` via [`native`] and drops empty entries or entries containing an interior NUL
+/// (which would split into extra items inside a double-NUL-terminated `CF_HDROP` list or truncate
+/// `ILCreateFromPathW`).
+fn clean_win_paths(paths: &[std::path::PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter_map(|f| {
+            let s = native(f);
+            (!s.is_empty() && !s.contains('\0')).then_some(s)
+        })
+        .collect()
+}
 
 /// Ends the drag when the left button comes up, cancels it on Escape; the system's cursors.
 #[repr(C)]

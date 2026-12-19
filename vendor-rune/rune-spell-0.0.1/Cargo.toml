@@ -19,18 +19,17 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Platform spell checking for Rune: Windows ISpellChecker, macOS NSSpellChecker, Linux Hunspell via spellbook, and lazy browser spell.wasm."
+description = "Platform spell checking for Rune: Windows ISpellChecker, macOS NSSpellChecker, Linux Hunspell via rune-hunspell, and lazy browser spell.wasm."
 readme = false
 license = "MIT"
 
 [features]
 default = ["hunspell"]
 hunspell = [
-    "dep:spellbook",
-    "dep:icu_properties",
+    "dep:rune-hunspell",
+    "dep:rune-unicode",
     "dep:js-sys",
     "dep:wasm-bindgen",
-    "dep:wasm-bindgen-futures",
     "dep:web-sys",
 ]
 
@@ -45,13 +44,11 @@ path = '..\procwatch'
 path = '..\rune-core'
 default-features = false
 
-[dev-dependencies]
-spellbook = "0.4"
+[dev-dependencies.rune-hunspell]
+path = '..\rune-hunspell'
 
-[dev-dependencies.icu_properties]
-version = "2.3"
-features = ["compiled_data"]
-default-features = false
+[dev-dependencies.rune-unicode]
+path = '..\rune-unicode'
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"
@@ -59,10 +56,6 @@ optional = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
 version = "0.2"
-optional = true
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen-futures]
-version = "0.4"
 optional = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
@@ -81,56 +74,23 @@ features = [
 ]
 optional = true
 
-[target.'cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.icu_properties]
-version = "2.3"
-features = ["compiled_data"]
-optional = true
-default-features = false
-
-[target.'cfg(target_os = "linux")'.dependencies.spellbook]
-version = "0.4"
+[target.'cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.rune-unicode]
+path = '..\rune-unicode'
 optional = true
 
-[target.'cfg(target_os = "macos")'.dependencies.block2]
-version = "0.6"
+[target.'cfg(target_os = "linux")'.dependencies.rune-hunspell]
+path = '..\rune-hunspell'
+optional = true
 
-[target.'cfg(target_os = "macos")'.dependencies.objc2]
-version = "0.6"
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
-version = "0.3"
+[target.'cfg(target_os = "macos")'.dependencies.rune-objc]
+path = '..\rune-objc'
 features = [
-    "std",
-    "block2",
-    "NSSpellChecker",
+    "app-kit",
+    "foundation",
 ]
-default-features = false
 
-[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
-version = "0.3"
-features = [
-    "std",
-    "NSArray",
-    "NSDictionary",
-    "NSEnumerator",
-    "NSObject",
-    "NSOrthography",
-    "NSRange",
-    "NSString",
-    "NSTextCheckingResult",
-    "NSUserDefaults",
-    "NSValue",
-]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
-version = "0.61"
-features = [
-    "Win32_Foundation",
-    "Win32_Globalization",
-    "Win32_System_Com",
-    "Win32_System_LibraryLoader",
-]
+[target.'cfg(target_os = "windows")'.dependencies.rune-win32]
+path = '..\rune-win32'
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -167,3 +127,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

@@ -32,6 +32,11 @@ path = "src/lib.rs"
 path = '..\rune-gpu'
 default-features = false
 
+[target.'cfg(target_vendor = "apple")'.dev-dependencies.rune-gpu]
+path = '..\rune-gpu'
+features = ["metal-backend"]
+default-features = false
+
 [lints.clippy]
 assertions_on_constants = "allow"
 await_holding_lock = "deny"
@@ -67,3 +72,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

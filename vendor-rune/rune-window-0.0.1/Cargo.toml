@@ -27,24 +27,28 @@ license = "MIT"
 default = []
 macos = []
 wayland = [
-    "dep:wayland-client",
-    "dep:wayland-backend",
-    "dep:wayland-protocols",
+    "wayland-core",
+    "wayland-full",
 ]
-wayland-dlopen = [
-    "wayland",
-    "wayland-backend/dlopen",
+wayland-core = [
+    "dep:rune-wayland",
+    "rune-wayland/wayland-core",
+]
+wayland-dlopen = ["wayland"]
+wayland-full = [
+    "dep:rune-wayland",
+    "rune-wayland/wayland",
 ]
 web = [
     "dep:wasm-bindgen",
     "dep:js-sys",
     "dep:web-sys",
 ]
-windows = ["dep:windows-sys"]
+windows = ["dep:rune-win32"]
 x11 = [
-    "rune-core/x11",
-    "dep:libloading",
-    "xkbcommon-dl/x11",
+    "dep:rune-x11",
+    "dep:rune-unix",
+    "rune-xkb/x11",
 ]
 
 [lib]
@@ -52,40 +56,33 @@ name = "rune_window"
 path = "src/lib.rs"
 
 [dependencies]
-bitflags = "2"
 raw-window-handle = "0.6"
+
+[dependencies.rune-alloc]
+path = '..\rune-alloc'
 
 [dependencies.rune-core]
 path = '..\rune-core'
 default-features = false
 
-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies]
-xkbcommon-dl = "0.4.2"
-
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies.libc]
 version = "0.2.191"
 
-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies.libloading]
-version = "0.8"
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies.rune-unix]
+path = '..\rune-unix'
 optional = true
 
-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies.wayland-backend]
-version = "0.3"
-features = ["client_system"]
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies.rune-wayland]
+path = '..\rune-wayland'
+optional = true
+default-features = false
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies.rune-x11]
+path = '..\rune-x11'
 optional = true
 
-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies.wayland-client]
-version = "0.31"
-optional = true
-
-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies.wayland-protocols]
-version = "0.32"
-features = [
-    "client",
-    "staging",
-    "unstable",
-]
-optional = true
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies.rune-xkb]
+path = '..\rune-xkb'
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.js-sys]
 version = "0.3"
@@ -129,133 +126,16 @@ features = [
 ]
 optional = true
 
-[target.'cfg(target_os = "macos")'.dependencies.block2]
-version = "0.6"
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2]
-version = "0.6"
-features = ["relax-sign-encoding"]
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
-version = "0.3"
+[target.'cfg(target_os = "macos")'.dependencies.rune-objc]
+path = '..\rune-objc'
 features = [
-    "std",
-    "bitflags",
-    "block2",
-    "objc2-core-foundation",
-    "objc2-core-graphics",
-    "NSAppearance",
-    "NSApplication",
-    "NSBitmapImageRep",
-    "NSButton",
-    "NSColor",
-    "NSControl",
-    "NSCursor",
-    "NSEvent",
-    "NSGraphics",
-    "NSGraphicsContext",
-    "NSImage",
-    "NSImageRep",
-    "NSMenu",
-    "NSMenuItem",
-    "NSOpenGLView",
-    "NSResponder",
-    "NSRunningApplication",
-    "NSScreen",
-    "NSTextInputClient",
-    "NSTextInputContext",
-    "NSTrackingArea",
-    "NSView",
-    "NSWindow",
-    "NSWindowScripting",
-    "NSWindowTabGroup",
+    "app-kit",
+    "core-graphics",
+    "foundation",
 ]
-default-features = false
 
-[target.'cfg(target_os = "macos")'.dependencies.objc2-core-foundation]
-version = "0.3"
-features = [
-    "std",
-    "bitflags",
-    "block2",
-    "CFArray",
-    "CFBase",
-    "CFData",
-    "CFDate",
-    "CFCGTypes",
-    "CFRunLoop",
-    "CFString",
-    "CFUUID",
-    "objc2",
-]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-core-graphics]
-version = "0.3"
-features = [
-    "std",
-    "libc",
-    "CGDirectDisplay",
-    "CGDisplayConfiguration",
-    "CGDisplayFade",
-    "CGError",
-    "CGRemoteOperation",
-    "CGWindowLevel",
-    "objc2",
-]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
-version = "0.3"
-features = [
-    "std",
-    "bitflags",
-    "block2",
-    "NSArray",
-    "NSAttributedString",
-    "NSData",
-    "NSDictionary",
-    "NSEnumerator",
-    "NSGeometry",
-    "NSKeyValueObserving",
-    "NSNotification",
-    "NSObjCRuntime",
-    "NSObject",
-    "NSPathUtilities",
-    "NSProcessInfo",
-    "NSRange",
-    "NSRunLoop",
-    "NSString",
-    "NSThread",
-    "NSValue",
-    "objc2-core-foundation",
-]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
-version = "0.61"
-features = [
-    "Win32_Devices_HumanInterfaceDevice",
-    "Win32_Foundation",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Gdi",
-    "Win32_Security",
-    "Win32_System_Com",
-    "Win32_System_LibraryLoader",
-    "Win32_System_SystemInformation",
-    "Win32_System_SystemServices",
-    "Win32_System_Threading",
-    "Win32_UI_Accessibility",
-    "Win32_UI_Controls",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Input",
-    "Win32_UI_Input_Ime",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Input_Pointer",
-    "Win32_UI_Input_Touch",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-]
+[target.'cfg(target_os = "windows")'.dependencies.rune-win32]
+path = '..\rune-win32'
 optional = true
 
 [lints.clippy]
@@ -293,3 +173,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

@@ -513,7 +513,7 @@ impl Host {
         let dib = Dib::new(capacity.0, capacity.1)?;
         crate::render::cpu_boot::attach_text(&mut self.app.rt_mut().text.atlas);
         Some((
-            Prefault::start(dib, size.1),
+            Prefault::start(dib, size),
             capacity,
             CpuPainter::new(crate::window::cpu_first::painter_threads()),
         ))
@@ -527,7 +527,7 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         window: Arc<Window>,
-        a11y: Option<crate::a11y::Adapter>,
+        a11y: Option<crate::a11y_host::Adapter>,
         a11y_start: native::A11yStart,
         frame: Option<crate::platform::win32::CustomFrame>,
         cloak: crate::platform::win32::Cloak,
@@ -595,7 +595,7 @@ impl Host {
                 .aspect_ratio
                 .and_then(|r| crate::platform::win32::AspectRatio::install(&window, r));
             let native_views = {
-                let nv = crate::native_view::windows::NativeViews::default();
+                let nv = crate::window::shell_hooks::WindowsNativeViews::default();
                 let handle = self.native_handle.clone();
                 nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
                 nv

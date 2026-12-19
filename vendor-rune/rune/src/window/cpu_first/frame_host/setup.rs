@@ -18,7 +18,7 @@ pub(in crate::window) struct CpuWinInit {
 pub(in crate::window) fn install_cpu_win(
     host: &mut Host,
     window: Arc<Window>,
-    a11y: Option<crate::a11y::Adapter>,
+    a11y: Option<crate::a11y_host::Adapter>,
     native: Native,
     init: CpuWinInit,
 ) {
@@ -51,7 +51,7 @@ pub(in crate::window) fn install_cpu_win(
     host.native_handle.set_win32_hwnd(&window);
     #[cfg(target_os = "linux")]
     if let Some(app_id) = host.app_id.as_deref() {
-        crate::taskbar::linux::register_window_app_id(u64::from(window.id()), app_id);
+        crate::window::shell_hooks::taskbar_register_window_app_id(u64::from(window.id()), app_id);
     }
     let nh = &host.native_handle.native;
     nh.number.store(

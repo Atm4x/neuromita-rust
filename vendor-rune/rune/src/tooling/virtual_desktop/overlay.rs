@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::desktop::Slot;
 use crate::desktop::displays::VirtualDesktop;

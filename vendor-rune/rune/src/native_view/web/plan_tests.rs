@@ -2,7 +2,7 @@
 //! CSS `clip-path` occlusion masks, document-mode vertical offsets, z-index stacking, and the
 //! Rust <-> `bridge.js` JSON focus/sync contract.
 
-use serde_json::json;
+use rune_json::json;
 
 use crate::{Color, Cx, El, Env, NativeView, NativeViewDraw, Occluder, Runtime, ScrollSpec, col, el};
 
@@ -23,21 +23,21 @@ fn make_draw(
     inert: bool,
     occluders: Vec<Occluder>,
 ) -> NativeViewDraw {
-    NativeViewDraw {
-        id: rune_motion::NodeId(1),
-        view_id: view.id(),
+    NativeViewDraw::from_parts(
+        rune_motion::NodeId(1),
+        view.id(),
         rect,
         clip,
         radius,
-        continuous: false,
+        false,
         opacity,
-        placement: crate::NativeViewPlacement::Above,
+        crate::NativeViewPlacement::Above,
         inert,
-        ignores_invert_colors: true,
+        true,
         occluders,
-        weak: view.downgrade(),
-        punch_at: None,
-    }
+        view.downgrade(),
+        None,
+    )
 }
 
 #[test]
@@ -85,12 +85,12 @@ fn document_mode_offset_shifts_clip_frame_without_shifting_local_cutouts() {
     // Band-relative coordinates at 2x scale: host at [40, 100, 200, 120]px -> [20, 50, 100, 60] CSS.
     // Non-modal popover occluder at [60, 120, 80, 40]px -> [30, 60, 40, 20] CSS, which is
     // [10, 10, 40, 20] in clip-local coordinates regardless of document scroll offset.
-    let occ = Occluder {
-        rect: [60.0, 120.0, 80.0, 40.0],
-        radii: [0.0; 4],
-        alpha: 1.0,
-        color: Some(Color::WHITE),
-    };
+    let occ = Occluder::from_parts(
+        [60.0, 120.0, 80.0, 40.0],
+        [0.0; 4],
+        1.0,
+        Some(Color::WHITE),
+    );
     let draw = make_draw(&slot, [40.0, 100.0, 200.0, 120.0], None, 0.0, 1.0, false, vec![occ]);
 
     let plan = WebSlotPlan::from_draw(&draw, 2.0, 640.0, 1).expect("document draw");
@@ -125,18 +125,18 @@ fn css_clip_path_covers_none_square_rounded_overlapping_and_fully_occluded() {
 
     // 4. Overlapping cutouts -> nonzero disjoint visible rectangles (never parity-inverting).
     let slot = NativeView::new();
-    let occ_a = Occluder {
-        rect: [20.0, 20.0, 50.0, 50.0],
-        radii: [0.0; 4],
-        alpha: 1.0,
-        color: Some(Color::WHITE),
-    };
-    let occ_b = Occluder {
-        rect: [40.0, 30.0, 50.0, 50.0],
-        radii: [0.0; 4],
-        alpha: 1.0,
-        color: Some(Color::WHITE),
-    };
+    let occ_a = Occluder::from_parts(
+        [20.0, 20.0, 50.0, 50.0],
+        [0.0; 4],
+        1.0,
+        Some(Color::WHITE),
+    );
+    let occ_b = Occluder::from_parts(
+        [40.0, 30.0, 50.0, 50.0],
+        [0.0; 4],
+        1.0,
+        Some(Color::WHITE),
+    );
     let draw = make_draw(
         &slot,
         [0.0, 0.0, 100.0, 100.0],
@@ -152,12 +152,12 @@ fn css_clip_path_covers_none_square_rounded_overlapping_and_fully_occluded() {
     assert!(!plan.fully_occluded);
 
     // 5. Full cover -> fully_occluded + inset(50%).
-    let full = Occluder {
-        rect: [0.0, 0.0, 100.0, 100.0],
-        radii: [0.0; 4],
-        alpha: 1.0,
-        color: Some(Color::WHITE),
-    };
+    let full = Occluder::from_parts(
+        [0.0, 0.0, 100.0, 100.0],
+        [0.0; 4],
+        1.0,
+        Some(Color::WHITE),
+    );
     let covered = make_draw(&slot, [0.0, 0.0, 100.0, 100.0], None, 0.0, 1.0, false, vec![full]);
     let covered_plan = WebSlotPlan::from_draw(&covered, 1.0, 0.0, 1).expect("covered");
     assert!(covered_plan.fully_occluded);
@@ -182,7 +182,7 @@ fn build_frame_plan_deduplicates_last_winner_and_assigns_stacking_order_and_json
     assert_eq!(plans[1].clip_frame, [30.0, 20.0, 80.0, 40.0]);
     assert_eq!(plans[1].z_index, 2);
 
-    let parsed: serde_json::Value = serde_json::from_str(&to_json(&plans)).expect("valid json");
+    let parsed = rune_json::parse_owned(&to_json(&plans)).expect("valid json");
     let arr = parsed.as_array().expect("json array");
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["id"], b.id().get().to_string());
@@ -257,25 +257,25 @@ fn runtime_scroll_and_non_modal_overlay_produce_web_slot_plan_with_clip_and_cuto
 fn focus_command_and_event_json_contract_round_trips() {
     let view = NativeViewId::from_raw(42).expect("non-zero id");
 
-    let enter_fwd: serde_json::Value = serde_json::from_str(&responder_command_json(
+    let enter_fwd = rune_json::parse_owned(&responder_command_json(
         ResponderCommand::Enter { view, dir: FocusDir::Forward, seq: 7 },
     ))
     .expect("enter forward json");
     assert_eq!(enter_fwd, json!({ "kind": "enter", "id": "42", "backward": false, "seq": 7 }));
 
-    let enter_bwd: serde_json::Value = serde_json::from_str(&responder_command_json(
+    let enter_bwd = rune_json::parse_owned(&responder_command_json(
         ResponderCommand::Enter { view, dir: FocusDir::Backward, seq: 8 },
     ))
     .expect("enter backward json");
     assert_eq!(enter_bwd, json!({ "kind": "enter", "id": "42", "backward": true, "seq": 8 }));
 
-    let reclaim_one: serde_json::Value = serde_json::from_str(&responder_command_json(
+    let reclaim_one = rune_json::parse_owned(&responder_command_json(
         ResponderCommand::Reclaim { view: Some(view) },
     ))
     .expect("reclaim one json");
     assert_eq!(reclaim_one, json!({ "kind": "reclaim", "id": "42" }));
 
-    let reclaim_any: serde_json::Value = serde_json::from_str(&responder_command_json(
+    let reclaim_any = rune_json::parse_owned(&responder_command_json(
         ResponderCommand::Reclaim { view: None },
     ))
     .expect("reclaim any json");

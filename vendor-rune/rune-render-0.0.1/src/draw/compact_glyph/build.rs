@@ -307,6 +307,34 @@ impl CompactGlyphState {
         matches!(self, Self::Unsupported)
     }
 
+    #[cfg(not(any(feature = "uber-shaders", test)))]
+    #[inline]
+    pub(crate) fn flat_shadows(&self) -> Option<&crate::draw::flat_shadows::FlatShadows> {
+        match self {
+            Self::Inactive(p) => p.flat_shadows.as_ref(),
+            Self::Active(cg) => cg.plan.flat_shadows.as_ref(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Building(job) => job.plan.flat_shadows.as_ref(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::ActiveBuilding { gpu, .. } => gpu.plan.flat_shadows.as_ref(),
+            Self::Unsupported => None, // Rejected up front in `Renderer::try_create_warm`.
+        }
+    }
+
+    #[cfg(not(any(feature = "uber-shaders", test)))]
+    #[inline]
+    pub(crate) fn flat_shadows_slot_mut(&mut self) -> Option<&mut Option<crate::draw::flat_shadows::FlatShadows>> {
+        match self {
+            Self::Inactive(p) => Some(&mut p.flat_shadows),
+            Self::Active(cg) => Some(&mut cg.plan.flat_shadows),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Building(job) => Some(&mut job.plan.flat_shadows),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::ActiveBuilding { gpu, .. } => Some(&mut gpu.plan.flat_shadows),
+            Self::Unsupported => None,
+        }
+    }
+
     /// Pure lifecycle transition function enforcing single-state invariants, non-blocking worker
     /// retirement, and wide-repair effects whenever active `wide_skipped` ranges are torn down.
     pub fn step(&mut self, event: CompactLifecycleEvent) -> Effects<CompactLifecycleEffect> {
@@ -668,7 +696,7 @@ pub(super) fn spawn_compact_glyph_build(
         .name("rune-compact-glyph".into())
         .spawn(move || {
             #[cfg(target_vendor = "apple")]
-            let built = objc2::rc::autoreleasepool(|_| {
+            let built = rune_objc::autoreleasepool(|| {
                 run_compact_glyph_build(
                     &device,
                     uber_key,

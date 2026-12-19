@@ -1,21 +1,20 @@
 //! Per-glyph outline strokes and drop-shadow masks, rasterized into the alpha atlas via
-//! `path_stroke`'s stroker and `icon::aaa`'s analytic scan converter, with separable 1D
+//! `path_stroke`'s stroker and `rune_svg::aaa`'s analytic scan converter, with separable 1D
 //! Gaussian blur for soft shadows.
 
 use std::cell::{RefCell, RefMut};
 
-use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::{FontRef, GlyphId, MetadataProvider};
+use rune_font::{F2Dot14, FontRef, GlyphId, GlyphScratch, OutlineSink};
+use rune_svg::aaa::{self, Rule};
 use rune_svg::{Cap, Join, Transform};
 
 use super::synthetic_bold;
 use crate::atlas::fill::Residency;
-use crate::atlas::glyph_emit::{Face, GLIDE_PHASES, Placed, atlas_quad, place};
-use crate::icon::aaa::{self, Rule};
+use crate::atlas::place::{Face, GLIDE_PHASES, Placed, atlas_quad, place};
 use crate::path_stroke::{PathBuf, PathBuilder, PathStroker, Stroke};
 use crate::raster::coretext_match;
-use crate::{ATLAS_SIZE, GlyphKey, GlyphQuad, Rasterized, TextSystem};
+use super::RasterState;
+use crate::{ATLAS_SIZE, Atlas, FontSmoothing, GlyphKey, GlyphQuad, Rasterized};
 
 struct StrokerScratchGuard<'a>(RefMut<'a, PathStroker>);
 
@@ -43,48 +42,13 @@ pub(crate) fn shrink_idle_scratch() {
 
 /// Glyph key tag for a stroked outline mask (`GlyphEffect::Stroke`).
 /// Disjoint from CoreGraphics (`0x00..=0x07`), Windfoil (`0x40..`), and DirectWrite (`0x80..`).
-pub(crate) const STROKE_KEY: u8 = 0x20;
-/// Glyph key tag for a drop-shadow mask (`GlyphEffect::Shadow`).
-pub(crate) const SHADOW_KEY: u8 = 0x21;
+pub use rune_text_types::raster::GlyphEffect;
 
 /// Maximum single-glyph mask dimension (px) rasterized for a stroke or blurred shadow so extreme
 /// font sizes never exhaust an atlas page.
 const MAX_EFFECT_DIM: u32 = 1024;
 /// Maximum Gaussian blur standard deviation in device pixels (matching `El::blur` / 2x `32pt`).
 const MAX_SIGMA_PX: f32 = 32.0;
-
-/// Per-glyph mask effect rasterized into the alpha atlas (`TextSystem::set_glyph_effect`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[doc(hidden)]
-pub enum GlyphEffect {
-    /// Stroked glyph outline expanding `width_px` device pixels outward from the contour (centred
-    /// stroke width `2.0 * width_px` with round joins and caps) so drawing it behind the fill
-    /// yields a crisp `width_px` outline with no interior seam.
-    Stroke { width_px: f32 },
-    /// Glyph silhouette (unioned with `stroke_px` when positive), optionally blurred by CSS blur
-    /// radius `blur_px` (`sigma = blur_px * 0.5`).
-    Shadow { stroke_px: f32, blur_px: f32 },
-}
-
-impl GlyphEffect {
-    pub(crate) fn key_bits(self) -> (u8, u32) {
-        match self {
-            GlyphEffect::Stroke { width_px } => (STROKE_KEY, u32::from(quantize_px(width_px)) << 16),
-            GlyphEffect::Shadow { stroke_px, blur_px } => {
-                let s = u32::from(quantize_px(stroke_px));
-                let b = u32::from(quantize_px(blur_px));
-                (SHADOW_KEY, (s << 16) | b)
-            }
-        }
-    }
-}
-
-/// Quantizes a non-negative device-pixel radius/width to 1/16th px steps so sub-ulp float noise
-/// hits the same atlas cache entry.
-#[inline]
-fn quantize_px(px: f32) -> u16 {
-    if !px.is_finite() || px <= 0.0 { 0 } else { (px * 16.0).round().clamp(1.0, 65535.0) as u16 }
-}
 
 struct SkiaPen {
     lean: f32,
@@ -100,7 +64,7 @@ impl SkiaPen {
     }
 }
 
-impl OutlinePen for SkiaPen {
+impl OutlineSink for SkiaPen {
     fn move_to(&mut self, x: f32, y: f32) {
         self.any = true;
         let (x, y) = self.map(x, y);
@@ -142,11 +106,12 @@ fn glyph_path(
     shift_y: f32,
     skew: u8,
 ) -> Option<PathBuf> {
-    let g = font.outline_glyphs().get(GlyphId::new(glyph as u32))?;
-    let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+    let upem = font.head().ok()?.units_per_em;
+    let location: Vec<F2Dot14> = coords.iter().map(|&c| F2Dot14::from_raw(c)).collect();
     let lean = if skew == 0 { 0.0 } else { (skew as f32).to_radians().tan() };
     let mut pen = SkiaPen { lean, phase_x, shift_y, pb: PathBuilder::new(), any: false };
-    g.draw(DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&location)), &mut pen).ok()?;
+    let mut scratch = GlyphScratch::new();
+    font.outline_glyph_scaled(GlyphId::new(glyph), &location, ppem / f32::from(upem), &mut scratch, &mut pen).ok()?;
     if !pen.any {
         return None;
     }
@@ -382,11 +347,13 @@ fn bitmap_or_color_alpha(
     Some((alpha, w, h, at.left, at.top))
 }
 
-impl TextSystem {
+impl RasterState {
     /// Rasterizes (once) and appends one stroked or shadowed glyph mask into `out`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_effect_glyph(
         &mut self,
+        atlas: &mut Atlas,
+        smoothing: FontSmoothing,
         face: &Face,
         coords: &[i16],
         glyph: u32,
@@ -403,7 +370,7 @@ impl TextSystem {
         let ([fx, fy], [subpx, subpy]) = if soft_blur {
             ([at[0].round(), at[1].round()], [0, 0])
         } else {
-            let skia = self.direct_write() || self.smoothing.look().is_some();
+            let skia = self.direct_write(smoothing) || smoothing.look().is_some();
             place(at, font_size, self.glide, skia)
         };
         let key = GlyphKey::new(
@@ -419,9 +386,9 @@ impl TextSystem {
             skew,
             face.bold,
         );
-        if let Some(entry) = self.atlas.map.get(&key) {
+        if let Some(entry) = atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch_mask(a);
+                atlas.touch_mask(a);
                 out.push(atlas_quad(a, fx, fy, ink, byte));
                 return Placed::Atlas(a, [subpx, subpy]);
             }
@@ -467,7 +434,7 @@ impl TextSystem {
             }
         };
         let placed = match raster {
-            Some((data, w, h, left, top)) => match self.atlas.put(w, h, &data, left, top) {
+            Some((data, w, h, left, top)) => match atlas.put(w, h, &data, left, top) {
                 Some(g) => Rasterized::Placed(g),
                 None => Rasterized::Unplaced,
             },
@@ -475,12 +442,12 @@ impl TextSystem {
         };
         match placed {
             Rasterized::Placed(g) => {
-                self.atlas.map.insert(key, Residency::Uploaded(g));
+                atlas.map.insert(key, Residency::Uploaded(g));
                 out.push(atlas_quad(g, fx, fy, ink, byte));
                 Placed::Atlas(g, [subpx, subpy])
             }
             Rasterized::Empty => {
-                self.atlas.map.insert(key, Residency::Blank);
+                atlas.map.insert(key, Residency::Blank);
                 Placed::Empty([subpx, subpy])
             }
             Rasterized::Unplaced => {
@@ -495,6 +462,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_platform_effect_glyph(
         &mut self,
+        atlas: &mut Atlas,
         face: &Face,
         glyph: u32,
         at: [f32; 2],
@@ -531,15 +499,15 @@ impl TextSystem {
             0,
             false,
         );
-        if let Some(entry) = self.atlas.map.get(&key) {
+        if let Some(entry) = atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch_mask(a);
+                atlas.touch_mask(a);
                 out.push(atlas_quad(a, fx, fy, ink, byte));
             }
             return Placed::Other;
         }
         let Some(image) = crate::fonts::platform_face::image(glyph, size, f32::from(phase) / 4.0) else {
-            self.atlas.map.insert(key, Residency::Blank);
+            atlas.map.insert(key, Residency::Blank);
             return Placed::Other;
         };
         let alpha =
@@ -551,12 +519,12 @@ impl TextSystem {
         } else {
             Some((alpha, image.w, image.h, image.left, image.top))
         };
-        match mask.and_then(|(data, w, h, left, top)| self.atlas.put(w, h, &data, left, top)) {
+        match mask.and_then(|(data, w, h, left, top)| atlas.put(w, h, &data, left, top)) {
             Some(a) => {
-                self.atlas.map.insert(key, Residency::Uploaded(a));
+                atlas.map.insert(key, Residency::Uploaded(a));
                 out.push(atlas_quad(a, fx, fy, ink, byte));
             }
-            None => self.atlas.map.insert(key, Residency::Blank).map(|_| ()).unwrap_or(()),
+            None => atlas.map.insert(key, Residency::Blank).map(|_| ()).unwrap_or(()),
         }
         Placed::Other
     }

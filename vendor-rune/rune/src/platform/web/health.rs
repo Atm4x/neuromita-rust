@@ -141,7 +141,7 @@ pub(super) async fn probe_webgpu_canvas(
     let Some(js) = js_device(device) else {
         return Err("WebGPU device handle unavailable for swapchain probe".into());
     };
-    let res = wasm_bindgen_futures::JsFuture::from(probe_webgpu_canvas_js(
+    let res = rune_core::web_promise::JsFuture::from(probe_webgpu_canvas_js(
         js,
         source_canvas,
         probe_size.0,
@@ -211,19 +211,28 @@ impl<'d> Scopes<'d> {
 
     /// Pops the scopes now, and calls `answer` with what they caught when the browser says.
     pub(crate) fn pop(self, answer: impl FnOnce(Option<String>) + 'static) {
-        let caught = wasm_bindgen_futures::JsFuture::from(pop_scopes(self.0));
-        wasm_bindgen_futures::spawn_local(async move {
+        let caught = rune_core::web_promise::JsFuture::from(pop_scopes(self.0));
+        rune_core::web_promise::spawn_local(async move {
             answer(pop_scope_outcome(caught.await));
         });
     }
+}
+
+/// Registers browser WebGPU JS error scopes and device-summary callbacks into `rune_render`'s
+/// `OnceLock` host-service table. Safe to call repeatedly; the first registration wins.
+pub(super) fn ensure_web_host_services() {
+    rune_render::register_web_host_services(rune_render::WebHostServices {
+        push_scopes: push_owned_scopes,
+        device_summary: summary,
+    });
 }
 
 pub(crate) fn push_owned_scopes(device: &rune_gpu::Device) -> Option<rune_render::WebScopes> {
     let js = js_device(device)?.clone();
     push_scopes(&js);
     Some(rune_render::WebScopes::new(move |answer| {
-        let caught = wasm_bindgen_futures::JsFuture::from(pop_scopes(&js));
-        wasm_bindgen_futures::spawn_local(async move {
+        let caught = rune_core::web_promise::JsFuture::from(pop_scopes(&js));
+        rune_core::web_promise::spawn_local(async move {
             answer(pop_scope_outcome(caught.await));
         });
     }))

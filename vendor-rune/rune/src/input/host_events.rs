@@ -23,6 +23,14 @@ mod ime;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[allow(unused_imports)]
 pub(crate) use ime::*;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) mod ime_hooks;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[allow(unused_imports)]
+pub(crate) use ime_hooks::{ime_blur_cleanup, ime_take_direct_commit, ime_take_key_commands};
+#[cfg(target_os = "windows")]
+#[allow(unused_imports)]
+pub(crate) use ime_hooks::{ime_install, ime_take_layout_changed};
 mod pointer;
 #[allow(unused_imports)]
 pub(crate) use pointer::*;
@@ -33,7 +41,7 @@ pub(crate) use wheel::*;
 /// Host-neutral key input over plain Rune types.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) struct KeyInput {
-    pub physical: Option<crate::PhysicalKeyCode>,
+    pub physical: Option<rune_el::shortcuts::PhysicalKeyCode>,
     pub logical: Option<crate::KeyEvent>,
     pub base: Option<char>,
     pub mods: crate::Mods,

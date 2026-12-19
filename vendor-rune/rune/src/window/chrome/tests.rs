@@ -70,7 +70,7 @@ fn adopted_panel_titlebar_target_drags_panel_and_ignores_double_click() {
 #[test]
 fn no_user_close_path_calls_programmatic_close_directly() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dirs = ["src/runtime/input", "src/window/titlebar", "src/native_menu"];
+    let dirs = ["../rune-runtime/src/runtime/input", "src/window/titlebar", "src/native_menu"];
     let mut bad = Vec::new();
     let mut saw_nested_input = false;
     for rel in dirs {
@@ -80,7 +80,7 @@ fn no_user_close_path_calls_programmatic_close_directly() {
         files.sort();
         for path in files {
             let sub = path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/");
-            if rel == "src/runtime/input" && sub.contains('/') {
+            if rel == "../rune-runtime/src/runtime/input" && sub.contains('/') {
                 saw_nested_input = true;
             }
             let src = std::fs::read_to_string(&path).unwrap();
@@ -289,11 +289,12 @@ fn linux_system_caption_respects_wm_actions_tiled_edges_and_full_screen() {
     use crate::titlebar::linux::{ButtonLayout, SYSTEM_HEADERBAR_HEIGHT, Sides};
     use crate::{TiledEdges, WindowActions, WindowManagerState};
 
-    let wm = WindowManagerState {
-        tiled_edges: Some(TiledEdges { top: true, left: true, bottom: true, right: false }),
-        actions: WindowActions { minimize: Some(false), maximize: Some(true), ..Default::default() },
-        ..Default::default()
-    };
+    let mut actions = WindowActions::default();
+    actions.minimize = Some(false);
+    actions.maximize = Some(true);
+    let mut wm = WindowManagerState::default();
+    wm.tiled_edges = Some(TiledEdges::from_parts(true, true, true, false));
+    wm.actions = actions;
     let cap = linux_system_caption(ButtonLayout::default(), false, false, true, wm);
     assert!(cap.system_bar);
     assert_eq!(cap.height, SYSTEM_HEADERBAR_HEIGHT);

@@ -14,34 +14,48 @@
 //! `Rgba16Float` into `Renderer::extra` ahead of time) ensures glass-only frames never allocate
 //! an extra window-sized `Rgba16Float` backdrop texture.
 
+#[cfg(any(feature = "layer-effects", test))]
 pub mod hooks;
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pace;
-pub mod set;
+pub use crate::layers_core::prewarm as set;
+#[cfg(any(feature = "layer-effects", test))]
 pub mod web;
+#[cfg(any(feature = "layer-effects", test))]
 pub mod worker;
 
+#[cfg(any(feature = "layer-effects", test))]
 pub use hooks::{register_effect_warm, register_for_effects};
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(any(test, feature = "test-hooks"))]
 pub use hooks::effect_warm_registered;
+#[cfg(any(feature = "layer-effects", test))]
 pub use web::{WEB_ASYNC_DEFAULT, WebEffectWarmContext, resolve_web_prewarm_effects};
 
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex, mpsc};
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
 
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(not(target_arch = "wasm32"))]
 use rune_core::machine::Effects;
 
-pub use set::PrewarmEffects;
+pub use crate::layers_core::PrewarmEffects;
 
+#[cfg(any(feature = "layer-effects", test))]
 use super::{Renderer, backdrop_blur};
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(not(target_arch = "wasm32"))]
 use super::{Blend, BlendMode, breaker, dxbc, layer_blur, layers};
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Warmed pipelines for isolated layers (`breaker::Feature::Isolation`).
 #[cfg(not(target_arch = "wasm32"))]
 pub struct WarmedIsolation {
@@ -52,6 +66,7 @@ pub struct WarmedIsolation {
     pub composites: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Pipelines the background worker has handed over so far, held aside until first use. The
 /// worker sends each primary effect immediately, then optional secondary passes separately so
 /// `warmed_for` never stalls an ordinary opacity or blur frame on affine/mask/scroll-fade compiles.
@@ -73,6 +88,7 @@ pub struct WarmedEffects {
     pub refused: Option<breaker::Feature>,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(not(target_arch = "wasm32"))]
 impl WarmedEffects {
     pub fn is_empty(&self) -> bool {
@@ -114,6 +130,7 @@ impl WarmedEffects {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// The effect a breaker feature's pipelines belong to.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn effect_of(feature: breaker::Feature) -> PrewarmEffects {
@@ -124,6 +141,7 @@ pub(crate) fn effect_of(feature: breaker::Feature) -> PrewarmEffects {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Explicit lifecycle state of post-first-frame effect pipeline warming.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
@@ -145,6 +163,7 @@ pub enum State<W = WarmedEffects, H = JoinHandle<()>> {
     Consumed,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Inputs to [`step`].
 #[cfg(not(target_arch = "wasm32"))]
 pub enum Event<W = WarmedEffects, H = JoinHandle<()>> {
@@ -169,6 +188,7 @@ pub enum Event<W = WarmedEffects, H = JoinHandle<()>> {
     Shutdown,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Side effects returned by [`step`] for [`EffectWarm`] to execute.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, PartialEq, Eq)]
@@ -181,6 +201,7 @@ pub enum Effect<H = JoinHandle<()>> {
     JoinNow(H),
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// One-shot per-shader lifecycle for dropping retained `wgpu::ShaderModule`s (and DX12 HAL
 /// `shader_cache` COM blobs) immediately after startup `pinned` + `effect_warm` settle.
 #[cfg(not(target_arch = "wasm32"))]
@@ -193,6 +214,7 @@ pub enum StartupShaderDrop {
     Dropped,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Events driving [`StartupShaderDrop`].
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +225,7 @@ pub enum StartupShaderDropEvent {
     ShaderChanged,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Effect returned by [`StartupShaderDrop::step`].
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +234,7 @@ pub enum StartupShaderDropEffect {
     DropShaderModules,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(not(target_arch = "wasm32"))]
 impl StartupShaderDrop {
     pub fn step(&mut self, event: StartupShaderDropEvent) -> StartupShaderDropEffect {
@@ -228,6 +252,7 @@ impl StartupShaderDrop {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Pure state transition for [`EffectWarm`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn step<W, H>(state: &mut State<W, H>, event: Event<W, H>) -> Effects<Effect<H>> {
@@ -290,6 +315,7 @@ pub fn step<W, H>(state: &mut State<W, H>, event: Event<W, H>) -> Effects<Effect
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(not(target_arch = "wasm32"))]
 pub struct WarmJob {
     pub device: rune_gpu::Device,
@@ -317,6 +343,7 @@ pub struct WarmJob {
     pub on_build: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Owner of background effect-pipeline warming on [`Renderer`].
 ///
 /// Drains any active or cancelled worker threads on [`Drop`] so no background thread outlives
@@ -355,6 +382,7 @@ pub struct EffectWarm {
     pub on_wait: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(not(target_arch = "wasm32"))]
 impl Default for EffectWarm {
     fn default() -> Self {
@@ -377,6 +405,7 @@ impl Default for EffectWarm {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for EffectWarm {
     fn drop(&mut self) {
@@ -389,6 +418,7 @@ impl Drop for EffectWarm {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(not(target_arch = "wasm32"))]
 impl EffectWarm {
     /// Non-blockingly reaps any worker handles that have already finished.
@@ -582,12 +612,14 @@ impl EffectWarm {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
 pub struct EffectWarm {
     pub wanted: PrewarmEffects,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(target_arch = "wasm32")]
 impl EffectWarm {
     pub fn set_wanted(&mut self, wanted: PrewarmEffects) {
@@ -597,13 +629,13 @@ impl EffectWarm {
     pub fn shader_changed(&mut self) {}
 }
 
-impl Renderer {
+#[cfg(any(feature = "layer-effects", test))]
+impl EffectWarmFxExt for crate::Renderer {
     /// Warms only backdrop-blur (and optionally colour-matrix filter) pipelines into the device
     /// pipeline cache without allocating `Backdrop` copy or `Pyramid` textures, for handover
     /// `warm_frame`.
-    #[doc(hidden)]
     #[inline]
-    pub fn warm_backdrop_blur_pipelines(&mut self, device: &rune_gpu::Device, include_filter: bool) {
+    fn warm_backdrop_blur_pipelines(&mut self, device: &rune_gpu::Device, include_filter: bool) {
         if let Some(h) = backdrop_blur::hooks::get() {
             (h.warm_backdrop_blur_pipelines)(self, device, include_filter);
         } else {
@@ -614,7 +646,7 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn warm_backdrop_blur_pipelines_impl(&mut self, device: &rune_gpu::Device, include_filter: bool) {
+    fn warm_backdrop_blur_pipelines_impl(&mut self, device: &rune_gpu::Device, include_filter: bool) {
         let layer_fmt = self.layer_format();
         let mut blur = backdrop_blur::WarmedBackdropBlur::new(
             device,
@@ -647,6 +679,72 @@ impl Renderer {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait EffectWarmFxExt {
+    fn warm_backdrop_blur_pipelines(&mut self, p0: &rune_gpu::Device, p1: bool);
+    fn warm_backdrop_blur_pipelines_impl(&mut self, p0: &rune_gpu::Device, p1: bool);
+}
+
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "effect_warm/startup_drop_tests.rs"]
 mod startup_drop_tests;
+
+#[cfg(any(feature = "layer-effects", test))]
+impl crate::layers_core::EffectWarmBackend for EffectWarm {
+    fn as_any(&self) -> &dyn std::any::Any { self }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+    fn set_wanted(&mut self, wanted: PrewarmEffects) { EffectWarm::set_wanted(self, wanted); }
+    fn shader_changed(&mut self) { EffectWarm::shader_changed(self); }
+    fn is_settled_for_trim(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        { matches!(self.state, State::Ready(_) | State::Consumed) }
+        #[cfg(target_arch = "wasm32")]
+        { true }
+    }
+}
+
+#[cfg(not(any(feature = "layer-effects", test)))]
+pub type EffectWarm = crate::layers_core::EffectWarmSlot;
+
+#[cfg(not(any(feature = "layer-effects", test)))]
+#[allow(dead_code)]
+pub mod hooks {
+    use super::PrewarmEffects;
+
+    #[inline] pub fn register_effect_warm() {}
+    #[inline] pub fn register_for_effects(_: PrewarmEffects) {}
+}
+
+#[cfg(not(any(feature = "layer-effects", test)))]
+pub const WEB_ASYNC_DEFAULT: PrewarmEffects = PrewarmEffects::NONE;
+
+#[cfg(not(any(feature = "layer-effects", test)))]
+#[inline]
+pub const fn resolve_web_prewarm_effects(_: PrewarmEffects, _: bool) -> PrewarmEffects {
+    PrewarmEffects::NONE
+}
+
+#[cfg(not(any(feature = "layer-effects", test)))]
+#[derive(Clone, Default)]
+pub struct WebEffectWarmContext;
+
+#[cfg(not(any(feature = "layer-effects", test)))]
+#[allow(dead_code)]
+impl WebEffectWarmContext {
+    #[inline] pub fn is_isolation_cached(&self, _: &crate::pipelines::cache::DevicePipelineCache) -> bool { true }
+    #[inline] pub fn is_plus_lighter_cached(&self, _: &crate::pipelines::cache::DevicePipelineCache) -> bool { true }
+    #[inline] pub fn is_backdrop_blur_cached(&self, _: &crate::pipelines::cache::DevicePipelineCache) -> bool { true }
+    #[inline] pub fn is_layer_blur_cached(&self, _: &crate::pipelines::cache::DevicePipelineCache) -> bool { true }
+    #[inline] pub fn is_blur_atlas_cached(&self, _: &crate::pipelines::cache::DevicePipelineCache) -> bool { true }
+    #[inline] pub fn prewarm_isolation(&self, _: &rune_gpu::Device) {}
+    #[inline] pub fn prewarm_plus_lighter(&self, _: &rune_gpu::Device) {}
+    #[inline] pub fn prewarm_backdrop_blur(&self, _: &rune_gpu::Device) {}
+    #[inline] pub fn prewarm_layer_blur(&self, _: &rune_gpu::Device) {}
+    #[inline] pub fn prewarm_blur_atlas(&self, _: &rune_gpu::Device) {}
+    #[inline] pub fn prewarm_effects(&self, _: &rune_gpu::Device, _: PrewarmEffects) {}
+}
+
+#[cfg(not(any(feature = "layer-effects", test)))]
+pub use hooks::{register_effect_warm, register_for_effects};

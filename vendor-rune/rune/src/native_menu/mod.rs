@@ -21,71 +21,87 @@
 //!   `MenuError::Unsupported`; headless scripts use the same item lookup and action dispatch on
 //!   every platform.
 use std::sync::Arc;
-use crate::{App, AppHandle, Shortcut, Tx};
+#[cfg(test)]
+use crate::App;
+#[cfg(all(feature = "desktop-shell", test))]
+use crate::AppHandle;
+use crate::app::Shared;
+use crate::{Shortcut, Tx};
 
 mod about_panel;
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "macos")))]
 mod bar_wait;
 mod edit_actions;
 mod erased;
 #[cfg(test)]
 mod erased_tests;
+#[cfg(feature = "desktop-shell")]
 mod guard;
+#[cfg(feature = "desktop-shell")]
 pub(crate) mod hooks;
 mod hub;
-#[cfg(any(test, target_os = "ios"))]
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "ios")))]
 pub(crate) mod ios;
-#[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
+#[cfg(all(feature = "desktop-shell", any(test, all(target_os = "linux", feature = "dbus"))))]
 pub(crate) mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod default_macos;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "desktop-shell", target_os = "macos")), allow(dead_code))]
 mod key_equivalent;
-#[cfg(any(test, target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "windows", all(target_os = "linux", feature = "dbus"))))]
 mod plan;
 #[cfg(test)]
 mod fallback_tests;
-#[cfg(test)]
+#[cfg(all(feature = "desktop-shell", test))]
 mod key_equivalent_tests;
-#[cfg(test)]
+#[cfg(all(feature = "desktop-shell", test))]
 mod tests;
+#[cfg(feature = "desktop-shell")]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod standard;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod standard_macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod repeat_macos;
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "windows")))]
 pub(crate) mod win32;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "../desktop_shell_stubs/native_menu.rs"]
+mod stubs;
+#[cfg(not(feature = "desktop-shell"))]
+pub(crate) use stubs::hooks;
+#[cfg(not(feature = "desktop-shell"))]
+use stubs::guard;
+#[cfg(all(not(feature = "desktop-shell"), any(test, target_os = "ios")))]
+pub(crate) use stubs::ios;
 
 pub use about_panel::AboutPanel;
 pub use edit_actions::StandardEditAction;
 pub use erased::{ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler};
 
-const NATIVE_SUPPORTED: bool = cfg!(any(
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "ios",
-    all(target_os = "linux", feature = "dbus"),
+const NATIVE_SUPPORTED: bool = cfg!(all(
+    feature = "desktop-shell",
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "ios",
+        all(target_os = "linux", feature = "dbus"),
+    )
 ));
-pub(crate) use hub::Hub;
 use hub::{HubCore, Presence, enqueue_core, validate};
 #[cfg(test)]
 pub(crate) use hub::fire;
-pub(crate) use guard::MenuGuard;
+pub(crate) use crate::app::shell_hooks::MenuGuard;
 pub(crate) use hooks::register_native_menu;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 use guard::{bar_state, ensure_default_menu};
-#[cfg(target_os = "macos")]
-pub(crate) use hooks::{adopt_standard_view, promote_default_menu};
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) use default_macos::set_layout_direction;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) use key_equivalent::set_key_equivalent;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use hooks::shutdown;
+// Shutdown routes through `overlay::runtime_hooks::shell_presenters::native_menu_shutdown`.
 
 /// Where a [`MenuItem`] appears in a native menu bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +126,7 @@ pub(crate) fn normalize_access_key(key: char) -> Option<char> {
 /// Normalizes an optional app-menu title (`App::app_menu_title` / `AppHandle::set_app_menu_title`),
 /// trimming surrounding whitespace and treating empty or whitespace-only strings as `None`.
 pub(crate) fn normalize_app_menu_title(title: Option<&str>) -> Option<&str> {
-    title.map(str::trim).filter(|s| !s.is_empty())
+    rune_el::runtime_pods::native_menu::normalize_app_menu_title(title)
 }
 
 #[derive(Clone)]
@@ -128,6 +144,7 @@ struct ItemMeta {
     checkable: bool,
     alternate: bool,
     replaces_about: bool,
+    stateless: bool,
 }
 
 impl ItemMeta {
@@ -146,6 +163,7 @@ impl ItemMeta {
             checkable: false,
             alternate: false,
             replaces_about: false,
+            stateless: false,
         }
     }
 }
@@ -246,7 +264,8 @@ impl<S> Clone for MenuItem<S> {
 
 impl<S> MenuItem<S> {
     pub fn new(title: impl Into<String>, action: fn(&mut S, &mut Tx)) -> Self {
-        rune_render::layers::register_layer_effects();
+        crate::ensure_el_hooks();
+        rune_core::render_used::mark_layer_isolation();
         Self { meta: ItemMeta::new(title.into()), kind: ItemKind::Action(MenuAction::Fn(action)) }
     }
     /// A menu item whose action is a closure capturing per-item data, such as an entry from a
@@ -272,7 +291,8 @@ impl<S> MenuItem<S> {
         title: impl Into<String>,
         action: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static,
     ) -> Self {
-        rune_render::layers::register_layer_effects();
+        crate::ensure_el_hooks();
+        rune_core::render_used::mark_layer_isolation();
         Self {
             meta: ItemMeta::new(title.into()),
             kind: ItemKind::Action(MenuAction::Shared(Arc::new(action))),
@@ -461,127 +481,122 @@ impl<S> MenuItem<S> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MenuError {
-    Unsupported,
-    NotRunning,
-    InUse,
-    Invalid(String),
-    UnknownItem(String),
-    AmbiguousTitle(String),
-    Disabled(String),
-    Backend(String),
-}
-impl std::fmt::Display for MenuError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unsupported => f.write_str("native menus are unsupported on this platform"),
-            Self::NotRunning => f.write_str("the menu's app is not running"),
-            Self::InUse => f.write_str("another Rune app owns the native menu"),
-            Self::Invalid(message) => write!(f, "invalid menu: {message}"),
-            Self::UnknownItem(item) => write!(f, "unknown menu item: {item}"),
-            Self::AmbiguousTitle(item) => write!(f, "ambiguous menu title: {item}; use its id"),
-            Self::Disabled(item) => write!(f, "menu item is disabled: {item}"),
-            Self::Backend(message) => write!(f, "native menu: {message}"),
-        }
-    }
-}
-impl std::error::Error for MenuError {}
+pub use crate::app::shell_hooks::MenuError;
 
-impl<S: 'static> App<S> {
-    /// Add a custom native item at startup. Deferred failures (including Unsupported on
-    /// unsupported platforms such as web, Android, or Linux without the `dbus` feature) are
-    /// available through AppHandle::take_menu_errors(). On Windows, named menus (`MenuItem::menu`)
-    /// attach as a Win32 menu bar on standard OS-decorated windows; custom-titlebar
-    /// (`App::titlebar`) and borderless windows keep the Win32 menu bar unattached so Rune's
-    /// custom chrome is not clobbered. On Linux (with `dbus`), named menus export over
-    /// `com.canonical.dbusmenu` to the desktop's global menu host (for example KDE Plasma) on all
-    /// toplevel windows.
-    pub fn menu_item(self, item: MenuItem<S>) -> Self {
-        register_native_menu();
-        rune_render::layers::register_layer_effects();
-        self.shared.menus.push(&self.shared, item);
-        self
-    }
-
-    /// Like [`Self::menu_item`], accepting a non-generic [`ErasedMenuItem`] (including nested
-    /// submenus) and moving its [`MenuActionHandler`] leaves into the app's menu table.
-    #[inline]
-    pub fn menu_item_erased(self, item: ErasedMenuItem) -> Self {
-        self.menu_item(item.into_typed())
-    }
-
-    /// Opt in to showing app-menu items ([`MenuLocation::App`], including [`MenuItem::about`])
-    /// as a leftmost top-level menu (slot 0, ahead of `File` and `Edit`) titled `title` on
-    /// Windows, Linux (`com.canonical.dbusmenu`), and in-window fallback bars
-    /// (`rune_kit::native_menu_bar`).
-    ///
-    /// Defaults to `None`, preserving standard desktop menu bar ordering (`File`, `Edit`, …)
-    /// with `MenuLocation::App` omitted on non-macOS/iOS platforms. Passing an empty or
-    /// whitespace-only string clears the title back to `None`. On macOS and iOS,
-    /// `MenuLocation::App` items continue going into the OS's native application menu with no
-    /// duplication.
-    pub fn app_menu_title(self, title: impl Into<String>) -> Self {
-        self.shared.menus.core.set_app_menu_title(Some(title.into()));
-        self
-    }
+fn downcast_core(core: &crate::app::shell_hooks::ErasedShellCore) -> &HubCore {
+    core.downcast_ref::<HubCore>()
+        .expect("MenusHub core must be native_menu::hub::HubCore")
 }
 
-impl<S: 'static> AppHandle<S> {
-    /// Replace all this App's custom items, preserving native defaults on macOS, rebuilding
-    /// the attached Win32 menu bar on standard OS-decorated Windows windows, updating the
-    /// exported `com.canonical.dbusmenu` global menu on Linux (with the `dbus` feature), and
-    /// rebuilding `UIMenuSystem.mainSystem` on iOS / iPadOS. Validates and queues the new
-    /// snapshot; enabled/checked changes reach the native menu bar on the next event-loop drain.
-    /// Native installation failures are retained by take_menu_errors(). On unsupported platforms
-    /// (web, Android, or Linux without `dbus`) this returns Unsupported without changing anything
-    /// (except inside a headless run). Named top-level menus also take the app's current labels
-    /// (`rune::set_labels`), so an app calls this again after its language changes.
-    pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
-        register_native_menu();
-        rune_render::layers::register_layer_effects();
-        let items = items.into_iter();
-        let mut actions = Vec::with_capacity(items.size_hint().0);
-        let descriptions: Vec<_> = items.map(|i| i.split(&mut actions)).collect();
-        self.shared.menus.set(&self.shared, descriptions, actions)?;
-        self.shared.core.wake();
-        Ok(())
-    }
+pub(crate) fn core_new() -> crate::app::shell_hooks::ErasedShellCore {
+    Arc::new(HubCore::default())
+}
 
-    /// Like [`Self::set_menu`], replacing all custom items from an iterator of non-generic
-    /// [`ErasedMenuItem`]s.
-    #[inline]
-    pub fn set_menu_erased(
-        &self,
-        items: impl IntoIterator<Item = ErasedMenuItem>,
-    ) -> Result<(), MenuError> {
-        self.set_menu(items.into_iter().map(ErasedMenuItem::into_typed))
-    }
+pub(crate) fn core_set_app_menu_title(
+    core: &crate::app::shell_hooks::ErasedShellCore,
+    title: Option<String>,
+) -> bool {
+    downcast_core(core).set_app_menu_title(title)
+}
 
-    /// Updates the opt-in leftmost app-menu title for [`MenuLocation::App`] items on Windows,
-    /// Linux (`com.canonical.dbusmenu`), and in-window fallback bars
-    /// ([`Cx::app_menu_title`](crate::Cx::app_menu_title) / `rune_kit::native_menu_bar`).
-    ///
-    /// Passing `None` or an empty/whitespace-only string clears the title back to `None`,
-    /// restoring default non-macOS menu bar ordering (`File`, `Edit`, …) with
-    /// `MenuLocation::App` omitted. On macOS and iOS this updates
-    /// [`Cx::app_menu_title`](crate::Cx::app_menu_title) while leaving native application menus
-    /// unchanged with no duplication. Safe to call from any thread.
-    pub fn set_app_menu_title(&self, title: Option<String>) {
-        if self.shared.menus.core.set_app_menu_title(title) {
-            self.shared.core.wake();
-        }
-    }
+#[inline]
+pub(crate) fn core_take_errors(core: &crate::app::shell_hooks::ErasedShellCore) -> Vec<MenuError> {
+    register_native_menu();
+    downcast_core(core).take_errors()
+}
 
-    #[inline]
-    pub fn take_menu_errors(&self) -> Vec<MenuError> {
-        register_native_menu();
-        self.shared.menus.core.take_errors()
-    }
+pub(crate) fn core_sync_app_menu_title(
+    core: &crate::app::shell_hooks::ErasedShellCore,
+    runtime_core: &mut crate::runtime::RuntimeCore,
+) -> bool {
+    downcast_core(core).sync_app_menu_title(runtime_core)
+}
+
+#[cfg(any(feature = "devtools", test))]
+pub(crate) fn core_push_playground(
+    core: &crate::app::shell_hooks::ErasedShellCore,
+    shortcut: Option<Shortcut>,
+    fire: crate::app::shell_hooks::StatelessMenuFire,
+) {
+    let mut meta = ItemMeta::new("Playground".into());
+    meta.id = "rune.playground".into();
+    meta.location = Location::Named("View".into());
+    meta.equivalent = shortcut;
+    meta.stateless = true;
+    rune_core::render_used::mark_layer_isolation();
+    downcast_core(core).push_stateless(Description { meta, kind: EntryKind::Action }, fire);
+}
+
+pub(crate) fn attach_erased(
+    core: &crate::app::shell_hooks::ErasedShellCore,
+    headless: bool,
+) -> MenuGuard {
+    let core = Arc::clone(core)
+        .downcast::<HubCore>()
+        .expect("MenusHub core must be native_menu::hub::HubCore");
+    #[cfg(feature = "desktop-shell")]
+    let inner = guard::MenuGuard::attach_core(&core, headless);
+    #[cfg(not(feature = "desktop-shell"))]
+    let inner = {
+        let core: crate::app::shell_hooks::ErasedShellCore = core;
+        let dummy = Arc::new(Shared::<()>::with_menus(
+            crate::app::shell_hooks::MenusHub::from_core(core),
+        ));
+        guard::MenuGuard::attach(&dummy, headless)
+    };
+    MenuGuard::from_host(Box::new(inner))
+}
+
+#[rustfmt::skip]
+#[allow(clippy::type_complexity)]
+impl crate::app::shell_hooks::NativeMenuGuardHost for guard::MenuGuard {
+    #[cfg(target_os = "windows")]
+    #[inline] fn attach_window(&mut self, window: &winit::window::Window) { Self::attach_window(self, window); }
+    #[cfg(all(test, target_os = "windows", feature = "desktop-shell"))]
+    #[inline] fn attach_hwnd(&mut self, hwnd: rune_win32::Win32::Foundation::HWND) { Self::attach_hwnd(self, hwnd); }
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    #[inline] fn attach_window(&mut self, window: &winit::window::Window, wake: crate::runtime::Waker) { Self::attach_window(self, window, wake); }
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    #[inline] fn needs_window_attach(&self) -> bool { Self::needs_window_attach(self) }
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    #[inline] fn detach_window(&mut self) { Self::detach_window(self); }
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    #[inline] fn detach_destroyed(&mut self) { Self::detach_destroyed(self); }
+    #[inline] fn has_native_menubar(&self) -> bool { Self::has_native_menubar(self) }
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    #[inline] fn match_accelerator(&self, physical: Option<rune_el::shortcuts::PhysicalKeyCode>, logical: Option<&crate::KeyEvent>, mods: crate::Mods) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> { Self::match_accelerator(self, physical, logical, mods) }
+    #[inline] fn sync_app_menu_title(&mut self, runtime_core: &mut crate::runtime::RuntimeCore) -> bool { Self::sync_app_menu_title(self, runtime_core) }
+    #[inline] fn fire(&self, selector: &str) -> Result<(), MenuError> { Self::fire(self, selector) }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline] fn claim(&mut self) { Self::claim(self); }
+    #[cfg(any(not(target_arch = "wasm32"), feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[inline] fn drain(&mut self) { Self::drain(self); }
+}
+
+/// Forwards `App::menu_item` into `shared.menus` while `Hub::push` stays private to
+/// `native_menu`.
+pub(crate) fn app_menu_item<S: 'static>(shared: &Arc<Shared<S>>, item: MenuItem<S>) {
+    register_native_menu();
+    rune_core::render_used::mark_layer_isolation();
+    shared.menus.push(shared, item);
+}
+
+/// Forwards `AppHandle::set_menu` into `shared.menus` while `Hub::set` and `MenuItem::split`
+/// stay private to `native_menu`.
+pub(crate) fn handle_set_menu<S: 'static>(
+    shared: &Arc<Shared<S>>,
+    items: impl IntoIterator<Item = MenuItem<S>>,
+) -> Result<(), MenuError> {
+    register_native_menu();
+    rune_core::render_used::mark_layer_isolation();
+    let items = items.into_iter();
+    let mut actions = Vec::with_capacity(items.size_hint().0);
+    let descriptions: Vec<_> = items.map(|i| i.split(&mut actions)).collect();
+    shared.menus.set(shared, descriptions, actions)
 }
 
 /// The jump list as the Dock menu (`set_jump_list` on macOS).
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) fn set_jump_menu(list: &crate::jump_list::JumpList) {
     register_native_menu();
     macos::set_jump_menu(list);

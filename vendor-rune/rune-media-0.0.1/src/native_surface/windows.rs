@@ -28,15 +28,15 @@ pub use rune_gpu::win_com::{
 };
 pub use d3d11::D3d11FrameBridge;
 pub use device::adapter_luid;
-pub(crate) use device::{DecodedPlanes, note_adapter, release_decoded, release_removed_device};
-#[cfg(feature = "windows-media")]
-pub(crate) use device::{VideoFences, device_generation, presenting_device};
+#[doc(hidden)]
+pub use device::{DecodedPlanes, VideoFences, device_generation, presenting_device};
+pub(crate) use device::{note_adapter, release_decoded, release_removed_device};
 pub use shared::SharedTexture;
 
 use super::*;
 #[cfg(test)]
 #[cfg(test)]
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
+use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 #[cfg(test)]
 use rune_gpu::win_com::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, wide_nul};
 use rune_gpu::win_com::{DxWrapper, ID3D12Fence};

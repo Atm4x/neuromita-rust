@@ -27,9 +27,9 @@ pub(in crate::window) struct Native {
     pub(in crate::window) background_color: crate::platform::macos::background::WindowBackgroundSync,
     pub(in crate::window) panel: Option<crate::platform::macos::Panel>,
     /// `El::system_material` views behind the Metal layer.
-    pub(in crate::window) materials: crate::system_material::macos::Materials,
+    pub(in crate::window) materials: crate::window::shell_hooks::MacosMaterials,
     /// Hosted `El::native_view` containers above the Metal layer.
-    pub(in crate::window) native_views: crate::native_view::macos::NativeViews,
+    pub(in crate::window) native_views: crate::window::shell_hooks::MacosNativeViews,
     /// Core Animation `El::dot_cycle` layers above the Metal layer and below `native_views`.
     pub(in crate::window) dot_cycles: crate::platform::macos::dot_cycle::DotCycleLayers,
     pub(in crate::window) help: crate::platform::macos::help::NativeHelp,
@@ -128,12 +128,12 @@ pub(in crate::window) struct Native {
     pub(in crate::window) drag_serial: Option<crate::platform::wayland::serial::wire::SerialGuard>,
     /// Registers an X11 window for `DragItem::within_app` muting and origin-close drag cancel.
     /// Held for its `Drop` implementation.
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     #[allow(dead_code)]
     pub(in crate::window) x11_drag_window: Option<crate::platform::x11::drag_source::WindowGuard>,
     /// Hosted `El::native_view` containers (X11 child windows or Wayland subsurfaces), dropped
     /// strictly before `window` and its `wl_surface`.
-    pub(in crate::window) native_views: crate::native_view::linux::NativeViews,
+    pub(in crate::window) native_views: crate::window::shell_hooks::LinuxNativeViews,
     /// Per-surface Wayland behind-window blur controller, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.
@@ -159,16 +159,16 @@ pub(in crate::window) struct Native {
     pub(in crate::window) desktop_layout_gen: std::cell::Cell<u64>,
     /// X11: keeps a replacement window created for runtime transparency switching unmapped until
     /// its first frame lands (or `deadline` passes) so no blank frame flashes on screen.
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     pub(in crate::window) x11_pending_show: std::cell::Cell<Option<X11PendingShow>>,
     /// X11: latest validated resize extent waiting to configure the swap chain inside
     /// `WindowFrame::acquire` instead of synchronously inside every `WindowEvent::Resized`.
-    #[cfg(x11)]
-    pub(in crate::window) x11_pending_resize: crate::platform::x11::resize_sync::PendingSurfaceResize,
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+    pub(in crate::window) x11_pending_resize: super::configure::PendingSurfaceResize,
 }
 
 /// Deferred X11 map state applied once a recreated window's first frame presents.
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[derive(Clone, Copy)]
 pub(in crate::window) struct X11PendingShow {
     pub(in crate::window) open_as: crate::windows::OpenAs,
@@ -208,10 +208,10 @@ pub(in crate::window) struct Native {
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain. Declared before
     /// `mode` so `DesktopWindowTarget` closes before `Handover` drops.
     #[cfg(feature = "windows-system-material")]
-    pub(in crate::window) materials: crate::system_material::windows::Materials,
+    pub(in crate::window) materials: crate::window::shell_hooks::WindowsMaterials,
     /// Hosted `El::native_view` child `HWND` containers and DirectComposition under-visuals.
     /// Declared before `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
-    pub(in crate::window) native_views: crate::native_view::windows::NativeViews,
+    pub(in crate::window) native_views: crate::window::shell_hooks::WindowsNativeViews,
     /// `Handover::generation()` that still owes a deferred DirectComposition `native_view_under`
     /// commit when an earlier GPU submission wait suppressed `handover.commit()`.
     pub(in crate::window) under_dcomp_pending_commit: Option<u64>,
@@ -242,6 +242,9 @@ pub(in crate::window) struct Native {
     /// Last observed maximized state, so maximize/unmaximize transitions re-apply an active DWM
     /// backdrop without touching plain drag-resizes.
     pub(in crate::window) last_maximized: bool,
+    /// Windows: latest validated resize extent waiting to configure the swap chain inside
+    /// `WindowFrame::acquire` instead of synchronously inside every `WindowEvent::Resized`.
+    pub(in crate::window) win32_pending_resize: super::configure::PendingSurfaceResize,
 }
 
 /// When a window's accessibility adapter is made: with the window (Windows / macOS when an

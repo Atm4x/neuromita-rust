@@ -6,10 +6,20 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::Duration;
 
-use super::super::keying::{LazyMeta, count_newlines, next_line_start, run_key};
+use super::super::keying::{LazyMeta, RESIZE_PROTECT_MAX_BYTES, RESIZE_PROTECT_MAX_PARAS, count_newlines, next_line_start, run_key, run_key_with_digest};
 use super::super::types::{ParagraphLayoutId, SAFE_F32_MONO_LIMIT, ShiftDelta, ShiftTable, Top2Width, spans_in};
 use super::super::*;
-use super::{AsciiLine, FixedWrapCfg, Lazy, LazyContent, advance_waiting_y};
+use super::{
+    AsciiLine, BreakGroupPlan, FixedWrapCache, FixedWrapCfg, GROUP_MIN_BYTES, Lazy, LazyContent,
+    MonoCellSums, WrapCacheStamp, WrapStage, advance_waiting_y, encode_break_groups,
+    finish_layout_wrap_cache, measure_break_groups,
+};
+
+struct EvictWrapStage<'a> {
+    stage: &'a mut WrapStage,
+    buf: Vec<u16>,
+    mono: MonoCellSums,
+}
 
 struct OpenRun {
     orig_idx: usize, a: usize, b: usize, y: f64, line_offset: u32,
@@ -26,6 +36,7 @@ impl OpenRun {
     #[inline]
     fn can_merge(&self, bytes: &[u8], ps: usize, flow: Flow, fixed_wrap: bool, add_src: usize) -> bool {
         self.src_lines + add_src <= RUN_LINES
+            && self.fixed_wrap == fixed_wrap
             && !(self.flow == Flow::Rtl && fixed_wrap)
             && !(self.fixed_wrap && flow == Flow::Rtl)
             && self.b < bytes.len()
@@ -48,6 +59,7 @@ impl OpenRun {
 struct EvictCtx<'a> {
     content: &'a str, ascii: &'a Rc<AsciiLine>, layout_spans: &'a [Span], disjoint_spans: bool,
     style_key: u64, by_line: bool, max_width: Option<f32>, fixed_wrap: Option<FixedWrapCfg>,
+    floor_fw: Option<FixedWrapCfg>, group_plan: Option<BreakGroupPlan>, narrow_floor: Option<f32>,
     keep_rows: (f32, f32), pinned: &'a [(usize, usize)], budget: Duration, bounded: bool,
     started: rune_core::time::Instant,
 }
@@ -55,14 +67,15 @@ struct EvictCtx<'a> {
 struct EvictStats {
     inspected: usize, evicted_shaped: usize, evicted_bytes: usize, unclean_removed: u32,
     any_shared_evicted: bool, waiting_removed: usize, waiting_added: usize,
+    protected_bytes: usize, protected_paras: usize,
     base_w: Top2Width, base_fw: Top2Width,
     old_hits_w: u32, old_sec_w: bool, old_hits_fw: u32, old_sec_fw: bool,
     new_w: Top2Width, new_fw: Top2Width, any_fixed_wrap_added: bool, exhausted: bool,
 }
 
 impl EvictStats {
-    fn new(base_w: Top2Width, base_fw: Top2Width) -> Self {
-        Self { inspected: 0, evicted_shaped: 0, evicted_bytes: 0, unclean_removed: 0, any_shared_evicted: false, waiting_removed: 0, waiting_added: 0, base_w, base_fw, old_hits_w: 0, old_sec_w: false, old_hits_fw: 0, old_sec_fw: false, new_w: Top2Width::default(), new_fw: Top2Width::default(), any_fixed_wrap_added: false, exhausted: false }
+    fn new(base_w: Top2Width, base_fw: Top2Width, protected_bytes: usize, protected_paras: usize) -> Self {
+        Self { inspected: 0, evicted_shaped: 0, evicted_bytes: 0, unclean_removed: 0, any_shared_evicted: false, waiting_removed: 0, waiting_added: 0, protected_bytes, protected_paras, base_w, base_fw, old_hits_w: 0, old_sec_w: false, old_hits_fw: 0, old_sec_fw: false, new_w: Top2Width::default(), new_fw: Top2Width::default(), any_fixed_wrap_added: false, exhausted: false }
     }
 
     #[inline]
@@ -90,7 +103,7 @@ impl EvictStats {
 fn normalize_pinned(pinned_bytes: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if pinned_bytes.is_empty() { return Vec::new(); }
     let mut out: Vec<(usize, usize)> = pinned_bytes.iter().map(|&(a, b)| if a <= b { (a, b) } else { (b, a) }).collect();
-    out.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
     let mut w = 0usize;
     for r in 1..out.len() {
         if out[r].0 <= out[w].1 { out[w].1 = out[w].1.max(out[r].1); } else { w += 1; out[w] = out[r]; }
@@ -135,7 +148,7 @@ fn source_lines_of(p: &Paragraph, content: &str, ps: usize, pe: usize) -> usize 
     if !p.is_run() { 1 } else if !p.is_fixed_wrap() { (p.lines as usize).max(1) } else { content.as_bytes().get(ps..pe).map_or((p.lines as usize).max(1), |b| count_newlines(b) + 1) }
 }
 
-fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize, f32)) -> Option<([f32; 2], u32, bool)> {
+fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize, f32), stats: &mut EvictStats, old_wc: Option<(&FixedWrapCache, &WrapCacheStamp)>, mut wrap_stage: Option<&mut EvictWrapStage<'_>>) -> Option<([f32; 2], u32, bool)> {
     if !p.is_shaped() || p.is_blank() || p.extra.is_some() || !is_outside(qy, p.height, ctx.keep_rows) || overlaps_pinned(ps, pe, ctx.pinned) || (ctx.by_line && p.flow() == Flow::Rtl) {
         return None;
     }
@@ -147,33 +160,78 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
         && let Some((wh, ww)) = ctx.ascii.one_line(words, ctx.max_width, 0.0, false)
         && wh == p.height
     {
+        if ctx.bounded
+            && let Some(nw) = ctx.narrow_floor
+            && !AsciiLine::fits_one_line(ww, Some(nw))
+            && !(p.flow() == Flow::Ltr && ctx.floor_fw.is_some_and(|fw| fw.can_defer_printable(ctx.ascii, words.as_bytes())))
+            && stats.protected_paras < RESIZE_PROTECT_MAX_PARAS
+            && stats.protected_bytes.saturating_add(pe - ps) <= RESIZE_PROTECT_MAX_BYTES
+        {
+            stats.protected_paras += 1;
+            stats.protected_bytes += pe - ps;
+            return None;
+        }
+        if p.flow() == Flow::Ltr && words.len() >= GROUP_MIN_BYTES
+            && let Some(fw) = ctx.fixed_wrap
+            && let Some(plan) = ctx.group_plan
+            && let Some(ews) = wrap_stage.filter(|e| e.stage.can_stage_groups())
+            && old_wc.is_none_or(|(wc, s)| wc.lookup_hit(s, ps, pe - ps, fw.max_width).is_none())
+            && encode_break_groups(plan, fw, ctx.ascii, words.as_bytes(), Flow::Ltr, false, !fw.proportional, None, &mut ews.buf)
+            && let Some(m) = measure_break_groups(plan, &ews.buf, fw.max_width, ctx.ascii.height, &mut ews.mono)
+        {
+            ews.stage.push_row_with_groups(ps, pe - ps, m, words.bytes().any(|b| b.is_ascii_alphabetic()), ctx.content.as_bytes().get(pe) == Some(&b'\r'), &ews.buf);
+        }
         return Some(([ww, ww], 1, false));
     }
     if p.flow() == Flow::Ltr
         && let Some(fw) = ctx.fixed_wrap
-        && let Some(m) = fw.measure_line(ctx.ascii, words, false)
-        && m.lines as usize == p.visual_lines()
     {
-        let expected_h = if p.y_frac == 0.0 {
-            m.height
+        let (widths, lines, fresh) = if let Some((w, l)) = old_wc.and_then(|(wc, s)| wc.lookup_hit(s, ps, pe - ps, fw.max_width)) {
+            (w, l, None)
+        } else if let Some(ews) = wrap_stage.as_deref_mut()
+            && let Some((m, has_g)) = fw.measure_or_encode_groups(ctx.ascii, words, false, None, ctx.group_plan.filter(|_| ews.stage.can_stage_groups()), &mut ews.buf, &mut ews.mono)
+        {
+            (m.widths, m.lines, Some((m, has_g)))
+        } else if wrap_stage.is_none() && let Some(m) = fw.measure_line(ctx.ascii, words, false) {
+            (m.widths, m.lines, Some((m, false)))
         } else {
-            (advance_waiting_y(f64::from(p.y_frac), m.lines, ctx.ascii.height) - f64::from(p.y_frac)) as f32
+            return None;
         };
-        if expected_h == p.height {
-            return Some((m.widths, m.lines, true));
+        if lines as usize == p.visual_lines() {
+            let expected_h = if p.y_frac == 0.0 {
+                advance_waiting_y(0.0, lines, ctx.ascii.height) as f32
+            } else {
+                (advance_waiting_y(f64::from(p.y_frac), lines, ctx.ascii.height) - f64::from(p.y_frac)) as f32
+            };
+            if expected_h == p.height {
+                if let (Some(ews), Some((m, has_g))) = (wrap_stage, fresh) {
+                    let (hl, crlf) = (words.bytes().any(|b| b.is_ascii_alphabetic()), ctx.content.as_bytes().get(pe) == Some(&b'\r'));
+                    if has_g { ews.stage.push_row_with_groups(ps, pe - ps, m, hl, crlf, &ews.buf); }
+                    else { ews.stage.push_row(ps, pe - ps, m, hl, crlf); }
+                }
+                return Some((widths, lines, true));
+            }
         }
     }
     None
 }
 
-fn flush_open(g: OpenRun, paragraphs: &[Paragraph], shifts: &ShiftTable, ctx: &EvictCtx<'_>, staged: &mut Vec<Paragraph>, stats: &mut EvictStats) {
+#[allow(clippy::too_many_arguments)]
+fn flush_open(g: OpenRun, paragraphs: &[Paragraph], shifts: &ShiftTable, ctx: &EvictCtx<'_>, staged: &mut Vec<Paragraph>, stats: &mut EvictStats, wrap_stage: Option<&mut WrapStage>) {
     if g.merged_count == 1 && !g.has_evicted {
         let mut kept = paragraphs[g.orig_idx].clone();
         kept.apply_shift_with_add(shifts.delta_at(g.orig_idx), ShiftDelta::ZERO);
         staged.push(kept);
         return;
     }
-    let key = run_key(ctx.content, g.a, g.b, ctx.style_key, g.flow, g.lines, ctx.layout_spans, ctx.disjoint_spans);
+    let (key, pre) = if g.fixed_wrap && g.src_lines >= 2 && ctx.layout_spans.is_empty() && wrap_stage.is_some() {
+        run_key_with_digest(&ctx.content[g.a..g.b], g.a, g.b, ctx.style_key, g.flow, g.lines, ctx.layout_spans, ctx.disjoint_spans)
+    } else {
+        (run_key(ctx.content, g.a, g.b, ctx.style_key, g.flow, g.lines, ctx.layout_spans, ctx.disjoint_spans), None)
+    };
+    if let (Some(ws), Some(pre)) = (wrap_stage, pre) {
+        ws.push_run(g.a, g.b, pre);
+    }
     let height = advance_waiting_y(0.0, g.lines, ctx.ascii.height) as f32;
     let para = Paragraph::waiting_record(g.a, g.b, g.y, height, g.widths[0], key, None, Rc::clone(&ctx.ascii.empty), g.lines, g.line_offset, g.flow, true)
         .with_waiting_meta(g.widths[1], g.fixed_wrap);
@@ -190,10 +248,12 @@ fn push_kept(p: &Paragraph, sh: ShiftDelta, staged: &mut Vec<Paragraph>, evicted
     staged.push(kept);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compact_region(
     paragraphs: &mut Vec<Paragraph>, shifts: &mut ShiftTable,
     region_start: usize, region_end: usize, ctx: &EvictCtx<'_>,
     retired: &mut Vec<Paragraph>, stats: &mut EvictStats,
+    old_wc: Option<(&FixedWrapCache, &WrapCacheStamp)>, mut wrap_stage: Option<&mut EvictWrapStage<'_>>,
 ) -> usize {
     if region_start >= region_end { return region_start; }
     let shifts_snap = shifts.clone();
@@ -223,10 +283,10 @@ fn compact_region(
                     stats.note_removed_widths(p.widths);
                     g.merge(pe, p.widths, p.lines, src_lines, p.flow(), p.is_fixed_wrap(), false);
                     evicted_flags.push(false);
-                    if g.src_lines >= RUN_LINES { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats); } else { open = Some(g); }
+                    if g.src_lines >= RUN_LINES { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut().map(|e| &mut *e.stage)); } else { open = Some(g); }
                     continue;
                 }
-                flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats);
+                flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut().map(|e| &mut *e.stage));
             }
             if first_changed.is_none() {
                 prev_partial = (mergeable && src_lines < RUN_LINES).then(|| OpenRun::from_waiting(read, p, coords, src_lines));
@@ -239,7 +299,7 @@ fn compact_region(
             continue;
         }
 
-        if let Some((widths, lines, fixed_wrap)) = try_evict_info(ctx, p, (ps, pe, qy)) {
+        if let Some((widths, lines, fixed_wrap)) = try_evict_info(ctx, p, (ps, pe, qy), stats, old_wc, wrap_stage.as_deref_mut()) {
             if first_changed.is_none() {
                 if let Some(pw) = prev_partial.take().filter(|pw| pw.orig_idx + 1 == read && pw.can_merge(bytes, ps, p.flow(), fixed_wrap, 1)) {
                     first_changed = Some(pw.orig_idx);
@@ -251,7 +311,7 @@ fn compact_region(
             }
             if let Some(g) = open.as_ref() && !g.can_merge(bytes, ps, p.flow(), fixed_wrap, 1) {
                 let done = open.take().expect("checked Some");
-                flush_open(done, paragraphs, &shifts_snap, ctx, &mut staged, stats);
+                flush_open(done, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut().map(|e| &mut *e.stage));
             }
             if let Some(g) = open.as_mut() {
                 stats.begin_merge(g);
@@ -267,16 +327,16 @@ fn compact_region(
             evicted_flags.push(true);
             if open.as_ref().is_some_and(|g| g.src_lines >= RUN_LINES) {
                 let done = open.take().expect("checked Some");
-                flush_open(done, paragraphs, &shifts_snap, ctx, &mut staged, stats);
+                flush_open(done, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut().map(|e| &mut *e.stage));
             }
         } else {
             prev_partial = None;
-            if let Some(g) = open.take() { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats); }
+            if let Some(g) = open.take() { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut().map(|e| &mut *e.stage)); }
             if first_changed.is_some() { push_kept(p, sh, &mut staged, &mut evicted_flags); }
         }
     }
 
-    if let Some(g) = open.take() { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats); }
+    if let Some(g) = open.take() { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.map(|e| &mut *e.stage)); }
     let Some(fc) = first_changed else { return scan_end };
     let (old_len, added) = (paragraphs.len(), staged.len());
     debug_assert_eq!(evicted_flags.len(), scan_end - fc);
@@ -290,8 +350,8 @@ fn compact_region(
 const EVICT_DONE: usize = usize::MAX;
 
 #[inline]
-fn evict_stamp(id: ParagraphLayoutId, keep_rows: (f32, f32), pinned_hash: u64, sc: usize) -> (u64, u32, u32, u64, u32) {
-    (id.get().get(), keep_rows.0.to_bits(), keep_rows.1.to_bits(), pinned_hash, sc.min(u32::MAX as usize) as u32)
+fn evict_stamp(id: ParagraphLayoutId, keep_rows: (f32, f32), pinned_hash: u64, sc: usize, shaped_epoch: u64) -> (u64, u32, u32, u64, u32) {
+    (id.get().get(), keep_rows.0.to_bits(), keep_rows.1.to_bits(), pinned_hash ^ shaped_epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15), sc.min(u32::MAX as usize) as u32)
 }
 
 impl ParagraphLayout {
@@ -304,10 +364,10 @@ impl ParagraphLayout {
             return false;
         }
         let pinned = normalize_pinned(pinned_bytes);
-        let stamp = evict_stamp(laid.id, keep_rows, hash_pinned(&pinned), Rc::strong_count(laid));
+        let stamp = evict_stamp(laid.id, keep_rows, hash_pinned(&pinned), Rc::strong_count(laid), laid.shaped_epoch.get());
         let resume_from = match k.evict_state.get() {
-            Some((s, c)) if s == stamp && c >= laid.paragraphs.len() => return false,
-            Some((s, c)) if s == stamp => c,
+            Some((s, c, _, _)) if s == stamp && c >= laid.paragraphs.len() => return false,
+            Some((s, c, _, _)) if s == stamp => c,
             _ => 0,
         };
         let ranges = if laid.height >= SAFE_F32_MONO_LIMIT || keep_rows.0.abs() >= SAFE_F32_MONO_LIMIT {
@@ -325,7 +385,7 @@ impl ParagraphLayout {
                 if is_outside(qy, q.height, keep_rows) && !overlaps_pinned(ps, pe, &pinned) { return true; }
             }
         }
-        k.evict_state.set(Some((stamp, EVICT_DONE)));
+        k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0)));
         false
     }
 }
@@ -343,7 +403,15 @@ impl TextSystem {
         self.follow_language();
         self.follow_script_fonts();
         self.follow_family_features();
-        if laid.shaped_epoch.get() != self.shaped_epoch || !layout_evict_eligible(laid, keep_rows) {
+        if !layout_evict_eligible(laid, keep_rows) {
+            return false;
+        }
+        if laid.shaped_epoch.get() != self.shaped_epoch {
+            if let Some(k) = laid.keyed.as_ref() {
+                let pinned = normalize_pinned(pinned_bytes);
+                let stamp = evict_stamp(laid.id, keep_rows, hash_pinned(&pinned), Rc::strong_count(laid), laid.shaped_epoch.get());
+                k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0)));
+            }
             return false;
         }
         let (meta, cache_key): (Rc<LazyMeta>, u64) = {
@@ -361,34 +429,57 @@ impl TextSystem {
         let in_last = self.last_paragraphs.as_ref().is_some_and(|l| Rc::ptr_eq(l, laid));
         let expected_refs = 1 + usize::from(in_cache) + usize::from(in_last);
         let sc = Rc::strong_count(laid);
-        let stamp = evict_stamp(laid.id, keep_rows, pinned_hash, sc);
+        let stamp = evict_stamp(laid.id, keep_rows, pinned_hash, sc, laid.shaped_epoch.get());
+        let (started, bounded) = (rune_core::time::now(), budget != Duration::MAX);
+        if !bounded
+            && let Some(k) = laid.keyed.as_ref()
+            && k.recent_narrow_width.replace(None).is_some()
+        {
+            k.evict_state.set(None);
+        }
         if sc != expected_refs || Rc::weak_count(laid) != 0 {
-            if let Some(k) = laid.keyed.as_ref() { k.evict_state.set(Some((stamp, EVICT_DONE))); }
+            if let Some(k) = laid.keyed.as_ref() { k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0))); }
             return false;
         }
-        let resume_from = match laid.keyed.as_ref().and_then(|k| k.evict_state.get()) {
-            Some((s, c)) if s == stamp && c >= laid.paragraphs.len() => return false,
-            Some((s, c)) if s == stamp => c,
-            _ => 0,
+        let (resume_from, init_pb, init_pp) = match laid.keyed.as_ref().and_then(|k| k.evict_state.get()) {
+            Some((s, c, _, _)) if s == stamp && c >= laid.paragraphs.len() => return false,
+            Some((s, c, pb, pp)) if s == stamp => (c, pb as usize, pp as usize),
+            _ => (0, 0, 0),
         };
         let Some(ascii) = laid.lazy.as_deref().map(|lz| Rc::clone(&lz.ascii)).or_else(|| {
             self.ascii_line_with(meta.style, laid.scale, meta.wrap_anywhere, &meta.element_features).filter(|a| !meta.by_line || a.fixed_pitch)
         }) else {
-            if let Some(k) = laid.keyed.as_ref() { k.evict_state.set(Some((stamp, EVICT_DONE))); }
+            if let Some(k) = laid.keyed.as_ref() { k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0))); }
             return false;
         };
-        let (started, bounded) = (rune_core::time::now(), budget != Duration::MAX);
-        let fixed_wrap = (meta.allow_fixed_wrap && laid.keyed.as_ref().is_some_and(|k| k.spans.is_none()))
+        let (has_no_spans, narrow_floor) = {
+            let k = laid.keyed.as_ref().expect("checked Some");
+            let nf = bounded
+                .then(|| k.recent_narrow_width.get())
+                .flatten()
+                .filter(|&w| w.is_finite() && w > 0.0 && laid.max_width.is_none_or(|mw| w < mw));
+            (k.spans.is_none(), nf)
+        };
+        let fixed_wrap = (meta.allow_fixed_wrap && has_no_spans)
             .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, laid.max_width, meta.mono_tab_columns, meta.wrap_anywhere))
             .flatten();
+        let floor_fw = fixed_wrap.or_else(|| {
+            let nw = narrow_floor?;
+            (meta.allow_fixed_wrap && has_no_spans)
+                .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, Some(nw), meta.mono_tab_columns, meta.wrap_anywhere))
+                .flatten()
+        });
         let mut stats = {
             let k = laid.keyed.as_ref().expect("checked Some");
-            EvictStats::new(k.width_top2, k.full_width_top2)
+            EvictStats::new(k.width_top2, k.full_width_top2, init_pb, init_pp)
         };
         let scan_all = laid.height >= SAFE_F32_MONO_LIMIT || keep_rows.0.abs() >= SAFE_F32_MONO_LIMIT;
         let (first_cand, probe_cursor) = {
             let k = laid.keyed.as_ref().expect("checked Some");
-            let ctx = EvictCtx { content, ascii: &ascii, layout_spans: k.spans.as_deref().unwrap_or(&[]), disjoint_spans: k.disjoint_spans, style_key: k.style_key, by_line: meta.by_line, max_width: laid.max_width, fixed_wrap, keep_rows, pinned: &pinned, budget, bounded, started };
+            let wc_stamp = fixed_wrap.filter(|_| has_no_spans).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), k.style_key, self.shaped_epoch, self.font_state.family_features_hash, &ascii, fw));
+            let old_wc_ref = wc_stamp.as_ref().and_then(|_| laid.lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()).and_then(|wc| wc.try_borrow().ok()));
+            let old_wc = old_wc_ref.as_deref().zip(wc_stamp.as_ref());
+            let ctx = EvictCtx { content, ascii: &ascii, layout_spans: k.spans.as_deref().unwrap_or(&[]), disjoint_spans: k.disjoint_spans, style_key: k.style_key, by_line: meta.by_line, max_width: laid.max_width, fixed_wrap, floor_fw, group_plan: None, narrow_floor, keep_rows, pinned: &pinned, budget, bounded, started };
             let ranges = if scan_all { [(0, laid.paragraphs.len()), (0, 0)] } else { [(0, laid.partition_point_bottom_lt(keep_rows.0)), (laid.partition_point_y_le(keep_rows.1), laid.paragraphs.len())] };
             let (mut found, mut cursor) = (None, resume_from);
             'probe: for (rs, re) in ranges {
@@ -405,7 +496,7 @@ impl TextSystem {
                     stats.inspected += 1;
                     if p.is_shaped() {
                         let (ps, pe, qy, _) = p.resolved_coords(cur.delta_at(idx));
-                        if try_evict_info(&ctx, p, (ps, pe, qy)).is_some() { found = Some(idx); break 'probe; }
+                        if try_evict_info(&ctx, p, (ps, pe, qy), &mut stats, old_wc, None).is_some() { found = Some(idx); break 'probe; }
                     }
                     cursor = idx + 1;
                 }
@@ -415,7 +506,7 @@ impl TextSystem {
         let Some(first_cand) = first_cand else {
             if let Some(k) = laid.keyed.as_ref() {
                 let next = if !stats.exhausted || probe_cursor >= laid.paragraphs.len() { EVICT_DONE } else { probe_cursor };
-                k.evict_state.set(Some((stamp, next)));
+                k.evict_state.set(Some((stamp, next, stats.protected_bytes as u32, stats.protected_paras as u16)));
             }
             return false;
         };
@@ -439,25 +530,32 @@ impl TextSystem {
             (std::mem::take(&mut k.shifts), k.exact_int_y, k.style_key, k.disjoint_spans, k.spans.clone().unwrap_or_else(|| Rc::from(&[][..])))
         };
         let mut retired: Vec<Paragraph> = Vec::new();
+        let wc_stamp = fixed_wrap.filter(|_| spans_rc.is_empty()).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), style_key, self.shaped_epoch, self.font_state.family_features_hash, &ascii, fw));
+        let mut wrap_stage = WrapStage::for_existing(old_lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()), wc_stamp.as_ref());
+        let group_plan = fixed_wrap.and_then(|fw| BreakGroupPlan::from_ascii_cfg(&ascii, fw));
         (stats.inspected, stats.exhausted) = (0, false);
         let next_cursor = {
-            let ctx = EvictCtx { content, ascii: &ascii, layout_spans: &spans_rc, disjoint_spans, style_key, by_line: meta.by_line, max_width: pl.max_width, fixed_wrap, keep_rows, pinned: &pinned, budget, bounded, started };
+            let old_wc_ref = wc_stamp.as_ref().and_then(|_| old_lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()).and_then(|wc| wc.try_borrow().ok()));
+            let old_wc = old_wc_ref.as_deref().zip(wc_stamp.as_ref());
+            let mut stage_opt = wc_stamp.is_some().then(|| EvictWrapStage { stage: &mut wrap_stage, buf: Vec::new(), mono: MonoCellSums::default() });
+            let ctx = EvictCtx { content, ascii: &ascii, layout_spans: &spans_rc, disjoint_spans, style_key, by_line: meta.by_line, max_width: pl.max_width, fixed_wrap, floor_fw, group_plan, narrow_floor, keep_rows, pinned: &pinned, budget, bounded, started };
             let paras = Rc::make_mut(&mut pl.paragraphs);
+            let begin = if first_cand > 0 && !paras[first_cand - 1].is_shaped() { first_cand - 1 } else { first_cand };
             if scan_all {
                 let len = paras.len();
-                compact_region(paras, &mut shifts, first_cand.saturating_sub(1), len, &ctx, &mut retired, &mut stats)
+                compact_region(paras, &mut shifts, begin, len, &ctx, &mut retired, &mut stats, old_wc, stage_opt.as_mut())
             } else {
                 let above_end = shifts.partition_point(paras, |p, sh| p.y_shifted(sh) + p.height < keep_rows.0);
                 let mut cur = if first_cand < above_end {
-                    compact_region(paras, &mut shifts, first_cand.saturating_sub(1), above_end, &ctx, &mut retired, &mut stats)
+                    compact_region(paras, &mut shifts, begin, above_end, &ctx, &mut retired, &mut stats, old_wc, stage_opt.as_mut())
                 } else {
                     above_end
                 };
                 if !stats.exhausted {
                     let below_start = shifts.partition_point(paras, |p, sh| p.y_shifted(sh) <= keep_rows.1);
                     let len = paras.len();
-                    let b_start = if first_cand < above_end { below_start } else { below_start.max(first_cand.saturating_sub(1)) };
-                    cur = compact_region(paras, &mut shifts, b_start.min(len), len, &ctx, &mut retired, &mut stats);
+                    let b_start = if first_cand < above_end { below_start } else { below_start.max(begin) };
+                    cur = compact_region(paras, &mut shifts, b_start.min(len), len, &ctx, &mut retired, &mut stats, old_wc, stage_opt.as_mut());
                 }
                 cur
             }
@@ -468,7 +566,7 @@ impl TextSystem {
             if let Some(k) = pl.keyed.as_mut() {
                 k.set_shifts(shifts);
                 let next = if !stats.exhausted || next_cursor >= len { EVICT_DONE } else { next_cursor.max(resume_from.saturating_add(1)) };
-                k.evict_state.set(Some((stamp, next)));
+                k.evict_state.set(Some((stamp, next, stats.protected_bytes as u32, stats.protected_paras as u16)));
             }
             if in_cache {
                 let whole = pl.whole;
@@ -512,7 +610,7 @@ impl TextSystem {
             k.cost_shaped.set(cost_shaped);
             k.tracked_bytes.set(0);
             let next = if !stats.exhausted || next_cursor >= pl.paragraphs.len() { EVICT_DONE } else { next_cursor };
-            k.evict_state.set(Some((evict_stamp(new_id, keep_rows, pinned_hash, final_sc), next)));
+            k.evict_state.set(Some((evict_stamp(new_id, keep_rows, pinned_hash, final_sc, self.shaped_epoch), next, stats.protected_bytes as u32, stats.protected_paras as u16)));
         }
         let cost_stats = cost_shaped.map_or_else(|| (ParagraphLayoutId::next(), 0, 0), |(sb, sc)| (new_id, sb, sc));
         let waiting_stats = if new_waiting > 0 { (new_id, new_waiting) } else { (ParagraphLayoutId::next(), 0) };
@@ -522,16 +620,19 @@ impl TextSystem {
             let m = Rc::make_mut(&mut lz);
             (m.cost_stats, m.waiting_stats) = (cost_stats, waiting_stats);
             m.has_fixed_wrap_runs |= stats.any_fixed_wrap_added;
+            let prev_wc = m.wrap_cache.take();
+            m.wrap_cache = finish_layout_wrap_cache(prev_wc, wc_stamp.map(|s| (s, s)), None, wrap_stage);
             Some(lz)
         } else {
             let rc_str = pl.keyed.as_ref().and_then(|k| k.content.as_ref()).filter(|c| ***c == *content).cloned().unwrap_or_else(|| Rc::from(content));
             let start_flow = pl.keyed.as_ref().map_or(Flow::Ltr, |k| k.start_flow);
+            let wrap_cache = finish_layout_wrap_cache(None, wc_stamp.map(|s| (s, s)), None, wrap_stage);
             Some(Rc::new(Lazy {
                 content: LazyContent::whole(rc_str), spans: spans_rc, disjoint_spans,
                 style: meta.style, scale: pl.scale, wrap_anywhere: meta.wrap_anywhere,
                 cache_key, style_key, forced: meta.forced, start_flow,
                 element_features: meta.element_features.clone(), mono_tab_columns: meta.mono_tab_columns,
-                byte_order: meta.byte_order, has_fixed_wrap_runs: stats.any_fixed_wrap_added, ascii, cost_stats, waiting_stats,
+                byte_order: meta.byte_order, has_fixed_wrap_runs: stats.any_fixed_wrap_added, ascii, cost_stats, waiting_stats, wrap_cache,
             }))
         };
         #[cfg(debug_assertions)]
@@ -565,8 +666,10 @@ impl TextSystem {
             let multi = shaped && p.has_multiple_visual_lines();
             let want_frac = if multi { (y - y.floor()) as f32 } else { 0.0 };
             if multi && (want_frac - p.y_frac).abs() > 1e-5 {
+                let old_id = crate::layout::id::of(&p.layout);
                 line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, &content[ps..pe], &[], crate::CodeBlockLayout::DEFAULT, 0.0, pl.hanging_indent, &[], meta.style.size, pl.scale, pl.max_width, meta.wrap_anywhere, pl.align, f64::from(want_frac), &[]);
-                crate::layout::id::stamp(&p.layout);
+                let new_id = crate::layout::id::stamp(&p.layout);
+                if let Some(old_id) = old_id { self.rebind_incremental_layout_id(old_id, new_id); }
                 (p.height, p.widths) = (p.layout.height(), [p.layout.width(), p.layout.full_width()]);
                 p.refresh_visual_lines();
             }

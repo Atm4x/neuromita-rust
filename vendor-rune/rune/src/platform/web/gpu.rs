@@ -24,7 +24,6 @@ pub(super) struct ReadyGpu {
 
 /// Startup parameters for [`gpu_side`].
 pub(super) struct GpuSideConfig {
-    pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
     pub(super) size: (u32, u32),
     pub(super) start_covered: bool,
     pub(super) transparent: bool,
@@ -36,7 +35,6 @@ pub(super) struct GpuSide {
     _gpu_watch: health::GpuWatch,
     pub(super) gpu: Gpu,
     pub(super) surface: rune_gpu::Surface<'static>,
-    pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
     pub(super) config: rune_gpu::SurfaceConfiguration,
     pub(super) renderer: Renderer,
     pub(super) backend: rune_gpu::Backend,
@@ -225,7 +223,7 @@ pub(super) fn gpu_side(
     proxy: EventLoopProxy<Wake>,
 ) -> Result<GpuSide, String> {
     let ReadyGpu { gpu, surface, renderer: prebuilt } = ready;
-    let GpuSideConfig { canvas, size, start_covered, transparent, policy } = init;
+    let GpuSideConfig { size, start_covered, transparent, policy } = init;
     let Some((config, format, effective_transparent)) = canvas_config(&gpu, &surface, size, rt.srgb_blend(), transparent) else {
         drop(prebuilt);
         gpu.device.destroy();
@@ -291,7 +289,6 @@ pub(super) fn gpu_side(
         _gpu_watch,
         gpu,
         surface,
-        canvas,
         config,
         renderer,
         backend,
@@ -396,7 +393,7 @@ pub(super) fn prepare_gpu_frame(
     let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
     side.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
     #[cfg(feature = "web-video")]
-    crate::runtime::hooks::prepare_gpu_surfaces(
+    crate::render::runtime_hooks::prepare_gpu_surfaces(
         &mut side.renderer,
         &side.gpu.device,
         &side.gpu.queue,
@@ -623,13 +620,14 @@ pub(super) struct SubmittedGpu {
 
 pub(super) fn submit_gpu_frame(
     side: &mut GpuSide,
+    in_canvas: &super::windows::WebWindows,
     prepared: PreparedGpu,
     frame_capture: &crate::frame::capture::CaptureClient,
     before_present: impl FnOnce(),
 ) -> SubmittedGpu {
     let PreparedGpu {
         frame,
-        encoder,
+        mut encoder,
         pose_only,
         encoded_present_frame_id,
         copy,
@@ -643,6 +641,7 @@ pub(super) fn submit_gpu_frame(
         drop((encoder, frame));
         return SubmittedGpu { present_ok: false, pose_only, encoded_present_frame_id, copy: None };
     }
+    in_canvas.before_submit(encoder.encoder_mut());
     side.renderer.core.submit_tracked(&side.gpu.queue, encoder);
     if side.gpu.is_lost() {
         if let Some((batch, _)) = capture {

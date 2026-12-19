@@ -93,6 +93,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         let _submit = StageGuard::enter(FrameStage::Submit);
         renderer.core.submit_tracked(&gpu.queue, encoder)
     };
+    renderer.sync_confirmed_tiled_residency(&mut host.app.rt_mut().text.atlas);
     // Drop the view before checking/presenting; never call `pre_present_notify()` (which arms an
     // unfulfillable Wayland frame callback) or `queue.present()` on a lost/latched device under
     // either `Terminal` or `Recover`.
@@ -138,8 +139,8 @@ pub(in crate::window::host) fn submit_and_present_window(
     #[cfg(target_os = "macos")]
     {
         let rt = host.app.rt();
-        let (draws, scale) = crate::system_material::present_draws(rt);
-        let (nv_draws, _) = crate::native_view::present_draws(rt);
+        let (draws, scale) = crate::window::shell_hooks::system_material_present_draws(rt);
+        let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
         let (dc_draws, rt_clock) = (rt.paint.host_dot_cycles(), rt.clock);
         let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
             color_space: host.macos_window.color_space,
@@ -162,14 +163,14 @@ pub(in crate::window::host) fn submit_and_present_window(
         && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
     {
         if let Some([left, top, right, bottom]) = coalesce_dx12_present_rects(rects.as_slice()) {
-            surface.set_present_rects(&[windows_sys::Win32::Foundation::RECT {
+            surface.set_present_rects(&[rune_win32::Win32::Foundation::RECT {
                 left,
                 top,
                 right,
                 bottom,
             }]);
         } else {
-            let mut buf = [windows_sys::Win32::Foundation::RECT {
+            let mut buf = [rune_win32::Win32::Foundation::RECT {
                 left: 0,
                 top: 0,
                 right: 0,
@@ -177,7 +178,7 @@ pub(in crate::window::host) fn submit_and_present_window(
             }; crate::render::MAX_RECTS];
             let count = rects.len().min(buf.len());
             for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects.as_slice()) {
-                *d = windows_sys::Win32::Foundation::RECT {
+                *d = rune_win32::Win32::Foundation::RECT {
                     left,
                     top,
                     right,
@@ -253,7 +254,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         not(target_os = "android")
     ))]
     {
-        let (nv_draws, nv_scale) = crate::native_view::present_draws(host.app.rt());
+        let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(host.app.rt());
         let nv_key = (l.window.id(), l.swap_generation());
         let nv_empty = nv_draws.is_empty();
         if native_views_need_sync(nv_key, nv_empty) {
@@ -265,7 +266,7 @@ pub(in crate::window::host) fn submit_and_present_window(
     let mut under_dcomp_dirty = false;
     #[cfg(target_os = "windows")]
     {
-        let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
+        let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(host.app.rt());
         let nv_key = (l.window.id(), l.swap_generation());
         let nv_empty = nv_draws.is_empty() && !l.native.native_views.has_active_under_visuals();
         if native_views_need_sync(nv_key, nv_empty)
@@ -286,7 +287,7 @@ pub(in crate::window::host) fn submit_and_present_window(
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     let materials_ok = {
         let rt = host.app.rt();
-        let draws = crate::system_material::windows_present_draws(rt);
+        let draws = crate::window::shell_hooks::system_material_windows_present_draws(rt);
         let dark = rt.env.system_dark;
         let native = &mut l.native;
         native
@@ -300,6 +301,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         all(target_os = "windows", feature = "windows-system-material")
     )))]
     gpu.queue.present(frame);
+    if l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted) { l.window.cancel_present_notify(); l.window.request_redraw(); }
     present_stage.end();
     // `frame` has been consumed by `queue.present`: mark released before any post-present polls.
     host.note_frame_texture_released();
@@ -307,7 +309,7 @@ pub(in crate::window::host) fn submit_and_present_window(
     let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         return crate::time::now();
     };
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     if !host.wayland {
         crate::platform::x11::resize_sync::ack_after_present(&l.window);
     }
@@ -449,6 +451,8 @@ pub(in crate::window::host) fn submit_and_present_window(
         }
         *encoded_present_frame_id_out = encoded_present_frame_id;
     } else {
+        l.window.cancel_present_notify();
+        if !host.terminal_loss.is_terminal() && l.surface_retries.loss_retry(crate::time::now(), crate::render::Gpu::env_fallback_policy(), crate::gpu::fallback::software_fallback_available()).is_some() { l.window.request_redraw(); }
         if let Some(fid) = encoded_present_frame_id {
             host.retire_failed_retained_frame(
                 fid,
@@ -496,9 +500,11 @@ pub(in crate::window::host) fn submit_and_present_window(
             host, damage, whole_why, size,
         );
     } else {
-        host.app
-            .rt_mut()
-            .fail_gpu_subtree_captures(&mut host.subtree_readbacks, "GPU device lost");
+        crate::render::runtime_hooks::fail_gpu_subtree_captures(
+            host.app.rt_mut(),
+            &mut host.subtree_readbacks,
+            "GPU device lost",
+        );
     }
     #[cfg(feature = "frame-profile")]
     profile.build_frame(
@@ -552,7 +558,7 @@ fn covered_rect_area(rects: &[[i32; 4]], sum_area: u64) -> u64 {
             xs.push(r);
         }
     }
-    xs.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut xs, |a, b| a < b);
     xs.dedup();
     let mut ys: Vec<(i32, i32)> = Vec::with_capacity(rects.len());
     let mut covered = 0u64;
@@ -570,7 +576,7 @@ fn covered_rect_area(rects: &[[i32; 4]], sum_area: u64) -> u64 {
         if ys.is_empty() {
             continue;
         }
-        ys.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut ys, |a, b| a < b);
         let mut strip_h = 0u64;
         let (mut cur_t, mut cur_b) = ys[0];
         for &(t, b) in &ys[1..] {

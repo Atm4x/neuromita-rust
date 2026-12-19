@@ -7888,6 +7888,69 @@ test('appIme external blur emits disabled without field_blur, cancelIme clears s
     }
 });
 
+test('compositioncancel clears stuck composing without committing, and initial empty appIme preedit emits once', async () => {
+    const { events, h } = setup();
+    try {
+        // Built-in text input: compositioncancel restores DOM value and selection, clears
+        // h.composing, drops queued compositionupdate microtask, and emits empty preedit + sync.
+        bridge.sync(h, 'field', 'hello', 0, 2, 2, false);
+        bridge.activate(h);
+        events.length = 0;
+
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'heかllo';
+        h.textarea.selectionStart = 3;
+        h.textarea.selectionEnd = 3;
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'か' });
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        await Promise.resolve();
+        assert.equal(h.composing, false);
+        assert.equal(h.textarea.value, 'hello');
+        assert.equal(h.textarea.selectionStart, 2);
+        assert.equal(h.textarea.selectionEnd, 2);
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hello', start: 2, end: 2, text: '', anchor: 2, focus: 2 },
+            { kind: 'sync' },
+        ]);
+        // Duplicate/idle compositioncancel is a no-op.
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        assert.deepEqual(events, []);
+
+        // appIme: initial empty preedit (with no prior non-empty preedit) emits once, and
+        // subsequent duplicate empty preedits are suppressed.
+        bridge.sync(h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        bridge.activate(h);
+        await Promise.resolve();
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea._value = '';
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '', isComposing: true });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '', isComposing: true });
+        assert.deepEqual(events, [{ kind: 'ime', phase: 'preedit', text: '' }]);
+        events.length = 0;
+
+        // appIme: compositioncancel without compositionend clears state and emits empty preedit once.
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea._value = 'に';
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'に' });
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        h.textarea.dispatchEvent({ type: 'compositionend', data: '' });
+        await Promise.resolve();
+        assert.equal(h.composing, false);
+        assert.equal(h.textarea.value, '');
+        assert.deepEqual(events, [{ kind: 'ime', phase: 'preedit', text: '' }]);
+        events.length = 0;
+
+        // appIme: compositionupdate('') with no prior compositionstart also emits empty preedit once.
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: '' });
+        await Promise.resolve();
+        assert.deepEqual(events, [{ kind: 'ime', phase: 'preedit', text: '' }]);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('appIme activates in document (page) mode on user gesture and stays parked when disabled', () => {
     const { doc, body, events, h } = setup({ page: true });
     try {
@@ -12788,6 +12851,366 @@ test('syncA11y patch.fl and focusA11y f.fl localize hidden input fallback labels
         assert.equal(h.textarea.getAttribute('aria-label'), 'Text input', 'explicit active_descendant host label equal to old fallback must survive locale switch');
         assert.equal(h.input.getAttribute('aria-label'), 'Texteingabe');
         assert.equal(h.password.getAttribute('aria-label'), 'Passworteingabe');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('touch telemetry normalizes negative iOS pointerId, handles iOS 18.2 zeroed coalesced samples, and keeps outer non-positive timeStamp as NaN', () => {
+    const { win, canvas, h } = setup();
+    const origPerf = globalThis.performance;
+    let perfNow = 1000;
+    Object.defineProperty(globalThis, 'performance', { value: { now: () => perfNow }, configurable: true });
+    const out = new Float64Array(10);
+    const rawNeg = -1680392814;
+    const normNeg = rawNeg >>> 0; // 2614574482
+    const PHASE_DOWN = 1;
+    const PHASE_MOVE = 2;
+    const PHASE_UP = 3;
+    try {
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: rawNeg, pressure: 0.5, timeStamp: 200 });
+        win.dispatchEvent({
+            type: 'pointermove',
+            target: canvas,
+            pointerType: 'touch',
+            pointerId: rawNeg,
+            button: -1,
+            timeStamp: 230,
+            getCoalescedEvents: () => [
+                { pointerId: 0, timeStamp: 0, pressure: 0.6 },
+                { pointerId: 0, timeStamp: 215, pressure: 0.7 },
+                { pointerId: rawNeg, timeStamp: -1, pressure: 0.8 },
+            ],
+        });
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: 260 });
+
+        assert.equal(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_DOWN), 200);
+        assert.equal(out[1], normNeg);
+        assert.equal(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_MOVE), 230, 'coalesced timeStamp === 0 falls back to outer');
+        assert.equal(out[1], normNeg, 'coalesced pointerId === 0 falls back to outer');
+        assert.equal(out[2], 0.6);
+        assert.equal(bridge.takeTouchTelemetry(h, rawNeg, out, PHASE_MOVE), 215, 'raw signed lookup matches and keeps positive coalesced timeStamp');
+        assert.equal(out[1], normNeg);
+        assert.equal(out[2], 0.7);
+        assert.equal(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_MOVE), 230, 'coalesced negative timeStamp falls back to outer');
+        assert.equal(out[1], normNeg);
+        assert.equal(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_UP), 260);
+        assert.equal(out[1], normNeg);
+        assert.ok(Number.isNaN(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_UP)));
+
+        // Outer events with timeStamp 0 or negative still yield NaN.
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: 0 });
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: -5 });
+        assert.ok(Number.isNaN(bridge.takeTouchTimestamp(h, normNeg)));
+        assert.ok(Number.isNaN(bridge.takeTouchTimestamp(h, normNeg)));
+    } finally {
+        Object.defineProperty(globalThis, 'performance', { value: origPerf, configurable: true });
+        bridge.destroy(h);
+    }
+});
+
+test('document contextmenu normalizes negative active pointerId while keeping sentinel -1 fallback unless -1 is active', () => {
+    const { doc, win, canvas, events, h } = setup();
+    const rawNeg = -1680392814;
+    const normNeg = rawNeg >>> 0;
+    const normMinusOne = (-1) >>> 0;
+    try {
+        // 1. Active positive touch 11: legacy sentinel pointerId -1 or 0 falls back to 11.
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: 11, timeStamp: 100 });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: -1, button: -1, preventDefault() {} });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: 0, button: -1, preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'touch_hold', id: 11 }, { kind: 'touch_hold', id: 11 }]);
+
+        // 2. When -1 itself is an active second touch, pointerId -1 emits (-1 >>> 0).
+        events.length = 0;
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: -1, timeStamp: 110 });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: -1, button: -1, preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'touch_hold', id: normMinusOne }]);
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: -1, timeStamp: 120 });
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: 11, timeStamp: 130 });
+
+        // 3. Active negative touch (-1680392814): emits normalized u32 for both matching and sentinel contextmenu, and clears on pointerup.
+        events.length = 0;
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: 200 });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: rawNeg, button: -1, preventDefault() {} });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: -1, button: -1, preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'touch_hold', id: normNeg }, { kind: 'touch_hold', id: normNeg }]);
+
+        events.length = 0;
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: 300 });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: rawNeg, button: -1, preventDefault() {} });
+        assert.deepEqual(events, []);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('forwardPointerToCanvas preserves src.timeStamp when forwarding touches from a11y links', () => {
+    const { canvas, h } = setup();
+    const origPE = globalThis.PointerEvent;
+    const forwarded = [];
+    canvas.addEventListener('pointerdown', e => forwarded.push(e));
+    canvas.addEventListener('pointerup', e => forwarded.push(e));
+    class StubPointerEvent {
+        constructor(type, init) {
+            Object.assign(this, { type, defaultPrevented: false }, init);
+        }
+        get timeStamp() { return 99999; }
+        preventDefault() { this.defaultPrevented = true; }
+    }
+    Object.defineProperty(globalThis, 'PointerEvent', { value: StubPointerEvent, configurable: true, writable: true });
+    try {
+        bridge.syncA11y(h, JSON.stringify([{
+            k: 'text', p: '#0/docs', r: [20, 20, 120, 30], t: 'Docs',
+            u: [{ t: 'Docs', h: 'https://example.com', p: '#0/docs', i: 0 }],
+        }]));
+        const link = h.a11y.querySelectorAll('a[href]')[0];
+        h.a11y.dispatchEvent({
+            type: 'pointerdown',
+            target: link,
+            pointerType: 'touch',
+            pointerId: -1680392814,
+            clientX: 40,
+            clientY: 30,
+            timeStamp: 1234.5,
+            preventDefault() {},
+        });
+        h.a11y.dispatchEvent({
+            type: 'pointerup',
+            target: link,
+            pointerType: 'touch',
+            pointerId: -1680392814,
+            clientX: 40,
+            clientY: 30,
+            timeStamp: 1289.25,
+            preventDefault() {},
+        });
+        assert.equal(forwarded.length, 2);
+        assert.equal(forwarded[0].timeStamp, 1234.5);
+        assert.equal(forwarded[0].pointerId, -1680392814);
+        assert.equal(forwarded[1].timeStamp, 1289.25);
+    } finally {
+        if (origPE === undefined) delete globalThis.PointerEvent;
+        else Object.defineProperty(globalThis, 'PointerEvent', { value: origPE, configurable: true, writable: true });
+        bridge.destroy(h);
+    }
+});
+
+test('sync wires autocapitalize and autocorrect overrides, preserves defaults, and clamps secure fields', () => {
+    const { h } = setup();
+    try {
+        // Empty overrides preserve InputMode::Text defaults on <textarea>.
+        bridge.sync(h, 'plain', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.field, h.textarea);
+        assert.equal(h.textarea.getAttribute('autocapitalize'), 'sentences');
+        assert.equal(h.textarea.getAttribute('autocorrect'), 'on');
+        assert.equal(h.textarea.spellcheck, true);
+
+        // Explicit autocapitalize overrides keep autocorrect heuristic intact when empty.
+        for (const mode of ['none', 'words', 'sentences', 'characters']) {
+            bridge.sync(h, 'plain', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, '', mode, '');
+            assert.equal(h.textarea.getAttribute('autocapitalize'), mode);
+            assert.equal(h.textarea.getAttribute('autocorrect'), 'on');
+            assert.equal(h.textarea.spellcheck, true);
+        }
+
+        // Explicit autocorrect="off" disables autocorrect and spellcheck without changing autocapitalize heuristic.
+        bridge.sync(h, 'plain', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, '', '', 'off');
+        assert.equal(h.textarea.getAttribute('autocapitalize'), 'sentences');
+        assert.equal(h.textarea.getAttribute('autocorrect'), 'off');
+        assert.equal(h.textarea.spellcheck, false);
+
+        // Explicit overrides on single-line semantic <input> override email/search heuristics.
+        bridge.sync(h, 'email', '', 0, 0, 0, false, true, 'email', 'email', '', false, '', '', '', false, '', 'words', 'on');
+        assert.equal(h.field, h.input);
+        assert.equal(h.input.getAttribute('autocapitalize'), 'words');
+        assert.equal(h.input.getAttribute('autocorrect'), 'on');
+        assert.equal(h.input.spellcheck, true);
+
+        // Clearing overrides restores email heuristics.
+        bridge.sync(h, 'email', '', 0, 0, 0, false, true, 'email', 'email', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.input.getAttribute('autocapitalize'), 'none');
+        assert.equal(h.input.getAttribute('autocorrect'), 'off');
+        assert.equal(h.input.spellcheck, false);
+
+        // Secure password fields stay clamped regardless of explicit overrides.
+        bridge.sync(h, 'pw', '', 0, 0, 0, true, true, 'text', 'current-password', '', false, '', '', '', false, '', 'characters', 'on');
+        assert.equal(h.field, h.password);
+        assert.equal(h.password.getAttribute('autocapitalize'), 'off');
+        assert.equal(h.password.getAttribute('autocorrect'), 'off');
+        assert.equal(h.password.spellcheck, false);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('sync keeps type="url" unless non-secure explicit overrides enable autocapitalize or autocorrect', () => {
+    const { h } = setup();
+    try {
+        // Default URL input keeps type="url" and inputMode="url".
+        bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.field, h.input);
+        assert.equal(h.input.type, 'url');
+        assert.equal(h.input.inputMode, 'url');
+        assert.equal(h.input.getAttribute('autocapitalize'), 'none');
+        assert.equal(h.input.getAttribute('autocorrect'), 'off');
+        assert.equal(h.input.spellcheck, false);
+
+        // Disabling overrides keep type="url".
+        for (const [cap, corr] of [['none', ''], ['off', ''], ['', 'off'], ['none', 'off'], ['off', 'off']]) {
+            bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', cap, corr);
+            assert.equal(h.input.type, 'url', `expected type="url" for cap=${cap}, corr=${corr}`);
+            assert.equal(h.input.inputMode, 'url');
+        }
+
+        // Enabling autocapitalize switches to type="text" while preserving inputMode="url".
+        for (const cap of ['sentences', 'words', 'characters']) {
+            bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', cap, '');
+            assert.equal(h.input.type, 'text', `expected type="text" for cap=${cap}`);
+            assert.equal(h.input.inputMode, 'url');
+            assert.equal(h.input.getAttribute('autocapitalize'), cap);
+            assert.equal(h.input.getAttribute('autocorrect'), 'off');
+            assert.equal(h.input.spellcheck, false);
+        }
+
+        // Enabling autocorrect switches to type="text" while preserving inputMode="url".
+        for (const cap of ['', 'none']) {
+            bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', cap, 'on');
+            assert.equal(h.input.type, 'text', `expected type="text" for cap=${cap}, corr=on`);
+            assert.equal(h.input.inputMode, 'url');
+            assert.equal(h.input.getAttribute('autocapitalize'), 'none');
+            assert.equal(h.input.getAttribute('autocorrect'), 'on');
+            assert.equal(h.input.spellcheck, true);
+        }
+
+        // Autofill-only URL keeps type="url" when unset and preserves inputMode="url" on fallback.
+        bridge.sync(h, 'site-af', '', 0, 0, 0, false, true, 'text', 'url', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.input.type, 'url');
+        bridge.sync(h, 'site-af', '', 0, 0, 0, false, true, 'text', 'url', '', false, '', '', '', false, '', 'words', '');
+        assert.equal(h.input.type, 'text');
+        assert.equal(h.input.inputMode, 'url');
+        assert.equal(h.input.getAttribute('autocapitalize'), 'words');
+
+        // Clearing overrides restores type="url".
+        bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.input.type, 'url');
+        assert.equal(h.input.inputMode, 'url');
+
+        // Secure URL input remains password-typed and clamped despite enabling overrides.
+        bridge.sync(h, 'pw-url', '', 0, 0, 0, true, true, 'url', 'current-password', '', false, '', '', '', false, '', 'words', 'on');
+        assert.equal(h.field, h.password);
+        assert.equal(h.password.type, 'password');
+        assert.equal(h.password.getAttribute('autocapitalize'), 'off');
+        assert.equal(h.password.getAttribute('autocorrect'), 'off');
+        assert.equal(h.password.spellcheck, false);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('automation textboxes apply autocapitalize, autocorrect, and secure clamping on sync and a11y handoff', () => {
+    const ctx = setup();
+    const hAuto = bridge.mount(ctx.canvas, () => {}, false, false, false, 'data-testid', true);
+    try {
+        // 1. Direct sync on existing automation mirror textboxes.
+        bridge.syncA11y(hAuto, JSON.stringify([
+            { k: 'textbox', g: 'textarea', p: '#0/note', r: [0, 0, 240, 60], o: 'textbox', t: 'Note', v: '', ml: true },
+            { k: 'textbox', g: 'input', p: '#0/url', r: [0, 70, 240, 32], o: 'textbox', t: 'Website', v: '' },
+            { k: 'textbox', g: 'input', p: '#0/pw', r: [0, 110, 240, 32], o: 'textbox', t: 'Password', sec: true },
+        ]));
+        const noteEl = hAuto.a11yByPath.get('#0/note');
+        const urlEl = hAuto.a11yByPath.get('#0/url');
+        const pwEl = hAuto.a11yByPath.get('#0/pw');
+
+        bridge.sync(hAuto, '#0/note', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, 'send', 'characters', 'off');
+        assert.equal(noteEl.getAttribute('autocapitalize'), 'characters');
+        assert.equal(noteEl.getAttribute('autocorrect'), 'off');
+        assert.equal(noteEl.spellcheck, false);
+        assert.equal(noteEl.getAttribute('enterkeyhint'), 'send');
+
+        bridge.sync(hAuto, '#0/url', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', 'words', 'on');
+        assert.equal(urlEl.type, 'text');
+        assert.equal(urlEl.inputMode, 'url');
+        assert.equal(urlEl.getAttribute('autocapitalize'), 'words');
+        assert.equal(urlEl.getAttribute('autocorrect'), 'on');
+        assert.equal(urlEl.spellcheck, true);
+
+        bridge.sync(hAuto, '#0/url', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', '', '');
+        assert.equal(urlEl.type, 'url');
+        assert.equal(urlEl.inputMode, 'url');
+        assert.equal(urlEl.getAttribute('autocapitalize'), 'none');
+        assert.equal(urlEl.getAttribute('autocorrect'), 'off');
+        assert.equal(urlEl.spellcheck, false);
+
+        bridge.sync(hAuto, '#0/pw', '', 0, 0, 0, true, true, 'text', 'current-password', '', false, '', '', '', false, 'done', 'characters', 'on');
+        assert.equal(pwEl.type, 'password');
+        assert.equal(pwEl.getAttribute('autocapitalize'), 'off');
+        assert.equal(pwEl.getAttribute('autocorrect'), 'off');
+        assert.equal(pwEl.spellcheck, false);
+        assert.equal(pwEl.getAttribute('enterkeyhint'), 'done');
+
+        // 2. Accessibility handoff when sync runs before the automation textbox mounts.
+        bridge.sync(hAuto, '#0/late-url', '', 0, 0, 0, false, true, 'text', 'url', '', false, '', '', '', false, 'go', 'words', 'on');
+        bridge.syncA11y(hAuto, JSON.stringify([
+            { k: 'textbox', g: 'input', p: '#0/late-url', r: [0, 0, 240, 32], o: 'textbox', t: 'Late URL', v: '' },
+        ]));
+        const lateUrl = hAuto.a11yByPath.get('#0/late-url');
+        assert.equal(lateUrl.type, 'text');
+        assert.equal(lateUrl.inputMode, 'url');
+        assert.equal(lateUrl.getAttribute('autocapitalize'), 'words');
+        assert.equal(lateUrl.getAttribute('autocorrect'), 'on');
+        assert.equal(lateUrl.spellcheck, true);
+        assert.equal(lateUrl.getAttribute('enterkeyhint'), 'go');
+
+        // 3. Incremental a11y patch handoff clamps secure automation textboxes too.
+        bridge.sync(hAuto, '#0/late-pw', '', 0, 0, 0, true, true, 'text', 'new-password', '', false, '', '', '', false, 'done', 'characters', 'on');
+        bridge.syncA11y(hAuto, JSON.stringify({
+            p: 1,
+            u: [{ k: 'textbox', g: 'input', p: '#0/late-pw', r: [0, 40, 240, 32], o: 'textbox', t: 'Late PW', sec: true }],
+        }));
+        const latePw = hAuto.a11yByPath.get('#0/late-pw');
+        assert.equal(latePw.type, 'password');
+        assert.equal(latePw.getAttribute('autocapitalize'), 'off');
+        assert.equal(latePw.getAttribute('autocorrect'), 'off');
+        assert.equal(latePw.spellcheck, false);
+        assert.equal(latePw.getAttribute('enterkeyhint'), 'done');
+    } finally {
+        bridge.destroy(hAuto);
+        bridge.destroy(ctx.h);
+    }
+});
+test('syncA11y applies item.lg (including empty reset) and wraps span_lang runs', () => {
+    const { h } = setup({ page: true });
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'section', p: '0/jp', r: [0, 0, 200, 40], t: 'JP', lg: 'ja' },
+            { k: 'text', p: '0/jp/reset', r: [0, 0, 100, 20], t: 'Reset', a: 0, lg: '' },
+            { k: 'text', p: '0/mixed', r: [0, 40, 200, 20], u: [
+                { t: 'Hi ' },
+                { t: 'monde', lg: 'fr' },
+                { t: 'link', h: 'https://example.com', p: '0/mixed', i: 0, lg: 'ja' },
+            ] },
+        ]));
+        const jp = h.a11yByPath.get('0/jp');
+        const reset = h.a11yByPath.get('0/jp/reset');
+        const mixed = h.a11yByPath.get('0/mixed');
+        assert.equal(jp.getAttribute('lang'), 'ja');
+        assert.equal(reset.getAttribute('lang'), '');
+        assert.equal(mixed.children.length, 3);
+        assert.equal(mixed.children[0].tagName, '#TEXT');
+        assert.equal(mixed.children[0].textContent, 'Hi ');
+        assert.equal(mixed.children[1].tagName, 'SPAN');
+        assert.equal(mixed.children[1].getAttribute('lang'), 'fr');
+        assert.equal(mixed.children[1].textContent, 'monde');
+        assert.equal(mixed.children[2].tagName, 'A');
+        assert.equal(mixed.children[2].getAttribute('lang'), 'ja');
+        assert.equal(mixed.children[2].textContent, 'link');
+
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'text', p: '0/jp/reset', r: [0, 0, 100, 20], t: 'Reset' }],
+        }));
+        assert.equal(reset.getAttribute('lang'), null);
     } finally {
         bridge.destroy(h);
     }

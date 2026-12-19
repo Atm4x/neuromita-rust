@@ -1,4 +1,5 @@
 use super::super::runtime::PopupKeyDispatch;
+use super::super::expand_surface_rect;
 use super::{HostPointerEffect, HostPointerEvent, PopupHost, step_host_pointer};
 use crate::input::host_events::WheelInput;
 use crate::machine::Effects;
@@ -16,7 +17,7 @@ impl PopupHost {
         if !entry.state.is_mapped() {
             return None;
         }
-        let rect = entry.state.rect()?;
+        let rect = expand_surface_rect(entry.state.rect()?, self.effective_shadow_insets(id));
         Some((rect, entry.effective_scale(self.scale_factor)))
     }
 
@@ -74,6 +75,22 @@ impl PopupHost {
                     }
                     self.finish_content_input(prev_id, rect, scale, now);
                 }
+                HostPointerEffect::Cancel(cancel_id) => {
+                    let mapped = self.mapped_geometry(cancel_id);
+                    if let Some(content) = self
+                        .entries
+                        .get_mut(&cancel_id)
+                        .and_then(|e| e.content.as_deref_mut())
+                    {
+                        if let Some((rect, scale)) = mapped {
+                            content.ensure_laid_out(rect, scale, dark, srgb, now);
+                        }
+                        content.cancel_pointer();
+                    }
+                    if let Some((rect, scale)) = mapped {
+                        self.finish_content_input(cancel_id, rect, scale, now);
+                    }
+                }
                 HostPointerEffect::Move { id, x, y } => {
                     let Some((rect, scale)) = self.mapped_geometry(id) else {
                         continue;
@@ -105,6 +122,11 @@ impl PopupHost {
 
     pub(super) fn route_pointer_leave(&mut self, id: PopupId, now: Instant) {
         let effects = step_host_pointer(&mut self.pointer_focus, HostPointerEvent::Leave { id });
+        self.apply_host_pointer_effects(effects, now);
+    }
+
+    pub(super) fn route_pointer_cancel(&mut self, id: PopupId, now: Instant) {
+        let effects = step_host_pointer(&mut self.pointer_focus, HostPointerEvent::Cancel { id });
         self.apply_host_pointer_effects(effects, now);
     }
 

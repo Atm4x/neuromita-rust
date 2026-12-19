@@ -11,7 +11,7 @@ impl<S: 'static> Playground<S> {
     /// "Prototypes" stories above the scenes. Inside a group, stories keep the order they're
     /// declared in. A name that isn't a group is passed over (and logged in debug builds).
     pub fn group_order(mut self, groups: &[&'static str]) -> Self {
-        self.group_order = groups.to_vec();
+        self.inner_mut().group_order = groups.to_vec();
         self
     }
 }
@@ -58,7 +58,12 @@ impl LiveCore {
                 None => runs.push((None, vec![i])),
             }
         }
-        if depth == 0 { runs.sort_by_key(|(g, _)| g.and_then(|g| first.iter().position(|&f| f == g)).unwrap_or(usize::MAX)); }
+        if depth == 0 {
+            rune_core::sort::sort_by_u64_key_stable(&mut runs, |(g, _)| {
+                g.and_then(|g| first.iter().position(|&f| f == g))
+                    .map_or(u64::MAX, |p| p as u64)
+            });
+        }
         for (group, inside) in runs {
             match group {
                 Some(_) => self.gather(&inside, depth + 1, first, out),

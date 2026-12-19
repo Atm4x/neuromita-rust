@@ -106,16 +106,20 @@ pub(crate) fn end_fast(last: fn()) -> ! {
         hide_own_windows_for_fast_exit,
         || {
             // What the loop's end does for an orderly exit (`event_loop::run_configured`).
-            crate::tooling::interaction::flush();
+            crate::app::tooling_hooks::flush_interaction();
             crate::platform::ready_signal::clear();
-            crate::clipboard::shutdown();
-            crate::tray::remove_all();
-            crate::native_menu::shutdown();
+            // Fast exit is only invoked by the desktop event loop (`window::handler::lifecycle`).
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            {
+                crate::overlay::runtime_hooks::shell_presenters::clipboard_shutdown();
+                crate::window::shell_hooks::tray_remove_all();
+                crate::overlay::runtime_hooks::shell_presenters::native_menu_shutdown();
+            }
             if send(Event::Exited).contains(&Effect::Relaunch) {
                 relaunch::spawn();
             }
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-            crate::open_url::instance::exited();
+            crate::window::shell_hooks::instance_exited();
         },
         last,
     );
@@ -140,11 +144,11 @@ pub(crate) fn end_process_with_code(code: i32) -> ! {
     // A process ends once each of its threads has run to its end: an idle-priority one (D3D12's
     // shader threads) on a busy machine can hold it for seconds.
     #[cfg(target_os = "windows")]
-    crate::platform::win32::raise_threads(|_| true, windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL);
+    crate::platform::win32::raise_threads(|_| true, rune_win32::Win32::System::Threading::THREAD_PRIORITY_NORMAL);
     #[cfg(target_os = "windows")]
     // SAFETY: the pseudo-handle names this process; TerminateProcess on it doesn't return.
     unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        use rune_win32::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
         TerminateProcess(GetCurrentProcess(), code as u32);
     }
     #[cfg(unix)]

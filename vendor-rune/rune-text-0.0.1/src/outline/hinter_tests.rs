@@ -4,13 +4,12 @@ use super::*;
 
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 
-fn font() -> skrifa::FontRef<'static> {
-    skrifa::FontRef::new(INTER).unwrap()
+fn font() -> rune_font::FontRef<'static> {
+    rune_font::FontRef::from_data(INTER).unwrap()
 }
 
 fn glyph(ch: char) -> u16 {
-    use skrifa::MetadataProvider;
-    font().charmap().map(ch).unwrap().to_u32() as u16
+    font().cmap().unwrap().map(ch).unwrap().to_u16()
 }
 
 fn made() -> usize {
@@ -22,16 +21,16 @@ fn a_faces_glyphs_at_one_size_share_one_hinting_instance() {
     let f = font();
     let before = made();
     for ch in "Lightsof".chars() {
-        assert!(skrifa_hinted(&f, 1, 0, &[], glyph(ch), 13.0, HintKind::Vertical).is_some(), "{ch}");
+        assert!(hinted(&f, 1, 0, &[], glyph(ch), 13.0, HintKind::Vertical).is_some(), "{ch}");
     }
     assert_eq!(made() - before, 1, "eight glyphs, one instance");
     // Another size, another font and the other hinting modes each take their own.
-    skrifa_hinted(&f, 1, 0, &[], glyph('L'), 14.0, HintKind::Vertical).unwrap();
-    skrifa_hinted(&f, 2, 0, &[], glyph('L'), 13.0, HintKind::Vertical).unwrap();
-    skrifa_hinted(&f, 1, 0, &[], glyph('L'), 13.0, HintKind::Auto).unwrap();
-    skrifa_hinted(&f, 1, 0, &[], glyph('L'), 13.0, HintKind::TrueType).unwrap();
+    hinted(&f, 1, 0, &[], glyph('L'), 14.0, HintKind::Vertical).unwrap();
+    hinted(&f, 2, 0, &[], glyph('L'), 13.0, HintKind::Vertical).unwrap();
+    hinted(&f, 1, 0, &[], glyph('L'), 13.0, HintKind::Auto).unwrap();
+    hinted(&f, 1, 0, &[], glyph('L'), 13.0, HintKind::TrueType).unwrap();
     assert_eq!(made() - before, 5);
-    skrifa_hinted(&f, 1, 0, &[], glyph('i'), 13.0, HintKind::Vertical).unwrap();
+    hinted(&f, 1, 0, &[], glyph('i'), 13.0, HintKind::Vertical).unwrap();
     assert_eq!(made() - before, 5, "the first one is still kept");
 }
 
@@ -39,9 +38,9 @@ fn a_faces_glyphs_at_one_size_share_one_hinting_instance() {
 fn a_kept_hinting_instance_draws_what_a_new_one_draws() {
     let f = font();
     // A new thread has kept nothing: each of its outlines comes from an instance made for it.
-    let fresh = |ch: char| std::thread::spawn(move || skrifa_hinted(&font(), 3, 0, &[], glyph(ch), 13.0, HintKind::Vertical).unwrap()).join().unwrap();
+    let fresh = |ch: char| std::thread::spawn(move || hinted(&font(), 3, 0, &[], glyph(ch), 13.0, HintKind::Vertical).unwrap()).join().unwrap();
     for ch in ['g', 'L', 'g', 'o', 'L'] {
-        let kept = skrifa_hinted(&f, 3, 0, &[], glyph(ch), 13.0, HintKind::Vertical).unwrap();
+        let kept = hinted(&f, 3, 0, &[], glyph(ch), 13.0, HintKind::Vertical).unwrap();
         assert_eq!(format!("{kept:?}"), format!("{:?}", fresh(ch)), "{ch}");
     }
 }
@@ -51,15 +50,15 @@ fn the_stalest_hinting_instance_goes_when_one_more_than_the_thread_keeps_is_made
     let f = font();
     let before = made();
     for size in 0..HINTERS_KEPT {
-        skrifa_hinted(&f, 4, 0, &[], glyph('a'), 10.0 + size as f32, HintKind::Vertical).unwrap();
+        hinted(&f, 4, 0, &[], glyph('a'), 10.0 + size as f32, HintKind::Vertical).unwrap();
     }
     // The first is used again, so the second is now the stalest.
-    skrifa_hinted(&f, 4, 0, &[], glyph('b'), 10.0, HintKind::Vertical).unwrap();
-    skrifa_hinted(&f, 4, 0, &[], glyph('a'), 40.0, HintKind::Vertical).unwrap();
+    hinted(&f, 4, 0, &[], glyph('b'), 10.0, HintKind::Vertical).unwrap();
+    hinted(&f, 4, 0, &[], glyph('a'), 40.0, HintKind::Vertical).unwrap();
     assert_eq!(made() - before, HINTERS_KEPT + 1);
-    skrifa_hinted(&f, 4, 0, &[], glyph('a'), 10.0, HintKind::Vertical).unwrap();
+    hinted(&f, 4, 0, &[], glyph('a'), 10.0, HintKind::Vertical).unwrap();
     assert_eq!(made() - before, HINTERS_KEPT + 1, "the one used last stayed");
-    skrifa_hinted(&f, 4, 0, &[], glyph('a'), 11.0, HintKind::Vertical).unwrap();
+    hinted(&f, 4, 0, &[], glyph('a'), 11.0, HintKind::Vertical).unwrap();
     assert_eq!(made() - before, HINTERS_KEPT + 2, "the stalest went");
 }
 
@@ -71,33 +70,33 @@ fn trim_thread_scratch_shrinks_fill_scratch_and_clears_hinters_and_ink_on_idle()
         "inflated scratch capacities must exceed soft trim floors",
     );
     let f = font();
-    assert!(skrifa_hinted(&f, 9001, 0, &[], glyph('a'), 15.0, HintKind::Vertical).is_some());
+    assert!(hinted(&f, 9001, 0, &[], glyph('a'), 15.0, HintKind::Vertical).is_some());
     assert!(hinters_len_for_test() > 0);
     assert!(crate::ink("A", crate::TextStyle::new(14.0, 400.0)).is_some());
     assert!(crate::measure::ink::cache_len_for_test() > 0);
 
-    // Soft trim shrinks all 11 fill scratch vecs to small working floors while keeping hot hinters and ink cache.
+    // Soft trim shrinks all 12 fill scratch vecs to small working floors while keeping hot hinters and ink cache.
     trim_thread_scratch(false);
-    let soft_floors = [64, 64, 128, 128, 64, 128, 128, 64, 128, 32, 128];
+    let soft_floors = [64, 64, 128, 128, 64, 128, 128, 64, 128, 32, 32, 128];
     for (cap, floor) in fill::scratch_capacities_for_test().into_iter().zip(soft_floors) {
         assert!(cap <= floor, "soft trim must shrink fill scratch cap {cap} <= {floor}");
     }
     assert!(hinters_len_for_test() > 0, "soft trim keeps warm hinting instances");
     assert!(crate::measure::ink::cache_len_for_test() > 0, "soft trim keeps warm ink cache");
 
-    // Idle rest drops all 11 fill scratch vecs, hinting instances, and ink cache entries.
+    // Idle rest drops all 12 fill scratch vecs, hinting instances, and ink cache entries.
     trim_thread_scratch(true);
-    assert_eq!(fill::scratch_capacities_for_test(), [0; 11]);
+    assert_eq!(fill::scratch_capacities_for_test(), [0; 12]);
     assert_eq!(hinters_len_for_test(), 0);
     assert_eq!(crate::measure::ink::cache_len_for_test(), 0);
 
     // End-to-end: `TextSystem::rest()` invokes `trim_thread_scratch(true)`.
     fill::inflate_scratch_for_test(2048);
-    assert!(skrifa_hinted(&f, 9002, 0, &[], glyph('b'), 16.0, HintKind::Vertical).is_some());
+    assert!(hinted(&f, 9002, 0, &[], glyph('b'), 16.0, HintKind::Vertical).is_some());
     assert!(crate::ink("B", crate::TextStyle::new(14.0, 400.0)).is_some());
     let mut ts = crate::TextSystem::default();
     ts.rest();
-    assert_eq!(fill::scratch_capacities_for_test(), [0; 11]);
+    assert_eq!(fill::scratch_capacities_for_test(), [0; 12]);
     assert_eq!(hinters_len_for_test(), 0);
     assert_eq!(crate::measure::ink::cache_len_for_test(), 0);
 }
@@ -105,7 +104,7 @@ fn trim_thread_scratch_shrinks_fill_scratch_and_clears_hinters_and_ink_on_idle()
 fn release_hidden_clears_thread_scratch_and_feature_cache() {
     fill::inflate_scratch_for_test(2048);
     let f = font();
-    assert!(skrifa_hinted(&f, 9003, 0, &[], glyph('c'), 16.0, HintKind::Vertical).is_some());
+    assert!(hinted(&f, 9003, 0, &[], glyph('c'), 16.0, HintKind::Vertical).is_some());
     assert!(crate::ink("C", crate::TextStyle::new(14.0, 400.0)).is_some());
 
     let mut ts = crate::TextSystem::default();
@@ -117,65 +116,48 @@ fn release_hidden_clears_thread_scratch_and_feature_cache() {
 
     ts.release_hidden();
     assert_eq!(ts.feature_cache.len(), 0, "release_hidden must clear feature_cache");
-    assert_eq!(fill::scratch_capacities_for_test(), [0; 11], "release_hidden must shrink fill scratch");
+    assert_eq!(fill::scratch_capacities_for_test(), [0; 12], "release_hidden must shrink fill scratch");
     assert_eq!(hinters_len_for_test(), 0, "release_hidden must clear HINTERS");
     assert_eq!(crate::measure::ink::cache_len_for_test(), 0, "release_hidden must clear ink cache");
 }
 
 #[test]
 fn web_hinting_options_uses_interpreter_only_for_hinted_truetype_and_never_autohints() {
-    use skrifa::outline::{Engine, OutlineGlyphFormat, SmoothMode, Target};
-
-    let tt = web_hinting_options(HintKind::TrueType, Some(OutlineGlyphFormat::Glyf), true)
-        .expect("hinted TrueType uses Interpreter on browser wasm32");
-    assert!(matches!(tt.engine, Engine::Interpreter));
     assert_eq!(
-        tt.target,
-        Target::Smooth {
-            mode: SmoothMode::Lcd,
-            symmetric_rendering: true,
-            preserve_linear_metrics: true,
-        }
+        web_hinting_options(HintKind::TrueType, true, true),
+        Some(rune_font::HintMode::SmoothLcd),
+        "hinted TrueType uses SmoothLcd interpreter on browser wasm32"
     );
-
-    let vert = web_hinting_options(HintKind::Vertical, Some(OutlineGlyphFormat::Glyf), true)
-        .expect("vertical TrueType uses Interpreter on browser wasm32");
-    assert!(matches!(vert.engine, Engine::Interpreter));
     assert_eq!(
-        vert.target,
-        Target::Smooth {
-            mode: SmoothMode::Normal,
-            symmetric_rendering: true,
-            preserve_linear_metrics: true,
-        }
+        web_hinting_options(HintKind::Vertical, true, true),
+        Some(rune_font::HintMode::Vertical),
+        "vertical TrueType uses Vertical interpreter on browser wasm32"
     );
-
     assert!(
-        web_hinting_options(HintKind::Auto, Some(OutlineGlyphFormat::Glyf), true).is_none(),
+        web_hinting_options(HintKind::Auto, true, true).is_none(),
         "HintKind::Auto falls back to unhinted outlines on browser wasm32"
     );
     assert!(
-        web_hinting_options(HintKind::TrueType, Some(OutlineGlyphFormat::Glyf), false).is_none(),
+        web_hinting_options(HintKind::TrueType, true, false).is_none(),
         "unhinted TrueType (no fpgm/prep) falls back to unhinted outlines on browser wasm32"
     );
-    for fmt in [Some(OutlineGlyphFormat::Cff), Some(OutlineGlyphFormat::Cff2), None] {
-        for kind in [HintKind::TrueType, HintKind::Vertical, HintKind::Auto] {
-            assert!(
-                web_hinting_options(kind, fmt, true).is_none(),
-                "CFF/CFF2/missing outlines fall back to unhinted outlines on browser wasm32"
-            );
-        }
+    for kind in [HintKind::TrueType, HintKind::Vertical, HintKind::Auto] {
+        assert!(
+            web_hinting_options(kind, false, true).is_none(),
+            "CFF/CFF2/missing outlines fall back to unhinted outlines on browser wasm32"
+        );
     }
 }
 
 #[test]
 fn manifest_gates_skrifa_autohint_shaping_behind_opt_in_feature() {
-    let root_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
-        .expect("read workspace Cargo.toml");
-    assert!(
-        root_manifest.contains(r#"skrifa = { version = "0.44", default-features = false, features = ["std"] }"#),
-        "workspace skrifa must disable default features so autohint_shaping stays opt-in"
-    );
+    const REMOVED_CRATES: [&str; 5] = [
+        "harfrust",
+        "skrifa",
+        "read-fonts",
+        "font-types",
+        "bytemuck_derive",
+    ];
     let text_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-text/Cargo.toml");
     let features_section = text_manifest
@@ -184,8 +166,8 @@ fn manifest_gates_skrifa_autohint_shaping_behind_opt_in_feature() {
         .and_then(|s| s.split("\n[").next())
         .expect("rune-text [features] table");
     assert!(
-        features_section.contains(r#"autohint-shaping = ["skrifa/autohint_shaping"]"#),
-        "rune-text must expose opt-in autohint-shaping feature forwarding skrifa/autohint_shaping"
+        features_section.contains(r#"autohint-shaping = ["text-full"]"#),
+        "rune-text must keep autohint-shaping = [\"text-full\"] as a semver compatibility alias"
     );
     let default_line = features_section
         .lines()
@@ -195,14 +177,55 @@ fn manifest_gates_skrifa_autohint_shaping_behind_opt_in_feature() {
         !default_line.contains("autohint-shaping"),
         "rune-text default features must not enable autohint-shaping"
     );
+    for line in features_section
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+    {
+        assert!(
+            !line.contains("skrifa") && !line.contains("harfrust"),
+            "rune-text [features] must not reference skrifa or harfrust: {line}"
+        );
+    }
     let deps_and_targets = text_manifest
         .split("[dependencies]")
         .nth(1)
         .expect("rune-text dependencies sections");
-    assert!(
-        !deps_and_targets.contains("autohint_shaping"),
-        "rune-text must not unconditionally enable skrifa/autohint_shaping in any target dependency table"
-    );
+    for line in deps_and_targets
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+    {
+        assert!(
+            !line.contains("skrifa") && !line.contains("harfrust"),
+            "rune-text must not depend on skrifa or harfrust: {line}"
+        );
+    }
+    let root_manifest =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
+            .expect("read workspace Cargo.toml");
+    for line in root_manifest
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+    {
+        for crate_name in REMOVED_CRATES {
+            assert!(
+                !line.contains(crate_name),
+                "workspace Cargo.toml must not declare {crate_name}: {line}"
+            );
+        }
+    }
+    let lockfile =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
+            .expect("read workspace Cargo.lock");
+    for crate_name in REMOVED_CRATES {
+        let needle = format!(r#"name = "{crate_name}""#);
+        assert!(
+            !lockfile.contains(&needle),
+            "workspace Cargo.lock must not contain {needle}"
+        );
+    }
 }
 
 /// Self-contained pre-change reference outline builder (independent `contours`, `reverse`,
@@ -471,8 +494,8 @@ mod reference_build {
 #[test]
 fn build_into_with_scratch_matches_reference_zero_ulp_across_inter_and_post_close_edges() {
     let f = font();
-    let upem = f.head().unwrap().units_per_em();
-    let num_glyphs = f.maxp().unwrap().num_glyphs();
+    let upem = f.head().unwrap().units_per_em;
+    let num_glyphs = f.maxp().unwrap().num_glyphs;
     assert!(num_glyphs > 100, "embedded Inter-Regular.ttf must expose full glyph set");
 
     let modes = [
@@ -486,6 +509,7 @@ fn build_into_with_scratch_matches_reference_zero_ulp_across_inter_and_post_clos
     let mut build_scratch = build::BuildScratch::new();
     let mut commands = Vec::new();
     let mut location = Vec::new();
+    let mut glyph_scratch = rune_font::GlyphScratch::new();
     let mut scratch_texels = Vec::new();
     let mut into_texels = Vec::new();
 
@@ -501,7 +525,7 @@ fn build_into_with_scratch_matches_reference_zero_ulp_across_inter_and_post_clos
                 ref_store = OutlineStore::default();
                 scratch_store = OutlineStore::default();
             }
-            let unit = extract_commands_into(&f, 7855, 0, &[], gid, upem, hinting, &mut commands, &mut location);
+            let unit = extract_commands_into(&f, 7855, 0, &[], gid, upem, hinting, &mut commands, &mut location, &mut glyph_scratch);
             let ref_built = unit.and_then(|u| {
                 let mut b = reference_build::build(commands.iter().copied(), u, lean)?;
                 b.upem = upem as f32;
@@ -542,7 +566,7 @@ fn build_into_with_scratch_matches_reference_zero_ulp_across_inter_and_post_clos
 
         for ch in "AgMWQ@&08il1%(){}[]?!#+-*/=<> ".chars() {
             let gid = glyph(ch);
-            let unit = extract_commands_into(&f, 7855, 0, &[], gid, upem, hinting, &mut commands, &mut location);
+            let unit = extract_commands_into(&f, 7855, 0, &[], gid, upem, hinting, &mut commands, &mut location, &mut glyph_scratch);
             let ref_built = unit.and_then(|u| {
                 let mut b = reference_build::build(commands.iter().copied(), u, lean)?;
                 b.upem = upem as f32;

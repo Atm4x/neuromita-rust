@@ -307,14 +307,14 @@ impl DisplayWatch {
     /// X11's winit-cached monitor list without extra threads or roundtrips.
     pub(crate) fn poll(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
         if self.hooks.is_empty() {
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             if !crate::window::is_wayland(event_loop)
-                && crate::desktop_pointer::has_active_subscribers()
+                && crate::window::shell_hooks::desktop_pointer_has_active_subscribers()
             {
                 let current = super::read(event_loop);
                 super::remember(&current);
             }
-            #[cfg(not(all(target_os = "linux", x11)))]
+            #[cfg(not(all(target_os = "linux", feature = "x11")))]
             let _ = event_loop;
             return;
         }
@@ -406,7 +406,7 @@ impl DisplayWatch {
     }
 
     #[cfg(all(test, target_os = "windows"))]
-    pub(crate) fn test_win32_hwnd(&self) -> Option<windows_sys::Win32::Foundation::HWND> {
+    pub(crate) fn test_win32_hwnd(&self) -> Option<rune_win32::Win32::Foundation::HWND> {
         match &self.platform {
             PlatformWatch::Win32(watch) => Some(watch.hwnd()),
             PlatformWatch::None => None,

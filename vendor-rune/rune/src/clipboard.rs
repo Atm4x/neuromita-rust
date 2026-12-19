@@ -13,12 +13,13 @@ use crate::Waker;
 #[cfg(target_os = "linux")]
 use rune_core::time::Instant;
 #[cfg(target_os = "linux")]
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 #[cfg(target_os = "linux")]
 mod primary;
-mod requests;
-pub(crate) mod tx;
+pub(crate) use rune_el::clipboard::requests;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use rune_el::clipboard::tx;
 pub(crate) mod watch;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -27,51 +28,16 @@ mod web;
 pub(crate) use rune_transfer::clipboard::Notify;
 #[cfg(target_os = "windows")]
 pub(crate) use rune_transfer::clipboard::decode_utf16_nul;
-#[cfg(target_os = "macos")]
-static TIFF_TO_PNG_HOOK: crate::runtime::hooks::HookSlot<fn(&[u8]) -> Option<ClipboardImage>> =
-    crate::runtime::hooks::HookSlot::new();
-
-/// Registers the macOS TIFF-to-PNG transcoder hook on first file-drop target or clipboard use so
-/// plain apps without drop targets or clipboard usage dead-strip ImageIO TIFF transcoding.
-#[cfg(target_os = "macos")]
-#[inline]
-pub(crate) fn register_tiff_to_png() {
-    if TIFF_TO_PNG_HOOK.get().is_some() {
-        return;
-    }
-    register_tiff_to_png_cold();
-}
-
-#[cfg(target_os = "macos")]
-#[cold]
-#[inline(never)]
-fn register_tiff_to_png_cold() {
-    TIFF_TO_PNG_HOOK.register(rune_transfer::clipboard::tiff_to_png);
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn tiff_to_png_via_hook(tiff: &[u8]) -> Option<ClipboardImage> {
-    if let Some(&convert) = TIFF_TO_PNG_HOOK.get() {
-        convert(tiff)
-    } else {
-        #[cfg(test)]
-        {
-            rune_transfer::clipboard::tiff_to_png(tiff)
-        }
-        #[cfg(not(test))]
-        {
-            None
-        }
-    }
-}
 pub use rune_transfer::clipboard::{
     ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardSubscription, ClipboardWrite,
     CopyError, CopyImageError, MAX_FORMAT_BYTES, MAX_IMAGE_BYTES, MAX_WEB_FILES, MemoryClipboard,
     SecretCopy, SecretState, WebFile, is_valid_mime, sanitize_html,
 };
 pub(crate) use rune_transfer::clipboard::{
-    CopyReply, Forms, Purpose, Reply, Request, Route, is_plain_text_mime, valid_image_size,
+    CopyReply, Forms, Purpose, Reply, Request, Route, is_plain_text_mime,
 };
+#[cfg(test)]
+pub(crate) use rune_transfer::clipboard::valid_image_size;
 #[cfg(all(
     unix,
     not(any(target_os = "macos", target_os = "ios", target_os = "android"))
@@ -90,13 +56,9 @@ pub use web::{
     clipboard_read_primary_format, clipboard_write_formats, set_keep_alive,
 };
 
-#[cfg(target_os = "linux")]
-fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    rune_core::sync::lock_unpoisoned(m)
-}
-
 /// Registers host-owned platform callbacks in `rune-transfer` once.
 pub(crate) fn ensure_host_hooks() {
+    crate::ensure_el_hooks();
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         #[cfg(all(
@@ -140,7 +102,7 @@ pub(crate) fn ensure_host_hooks() {
 /// Browser file-handle helper ensuring the host JS bridge is registered before claiming handles.
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod web_file {
-    pub(crate) fn from_event(files: &serde_json::Value) -> Vec<super::WebFile> {
+    pub(crate) fn from_event(files: &rune_json::Value) -> Vec<super::WebFile> {
         super::ensure_host_hooks();
         rune_transfer::clipboard::web_file::from_event(files)
     }
@@ -152,16 +114,21 @@ struct ClipboardHooks {
     flush_core: fn(&Client, &mut crate::runtime::RuntimeCore),
     #[cfg(not(target_arch = "wasm32"))]
     receive: fn(&Client, &mut crate::runtime::RuntimeCore) -> bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    shutdown: fn(),
-    #[cfg(target_os = "windows")]
-    clear_secret_now: fn(),
 }
 
 static CLIPBOARD_HOOK: crate::runtime::hooks::HookSlot<ClipboardHooks> =
     crate::runtime::hooks::HookSlot::new();
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn new_client_impl(
+    wake: Waker,
+) -> Box<dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient> {
+    let mut client = Client::default();
+    client.connect(wake);
+    Box::new(client)
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 fn shutdown_impl() {
     ensure_host_hooks();
     rune_transfer::clipboard::shutdown();
@@ -180,24 +147,49 @@ pub(crate) fn register_clipboard() {
 #[cold]
 #[inline(never)]
 fn register_clipboard_cold() {
+    crate::ensure_el_hooks();
     #[cfg(target_os = "macos")]
-    register_tiff_to_png();
+    crate::overlay::runtime_hooks::shell_presenters::register_tiff_to_png();
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::app::shell_hooks::register_clipboard_set_keep_alive(set_keep_alive_impl);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    crate::overlay::runtime_hooks::shell_presenters::register_clipboard_host(
+        crate::overlay::runtime_hooks::shell_presenters::ClipboardHostHooks {
+            new_client: new_client_impl,
+            shutdown: shutdown_impl,
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            ensure_host_hooks,
+            #[cfg(target_os = "windows")]
+            clear_secret_now: rune_transfer::clipboard::clear_secret_now,
+        },
+    );
     CLIPBOARD_HOOK.register(ClipboardHooks {
         flush_memory: flush_memory_impl,
         #[cfg(not(target_arch = "wasm32"))]
         flush_core: Client::flush_core_impl,
         #[cfg(not(target_arch = "wasm32"))]
         receive: Client::receive_core_impl,
-        #[cfg(not(target_arch = "wasm32"))]
-        shutdown: shutdown_impl,
-        #[cfg(target_os = "windows")]
-        clear_secret_now: rune_transfer::clipboard::clear_secret_now,
     });
 }
 
 #[inline(always)]
+fn clipboard_hooks() -> Option<&'static ClipboardHooks> {
+    if let Some(h) = CLIPBOARD_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::clipboard_used() {
+        register_clipboard_cold();
+        return CLIPBOARD_HOOK.get();
+    }
+    None
+}
+
+#[inline(always)]
 pub(crate) fn clipboard_hook_registered() -> bool {
-    CLIPBOARD_HOOK.get().is_some()
+    CLIPBOARD_HOOK.get().is_some() || crate::el::used::clipboard_used()
 }
 
 /// Creates an in-memory clipboard for tests or isolated runtimes.
@@ -214,6 +206,20 @@ pub fn revision() -> Option<u64> {
     rune_transfer::clipboard::revision()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn ensure_wayland_ready(include_primary: bool) {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    if let Some(display_ptr) = crate::platform::wayland::teardown::ready_display() {
+        if include_primary && crate::runtime::hooks::selection_registered() {
+            crate::platform::wayland::primary_selection::wire::ensure_for_display_ptr(display_ptr);
+        }
+        crate::platform::wayland::drop::ensure_clipboard_for_display_ptr(display_ptr);
+    }
+    #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+    let _ = include_primary;
+}
+
 /// Writes every MIME format in `offer` to the OS clipboard in one atomic copy through the shared
 /// clipboard worker (or directly on winit's `wl_data_device` when called on the Wayland UI thread
 /// with a live input serial). Prefer [`Tx::copy_formats`](crate::Tx::copy_formats) inside UI
@@ -222,6 +228,7 @@ pub fn revision() -> Option<u64> {
 pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
     register_clipboard();
     ensure_host_hooks();
+    ensure_wayland_ready(false);
     rune_transfer::clipboard::clipboard_write_formats(offer)
 }
 
@@ -267,13 +274,18 @@ pub fn clipboard_read_primary_format(mime: &str) -> Option<Vec<u8>> {
     rune_transfer::clipboard::clipboard_read_primary_format(mime)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn set_keep_alive_impl(keep_alive: Option<Duration>) {
+    ensure_host_hooks();
+    rune_transfer::clipboard::set_keep_alive(keep_alive);
+}
+
 /// Sets the process-wide idle keep-alive for the shared native clipboard worker (`App::clipboard_keep_alive`).
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub fn set_keep_alive(keep_alive: Option<Duration>) {
     register_clipboard();
-    ensure_host_hooks();
-    rune_transfer::clipboard::set_keep_alive(keep_alive);
+    set_keep_alive_impl(keep_alive);
 }
 
 /// Current process-wide idle keep-alive for the shared native clipboard worker.
@@ -281,23 +293,6 @@ pub fn set_keep_alive(keep_alive: Option<Duration>) {
 #[doc(hidden)]
 pub fn keep_alive() -> Option<Duration> {
     rune_transfer::clipboard::keep_alive()
-}
-
-/// Wipes the secret Rune copied last, if the clipboard still holds it, from outside any handler
-/// (the session locking, `platform::win32::session_lock`). Nothing was copied yet: nothing to do.
-#[cfg(target_os = "windows")]
-pub(crate) fn clear_secret_now() {
-    if let Some(h) = CLIPBOARD_HOOK.get() {
-        (h.clear_secret_now)();
-    }
-}
-
-/// Called by the shared event-loop exit path, including overlay-only applications.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn shutdown() {
-    if let Some(h) = CLIPBOARD_HOOK.get() {
-        (h.shutdown)();
-    }
 }
 
 #[cfg(all(
@@ -461,7 +456,7 @@ impl Client {
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn flush_core(&self, rt: &mut crate::runtime::RuntimeCore) {
-        let Some(h) = CLIPBOARD_HOOK.get() else {
+        let Some(h) = clipboard_hooks() else {
             return;
         };
         (h.flush_core)(self, rt);
@@ -482,6 +477,7 @@ impl Client {
     #[cfg(not(target_arch = "wasm32"))]
     fn flush_native_impl(&self, rt: &mut crate::runtime::RuntimeCore) {
         ensure_host_hooks();
+        ensure_wayland_ready(true);
         #[cfg(target_os = "linux")]
         self.flush_primary(rt);
         let pending = rt.take_clipboard_requests();
@@ -608,6 +604,7 @@ impl Client {
                         self.fire_wake();
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -615,7 +612,7 @@ impl Client {
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn receive_core(&self, rt: &mut crate::runtime::RuntimeCore) -> bool {
-        let Some(h) = CLIPBOARD_HOOK.get() else {
+        let Some(h) = clipboard_hooks() else {
             return false;
         };
         (h.receive)(self, rt)
@@ -648,6 +645,26 @@ impl Client {
     }
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl crate::overlay::runtime_hooks::shell_presenters::ClipboardClient for Client {
+    #[inline]
+    fn connect(&mut self, wake: Waker) { Self::connect(self, wake); }
+
+    #[inline]
+    fn flush_core(&self, rt: &mut crate::runtime::RuntimeCore) { Self::flush_core(self, rt); }
+
+    #[inline]
+    fn receive_core(&self, rt: &mut crate::runtime::RuntimeCore) -> bool { Self::receive_core(self, rt) }
+
+    #[cfg(test)]
+    #[inline]
+    fn use_memory(&mut self, clipboard: &MemoryClipboard) { Self::use_memory(self, clipboard); }
+
+    #[cfg(test)]
+    #[inline]
+    fn read_core(&self, rt: &crate::runtime::RuntimeCore) { Self::read_core(self, rt); }
+}
+
 fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) -> bool {
     match reply {
         Reply::Content {
@@ -677,7 +694,7 @@ fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) -> bool {
 /// every frame, so headless runtimes write too.
 #[inline]
 pub(crate) fn flush_memory(rt: &mut crate::runtime::RuntimeCore) {
-    let Some(h) = CLIPBOARD_HOOK.get() else {
+    let Some(h) = clipboard_hooks() else {
         return;
     };
     (h.flush_memory)(rt);
@@ -761,6 +778,7 @@ fn flush_to_memory(rt: &mut crate::runtime::RuntimeCore, m: &MemoryClipboard) {
                     },
                 );
             }
+            _ => {}
         }
     }
 }

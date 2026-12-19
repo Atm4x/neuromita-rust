@@ -12,8 +12,9 @@ use std::{
 use rune_core::com::{
     BStr, ComPtr, ComResult, HResult, IUnknown, SafeArray, Variant as ComVariant,
 };
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     Foundation::POINT,
+    Globalization::{LOCALE_ALLOW_NEUTRAL_NAMES, LocaleNameToLCID},
     Graphics::Gdi::ClientToScreen,
     System::{
         Com::SAFEARRAY,
@@ -95,6 +96,51 @@ impl<'a> WideString<'a> {
     pub(crate) fn to_bstr(&self) -> ComResult<BStr> {
         BStr::from_wide(self.0)
     }
+
+    pub(crate) fn to_bstr_max(&self, max_length: i32) -> ComResult<BStr> {
+        if max_length < -1 {
+            return Err(invalid_arg());
+        }
+        if max_length == -1 {
+            return BStr::from_wide(self.0);
+        }
+        BStr::from_wide(truncate_wide_no_split_surrogate(self.0, max_length as usize))
+    }
+}
+
+/// Truncates `wide` to at most `max_utf16` UTF-16 code units without splitting a surrogate pair.
+pub(crate) fn truncate_wide_no_split_surrogate(wide: &[u16], max_utf16: usize) -> &[u16] {
+    let mut n = max_utf16.min(wide.len());
+    if n > 0 && n < wide.len() && (0xD800..=0xDBFF).contains(&wide[n - 1]) {
+        n -= 1;
+    }
+    &wide[..n]
+}
+
+/// Allocates a `BStr` from `s` honoring `ITextRangeProvider::GetText`'s `maxLength` contract:
+/// `E_INVALIDARG` for `< -1`, full text for `-1`, and a surrogate-safe UTF-16 limit for `>= 0`.
+pub(crate) fn bstr_from_str_max_utf16(s: &str, max_length: i32) -> ComResult<BStr> {
+    if max_length < -1 {
+        return Err(invalid_arg());
+    }
+    if max_length == -1 {
+        return BStr::new(s);
+    }
+    let limit = max_length as usize;
+    if limit == 0 {
+        return BStr::from_wide(&[]);
+    }
+    let mut utf16 = 0usize;
+    let mut end = 0usize;
+    for ch in s.chars() {
+        let n = ch.len_utf16();
+        if utf16 + n > limit {
+            break;
+        }
+        utf16 += n;
+        end += ch.len_utf8();
+    }
+    BStr::new(&s[..end])
 }
 
 /// Strips leading/trailing whitespace and zero-width space (`U+200B`, used by Rune's
@@ -196,6 +242,39 @@ impl From<StrWrapper<'_>> for Variant {
         let mut result = WideString::new(w.buffer);
         result.write_str(w.value).ok();
         result.into()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LocaleName<'a>(pub(crate) &'a str);
+
+impl From<LocaleName<'_>> for Variant {
+    #[inline]
+    fn from(value: LocaleName<'_>) -> Self {
+        locale_lcid_variant(Some(value.0))
+    }
+}
+
+pub(crate) fn locale_lcid_variant(value: Option<&str>) -> Variant {
+    let Some(tag) = value else {
+        return Variant::empty();
+    };
+    if tag.is_empty() || tag.bytes().any(|b| b == 0) {
+        return Variant::empty();
+    }
+    let mut buf = StringBuffer::acquire();
+    buf.clear();
+    buf.extend(tag.encode_utf16());
+    buf.push(0);
+    // SAFETY: `buf` is a NUL-terminated UTF-16 string valid for the duration of the call.
+    let lcid = unsafe { LocaleNameToLCID(buf.as_ptr(), LOCALE_ALLOW_NEUTRAL_NAMES) };
+    (lcid != 0).then_some(lcid.cast_signed()).into()
+}
+
+pub(crate) fn range_culture_variant(value: TextRangePropertyValue<Option<&str>>) -> Variant {
+    match value {
+        TextRangePropertyValue::Single(tag) => locale_lcid_variant(tag),
+        TextRangePropertyValue::Mixed => Variant::from(TextRangePropertyValue::<i32>::Mixed),
     }
 }
 
@@ -352,12 +431,17 @@ pub(crate) const fn not_supported() -> HResult {
     HResult(UIA_E_NOTSUPPORTED as i32)
 }
 
-pub(crate) fn client_top_left(hwnd: WindowHandle) -> Point {
+pub(crate) fn client_top_left(hwnd: WindowHandle) -> ComResult<Point> {
+    if hwnd.0.is_null() {
+        return Err(element_not_available());
+    }
     let mut result = POINT::default();
     // SAFETY: converts client origin `(0, 0)` of a live `HWND` to screen coordinates.
     let ok = unsafe { ClientToScreen(hwnd.0, &mut result) };
-    assert!(ok != 0, "ClientToScreen failed");
-    Point::new(result.x.into(), result.y.into())
+    if ok == 0 {
+        return Err(element_not_available());
+    }
+    Ok(Point::new(result.x.into(), result.y.into()))
 }
 
 pub(crate) fn window_title(hwnd: WindowHandle, buffer: &mut Vec<u16>) -> Option<BStr> {

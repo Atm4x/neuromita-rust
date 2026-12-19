@@ -1,8 +1,8 @@
 //! Rewrites the precompiled DX12 uber shader (`uber.vs.dxbc`, `uber.fs.dxbc`, the subpixel
 //! variant's `uber.vs-dual.dxbc` and `uber.fs-dual.dxbc`, the fragments pinned to one kind each
 //! (`uber.fs-k0.dxbc`, `-k1`, `-k2`, `-k6`, `-k2-atlas`, `-k7`, `-k8`), and `src/uber/dxbc_hash.rs`), the
-//! compact gray-glyph pass (`glyph_compact.{vs,fs}.dxbc`), and the straight-alpha/blur passes in
-//! `src/uber/pass_dxbc_hash.rs`, after `shader.wgsl`, `clip.wgsl`, `outline.wgsl`, `glyph_compact.wgsl`, the uber layout or wgpu
+//! compact gray-glyph pass (`glyph_compact.{vs,fs}.dxbc`), and the core/FX passes in
+//! `src/uber/pass_dxbc_hash.rs` and `src/uber/fx_pass_dxbc_hash.rs`, after `shader.wgsl`, `clip.wgsl`, `outline.wgsl`, `glyph_compact.wgsl`, the uber layout or wgpu
 //! changes, without building Rune's unit tests: `cargo run -p rune --example regen_dxbc` on
 //! Windows: the one way to regenerate them, since it writes every file, the pinned fragments and
 //! their hashes (`src/render/uber/dxbc_pinned_hash.rs`) included. It makes the uber pipeline from
@@ -18,8 +18,8 @@ fn main() {
     // The bytecode in the tree may match nothing now; make the pipeline from WGSL either way.
     // SAFETY: set before any other thread starts.
     unsafe { std::env::set_var("RUNE_DISABLE_DXBC", "1") };
-    log::set_logger(&Capture).expect("the only logger");
-    log::set_max_level(log::LevelFilter::Debug);
+    rune_log::set_logger(&Capture).expect("the only logger");
+    rune_log::set_max_level(rune_log::LevelFilter::Debug);
     let gpu = rune::render::Gpu::headless();
     let mut renderer = rune::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let uber_logged = HLSL.lock().unwrap().len();
@@ -48,7 +48,7 @@ fn main() {
     let (dual_vertex, dual_fragment) = (stage(&logged[uber_logged..dual_end], "vs"), stage(&logged[uber_logged..dual_end], "fs"));
     let (vs, fs) = (fxc(&vertex, "vs", "vs_5_1"), fxc(&fragment, "fs", "ps_5_1"));
     let started = rune::time::now();
-    let (vs_dual, fs_dual) = (fxc(&dual_vertex, "vs", "vs_5_1"), fxc(&dual_fragment, "fs", "ps_5_1"));
+    let (_vs_dual, fs_dual) = (fxc(&dual_vertex, "vs", "vs_5_1"), fxc(&dual_fragment, "fs", "ps_5_1"));
     println!("FXC took {:.1} s for the subpixel variant", started.elapsed().as_secs_f64());
     // The hash the build took of the WGSL it joined, CRLF read as LF (crates/rune/build.rs).
     let (_, wgsl, abi) = rune::render::uber_shader_identity();
@@ -57,10 +57,8 @@ fn main() {
     let render_root = format!("{root}/../rune-render");
     let dxbc_dir = format!("{render_root}/shaders/dxbc");
     std::fs::create_dir_all(&dxbc_dir).unwrap();
-    std::fs::write(format!("{dxbc_dir}/uber.vs.dxbc"), &vs).unwrap();
-    std::fs::write(format!("{dxbc_dir}/uber.fs.dxbc"), &fs).unwrap();
-    std::fs::write(format!("{dxbc_dir}/uber.vs-dual.dxbc"), &vs_dual).unwrap();
-    std::fs::write(format!("{dxbc_dir}/uber.fs-dual.dxbc"), &fs_dual).unwrap();
+    // Uber and pinned DXBC bytecode now lives solely in `crates/rune-gpu/src/shaders/uber_dx12.dxbc`
+    // (regenerated via `scripts/precompile-dxbc-shaders.ps1`); only the metadata hashes below are updated.
     // Each pinned fragment beside the shared vertex stage (render/dxbc.rs `uber_pinned_slot`), and its file's BLAKE3.
     let mut pinned_fs = Vec::new();
     for (n, &(spec, at)) in pinned_logged.iter().enumerate() {
@@ -68,9 +66,8 @@ fn main() {
         let started = rune::time::now();
         let fs_pinned = fxc(&stage(&logged[at..end], "fs"), "fs", "ps_5_1");
         let tag = spec.tag;
-        std::fs::write(format!("{dxbc_dir}/uber.fs-{tag}.dxbc"), &fs_pinned).unwrap();
         pinned_fs.push(format!("\"{}\"", rune_core::blake3::hash(&fs_pinned).to_hex()));
-        println!("uber.fs-{tag}.dxbc {} bytes (FXC {:.1} s)", fs_pinned.len(), started.elapsed().as_secs_f64());
+        println!("pinned {tag} {} bytes (FXC {:.1} s)", fs_pinned.len(), started.elapsed().as_secs_f64());
     }
     let dual = rune_core::blake3::hash(format!("{dual_vertex}\0{dual_fragment}").as_bytes()).to_hex();
     std::fs::write(format!("{render_root}/src/uber/dxbc_hash.rs"), format!(
@@ -493,11 +490,8 @@ fn main() {
     println!("video.vs.dxbc {} bytes, video.fs.dxbc {} bytes, WGSL {video_wgsl}", video_vs.len(), video_fs.len());
 
     std::fs::write(format!("{render_root}/src/uber/pass_dxbc_hash.rs"), format!(
-        "// Written by `cargo run -p rune --example regen_dxbc` on Windows.\n\
+        "// Written by `cargo run -p rune --example regen_dxbc` on Windows (core passes; FX passes live in `fx_pass_dxbc_hash.rs`).\n\
          pub const ALPHA_DXBC_WGSL_BLAKE3: &str = \"{alpha_wgsl}\";\n\
-         pub const LAYER_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl}\";\n\
-         pub const BACKDROP_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl_hash}\";\n\
-         pub const BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{composite_wgsl_hash}\";\n\
          pub const GLYPH_COMPACT_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_wgsl}\";\n\
          pub const GLYPH_COMPACT_DXBC_VS_BLAKE3: &str = \"{glyph_compact_vs}\";\n\
          pub const GLYPH_COMPACT_DXBC_FS_BLAKE3: &str = \"{glyph_compact_fs}\";\n\
@@ -518,14 +512,6 @@ fn main() {
          pub const GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3: &str = \"{glyph_lcd_atlas_vs}\";\n\
          pub const GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3: &str = \"{glyph_lcd_atlas_fs}\";\n\
          pub const GLYPH_LCD_ATLAS_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
-         pub const BLUR_ATLAS_DXBC_WGSL_BLAKE3: &str = \"{blur_atlas_wgsl}\";\n\
-         pub const BLUR_ATLAS_DXBC_VS_BLAKE3: &str = \"{blur_atlas_vs_hash}\";\n\
-         pub const BLUR_ATLAS_DXBC_FS_BLAKE3: &str = \"{blur_atlas_fs_hash}\";\n\
-         pub const BLUR_ATLAS_DXBC_ABI_FNV64: u64 = {blur_atlas_abi:#018x};\n\
-         pub const BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{blur_atlas_comp_wgsl}\";\n\
-         pub const BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3: &str = \"{blur_atlas_comp_vs_hash}\";\n\
-         pub const BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3: &str = \"{blur_atlas_comp_fs_hash}\";\n\
-         pub const BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
          pub const GLYPH_COMPACT_UNFADED_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_unfaded_wgsl}\";\n\
          pub const GLYPH_COMPACT_UNFADED_DXBC_VS_BLAKE3: &str = \"{glyph_compact_unfaded_vs}\";\n\
          pub const GLYPH_COMPACT_UNFADED_DXBC_FS_BLAKE3: &str = \"{glyph_compact_unfaded_fs}\";\n\
@@ -541,7 +527,20 @@ fn main() {
          pub const IMAGE_FAST_DXBC_WGSL_BLAKE3: &str = \"{image_fast_wgsl}\";\n\
          pub const IMAGE_FAST_DXBC_VS_BLAKE3: &str = \"{image_fast_vs_hash}\";\n\
          pub const IMAGE_FAST_DXBC_FS_BLAKE3: &str = \"{image_fast_fs_hash}\";\n\
-         pub const IMAGE_FAST_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
+         pub const IMAGE_FAST_DXBC_ABI_FNV64: u64 = {abi:#018x};\n")).unwrap();
+    std::fs::write(format!("{render_root}/src/uber/fx_pass_dxbc_hash.rs"), format!(
+        "// Written by `cargo run -p rune --example regen_dxbc` on Windows (FX passes; core passes live in `pass_dxbc_hash.rs`).\n\
+         pub const LAYER_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl}\";\n\
+         pub const BACKDROP_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl_hash}\";\n\
+         pub const BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{composite_wgsl_hash}\";\n\
+         pub const BLUR_ATLAS_DXBC_WGSL_BLAKE3: &str = \"{blur_atlas_wgsl}\";\n\
+         pub const BLUR_ATLAS_DXBC_VS_BLAKE3: &str = \"{blur_atlas_vs_hash}\";\n\
+         pub const BLUR_ATLAS_DXBC_FS_BLAKE3: &str = \"{blur_atlas_fs_hash}\";\n\
+         pub const BLUR_ATLAS_DXBC_ABI_FNV64: u64 = {blur_atlas_abi:#018x};\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{blur_atlas_comp_wgsl}\";\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3: &str = \"{blur_atlas_comp_vs_hash}\";\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3: &str = \"{blur_atlas_comp_fs_hash}\";\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
          pub const BACKDROP_FILTER_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{backdrop_filter_wgsl}\";\n\
          pub const BACKDROP_FILTER_COMPOSITE_DXBC_VS_BLAKE3: &str = \"{backdrop_filter_vs_hash}\";\n\
          pub const BACKDROP_FILTER_COMPOSITE_DXBC_FS_BLAKE3: &str = \"{backdrop_filter_fs_hash}\";\n\
@@ -594,9 +593,9 @@ static HLSL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 struct Capture;
 
 #[cfg(target_os = "windows")]
-impl log::Log for Capture {
-    fn enabled(&self, metadata: &log::Metadata) -> bool { metadata.target().starts_with("wgpu_hal") }
-    fn log(&self, record: &log::Record) {
+impl rune_log::Log for Capture {
+    fn enabled(&self, metadata: &rune_log::Metadata<'_>) -> bool { metadata.target().starts_with("wgpu_hal") }
+    fn log(&self, record: &rune_log::Record<'_>) {
         let text = record.args().to_string();
         if text.starts_with("Naga generated shader for") {
             HLSL.lock().unwrap().push(text);

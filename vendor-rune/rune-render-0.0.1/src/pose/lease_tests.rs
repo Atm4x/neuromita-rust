@@ -10,8 +10,10 @@ use rune_present::{
 #[cfg(not(feature = "test-gpu-noop"))]
 use rune_staging::Readback;
 
+use rune_text::Atlas;
+
 use super::PoseLeaseEncoder;
-use crate::{Atlas, Instance, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, Renderer};
+use crate::{Instance, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, Renderer};
 
 fn test_gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
     let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
@@ -92,7 +94,7 @@ fn readback_rgba(
     rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
     let mapped = slice.get_mapped_range().expect("mapped");
     let padded = rb.padded_row() as usize;
-    let row = rb.row_bytes() as usize;
+    let row = rb.row_bytes();
     let mut out = Vec::with_capacity(row * h as usize);
     for y in 0..h as usize {
         out.extend_from_slice(&mapped[y * padded..y * padded + row]);
@@ -230,7 +232,7 @@ fn pose_lease_encoder_matches_renderer_draw_pose_only_pixels_across_translations
 
         let mut enc = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor::default());
         assert!(renderer.draw_pose_only(&device, &queue, &mut enc, &ref_view, clear, plan));
-        let _ = queue.submit([enc.finish()]);
+        let _ = renderer.submit(&queue, enc);
 
         // Exercise worker-thread invocation directly via std::thread::scope.
         let ok = std::thread::scope(|s| {

@@ -123,8 +123,8 @@ pub(crate) fn decode_wm_state(raw: RawX11WmState<'_>) -> WindowManagerState {
         || raw.wm_state.is_some_and(|list| {
             super::window_menu::advertised(list, raw.action_atoms.state_fullscreen)
         });
-    WindowManagerState {
-        decoration_mode: decode_frame_extents(
+    WindowManagerState::from_parts(
+        decode_frame_extents(
             raw.frame_extents,
             raw.requested_decorations,
             wm_managed,
@@ -132,12 +132,12 @@ pub(crate) fn decode_wm_state(raw: RawX11WmState<'_>) -> WindowManagerState {
             is_fullscreen,
             raw.previous_decoration_mode,
         ),
-        tiled_edges: decode_tiled_edges(raw, edges_advertised),
-        actions: decode_allowed_actions(raw.allowed_actions, raw.net_supported, raw.action_atoms),
-    }
+        decode_tiled_edges(raw, edges_advertised),
+        decode_allowed_actions(raw.allowed_actions, raw.net_supported, raw.action_atoms),
+    )
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod native {
     use winit::platform::x11::{WindowExtX11, x11_work_area_raw};
 
@@ -215,7 +215,7 @@ mod native {
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) use native::{read, work_area};
 
 #[cfg(test)]

@@ -13,9 +13,12 @@ use crate::Renderer;
 /// Dispatch table for custom element-shader rendering and worker operations.
 pub(crate) struct ElementShaderRenderHooks {
     pub(crate) warm_element_shaders: fn(&mut Renderer, &rune_gpu::Device),
+    #[cfg_attr(not(any(feature = "layer-effects", test)), allow(dead_code))]
     pub(crate) check_layer_shaders: fn(&mut Renderer, &rune_gpu::Device),
+    #[cfg_attr(not(any(feature = "layer-effects", test)), allow(dead_code))]
     pub(crate) prepare_layer_shader:
         fn(&mut Renderer, &rune_gpu::Device, &rune_staging::Staging, usize, usize, [f32; 4]),
+    #[cfg_attr(not(any(feature = "layer-effects", test)), allow(dead_code))]
     pub(crate) encode_layer_shader:
         fn(&Cache, &mut rune_gpu::CommandEncoder, &Scratch, &rune_gpu::TextureView),
     pub(crate) cancel_worker_pending: fn(&mut CompileWorker),
@@ -48,15 +51,25 @@ fn register_element_shader_render_cold() {
         .ok();
 }
 
-/// Returns the registered element-shader render hooks, or `None` when no shader entrypoint has run.
+/// Returns the registered element-shader render hooks, lazily initializing them when
+/// `rune_core::render_used::element_shader_used` is latched, or `None` when no shader entrypoint
+/// has run.
 #[inline(always)]
 pub(crate) fn get() -> Option<&'static ElementShaderRenderHooks> {
-    ELEMENT_SHADER_RENDER_HOOK.get()
+    if let Some(h) = ELEMENT_SHADER_RENDER_HOOK.get() {
+        return Some(h);
+    }
+    if rune_core::render_used::element_shader_used() {
+        register_element_shader_render_cold();
+        return ELEMENT_SHADER_RENDER_HOOK.get();
+    }
+    None
 }
 
-/// Test-only inspection of whether `ELEMENT_SHADER_RENDER_HOOK` has been registered.
+/// Test-only inspection of whether `ELEMENT_SHADER_RENDER_HOOK` has been registered (including
+/// via the `rune_core::render_used::element_shader_used` latch).
 #[cfg(any(test, feature = "test-hooks"))]
 #[inline]
 pub fn element_shader_render_registered() -> bool {
-    ELEMENT_SHADER_RENDER_HOOK.get().is_some()
+    get().is_some()
 }

@@ -7,7 +7,7 @@ use rune::{
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(v);
     }
@@ -215,7 +215,9 @@ fn grid_edit_state_virtual_cell_traversal_validation_and_focus_in_runtime() {
                     let coord = CellCoord::new(r.index, col_i);
                     let cell_el = if editing == Some(coord) {
                         let editor = text_input(a.grid.editor(), rune::TextStyle::new(13.0, 400.0))
+                            .single_line()
                             .key(editor_key.clone())
+                            .size(120.0, 24.0)
                             .label(format!("Cell {},{}", r.index + 1, col_i + 1))
                             .on_edit(|a: &mut App| a.grid.editor_mut())
                             .on_key_preview(|a: &mut App, ev, tx| {

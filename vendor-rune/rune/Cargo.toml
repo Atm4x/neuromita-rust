@@ -13,7 +13,7 @@
 edition = "2024"
 name = "rune"
 version = "0.0.1"
-build = "build.rs"
+build = false
 autolib = false
 autobins = false
 autoexamples = false
@@ -24,142 +24,246 @@ readme = "README.md"
 license = "MIT"
 
 [features]
+a11y-tree = [
+    "full-runtime",
+    "dep:rune-a11y",
+    "rune-el/a11y-tree",
+    "rune-runtime/a11y-tree",
+]
 accessibility = [
-    "rune-a11y/macos",
-    "rune-a11y/windows",
-    "rune-a11y/linux",
-    "rune-a11y/android",
+    "a11y-tree",
+    "rune-a11y?/macos",
+    "rune-a11y?/windows",
+    "rune-a11y?/linux",
+    "rune-a11y?/android",
+    "rune-el/accessibility",
+    "rune-runtime/accessibility",
 ]
 alloc-sites = [
     "procwatch/alloc-sites",
     "rune-gpu/test-gpu-counters",
     "rune-render/alloc-sites",
 ]
+animated = ["rune-image/animated"]
 audio-decode = [
     "media",
     "rune-media?/audio-decode",
 ]
 avif = ["rune-image/avif"]
-baseline-taffy = ["rune-taffy/baseline-taffy"]
 bmp = ["rune-image/bmp"]
-cpu-boot = []
-dbus = ["dep:rune-dbus"]
+cpu-boot = ["full-runtime"]
+dbus = [
+    "dep:rune-dbus",
+    "rune-el/dbus",
+    "rune-runtime/dbus",
+]
 default = [
+    "a11y-tree",
     "accessibility",
+    "animated",
     "bmp",
     "cpu-boot",
     "dbus",
+    "desktop-shell",
     "devtools",
     "embedded-fonts",
+    "full-runtime",
     "gif",
+    "headless",
     "hunspell",
     "icc",
     "ico",
     "jpeg",
     "json",
     "jspi",
+    "layer-effects",
     "macos-media",
     "macos-standard-menus",
     "media",
     "metal-backend",
     "metal-wgsl-compiler",
+    "partial-damage",
     "pdf-preview",
     "png",
+    "retained-paint",
+    "spellcheck",
     "svg",
     "svg-raster",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "uber-shaders",
+    "virtual-list",
     "wayland-csd-frame",
     "wayland-csd-title",
     "web-browser",
     "web-video",
     "webp",
+    "wgsl-compiler",
     "windows-media",
     "x11",
     "rune-core/default",
-    "rune-edit/default",
+    "rune-edit?/default",
     "rune-gpu/default",
     "rune-image/default",
     "rune-media?/default",
+    "rune-present/default",
     "rune-render/default",
     "rune-text/default",
     "rune-transfer/default",
 ]
+desktop-shell = [
+    "full-runtime",
+    "rune-el/desktop-shell",
+    "rune-runtime/desktop-shell",
+]
 devtools = [
     "dep:rune-preview",
-    "dep:rustc-demangle",
+    "headless",
     "json",
+    "rune-el/devtools",
+    "rune-runtime/devtools",
+]
+direct-dx12 = [
+    "rune-gpu/direct-dx12",
+    "rune-render/direct-dx12",
+]
+direct-metal = [
+    "metal-backend",
+    "rune-render/direct-metal",
+]
+direct-vulkan = [
+    "rune-gpu/direct-vulkan",
+    "rune-render/direct-vulkan",
 ]
 embedded-fonts = [
+    "text-full",
     "embedded-sans",
     "embedded-mono",
     "rune-text/embedded-fonts",
 ]
 embedded-inter = ["embedded-sans"]
-embedded-mono = ["rune-text/embedded-mono"]
-embedded-sans = ["rune-text/embedded-sans"]
+embedded-mono = [
+    "text-full",
+    "rune-text/embedded-mono",
+]
+embedded-sans = [
+    "text-full",
+    "rune-text/embedded-sans",
+]
 exr = ["rune-image/exr"]
+flat-core = ["text-system-core"]
 frame-profile = [
     "tooling",
     "rune-render/frame-profile",
+    "rune-el/frame-profile",
+    "rune-runtime/frame-profile",
 ]
+full-runtime = []
 gif = ["rune-image/gif"]
 gles = []
+headless = [
+    "full-runtime",
+    "rune-el/headless",
+    "rune-runtime/headless",
+]
 heif = ["rune-image/heif"]
 hot = [
     "dep:subsecond",
     "devtools",
+    "rune-preview/hot",
+    "rune-runtime/hot",
 ]
-hunspell = ["rune-spell/hunspell"]
+hunspell = [
+    "spellcheck",
+    "rune-spell?/hunspell",
+    "rune-runtime/hunspell",
+]
 icc = ["rune-image/icc"]
 ico = ["rune-image/ico"]
 jpeg = ["rune-image/jpeg"]
 jpeg-encode = ["rune-image/jpeg-encode"]
 json = [
-    "dep:serde",
-    "dep:serde_json",
+    "full-runtime",
+    "dep:rune-json",
     "rune-core/json",
-    "rune-edit/json",
+    "rune-edit?/json",
     "rune-image/json",
+    "rune-el/json",
+    "rune-runtime/json",
+    "rune-vector/json",
 ]
 jspi = ["rune-core/jspi"]
 jxl = ["rune-image/jxl"]
 keys-overlay = ["tooling"]
-macos-backdrop = []
-macos-background-cursor = []
+layer-effects = [
+    "uber-shaders",
+    "rune-gpu/effects-shaders",
+    "rune-present/retained-layers",
+    "rune-render/layer-effects",
+]
+macos-backdrop = ["desktop-shell"]
+macos-background-cursor = ["desktop-shell"]
 macos-media = [
     "media",
     "rune-media?/macos-media",
 ]
-macos-standard-menus = []
+macos-standard-menus = ["desktop-shell"]
 media = [
+    "full-runtime",
     "dep:rune-media",
     "rune-render/media",
+    "rune-el/media",
+    "rune-runtime/media",
 ]
 metal-backend = [
     "rune-gpu/metal-backend",
     "rune-media?/metal-backend",
     "rune-render/metal-backend",
+    "uber-shaders",
 ]
 metal-ray-query = []
 metal-wgsl-compiler = [
+    "wgsl-compiler",
     "rune-gpu/metal-wgsl-compiler",
     "rune-render/metal-wgsl-compiler",
 ]
-native-file-dialog = ["dbus"]
+native-file-dialog = [
+    "desktop-shell",
+    "dbus",
+    "rune-el/native-file-dialog",
+]
 ogg-audio = [
     "macos-media",
     "rune-media?/ogg-audio",
 ]
+partial-damage = [
+    "full-runtime",
+    "rune-render/partial-damage",
+]
 pdf-preview = ["rune-image/pdf-preview"]
 png = [
+    "text-full",
     "rune-image/png",
     "rune-text/png",
     "rune-transfer/png",
-    "dep:png",
+    "dep:rune-codecs",
+]
+retained-paint = [
+    "full-runtime",
+    "rune-runtime/retained-paint",
 ]
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 speech = ["dep:rune-speech"]
+spellcheck = [
+    "full-runtime",
+    "dep:rune-spell",
+    "rune-el/spellcheck",
+    "rune-runtime/spellcheck",
+]
 split = ["dep:rune-split-macro"]
 svg = [
+    "text-full",
     "rune-image/svg",
     "rune-text/svg",
 ]
@@ -179,46 +283,83 @@ test-gpu-noop = [
     "rune-gpu/test-gpu-noop",
     "rune-render/test-gpu-noop",
 ]
-test-support = []
+test-support = [
+    "full-runtime",
+    "rune-el/test-support",
+    "rune-runtime/test-support",
+]
 text-compare = [
     "png",
     "json",
 ]
-tooling = ["devtools"]
+text-edit = [
+    "full-runtime",
+    "text-selection",
+    "dep:rune-edit",
+    "rune-el/text-edit",
+    "rune-runtime/text-edit",
+]
+text-full = [
+    "full-runtime",
+    "rune-text/text-full",
+    "rune-runtime/text-full",
+]
+text-selection = [
+    "full-runtime",
+    "rune-runtime/text-selection",
+]
+text-system = ["rune-text/text-system"]
+text-system-core = ["rune-text/text-system-core"]
+tooling = [
+    "devtools",
+    "headless",
+    "rune-el/tooling",
+    "rune-runtime/tooling",
+]
+uber-shaders = [
+    "full-runtime",
+    "rune-gpu/uber-shaders",
+    "rune-render/uber-shaders",
+]
+virtual-list = [
+    "full-runtime",
+    "rune-runtime/virtual-list",
+]
 wayland-csd-frame = []
 wayland-csd-title = ["wayland-csd-frame"]
 web-browser = [
+    "text-full",
     "rune-image/web-browser",
     "rune-text/web-browser",
 ]
 web-video = [
     "media",
     "rune-media?/web-video",
+    "rune-runtime/web-video",
 ]
 webgl = []
 webp = ["rune-image/webp"]
 wgpu-metal-fallback = []
+wgsl-compiler = [
+    "rune-gpu/wgsl-compiler",
+    "rune-media?/wgsl-compiler",
+    "rune-render/wgsl-compiler",
+]
 windows-media = [
     "media",
     "rune-media?/windows-media",
 ]
 windows-system-material = [
-    "windows/Foundation",
-    "windows/Foundation_Numerics",
-    "windows/Graphics_Effects",
-    "windows/System",
-    "windows/UI_Composition",
-    "windows/UI_Composition_Desktop",
-    "windows/UI_ViewManagement",
-    "windows/Win32_Graphics_Direct2D",
-    "windows/Win32_Graphics_Direct2D_Common",
-    "windows/Win32_System_WinRT_Composition",
-    "windows/Win32_System_WinRT_Graphics_Direct2D",
+    "desktop-shell",
+    "rune-runtime/windows-system-material",
 ]
-woff2 = ["rune-text/woff2"]
+woff2 = [
+    "text-full",
+    "rune-text/woff2",
+]
 x11 = [
+    "dep:rune-x11",
     "rune-window/x11",
-    "rune-core/x11",
     "rune-transfer/x11",
 ]
 
@@ -279,6 +420,7 @@ path = "examples/gradient_triangle_parity/main.rs"
 [[example]]
 name = "growth_reorder"
 path = "examples/growth_reorder.rs"
+required-features = ["virtual-list"]
 
 [[example]]
 name = "hold_layout"
@@ -295,6 +437,7 @@ path = "examples/interaction_cost.rs"
 [[example]]
 name = "keep_stuck"
 path = "examples/keep_stuck.rs"
+required-features = ["virtual-list"]
 
 [[example]]
 name = "live_resize_check"
@@ -303,7 +446,10 @@ path = "examples/live_resize_check.rs"
 [[example]]
 name = "long_note"
 path = "examples/long_note.rs"
-required-features = ["frame-profile"]
+required-features = [
+    "frame-profile",
+    "text-edit",
+]
 
 [[example]]
 name = "matched_zoom"
@@ -354,6 +500,7 @@ required-features = ["frame-profile"]
 [[example]]
 name = "popup_host"
 path = "examples/popup_host.rs"
+required-features = ["desktop-shell"]
 
 [[example]]
 name = "popup_menu"
@@ -413,14 +560,9 @@ path = "examples/sticky.rs"
 [[example]]
 name = "streaming_commit_bench"
 path = "examples/streaming_commit_bench.rs"
-required-features = ["frame-profile"]
-
-[[example]]
-name = "taffy_adapter_bench"
-path = "examples/taffy_adapter_bench.rs"
 required-features = [
     "frame-profile",
-    "baseline-taffy",
+    "virtual-list",
 ]
 
 [[example]]
@@ -442,7 +584,10 @@ path = "examples/text_quality.rs"
 [[example]]
 name = "tree_swap"
 path = "examples/tree_swap.rs"
-required-features = ["frame-profile"]
+required-features = [
+    "frame-profile",
+    "virtual-list",
+]
 
 [[example]]
 name = "upload_bench"
@@ -452,6 +597,7 @@ required-features = ["test-gpu-counters"]
 [[example]]
 name = "virtual_items_bench"
 path = "examples/virtual_items_bench.rs"
+required-features = ["virtual-list"]
 
 [[example]]
 name = "window-panel"
@@ -472,6 +618,7 @@ path = "examples/zoom_sweep.rs"
 [[test]]
 name = "alloc"
 path = "tests/alloc.rs"
+required-features = ["virtual-list"]
 
 [[test]]
 name = "gui_harness"
@@ -485,16 +632,26 @@ path = "tests/heap_trim_custom_alloc.rs"
 [[test]]
 name = "integration"
 path = "tests/integration/main.rs"
-required-features = ["devtools"]
+required-features = [
+    "devtools",
+    "desktop-shell",
+    "text-selection",
+    "virtual-list",
+]
 
 [[test]]
 name = "layer_hook_unregistered"
 path = "tests/layer_hook_unregistered.rs"
+required-features = [
+    "text-selection",
+    "virtual-list",
+]
 
 [[test]]
 name = "macos_harness"
 path = "tests/macos_harness/main.rs"
 harness = false
+required-features = ["desktop-shell"]
 
 [[test]]
 name = "motion_gate_ci"
@@ -504,11 +661,15 @@ required-features = ["devtools"]
 [[test]]
 name = "nested_fold_stability"
 path = "tests/nested_fold_stability.rs"
-required-features = ["devtools"]
+required-features = [
+    "devtools",
+    "virtual-list",
+]
 
 [[test]]
 name = "pinned_fold_upper_stability"
 path = "tests/pinned_fold_upper_stability.rs"
+required-features = ["virtual-list"]
 
 [[test]]
 name = "pixel_stability"
@@ -518,6 +679,15 @@ required-features = ["devtools"]
 [[test]]
 name = "public_api"
 path = "tests/public_api/main.rs"
+required-features = [
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
+name = "rising_launch"
+path = "tests/rising_launch.rs"
+required-features = ["devtools"]
 
 [[test]]
 name = "stationary_fold_paint_stability"
@@ -526,6 +696,7 @@ path = "tests/stationary_fold_paint_stability.rs"
 [[test]]
 name = "transcript_reading_virtual_tests"
 path = "tests/transcript_reading_virtual_tests.rs"
+required-features = ["virtual-list"]
 
 [[test]]
 name = "transcript_wheel_fold_tests"
@@ -535,10 +706,6 @@ path = "tests/transcript_wheel_fold_tests.rs"
 version = "1.25"
 features = ["min_const_generics"]
 
-[dependencies.png]
-version = "0.18"
-optional = true
-
 [dependencies.procwatch]
 path = '..\procwatch'
 
@@ -547,6 +714,12 @@ version = "0.6"
 
 [dependencies.rune-a11y]
 path = '..\rune-a11y'
+optional = true
+
+[dependencies.rune-codecs]
+path = '..\rune-codecs'
+optional = true
+default-features = false
 
 [dependencies.rune-core]
 path = '..\rune-core'
@@ -554,6 +727,11 @@ default-features = false
 
 [dependencies.rune-edit]
 path = '..\rune-edit'
+optional = true
+default-features = false
+
+[dependencies.rune-el]
+path = '..\rune-el'
 default-features = false
 
 [dependencies.rune-gpu]
@@ -563,6 +741,13 @@ default-features = false
 [dependencies.rune-image]
 path = '..\rune-image'
 default-features = false
+
+[dependencies.rune-json]
+path = '..\rune-json'
+optional = true
+
+[dependencies.rune-layout]
+path = '..\rune-layout'
 
 [dependencies.rune-media]
 path = '..\rune-media'
@@ -577,6 +762,7 @@ path = '..\rune-paint'
 
 [dependencies.rune-present]
 path = '..\rune-present'
+default-features = false
 
 [dependencies.rune-preview]
 path = '..\rune-preview'
@@ -586,12 +772,20 @@ optional = true
 path = '..\rune-render'
 default-features = false
 
+[dependencies.rune-runtime]
+path = '..\rune-runtime'
+default-features = false
+
+[dependencies.rune-shape]
+path = '..\rune-shape'
+
 [dependencies.rune-speech]
 path = '..\rune-speech'
 optional = true
 
 [dependencies.rune-spell]
 path = '..\rune-spell'
+optional = true
 default-features = false
 
 [dependencies.rune-split-macro]
@@ -601,73 +795,80 @@ optional = true
 [dependencies.rune-staging]
 path = '..\rune-staging'
 
-[dependencies.rune-taffy]
-path = '..\rune-taffy'
-
 [dependencies.rune-text]
 path = '..\rune-text'
+features = ["lite-api"]
 default-features = false
 
 [dependencies.rune-transfer]
 path = '..\rune-transfer'
 default-features = false
 
-[dependencies.serde]
-version = "1"
-optional = true
-
-[dependencies.serde_json]
-version = "1"
-optional = true
+[dependencies.rune-vector]
+path = '..\rune-vector'
+default-features = false
 
 [dependencies.subsecond]
 version = "=0.7.10"
 optional = true
 
-[dependencies.taffy]
-version = "0.15"
+[dev-dependencies.rune-a11y]
+path = '..\rune-a11y'
+
+[dev-dependencies.rune-el]
+path = '..\rune-el'
 features = [
-    "std",
-    "flexbox",
-    "grid",
-    "block_layout",
-    "content_size",
+    "a11y-tree",
+    "devtools",
+    "headless",
+    "test-helpers",
 ]
 default-features = false
 
-[dependencies.zeroize]
-version = "1.8"
+[dev-dependencies.rune-font]
+path = '..\rune-font'
 
-[dev-dependencies]
-log = "0.4"
+[dev-dependencies.rune-json]
+path = '..\rune-json'
+
+[dev-dependencies.rune-log]
+path = '..\rune-log'
 
 [dev-dependencies.rune-render]
 path = '..\rune-render'
 features = ["test-hooks"]
 default-features = false
 
+[dev-dependencies.rune-runtime]
+path = '..\rune-runtime'
+features = [
+    "a11y-tree",
+    "devtools",
+    "headless",
+    "retained-paint",
+    "test-helpers",
+    "text-selection",
+    "virtual-list",
+]
+default-features = false
+
 [dev-dependencies.rune-svg]
 path = '..\rune-svg'
 default-features = false
 
-[dev-dependencies.serde_json]
-version = "1"
-
-[dev-dependencies.skrifa]
-version = "0.44"
-features = ["std"]
-default-features = false
-
-[dev-dependencies.unicode-segmentation]
-version = "1.13"
+[dev-dependencies.rune-wgsl]
+path = '..\rune-wgsl'
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies.libc]
 version = "0.2.191"
 
-[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
-libloading = "0.8"
-wayland-client = "0.31"
-xkbcommon-dl = "0.4.2"
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.rune-unix]
+path = '..\rune-unix'
+
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.rune-wayland]
+path = '..\rune-wayland'
+features = ["wayland"]
+default-features = false
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.rune-window]
 path = '..\rune-window'
@@ -677,58 +878,29 @@ features = [
 ]
 default-features = false
 
-[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.wayland-backend]
-version = "0.3"
-features = [
-    "client_system",
-    "dlopen",
-]
-
-[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.wayland-protocols]
-version = "0.32"
-features = [
-    "client",
-    "staging",
-    "unstable",
-]
-
-[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.wayland-protocols-plasma]
-version = "0.3"
-features = ["client"]
-
-[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.wayland-protocols-wlr]
-version = "0.3"
-features = ["client"]
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.rune-x11]
+path = '..\rune-x11'
+optional = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.image]
-version = "0.25"
-features = ["png"]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.rune-codecs]
+path = '..\rune-codecs'
 default-features = false
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.png]
-version = "0.18"
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-console_error_panic_hook = "0.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.js-sys]
 version = "0.3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.rune-json]
+path = '..\rune-json'
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.rune-window]
 path = '..\rune-window'
 features = ["web"]
 default-features = false
 
-[target.'cfg(target_arch = "wasm32")'.dependencies.serde_json]
-version = "1"
-
 [target.'cfg(target_arch = "wasm32")'.dependencies.wasm-bindgen]
 version = "0.2"
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.wasm-bindgen-futures]
-version = "0.4"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 version = "0.3"
@@ -746,34 +918,6 @@ features = [
     "console",
 ]
 
-[target.'cfg(target_os = "ios")'.dependencies.objc2-foundation]
-version = "0.3"
-features = [
-    "std",
-    "block2",
-    "NSArray",
-    "NSBundle",
-    "NSData",
-    "NSDate",
-    "NSDictionary",
-    "NSEnumerator",
-    "NSError",
-    "NSItemProvider",
-    "NSJSONSerialization",
-    "NSNotification",
-    "NSNull",
-    "NSObject",
-    "NSOperation",
-    "NSProgress",
-    "NSRange",
-    "NSSet",
-    "NSString",
-    "NSURL",
-    "NSUserActivity",
-    "NSValue",
-]
-default-features = false
-
 [target.'cfg(target_os = "linux")'.dependencies.libc]
 version = "0.2.191"
 
@@ -781,254 +925,35 @@ version = "0.2.191"
 path = '..\rune-dbus'
 optional = true
 
-[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
-version = "0.3"
+[target.'cfg(target_os = "macos")'.dependencies.rune-objc]
+path = '..\rune-objc'
 features = [
-    "std",
-    "bitflags",
-    "objc2-core-foundation",
-    "objc2-core-graphics",
-    "block2",
-    "NSAccessibility",
-    "NSAccessibilityProtocols",
-    "NSAlert",
-    "NSAnimation",
-    "NSAnimationContext",
-    "NSAppearance",
-    "NSApplication",
-    "NSButton",
-    "NSCell",
-    "NSColorSpace",
-    "NSControl",
-    "NSCursor",
-    "NSDockTile",
-    "NSEvent",
-    "NSFont",
-    "NSFontDescriptor",
-    "NSHapticFeedback",
-    "NSImageView",
-    "NSLayoutConstraint",
-    "NSMenu",
-    "NSMenuItem",
-    "NSOpenPanel",
-    "NSPopUpButton",
-    "NSPrintInfo",
-    "NSPrintOperation",
-    "NSResponder",
-    "NSRunningApplication",
-    "NSSavePanel",
-    "NSScroller",
-    "NSSharingService",
-    "NSStackView",
-    "NSText",
-    "NSTextField",
-    "NSTextStorage",
-    "NSTextView",
-    "NSTrackingArea",
-    "NSUserInterfaceLayout",
-    "NSStatusBar",
-    "NSStatusBarButton",
-    "NSStatusItem",
-    "NSView",
-    "NSVisualEffectView",
-    "NSWindow",
-    "NSWindowRestoration",
-    "NSWorkspace",
-    "NSColor",
-    "NSGraphics",
-    "NSPanel",
-    "NSScreen",
-    "NSPasteboard",
-    "NSPasteboardItem",
-    "NSGraphicsContext",
-    "NSImage",
-    "NSImageRep",
-    "NSBitmapImageRep",
-    "NSAttributedString",
+    "app-kit",
+    "core-text",
+    "core-video",
 ]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-core-graphics]
-version = "0.3"
-features = [
-    "std",
-    "CGColor",
-    "CGColorSpace",
-    "CGDataProvider",
-    "CGImage",
-    "objc2",
-]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-core-video]
-version = "0.3"
-features = [
-    "std",
-    "CVBase",
-    "CVDisplayLink",
-    "CVHostTime",
-    "CVReturn",
-    "objc2-core-graphics",
-]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
-version = "0.3"
-features = [
-    "std",
-    "NSArray",
-    "NSAttributedString",
-    "NSCoder",
-    "NSData",
-    "NSDictionary",
-    "NSEnumerator",
-    "NSError",
-    "NSGeometry",
-    "NSKeyedArchiver",
-    "NSNotification",
-    "NSOperation",
-    "block2",
-    "NSObject",
-    "NSRange",
-    "NSValue",
-    "NSProcessInfo",
-    "NSString",
-    "NSThread",
-    "NSURL",
-    "NSUserDefaults",
-    "objc2-core-foundation",
-]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-metal]
-version = "0.3"
-features = ["MTLDevice"]
-default-features = false
 
 [target.'cfg(target_os = "macos")'.dependencies.rune-window]
 path = '..\rune-window'
 features = ["macos"]
 default-features = false
 
-[target.'cfg(target_os = "macos")'.dependencies.rustc-demangle]
-version = "0.1"
-optional = true
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-registry = "0.6"
+[target.'cfg(target_os = "windows")'.dependencies.rune-win32]
+path = '..\rune-win32'
 
 [target.'cfg(target_os = "windows")'.dependencies.rune-window]
 path = '..\rune-window'
 features = ["windows"]
 default-features = false
 
-[target.'cfg(target_os = "windows")'.dependencies.windows]
-version = "0.62"
+[target.'cfg(target_vendor = "apple")'.dependencies.rune-objc]
+path = '..\rune-objc'
 features = [
-    "Foundation",
-    "UI_ViewManagement",
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_DirectComposition",
-    "Win32_Graphics_DirectManipulation",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Gdi",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Ole",
-    "Win32_System_Registry",
-    "Win32_System_SystemServices",
-    "Win32_System_Variant",
-    "Win32_UI_Shell",
-    "Win32_UI_Shell_Common",
-    "Win32_UI_Shell_PropertiesSystem",
-    "Win32_UI_WindowsAndMessaging",
+    "core-graphics",
+    "foundation",
+    "metal",
+    "quartz-core",
 ]
-
-[target.'cfg(target_os = "windows")'.dependencies.windows-core]
-version = "0.62"
-
-[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
-version = "0.61"
-features = [
-    "Win32_Foundation",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Controls",
-    "Win32_UI_Accessibility",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Input_Ime",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Input_Pointer",
-    "Win32_UI_Shell",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Gdi",
-    "Win32_Security",
-    "Win32_Security_Credentials",
-    "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Performance",
-    "Win32_System_Pipes",
-    "Win32_System_Power",
-    "Win32_System_RemoteDesktop",
-    "Win32_System_StationsAndDesktops",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_System_WindowsProgramming",
-    "Win32_System_DataExchange",
-    "Win32_System_Memory",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_NetworkManagement_Ndis",
-    "Win32_Networking_WinSock",
-]
-
-[target.'cfg(target_os = "windows")'.dev-dependencies.windows-sys]
-version = "0.61"
-features = ["Win32_System_Com"]
-
-[target.'cfg(target_vendor = "apple")'.dependencies.block2]
-version = "0.6"
-
-[target.'cfg(target_vendor = "apple")'.dependencies.objc2]
-version = "0.6"
-
-[target.'cfg(target_vendor = "apple")'.dependencies.objc2-core-foundation]
-version = "0.3"
-features = [
-    "std",
-    "CFArray",
-    "CFData",
-    "CFCGTypes",
-    "CFDictionary",
-    "CFNumber",
-    "CFPreferences",
-    "CFString",
-    "objc2",
-]
-default-features = false
-
-[target.'cfg(target_vendor = "apple")'.dependencies.objc2-foundation]
-version = "0.3"
-features = [
-    "std",
-    "NSArray",
-    "NSDate",
-    "NSLocale",
-    "NSNotification",
-    "NSString",
-]
-default-features = false
-
-[target.'cfg(target_vendor = "apple")'.dependencies.objc2-metal]
-version = "0.3"
-features = [
-    "std",
-    "MTLDrawable",
-    "block2",
-    "objc2-core-foundation",
-]
-default-features = false
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -1065,3 +990,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

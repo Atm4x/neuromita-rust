@@ -20,11 +20,11 @@ impl OverlayCore {
         } else {
             let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
             wake.and_then(|wake| match &backing {
-                Backing::Window(window) => crate::a11y::Adapter::new(window, wake),
+                Backing::Window(window) => crate::a11y_host::Adapter::new(window, wake),
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                Backing::Layer(_) => crate::a11y::Adapter::windowless(wake),
-                #[cfg(x11)]
-                Backing::Xwayland(_) => crate::a11y::Adapter::windowless(wake),
+                Backing::Layer(_) => crate::a11y_host::Adapter::windowless(wake),
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+                Backing::Xwayland(_) => crate::a11y_host::Adapter::windowless(wake),
             })
         };
         #[cfg(target_os = "macos")]
@@ -77,7 +77,7 @@ impl OverlayCore {
                     }
                     .ok()
                 }
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 Backing::Xwayland(surface) => {
                     let (display, window) = surface.raw_handles()?;
                     // SAFETY: the X window and its connection outlive this wgpu surface (`Live`
@@ -365,15 +365,15 @@ impl OverlayCore {
         rt.set_viewport(self.at.size, scale);
         let os_drag = match &backing {
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Layer(_) => crate::drag_out::supported_overlay_backing(true, false, false),
-            #[cfg(x11)]
-            Backing::Xwayland(_) => crate::drag_out::supported_overlay_backing(false, true, false),
+            Backing::Layer(_) => rune_transfer::drag_out::supported_overlay_backing(true, false, false),
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+            Backing::Xwayland(_) => rune_transfer::drag_out::supported_overlay_backing(false, true, false),
             Backing::Window(window) => {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 let is_wayland_toplevel = crate::overlay::toplevel::is_toplevel(window);
                 #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
                 let is_wayland_toplevel = { let _ = window; false };
-                crate::drag_out::supported_overlay_backing(false, false, is_wayland_toplevel)
+                rune_transfer::drag_out::supported_overlay_backing(false, false, is_wayland_toplevel)
             }
         };
         rt.set_os_drag(os_drag);
@@ -413,9 +413,9 @@ impl OverlayCore {
             crate::window::damage::vulkan_present::presents_rects(&surface),
         );
         #[cfg(target_os = "macos")]
-        let materials = crate::system_material::macos::Materials::new();
+        let materials = crate::window::shell_hooks::MacosMaterials::new();
         #[cfg(target_os = "macos")]
-        let native_views = crate::native_view::macos::NativeViews::new(materials.present_flag());
+        let native_views = crate::window::shell_hooks::MacosNativeViews::new(materials.present_flag());
         Some(Live {
             #[cfg(target_os = "macos")]
             pacing,
@@ -432,9 +432,9 @@ impl OverlayCore {
             #[cfg(target_os = "macos")]
             hidden_drawable: crate::window::HiddenDrawable::Full,
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-            materials: crate::system_material::windows::Materials::new(),
+            materials: crate::window::shell_hooks::WindowsMaterials::new(),
             #[cfg(target_os = "windows")]
-            native_views: crate::native_view::windows::NativeViews::default(),
+            native_views: crate::window::shell_hooks::WindowsNativeViews::default(),
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             handover,
             #[cfg(target_os = "windows")]

@@ -5,10 +5,10 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
-use wayland_client::protocol::wl_data_device_manager::DndAction;
-use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use rune_wayland::protocol::wl_data_device::{self, WlDataDevice};
+use rune_wayland::protocol::wl_data_device_manager::DndAction;
+use rune_wayland::protocol::wl_data_offer::{self, WlDataOffer};
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use super::{DndState, LAYER_SEAT_ID, ReadReply};
 use crate::machine::Attempt;
@@ -235,7 +235,7 @@ impl Dispatch<WlDataDevice, ()> for State {
         }
     }
 
-    wayland_client::event_created_child!(State, WlDataDevice, [
+    rune_wayland::event_created_child!(State, WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
     ]);
 }
@@ -291,7 +291,7 @@ impl LayerSurface {
     }
 
     /// Resolves or cancels a pending Wayland v3 `Ask` drop on this layer surface (`Tx::finish_drop`).
-    pub(crate) fn finish_drop(&mut self, action: Option<crate::DragOperation>) {
+    pub(crate) fn finish_drop(&mut self, action: Option<rune_transfer::drag_out::DragOperation>) {
         let surface = self.surface.id().protocol_id();
         self.state.step_drop(DropEvent::FinishAsk { surface, token: LAYER_SURFACE_TOKEN, action });
         if self.state.dnd.needs_flush { self.state.dnd.needs_flush = false; self.flush_checked(); }

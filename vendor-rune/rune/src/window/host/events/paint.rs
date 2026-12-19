@@ -177,7 +177,7 @@ impl Host {
         // X11 `PropertyNotify` on EWMH/GTK WM-state atoms sets a per-window flag and asks for
         // `RedrawRequested`; sync chrome only when that flag fired, or refresh the caption without
         // an X11 round trip when the desktop's button layout changed (zero IPC on ordinary redraws).
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if !self.wayland && let Some(l) = &self.win {
             if winit::platform::x11::WindowExtX11::take_wm_state_changed(&*l.window) {
                 sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
@@ -350,7 +350,7 @@ fn win_chrome_key(rt: &crate::runtime::RuntimeCore, l: &crate::window::surface::
 fn sync_windows_chrome_if_changed(
     rt: &mut crate::runtime::RuntimeCore,
     l: &crate::window::surface::Win,
-    chrome: crate::tooling::Chrome,
+    chrome: crate::app::Chrome,
     titlebar: Option<crate::Titlebar>,
 ) {
     let window_id = rt.residency_window_id();
@@ -388,7 +388,7 @@ thread_local! {
 fn sync_wayland_chrome_if_changed(
     rt: &mut crate::runtime::RuntimeCore,
     l: &crate::window::surface::Win,
-    chrome: crate::tooling::Chrome,
+    chrome: crate::app::Chrome,
     titlebar: Option<crate::Titlebar>,
 ) {
     let window_id = rt.residency_window_id();

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
 
 use crate::app::remote_notification::RemoteNotificationHost;
-use crate::app::{App, RuntimeConfig, Shared};
+use crate::app::{App, AppSpec, RuntimeConfig, Shared};
 use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::file_dialog::DialogOutcome;
@@ -22,7 +22,6 @@ use crate::popup_menu::Show as PopupShow;
 use crate::runtime::selection::touch_ui::{Handle, TouchSelectionSnapshot};
 use crate::runtime::{KeyboardEdit, KeyboardTarget, Waker};
 use crate::time::Instant;
-use crate::tooling::AppSpec;
 use crate::window::WindowHandle;
 #[cfg(feature = "accessibility")]
 use crate::{Key, KeyEvent};
@@ -75,6 +74,7 @@ pub(super) struct BoxedApp<S: 'static> {
     pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
     on_edr_headroom: Option<crate::window::displays::edr::OnEdrHeadroom<S>>,
+    pub(super) idle_inhibit: crate::platform::idle_inhibit::ios::IosIdleInhibit,
     pub(super) handle: WindowHandle,
     handle_events: Arc<std::sync::Mutex<Vec<crate::window::WakeEvent>>>,
     system_chrome: crate::SystemChrome, inhibit_shortcuts: bool,
@@ -110,6 +110,10 @@ pub(super) struct BoxedApp<S: 'static> {
     pub(super) remote_notifications: RemoteNotificationHost<S>,
     pub(super) menus: Option<crate::native_menu::MenuGuard>,
     pub(super) trackpad_dispatch: super::trackpad::TrackpadDispatchState,
+    pub(super) sync_paste: (
+        std::sync::mpsc::Sender<crate::clipboard::Reply>,
+        std::sync::mpsc::Receiver<crate::clipboard::Reply>,
+    ),
 }
 
 impl<S: 'static> BoxedApp<S> {
@@ -117,7 +121,7 @@ impl<S: 'static> BoxedApp<S> {
         let incoming = crate::open_url::incoming::listen(&app);
         let remote_notifications = RemoteNotificationHost::from_app(&mut app);
         let color_scheme = app.color_scheme;
-        let (system_chrome, inhibit_shortcuts) = (app.system_chrome, app.inhibit_shortcuts);
+        let (system_chrome, keep_awake, inhibit_shortcuts) = (app.system_chrome, app.keep_awake, app.inhibit_shortcuts);
         let surface_config = super::host::IosSurfaceConfig::from_app(&app);
         let compositor = app.compositor.take();
         let observability = app.observability.take();
@@ -158,7 +162,8 @@ impl<S: 'static> BoxedApp<S> {
             on_close,
             on_quit,
             on_edr_headroom,
-            handle: { let h = WindowHandle::new(&window_key); h.seed_system_chrome(system_chrome); h.seed_inhibit_shortcuts(inhibit_shortcuts); h },
+            idle_inhibit: crate::platform::idle_inhibit::ios::IosIdleInhibit::new(keep_awake),
+            handle: { let h = WindowHandle::new(&window_key); h.seed_system_chrome(system_chrome); h.seed_keep_awake(keep_awake); h.seed_inhibit_shortcuts(inhibit_shortcuts); h },
             handle_events: Arc::new(std::sync::Mutex::new(Vec::new())),
             system_chrome, inhibit_shortcuts,
             pending_system_chrome: None,
@@ -193,6 +198,7 @@ impl<S: 'static> BoxedApp<S> {
             remote_notifications,
             menus,
             trackpad_dispatch: super::trackpad::TrackpadDispatchState::default(),
+            sync_paste: std::sync::mpsc::channel(),
         })
     }
 
@@ -226,13 +232,16 @@ impl<S: 'static> BoxedApp<S> {
     }
 
     pub(super) fn drain_handle_events(&mut self) {
-        for event in std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.handle_events)) {
+        let events = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.handle_events));
+        for event in events {
             match event {
                 crate::window::WakeEvent::SystemChrome(_, chrome) => { self.handle.set_system_chrome_state(chrome); if let Some(host) = self.host.as_mut() { _ = host.runtime_mut().core_mut().set_system_chrome(chrome); } else if self.system_chrome != chrome { self.system_chrome = chrome; self.pending_system_chrome = Some(chrome); } }
+                crate::window::WakeEvent::KeepAwake(_, on) => self.set_keep_awake(on),
                 crate::window::WakeEvent::InhibitShortcuts(_, on) => { self.inhibit_shortcuts = on; self.handle.set_inhibit_shortcuts_state(on); if let Some(host) = self.host.as_mut() { let c = host.runtime_mut().core_mut(); _ = c.set_inhibit_shortcuts(on); _ = c.sync_shortcuts_inhibit_status(if on { crate::ShortcutsInhibitStatus::Unsupported } else { crate::ShortcutsInhibitStatus::Inactive }); } }
                 _ => {}
             }
         }
+        self.apply_tx_keep_awake();
         if let Some(host) = self.host.as_mut() && let Some(on) = host.runtime_mut().core_mut().host.window_inhibit_shortcuts.take() { self.inhibit_shortcuts = on; self.handle.set_inhibit_shortcuts_state(on); _ = host.runtime_mut().core_mut().sync_shortcuts_inhibit_status(if on { crate::ShortcutsInhibitStatus::Unsupported } else { crate::ShortcutsInhibitStatus::Inactive }); }
     }
 
@@ -257,6 +266,7 @@ impl<S: 'static> BoxedApp<S> {
 
 impl<S: 'static> Drop for BoxedApp<S> {
     fn drop(&mut self) {
+        self.idle_inhibit.release();
         self.notify_released();
     }
 }
@@ -295,7 +305,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
             return Err("iOS host has neither a pending app nor a live LayerHost".into());
         };
         #[cfg(feature = "media")]
-        crate::runtime::hooks::enable_video_playback();
+        crate::render::runtime_hooks::enable_video_playback();
         let eff_dark = effective_dark(self.color_scheme, dark);
         // SAFETY: caller guarantees `layer` is a valid live `CAMetalLayer` pointer.
         let mut host = unsafe {
@@ -322,7 +332,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         {
             let rt = host.runtime_mut();
             rt.set_window_key(Some(self.handle.key()));
-            rt.core_mut().seed_system_chrome(self.system_chrome); rt.core_mut().host.inhibit_shortcuts = self.inhibit_shortcuts; if self.inhibit_shortcuts { let _ = rt.core_mut().sync_shortcuts_inhibit_status(crate::ShortcutsInhibitStatus::Unsupported); }
+            rt.core_mut().seed_system_chrome(self.system_chrome); rt.core_mut().host.keep_awake = self.idle_inhibit.requested(); rt.core_mut().host.inhibit_shortcuts = self.inhibit_shortcuts; if self.inhibit_shortcuts { let _ = rt.core_mut().sync_shortcuts_inhibit_status(crate::ShortcutsInhibitStatus::Unsupported); }
             rt.set_wide_color_depth(self.surface_config.wide_color_depth);
             picker::enable_host_file_dialogs(rt.core_mut());
             rt.core_mut().host.share_sheets = true;
@@ -339,6 +349,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn detach_layer(&mut self) {
+        self.idle_inhibit.release();
         self.trackpad_dispatch = super::trackpad::TrackpadDispatchState::default();
         self.shared.set_visible(false);
         self.handle.set_non_winit_scale(None);
@@ -421,7 +432,10 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         if let Some(host) = &mut self.host {
             host.runtime_mut().set_live_visible(visible);
         }
+        self.sync_keep_awake_visible(visible);
     }
+
+    fn set_keep_awake_lifecycle(&mut self, signal: crate::platform::idle_inhibit::ios::LifecycleSignal) { self.sync_keep_awake_lifecycle(signal); }
 
     fn set_active(&mut self, active: bool) {
         if let Some(host) = &mut self.host {
@@ -592,6 +606,26 @@ impl<S: 'static> IosApp for BoxedApp<S> {
             host.flush_clipboard();
         }
         handled
+    }
+
+    fn perform_responder_paste(&mut self, from_open_popup: bool) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return false;
+        };
+        let handled = super::edit_actions::perform_responder_paste_on(
+            host.runtime_mut(),
+            from_open_popup,
+        );
+        if handled {
+            host.flush_clipboard_with_sync_paste(&self.sync_paste.0);
+        }
+        handled
+    }
+
+    fn wants_system_paste_shortcut(&mut self) -> bool {
+        self.host
+            .as_mut()
+            .is_some_and(|h| h.runtime_mut().can_perform_edit_action(EditAction::Paste))
     }
 
     fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {

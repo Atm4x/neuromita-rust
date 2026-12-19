@@ -6,9 +6,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[cfg(test)]
-use objc2::rc::Retained;
+use rune_objc::Retained;
 #[cfg(test)]
-use objc2_app_kit::NSView;
+use rune_objc::app_kit::NSView;
 
 use crate::system_material::PresentFlag;
 
@@ -25,6 +25,7 @@ struct NativeViewMacHooks {
     has_hosted_first_responder: fn(&dyn Any) -> bool,
     schedule_reclaim_on_rune_press: fn(&dyn Any),
     requires_sync: fn(&dyn Any) -> bool,
+    requires_quiet_sync: fn(&dyn Any, &[NativeViewDraw], f32, bool) -> bool,
     presents_plainly: fn(&dyn Any) -> bool,
     update_draws: fn(
         &mut dyn Any,
@@ -35,6 +36,7 @@ struct NativeViewMacHooks {
     ) -> bool,
     present: fn(&mut dyn Any, &[NativeViewDraw], f32, &mut dyn FnMut()),
     present_cpu: fn(&mut dyn Any, &winit::window::Window, &[NativeViewDraw], f32, &mut dyn FnMut()),
+    #[cfg(test)]
     detach_all: fn(&mut dyn Any),
     drop_inner: fn(Box<dyn Any>),
 }
@@ -86,6 +88,15 @@ fn requires_sync_impl(inner: &dyn Any) -> bool {
     downcast_ref(inner).requires_sync()
 }
 
+fn requires_quiet_sync_impl(
+    inner: &dyn Any,
+    draws: &[NativeViewDraw],
+    scale: f32,
+    ignore_live_resize: bool,
+) -> bool {
+    downcast_ref(inner).requires_quiet_sync(draws, scale, ignore_live_resize)
+}
+
 fn presents_plainly_impl(inner: &dyn Any) -> bool {
     downcast_ref(inner).presents_plainly()
 }
@@ -119,6 +130,7 @@ fn present_cpu_impl(
     downcast_mut(inner).present_cpu(window, draws, scale, present);
 }
 
+#[cfg(test)]
 fn detach_all_impl(inner: &mut dyn Any) {
     downcast_mut(inner).detach_all();
 }
@@ -148,10 +160,12 @@ fn register_native_views_cold() {
         has_hosted_first_responder: has_hosted_first_responder_impl,
         schedule_reclaim_on_rune_press: schedule_reclaim_on_rune_press_impl,
         requires_sync: requires_sync_impl,
+        requires_quiet_sync: requires_quiet_sync_impl,
         presents_plainly: presents_plainly_impl,
         update_draws: update_draws_impl,
         present: present_impl,
         present_cpu: present_cpu_impl,
+        #[cfg(test)]
         detach_all: detach_all_impl,
         drop_inner: drop_inner_impl,
     });
@@ -229,6 +243,23 @@ impl NativeViews {
             return self.flag.get().written();
         };
         (h.requires_sync)(inner)
+    }
+
+    pub(crate) fn requires_quiet_sync(
+        &self,
+        draws: &[NativeViewDraw],
+        scale: f32,
+        ignore_live_resize: bool,
+    ) -> bool {
+        let slot = self.inner.borrow();
+        let (Some(inner), Some(h)) = (slot.as_deref(), MAC_NATIVE_VIEW_HOOK.get()) else {
+            return if ignore_live_resize {
+                self.flag.get().has_non_live_window_transaction() || !draws.is_empty()
+            } else {
+                self.flag.get().written()
+            };
+        };
+        (h.requires_quiet_sync)(inner, draws, scale, ignore_live_resize)
     }
 
     pub(crate) fn presents_plainly(&self) -> bool {
@@ -319,6 +350,7 @@ impl NativeViews {
         out.expect("NativeViews::present_cpu must invoke present closure")
     }
 
+    #[cfg(test)]
     pub(crate) fn detach_all(&mut self) {
         if let Some(inner) = self.inner.get_mut().as_deref_mut()
             && let Some(h) = MAC_NATIVE_VIEW_HOOK.get()
@@ -351,18 +383,12 @@ impl NativeViews {
 
     #[cfg(test)]
     pub(in crate::native_view) fn host_view(&self) -> Option<Retained<NSView>> {
-        self.inner
-            .borrow()
-            .as_deref()
-            .and_then(|inner| downcast_ref(inner).host_view())
+        self.inner.borrow().as_deref().and_then(|inner| downcast_ref(inner).host_view())
     }
 
     #[cfg(test)]
     pub(in crate::native_view) fn under_host_view(&self) -> Option<Retained<NSView>> {
-        self.inner
-            .borrow()
-            .as_deref()
-            .and_then(|inner| downcast_ref(inner).under_host_view())
+        self.inner.borrow().as_deref().and_then(|inner| downcast_ref(inner).under_host_view())
     }
 
     #[cfg(test)]

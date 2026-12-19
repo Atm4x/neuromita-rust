@@ -2,6 +2,8 @@
 //! incremental `LoadOp::Load` for waking cohort tiles), 0/1/3-pass Direct/Reduced quad & uniform
 //! deduplication, and lazy `TileCaptureSlot` projections.
 
+use super::rebind::LayersBlurAtlasRebindSuperFxExt as _;
+use super::capture::LayersBlurAtlasCaptureSuperFxExt as _;
 use std::mem::size_of;
 
 use super::super::plan::{Disposition, rect_of};
@@ -51,12 +53,12 @@ pub(super) fn quads_bytes_eq_3(
     quads_bytes_eq(c0, a) && quads_bytes_eq(c1, b) && quads_bytes_eq(c2, c)
 }
 
-impl Renderer {
+impl LayersBlurAtlasGpuFxExt for crate::Renderer {
     /// Materializes or reuses atlas pages (strict `1.25×` padded-area slack cap), decides per-tile
     /// Pass 0 capture reuse (`Skip` / `Incremental` / `Full`) over an always-immutable sharp
     /// `page.texture`, uploads deduplicated 0/1/3-pass blur & composite quads/uniforms, and
     /// prepares lazy `TileCaptureSlot` projections for non-plain children.
-    pub fn prepare_blur_atlas(
+    fn prepare_blur_atlas(
         &mut self,
         device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
@@ -135,8 +137,8 @@ impl Renderer {
             .unsubmitted_flush
             .load(std::sync::atomic::Ordering::Acquire);
         let fade_stops = [
-            crate::damaged::f32_bits(self.fade_stops[0]),
-            crate::damaged::f32_bits(self.fade_stops[1]),
+            crate::hash_bits::f32_bits(self.fade_stops[0]),
+            crate::hash_bits::f32_bits(self.fade_stops[1]),
         ];
 
         scratch.inner_sigs.clear();
@@ -346,12 +348,12 @@ impl Renderer {
                 scratch.comp_scratch.push(quad);
                 let (csig, _, _) = scratch.tile_sigs[slot_idx];
                 let (mut oh1, mut oh2) = csig;
-                crate::damaged::mix_words(
+                crate::hash_bits::mix_words(
                     &mut oh1,
                     &mut oh2,
                     &[
-                        crate::damaged::f32_bits(l.blur),
-                        crate::damaged::f32_bits(l.opacity),
+                        crate::hash_bits::f32_bits(l.blur),
+                        crate::hash_bits::f32_bits(l.opacity),
                     ],
                 );
                 scratch.inner_sigs[tile.layer_index] = Some((oh1, oh2));
@@ -755,9 +757,15 @@ impl Renderer {
                 page.work_gen = 0;
             }
         }
+        scratch.recycle_plan(plan);
         self.layers.blur_atlas.scratch = scratch;
         self.layers.blur_atlas.prev_pool_clobbered = !pool_exclusive;
         #[cfg(any(test, feature = "test-hooks"))]
         self.layers.watch_peak();
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersBlurAtlasGpuFxExt {
+    fn prepare_blur_atlas(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging, p2: &[Instance], p3: BlurAtlasPlan, p4: bool);
 }

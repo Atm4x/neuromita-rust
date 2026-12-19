@@ -187,15 +187,16 @@ required-features = ["markdown"]
 path = '..\rune-kit-core'
 default-features = false
 
-[dev-dependencies.png]
-version = "0.18"
-
 [dev-dependencies.procwatch]
 path = '..\procwatch'
 
 [dev-dependencies.rune]
 path = '..\rune'
 default-features = true
+
+[dev-dependencies.rune-codecs]
+path = '..\rune-codecs'
+default-features = false
 
 [dev-dependencies.rune-svg]
 path = '..\rune-svg'
@@ -204,9 +205,6 @@ default-features = false
 
 [dev-dependencies.rune-theme-opencode]
 path = '..\..\themes\opencode'
-
-[dev-dependencies.serde_json]
-version = "1"
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -243,3 +241,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

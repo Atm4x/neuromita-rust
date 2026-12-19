@@ -109,10 +109,10 @@ fn recovers_once_server_returns_after_disconnect() {
     assert_eq!(connects.get(), 3);
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[test]
 fn classify_reply_distinguishes_protocol_errors_from_disconnects() {
-    use rune_core::linux_x11::{ConnectionError, ErrorKind, ReplyError, X11Error};
+    use rune_x11::{ConnectionError, ErrorKind, ReplyError, X11Error};
 
     assert_eq!(classify_reply::<u32>(Ok(Some(7))), QueryOutcome::Answer(7));
     assert_eq!(classify_reply::<u32>(Ok(None)), QueryOutcome::NoAnswer);
@@ -142,10 +142,10 @@ fn classify_reply_distinguishes_protocol_errors_from_disconnects() {
     );
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[test]
 fn classify_reply_or_id_distinguishes_protocol_errors_from_disconnects() {
-    use rune_core::linux_x11::{ConnectionError, ErrorKind, ReplyOrIdError, X11Error};
+    use rune_x11::{ConnectionError, ErrorKind, ReplyOrIdError, X11Error};
 
     assert_eq!(classify_reply_or_id::<u32>(Ok(Some(7))), QueryOutcome::Answer(7));
     assert_eq!(classify_reply_or_id::<u32>(Ok(None)), QueryOutcome::NoAnswer);

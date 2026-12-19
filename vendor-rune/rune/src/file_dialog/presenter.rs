@@ -30,7 +30,7 @@ pub(crate) struct Presenter {
     #[allow(clippy::type_complexity)]
     showing: Option<(u64, Pin<Box<dyn Future<Output = DialogOutcome>>>)>,
     #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-    sheet_parent: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+    sheet_parent: Option<rune_objc::Retained<rune_objc::app_kit::NSWindow>>,
     wake: Option<Waker>,
     task_wake: Option<std::task::Waker>,
     /// When `true` (active `--inspect-socket` on a real window), native OS file dialogs are
@@ -46,6 +46,12 @@ impl std::task::Wake for Wake {
 }
 
 impl Presenter {
+    /// Registers the desktop file-dialog hook table and `shell_presenters` factory.
+    #[inline]
+    pub(crate) fn register_host() {
+        register_file_dialog();
+    }
+
     pub(crate) fn new(wake: Waker) -> Self {
         Self {
             showing: None,
@@ -74,7 +80,10 @@ impl Presenter {
     /// `RuntimeCore` for `tree.fileDialog` and synthetic `--inspect-socket` input events.
     /// Gated by `dev_tooling_enabled()` just like `--inspect-socket`.
     pub(crate) const fn virtual_dialogs_for(dev_tooling: bool, inspect_socket_active: bool) -> bool {
-        dev_tooling && inspect_socket_active
+        crate::overlay::runtime_hooks::shell_presenters::virtual_file_dialogs_for(
+            dev_tooling,
+            inspect_socket_active,
+        )
     }
 
     pub(crate) fn with_virtual_dialogs(mut self, enabled: bool) -> Self {
@@ -101,7 +110,7 @@ impl Presenter {
     /// Queues the answer of a dialog that closed. True when one did.
     #[inline]
     pub(crate) fn answer_core(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
-        let Some(h) = FILE_DIALOG_HOOK.get() else {
+        let Some(h) = file_dialog_hooks() else {
             return false;
         };
         (h.answer)(self, rt)
@@ -135,12 +144,13 @@ impl Presenter {
         rt: &mut crate::runtime::RuntimeCore,
         window: Option<&winit::window::Window>,
     ) -> bool {
-        let Some(h) = FILE_DIALOG_HOOK.get() else {
+        let Some(h) = file_dialog_hooks() else {
             return false;
         };
         (h.open)(self, rt, window)
     }
 
+    #[cfg_attr(all(feature = "native-file-dialog", target_os = "macos"), allow(unsafe_code))]
     fn open_core_impl(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
@@ -174,7 +184,7 @@ impl Presenter {
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
     ) -> bool {
-        let Some(h) = FILE_DIALOG_HOOK.get() else {
+        let Some(h) = file_dialog_hooks() else {
             return false;
         };
         (h.open_standalone)(self, rt)
@@ -216,7 +226,7 @@ impl Presenter {
         rt: &mut crate::runtime::RuntimeCore,
         app: &mut dyn crate::runtime::AppDriver,
     ) {
-        let Some(h) = FILE_DIALOG_HOOK.get() else {
+        let Some(h) = file_dialog_hooks() else {
             return;
         };
         (h.cancel)(self, rt, app);
@@ -246,24 +256,101 @@ impl Presenter {
         if !has_active {
             return;
         }
-        if let Some(h) = FILE_DIALOG_HOOK.get() {
+        if let Some(h) = file_dialog_hooks() {
             (h.stop)(self);
         }
     }
 
+    #[cfg_attr(all(feature = "native-file-dialog", target_os = "macos"), allow(unsafe_code))]
     fn stop_impl(&mut self) {
         self.showing = None;
         #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-        if let Some(window) = self.sheet_parent.take()
-            && let Some(sheet) = window.attachedSheet()
-        {
-            window.endSheet(&sheet);
+        if let Some(window) = self.sheet_parent.take() {
+            // SAFETY: `window` is a live `NSWindow` on the main thread; `attachedSheet` returns
+            // nil or a live sheet window, which is retained before calling `endSheet:`.
+            let sheet = unsafe {
+                let raw: *mut rune_objc::app_kit::NSWindow =
+                    rune_objc::msg_send![window.as_objc_ptr(), attachedSheet];
+                rune_objc::Retained::retain_raw(raw)
+            };
+            if let Some(sheet) = sheet {
+                // SAFETY: `sheet` is currently attached to `window` on the main thread.
+                unsafe {
+                    let (): () = rune_objc::msg_send![window.as_objc_ptr(), endSheet: sheet.as_ptr()];
+                }
+            }
         }
     }
 }
 
 impl Drop for Presenter {
     fn drop(&mut self) { self.stop(); }
+}
+
+impl crate::overlay::runtime_hooks::shell_presenters::FileDialogPresenter for Presenter {
+    #[inline]
+    fn connect(&mut self, wake: Waker) {
+        Self::connect(self, wake);
+    }
+
+    #[inline]
+    fn set_virtual_dialogs(&mut self, enabled: bool) {
+        Self::set_virtual_dialogs(self, enabled);
+    }
+
+    #[inline]
+    fn is_active(&self, rt: &crate::runtime::RuntimeCore) -> bool {
+        Self::is_active(self, rt)
+    }
+
+    #[inline]
+    fn answer_core(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        Self::answer_core(self, rt)
+    }
+
+    #[inline]
+    fn open_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        window: Option<&winit::window::Window>,
+    ) -> bool {
+        Self::open_core(self, rt, window)
+    }
+
+    #[inline]
+    fn open_standalone_core(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        Self::open_standalone_core(self, rt)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn open_core_with_boxed<'a>(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        show: crate::overlay::runtime_hooks::shell_presenters::FileDialogShowFn<'a>,
+    ) -> bool {
+        Self::open_core_with(self, rt, show)
+    }
+
+    #[inline]
+    fn cancel_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        app: &mut dyn crate::runtime::AppDriver,
+    ) {
+        Self::cancel_core(self, rt, app);
+    }
+
+    #[cfg(any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test
+    ))]
+    #[inline]
+    fn dismiss(&mut self) {
+        Self::dismiss(self);
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -278,19 +365,25 @@ struct FileDialogHooks {
 static FILE_DIALOG_HOOK: crate::runtime::hooks::HookSlot<FileDialogHooks> =
     crate::runtime::hooks::HookSlot::new();
 
-/// Registers the native file dialog presentation hooks on first `FileDialogOptions`,
-/// `FileDialogs`, `PhotoPickerOptions`, or `Tx` file-dialog request.
 #[inline]
-pub(crate) fn register_file_dialog() {
+fn register_file_dialog() {
     if FILE_DIALOG_HOOK.get().is_some() {
         return;
     }
     register_file_dialog_cold();
 }
 
+fn new_presenter_impl(
+    wake: Waker,
+    virtual_dialogs: bool,
+) -> Box<dyn crate::overlay::runtime_hooks::shell_presenters::FileDialogPresenter> {
+    Box::new(Presenter::new(wake).with_virtual_dialogs(virtual_dialogs))
+}
+
 #[cold]
 #[inline(never)]
 fn register_file_dialog_cold() {
+    crate::overlay::runtime_hooks::shell_presenters::register_file_dialog_host(new_presenter_impl);
     FILE_DIALOG_HOOK.register(FileDialogHooks {
         answer: Presenter::answer_core_impl,
         open: Presenter::open_core_impl,
@@ -300,9 +393,21 @@ fn register_file_dialog_cold() {
     });
 }
 
+#[inline(always)]
+fn file_dialog_hooks() -> Option<&'static FileDialogHooks> {
+    if let Some(h) = FILE_DIALOG_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::file_dialog_used() {
+        register_file_dialog_cold();
+        return FILE_DIALOG_HOOK.get();
+    }
+    None
+}
+
 #[cfg(test)]
 pub(crate) fn file_dialog_hook_registered() -> bool {
-    FILE_DIALOG_HOOK.get().is_some()
+    FILE_DIALOG_HOOK.get().is_some() || crate::el::used::file_dialog_used()
 }
 
 /// Focused X11 window id kept lightweight outside `portal.rs` (zero D-Bus/portal code rooted) so

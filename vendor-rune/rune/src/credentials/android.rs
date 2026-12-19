@@ -6,7 +6,7 @@
 //! injective Base64URL storage keys (`v1:<b64url(service)>:<b64url(account)>`) and length-prefixed
 //! GCM AAD so ciphertext cannot be swapped across services or accounts.
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 use super::{Credential, CredentialError};
 
@@ -302,7 +302,7 @@ pub(super) fn list_accounts_with<O: AndroidCredOps>(
         }
         entries.push((account, key));
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| a.0 < b.0);
     Ok(entries)
 }
 
@@ -579,7 +579,7 @@ pub(super) mod blob {
 
 #[cfg(target_os = "android")]
 mod native {
-    use zeroize::Zeroizing;
+    use rune_core::zeroize::Zeroizing;
 
     use crate::credentials::{Credential, CredentialError};
     use crate::platform::android::credentials_jni;

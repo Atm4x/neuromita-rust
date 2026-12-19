@@ -62,6 +62,18 @@ fn register_app_drag_host_hooks_cold() {
         .ok();
 }
 
+#[inline(always)]
+fn app_drag_host_hooks() -> Option<&'static AppDragHostHooks> {
+    if let Some(h) = APP_DRAG_HOST_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::app_drag_used() {
+        register_app_drag_host_hooks_cold();
+        return APP_DRAG_HOST_HOOK.get();
+    }
+    None
+}
+
 mod turn;
 
 pub(in crate::window) use turn::Turn;
@@ -72,6 +84,10 @@ use turn::{dxgi_present_deadline, look_deadline, wayland_activation_deadline, wa
 impl AnyHost for Host {
     fn owns(&self, id: WindowId) -> bool {
         self.win.as_ref().is_some_and(|w| w.window.id() == id)
+    }
+    #[cfg(target_os = "windows")]
+    fn is_in_win32_size_move(&self) -> bool {
+        self.win.as_ref().is_some_and(|w| crate::platform::win32::in_size_move(&w.window))
     }
     fn has_live_wayland_layer(&self) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -126,10 +142,10 @@ impl AnyHost for Host {
     fn as_inspect_host(&mut self) -> Option<&mut Host> { Some(self) }
     fn as_inspect_host_ref(&self) -> Option<&Host> { Some(self) }
     fn has_pending_overlays(&self) -> bool {
-        crate::runtime::hooks::has_pending_overlays(&self.shared)
+        crate::overlay::runtime_hooks::has_pending_overlays(&self.shared)
     }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
-        crate::runtime::hooks::take_pending_overlays(&self.shared, &self.overlay_defaults)
+        crate::overlay::runtime_hooks::take_pending_overlays(&self.shared, &self.overlay_defaults)
     }
     fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.app.take_pending_shared_windows() }
@@ -224,7 +240,7 @@ impl AnyHost for Host {
             .chain(wayland_drop_deadline(win))
             .chain(wayland_activation_deadline(win))
             .chain(dxgi_present_deadline(win, self.frame_presented.has_pending() || self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()))
-            .chain(win.and_then(|w| w.a11y.as_ref().and_then(crate::a11y::Adapter::sync_deadline)))
+            .chain(win.and_then(|w| w.a11y.as_ref().and_then(crate::a11y_host::Adapter::sync_deadline)))
             .chain(self.window_script_next_at()).chain(self.retained_present_wake_deadline())
             .min()
     }
@@ -281,7 +297,7 @@ impl AnyHost for Host {
         self.in_turn(|h| h.reopen_hook_in_turn(event_loop, has_visible_windows))
     }
     fn has_power_hook(&self) -> bool { !self.life.finished() && self.app.has_power() }
-    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event))) }
+    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::app::shell_hooks::PowerEvent) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event))) }
     fn has_clipboard_change_hook(&self) -> bool { !self.life.finished() && self.app.has_clipboard_change() }
     fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }
@@ -305,34 +321,34 @@ impl AnyHost for Host {
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
     }
     fn app_drag_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> {
-        APP_DRAG_HOST_HOOK.get().and_then(|h| (h.app_drag_screen)(self, pos))
+        app_drag_host_hooks().and_then(|h| (h.app_drag_screen)(self, pos))
     }
     fn app_drag_last_screen(&self) -> Option<crate::window::app_drag::AppDragScreenPoint> {
-        APP_DRAG_HOST_HOOK.get().and_then(|h| (h.app_drag_last_screen)(self))
+        app_drag_host_hooks().and_then(|h| (h.app_drag_last_screen)(self))
     }
     fn app_drag_target_candidate(&self, slot: usize, sx: i32, sy: i32) -> Option<crate::window::app_drag::DragTargetCandidate> {
-        APP_DRAG_HOST_HOOK.get().and_then(|h| (h.app_drag_target_candidate)(self, slot, sx, sy))
+        app_drag_host_hooks().and_then(|h| (h.app_drag_target_candidate)(self, slot, sx, sy))
     }
     fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool {
-        APP_DRAG_HOST_HOOK.get().is_some_and(|h| (h.deliver_cross_window_app_drag)(self, sx, sy, release))
+        app_drag_host_hooks().is_some_and(|h| (h.deliver_cross_window_app_drag)(self, sx, sy, release))
     }
     fn clear_cross_window_app_drag_hover(&mut self) {
-        if let Some(h) = APP_DRAG_HOST_HOOK.get() { (h.clear_cross_window_app_drag_hover)(self); }
+        if let Some(h) = app_drag_host_hooks() { (h.clear_cross_window_app_drag_hover)(self); }
     }
     fn track_covered_app_drag_move(&mut self, pos: winit::dpi::PhysicalPosition<f64>) {
-        if let Some(h) = APP_DRAG_HOST_HOOK.get() { (h.track_covered_app_drag_move)(self, pos); }
+        if let Some(h) = app_drag_host_hooks() { (h.track_covered_app_drag_move)(self, pos); }
     }
     fn handoff_app_drag_to_os(&mut self, pos: winit::dpi::PhysicalPosition<f64>) -> bool {
-        APP_DRAG_HOST_HOOK.get().is_some_and(|h| (h.handoff_app_drag_to_os)(self, pos))
+        app_drag_host_hooks().is_some_and(|h| (h.handoff_app_drag_to_os)(self, pos))
     }
     fn note_app_drag_in_app(&mut self) {
-        if let Some(h) = APP_DRAG_HOST_HOOK.get() { (h.note_app_drag_in_app)(self); }
+        if let Some(h) = app_drag_host_hooks() { (h.note_app_drag_in_app)(self); }
     }
     fn finish_covered_app_drag_release(&mut self, outside: bool, screen: Option<(i32, i32)>) -> bool {
-        APP_DRAG_HOST_HOOK.get().is_some_and(|h| (h.finish_covered_app_drag_release)(self, outside, screen))
+        app_drag_host_hooks().is_some_and(|h| (h.finish_covered_app_drag_release)(self, outside, screen))
     }
     fn wake_if_app_drag_pending(&mut self) {
-        if let Some(h) = APP_DRAG_HOST_HOOK.get() { (h.wake_if_app_drag_pending)(self); }
+        if let Some(h) = app_drag_host_hooks() { (h.wake_if_app_drag_pending)(self); }
     }
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     fn parked_gpu_info(&self) -> Option<crate::window::ParkedGpuInfo> {

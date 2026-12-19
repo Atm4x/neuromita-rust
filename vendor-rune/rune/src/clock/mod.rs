@@ -10,37 +10,13 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod win32;
 
-use std::time::Duration;
+pub(crate) use rune_core::clock_conv::{NS_PER_SEC, system_time_to_unix_ns, unix_ns_to_system_time};
+#[cfg(test)]
+pub(crate) use rune_core::clock_conv::{unix_ms_to_unix_ns, unix_ns_to_unix_ms};
 
-use crate::time::{SystemTime, UNIX_EPOCH};
+pub use rune_core::runtime_pods::clock::ClockChangeKind;
 
-/// Kind of system wall-clock or time-zone change delivered to
-/// [`App::on_clock_change`](crate::App::on_clock_change),
-/// [`WindowSpec::on_clock_change`](crate::WindowSpec::on_clock_change),
-/// [`OverlaySpec::on_clock_change`](crate::OverlaySpec::on_clock_change), and
-/// [`Runtime::set_on_clock_change`](crate::Runtime::set_on_clock_change).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ClockChangeKind {
-    /// The system time zone or daylight-saving rules changed (macOS/iOS
-    /// `NSSystemTimeZoneDidChangeNotification`, Windows `WM_TIMECHANGE` / `WM_SETTINGCHANGE`
-    /// time-zone change, Linux `/etc/localtime` or `TZ` change, Android
-    /// `ACTION_TIMEZONE_CHANGED`, or web `Date.getTimezoneOffset()` change on resume).
-    TimeZoneChanged,
-    /// A significant calendar or sleep/wake discontinuity occurred (macOS
-    /// `NSWorkspaceDidWakeNotification`, iOS `UIApplicationSignificantTimeChangeNotification`,
-    /// Windows `PBT_APMRESUMEAUTOMATIC`, Android `ACTION_DATE_CHANGED`, or web
-    /// `visibilitychange` waking from background tab suspension with coarse wall-clock drift).
-    SignificantTimeChange,
-    /// The system wall clock was adjusted manually or stepped by NTP (macOS/iOS
-    /// `NSSystemClockDidChangeNotification`, Windows `WM_TIMECHANGE`, Linux `timerfd`
-    /// `CLOCK_REALTIME` `TFD_TIMER_CANCEL_ON_SET`, Android `ACTION_TIME_CHANGED`, or web
-    /// backward/stepped wall-clock drift detection).
-    SystemClockAdjusted,
-}
-
-/// [`App::on_clock_change`](crate::App::on_clock_change)'s UI-thread hook signature.
-pub(crate) type OnClockChange<S> = fn(&mut S, ClockChangeKind, &mut crate::Tx);
+pub(crate) use crate::runtime::api::OnClockChange;
 
 /// Shared emitter handed to desktop platform clock watchers so notifications from OS callbacks or
 /// worker threads wake the event loop with [`WakeEvent::ClockChange`](crate::window::WakeEvent::ClockChange).
@@ -50,56 +26,6 @@ pub(crate) type OnClockChange<S> = fn(&mut S, ClockChangeKind, &mut crate::Tx);
     allow(dead_code)
 )]
 pub(crate) type ClockEmit = std::sync::Arc<dyn Fn(ClockChangeKind) + Send + Sync>;
-
-/// Nanoseconds in one millisecond.
-pub(crate) const NS_PER_MS: i128 = 1_000_000;
-/// Nanoseconds in one second.
-pub(crate) const NS_PER_SEC: i128 = 1_000_000_000;
-
-/// Converts a [`SystemTime`] into signed nanoseconds since [`UNIX_EPOCH`].
-#[inline]
-pub(crate) fn system_time_to_unix_ns(at: SystemTime) -> i128 {
-    match at.duration_since(UNIX_EPOCH) {
-        Ok(after) => i128::try_from(after.as_nanos()).unwrap_or(i128::MAX),
-        Err(err) => {
-            let before = i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX);
-            before.saturating_neg()
-        }
-    }
-}
-
-/// Converts signed nanoseconds since [`UNIX_EPOCH`] back into a [`SystemTime`], clamping to the
-/// platform's representable range.
-#[inline]
-pub(crate) fn unix_ns_to_system_time(ns: i128) -> SystemTime {
-    if ns >= 0 {
-        let total = ns as u128;
-        let secs = u64::try_from(total / 1_000_000_000).unwrap_or(u64::MAX);
-        let sub_ns = (total % 1_000_000_000) as u32;
-        UNIX_EPOCH
-            .checked_add(Duration::new(secs, sub_ns))
-            .unwrap_or(UNIX_EPOCH)
-    } else {
-        let total = ns.unsigned_abs();
-        let secs = u64::try_from(total / 1_000_000_000).unwrap_or(u64::MAX);
-        let sub_ns = (total % 1_000_000_000) as u32;
-        UNIX_EPOCH
-            .checked_sub(Duration::new(secs, sub_ns))
-            .unwrap_or(UNIX_EPOCH)
-    }
-}
-
-/// Converts signed milliseconds since [`UNIX_EPOCH`] into signed nanoseconds since [`UNIX_EPOCH`].
-#[inline]
-pub(crate) const fn unix_ms_to_unix_ns(epoch_ms: i64) -> i128 {
-    (epoch_ms as i128).saturating_mul(NS_PER_MS)
-}
-
-/// Converts signed nanoseconds since [`UNIX_EPOCH`] into floored milliseconds since [`UNIX_EPOCH`].
-#[inline]
-pub(crate) fn unix_ns_to_unix_ms(ns: i128) -> i64 {
-    i64::try_from(ns.div_euclid(NS_PER_MS)).unwrap_or(if ns < 0 { i64::MIN } else { i64::MAX })
-}
 
 /// Foundation `NSSystemTimeZoneDidChangeNotification` (macOS & iOS).
 #[cfg_attr(not(any(test, target_os = "macos", target_os = "ios")), allow(dead_code))]

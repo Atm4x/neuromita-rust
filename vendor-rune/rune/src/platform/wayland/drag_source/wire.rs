@@ -5,25 +5,25 @@ use std::os::fd::OwnedFd;
 use std::sync::mpsc;
 
 use rune_core::fx::FxHashMap;
-use wayland_client::globals::GlobalList;
-use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::protocol::wl_data_device::WlDataDevice;
-use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
-use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::protocol::wl_shm::WlShm;
-use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
-use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
-use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use rune_wayland::globals::GlobalList;
+use rune_wayland::protocol::wl_buffer::WlBuffer;
+use rune_wayland::protocol::wl_compositor::WlCompositor;
+use rune_wayland::protocol::wl_data_device::WlDataDevice;
+use rune_wayland::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
+use rune_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_wayland::protocol::wl_shm::WlShm;
+use rune_wayland::protocol::wl_shm_pool::WlShmPool;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use rune_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use super::icon::PreparedIcon;
 use super::icon::shm::{DragIconSurface, build_icon_surface_with_viewport};
 use super::machine::{self, DragId, Effect, Event, FdId};
 use super::mime::OfferedMime;
 use super::report_done;
-use crate::drag_out::DragOutcome;
+use rune_transfer::drag_out::DragOutcome;
 use crate::platform::wayland::drop::machine::SurfaceId;
 use crate::platform::wayland::drop::watch::WakePool;
 use crate::platform::wayland::pipe_write::unix::ActiveWriter;
@@ -263,16 +263,16 @@ impl DragSourceWire {
         }
     }
 
-    pub(in crate::platform::wayland) fn on_display_lost(&mut self, wakers: &WakePool, needs_flush: &mut bool) {
-        let effects = machine::step(&mut self.state, Event::DisplayLost);
-        for effect in effects {
-            self.apply_effect(effect, wakers, needs_flush);
-        }
+    /// Abandons any active drag source after the display connection fails without emitting wire
+    /// `.destroy()` requests against a dead `libwayland-client` display.
+    pub(in crate::platform::wayland) fn on_display_lost(&mut self) {
+        self.abandon_dead_display();
     }
 
-    /// Stops writer threads and forgets every Wayland proxy without touching `libwayland-client`,
-    /// used when the foreign display connection has already failed or closed.
+    /// Resets state to idle, stops writer threads, and forgets every Wayland proxy without touching
+    /// `libwayland-client`, used when the foreign display connection has already failed or closed.
     pub(in crate::platform::wayland) fn abandon_dead_display(&mut self) {
+        self.state = machine::State::Idle;
         self.pending_fds.clear();
         for (_, mut live) in self.sources.drain() {
             ActiveWriter::cancel_and_join_all(&mut live.writers);

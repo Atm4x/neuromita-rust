@@ -15,17 +15,17 @@ use std::time::Duration;
 
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use rune_core::fx::{FxHashMap, FxHashSet};
-use wayland_backend::client::{Backend, ObjectId, WaylandError};
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_callback::{self, WlCallback};
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
-use wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
-use wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
-use wayland_protocols::xdg::foreign::zv2::client::zxdg_imported_v2::{self, ZxdgImportedV2};
-use wayland_protocols::xdg::foreign::zv2::client::zxdg_importer_v2::ZxdgImporterV2;
-use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
+use rune_wayland::backend::{Backend, ObjectId, WaylandError};
+use rune_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_callback::{self, WlCallback};
+use rune_wayland::protocol::wl_registry::WlRegistry;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_wayland::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
+use rune_wayland::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
+use rune_wayland::xdg::foreign::zv2::client::zxdg_imported_v2::{self, ZxdgImportedV2};
+use rune_wayland::xdg::foreign::zv2::client::zxdg_importer_v2::ZxdgImporterV2;
+use rune_wayland::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use winit::platform::wayland::WindowExtWayland;
 use winit::window::Window;
 
@@ -37,10 +37,10 @@ use crate::window::spec::{TransientOutcome, TransientParent};
 /// Empty no-op [`wayland_client::Dispatch`] impls for globals/managers whose events are unused.
 macro_rules! noop_wayland_dispatch {
     ($state:ty => $(($proxy:ty, $udata:ty)),+ $(,)?) => {
-        $(impl wayland_client::Dispatch<$proxy, $udata> for $state {
+        $(impl rune_wayland::Dispatch<$proxy, $udata> for $state {
             fn event(
-                _: &mut Self, _: &$proxy, _: <$proxy as wayland_client::Proxy>::Event,
-                _: &$udata, _: &wayland_client::Connection, _: &wayland_client::QueueHandle<Self>,
+                _: &mut Self, _: &$proxy, _: <$proxy as rune_wayland::Proxy>::Event,
+                _: &$udata, _: &rune_wayland::Connection, _: &rune_wayland::QueueHandle<Self>,
             ) {}
         })+
     };
@@ -391,6 +391,17 @@ pub(in crate::platform::wayland) enum RawParent<'a> {
     Toplevel(NonNull<c_void>),
 }
 
+fn register_teardown() {
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Transient,
+        mark_display_dead,
+    );
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Transient,
+        shutdown,
+    );
+}
+
 fn with_live_controller(
     display_ptr: usize,
     raw_display: *mut c_void,
@@ -400,7 +411,10 @@ fn with_live_controller(
         let mut controllers = controllers.borrow_mut();
         let ForeignSlot::Live(controller) = controllers
             .entry(display_ptr)
-            .or_insert_with(|| DisplayTransient::open(raw_display))
+            .or_insert_with(|| {
+                register_teardown();
+                DisplayTransient::open(raw_display)
+            })
         else {
             return (None, TransientOutcome::Unsupported);
         };

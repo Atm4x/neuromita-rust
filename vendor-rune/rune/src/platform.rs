@@ -18,9 +18,9 @@ pub(crate) mod promotion;
 pub mod android;
 #[cfg(all(test, not(target_os = "android")))]
 pub(crate) mod android;
-#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows")))]
 pub mod embed;
-#[cfg(any(test, target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(any(test, all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows"))))]
 pub(crate) mod embed_frame;
 pub(crate) mod foreground;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -57,12 +57,6 @@ pub(crate) mod macos_display_link_recovery;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "platform/macos/launch_policy.rs"]
 pub(crate) mod macos_launch_policy;
-#[cfg(all(test, not(target_os = "macos")))]
-#[path = "platform/macos/popup/geometry.rs"]
-pub(crate) mod macos_popup_geometry;
-#[cfg(all(test, not(target_os = "macos")))]
-#[path = "platform/macos/popup/lifecycle.rs"]
-pub(crate) mod macos_popup_lifecycle;
 #[cfg(target_vendor = "apple")]
 pub(crate) use rune_core::main_queue;
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
@@ -78,6 +72,8 @@ pub(crate) mod scroll_bars;
 pub(crate) mod session_lock;
 pub(crate) mod session_lock_machine;
 pub(crate) mod shortcuts_inhibit;
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios", test))]
+pub(crate) mod target_hooks;
 pub(crate) mod text_offsets;
 pub(crate) mod text_scale;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
@@ -117,19 +113,13 @@ mod win32_maximize_no_activate_tests;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/paint_wake.rs"]
 pub(crate) mod win32_paint_wake;
-#[cfg(all(test, not(target_os = "windows")))]
-#[path = "platform/win32/popup"]
-pub(crate) mod win32_popup {
-    pub(crate) mod geometry;
-    pub(crate) mod machine;
-}
 #[cfg(all(test, not(target_os = "windows"), not(target_arch = "wasm32")))]
 #[path = "platform/win32/vblank_clock.rs"]
 pub(crate) mod win32_vblank_clock;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/winrt.rs"]
 pub(crate) mod win32_winrt;
-#[cfg(any(test, x11))]
+#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 pub(crate) mod x11;
 
 /// Promotes the launching process and main thread onto high-performance scheduling

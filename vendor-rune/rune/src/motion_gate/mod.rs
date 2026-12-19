@@ -73,13 +73,8 @@ use crate::{ElementInfo, Runtime};
 /// A frame's pixels, for [`Run::pixels`]: width, height and 8-bit sRGB RGBA rows.
 pub type Pixels = (u32, u32, Vec<u8>);
 
-/// Vertical thumb geometry attached via `El::data` for observer-driven scrollbars.
 #[doc(hidden)]
-pub struct VerticalThumbMetrics {
-    pub min_thumb: f32,
-    pub device_pixels: f32,
-    pub clear_border: f32,
-}
+pub use rune_el::runtime_pods::motion_gate::VerticalThumbMetrics;
 
 /// A runtime being recorded: every [`step`](Run::step) frames it on the virtual clock and samples
 /// its element tree, what each element paints and the composited window into `rec`.
@@ -147,8 +142,12 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new<S>(rt: &mut Runtime<S>, hz: f64) -> Self {
-        rt.core_mut().enable_paint_rank();
-        Sampler { rec: Recording::new(rt.viewport, hz), raster: Raster::default() }
+        Self::new_core(rt.core_mut(), hz)
+    }
+
+    pub(crate) fn new_core(core: &mut crate::runtime::RuntimeCore, hz: f64) -> Self {
+        core.enable_paint_rank();
+        Sampler { rec: Recording::new(core.viewport, hz), raster: Raster::default() }
     }
 
     /// An input on the next frame.
@@ -158,13 +157,44 @@ impl Sampler {
 
     /// Clears what the last frame left, before `rt.frame`.
     pub fn before<S>(&mut self, rt: &mut Runtime<S>) {
-        rt.core_mut().begin_motion_gate_frame();
+        self.before_core(rt.core_mut());
+    }
+
+    pub(crate) fn before_core(&mut self, core: &mut crate::runtime::RuntimeCore) {
+        core.begin_motion_gate_frame();
     }
 
     /// Samples the frame `rt` just took; `awake` is what `rt.frame` returned.
     pub fn frame<S>(&mut self, rt: &mut Runtime<S>, awake: bool) {
+        self.frame_core(rt.core_mut(), awake);
+    }
+
+    pub(crate) fn frame_core(&mut self, core: &mut crate::runtime::RuntimeCore, awake: bool) {
         self.rec.awake.push(awake);
-        sample(rt.core_mut(), &mut self.rec, &mut self.raster, None);
+        sample(core, &mut self.rec, &mut self.raster, None);
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
+pub(crate) trait HeadlessOverlayGateExt {
+    fn new_gate(&mut self, hz: f64) -> Sampler;
+    fn gate_before(&mut self, gate: &mut Sampler);
+    fn gate_frame(&mut self, gate: &mut Sampler, awake: bool);
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl HeadlessOverlayGateExt for crate::overlay::headless::HeadlessOverlay {
+    fn new_gate(&mut self, hz: f64) -> Sampler {
+        Sampler::new_core(self.rt_mut(), hz)
+    }
+
+    fn gate_before(&mut self, gate: &mut Sampler) {
+        gate.before_core(self.rt_mut());
+    }
+
+    fn gate_frame(&mut self, gate: &mut Sampler, awake: bool) {
+        gate.frame_core(self.rt_mut(), awake);
     }
 }
 

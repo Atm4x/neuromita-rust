@@ -4,13 +4,13 @@
 //! `wgpu` / `wgpu-types` completely while `api_parity_tests` verifies bit-for-bit parity
 //! against `wgpu` 30.0.1 on every platform.
 
-#![cfg_attr(any(direct_dx12, direct_vulkan), allow(dead_code, unused_imports))]
+#![cfg_attr(all(not(feature = "test-gpu-noop"), any(target_os = "windows", target_os = "linux", target_os = "android")), allow(dead_code, unused_imports))]
 
 mod caps;
 mod counters;
 mod descriptors;
 mod features;
-mod flags;
+pub(crate) mod flags;
 mod format;
 mod limits;
 pub(crate) mod macros;
@@ -80,8 +80,9 @@ pub const IMMEDIATE_DATA_ALIGNMENT: u32 = 4;
 pub const STORAGE_BINDING_SIZE_ALIGNMENT: u32 = 4;
 pub const QUERY_SET_MAX_QUERIES: u32 = 4096;
 pub const QUERY_SIZE: u32 = 8;
-pub const MINIMUM_SUBGROUP_MIN_SIZE: u32 = 4;
-pub const MAXIMUM_SUBGROUP_MAX_SIZE: u32 = 128;
+pub use rune_core::adapter_info::{
+    AdapterInfo, Backend, DeviceType, MAXIMUM_SUBGROUP_MAX_SIZE, MINIMUM_SUBGROUP_MIN_SIZE,
+};
 
 /// Marker trait matching `wgpu_types::WasmNotSend`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -242,8 +243,8 @@ impl Extent3d {
     pub fn physical_size(&self, format: TextureFormat) -> Self {
         let (bw, bh) = format.block_dimensions();
         Self {
-            width: self.width.div_ceil(bw) * bw,
-            height: self.height.div_ceil(bh) * bh,
+            width: self.width.div_ceil(bw).saturating_mul(bw),
+            height: self.height.div_ceil(bh).saturating_mul(bh),
             depth_or_array_layers: self.depth_or_array_layers,
         }
     }
@@ -265,15 +266,17 @@ impl Extent3d {
     #[must_use]
     pub fn mip_level_size(&self, level: u32, dim: TextureDimension) -> Self {
         Self {
-            width: u32::max(1, self.width >> level),
+            width: u32::max(1, self.width.checked_shr(level).unwrap_or(0)),
             height: match dim {
                 TextureDimension::D1 => 1,
-                _ => u32::max(1, self.height >> level),
+                _ => u32::max(1, self.height.checked_shr(level).unwrap_or(0)),
             },
             depth_or_array_layers: match dim {
                 TextureDimension::D1 => 1,
                 TextureDimension::D2 => self.depth_or_array_layers,
-                TextureDimension::D3 => u32::max(1, self.depth_or_array_layers >> level),
+                TextureDimension::D3 => {
+                    u32::max(1, self.depth_or_array_layers.checked_shr(level).unwrap_or(0))
+                }
             },
         }
     }
@@ -382,46 +385,6 @@ impl PresentationTimestamp {
     }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Backend {
-    Noop = 0,
-    Vulkan = 1,
-    Metal = 2,
-    Dx12 = 3,
-    Gl = 4,
-    BrowserWebGpu = 5,
-}
-
-impl Backend {
-    pub const ALL: [Backend; 6] = [
-        Self::Noop,
-        Self::Vulkan,
-        Self::Metal,
-        Self::Dx12,
-        Self::Gl,
-        Self::BrowserWebGpu,
-    ];
-
-    #[must_use]
-    pub const fn to_str(self) -> &'static str {
-        match self {
-            Self::Noop => "noop",
-            Self::Vulkan => "vulkan",
-            Self::Metal => "metal",
-            Self::Dx12 => "dx12",
-            Self::Gl => "gl",
-            Self::BrowserWebGpu => "webgpu",
-        }
-    }
-}
-
-impl fmt::Display for Backend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.to_str())
-    }
-}
-
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub enum PowerPreference {
@@ -439,49 +402,6 @@ impl PowerPreference {
             "high" => Some(Self::HighPerformance),
             "none" => Some(Self::None),
             _ => None,
-        }
-    }
-}
-
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum DeviceType {
-    Other,
-    IntegratedGpu,
-    DiscreteGpu,
-    VirtualGpu,
-    Cpu,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct AdapterInfo {
-    pub name: String,
-    pub vendor: u32,
-    pub device: u32,
-    pub device_type: DeviceType,
-    pub device_pci_bus_id: String,
-    pub driver: String,
-    pub driver_info: String,
-    pub backend: Backend,
-    pub subgroup_min_size: u32,
-    pub subgroup_max_size: u32,
-    pub transient_saves_memory: Option<bool>,
-}
-
-impl AdapterInfo {
-    pub const fn new(device_type: DeviceType, backend: Backend) -> Self {
-        Self {
-            name: String::new(),
-            vendor: 0,
-            device: 0,
-            device_type,
-            device_pci_bus_id: String::new(),
-            driver: String::new(),
-            driver_info: String::new(),
-            backend,
-            subgroup_min_size: MINIMUM_SUBGROUP_MIN_SIZE,
-            subgroup_max_size: MAXIMUM_SUBGROUP_MAX_SIZE,
-            transient_saves_memory: None,
         }
     }
 }
@@ -653,3 +573,6 @@ impl<'a, T> WriteOnly<'a, [T]> {
         (WriteOnly(chunks), WriteOnly(rem))
     }
 }
+
+#[cfg(test)]
+mod tests;

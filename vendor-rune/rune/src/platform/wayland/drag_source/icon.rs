@@ -3,7 +3,7 @@
 //! Keeps pixel conversion, integer `buffer_scale` divisibility checks, and `wl_surface` v5+
 //! `offset()` vs v1..v4 `attach(x, y)` placement math pure and cross-platform.
 
-use crate::drag_out::DragImage;
+use rune_transfer::drag_out::DragImage;
 
 /// Hard pixel dimension cap for a Wayland drag icon surface.
 #[cfg(feature = "png")]
@@ -99,6 +99,15 @@ pub(crate) fn prepare_icon(
     prepare_icon_with_viewport(image, rect, press, window_scale, false)
 }
 
+/// Negates and rounds a finite hotspot coordinate in `f64`, clamping into
+/// `[i32::MIN + 1, i32::MAX]` so extreme values such as `i32::MIN as f32` never overflow on
+/// unary negation. Returns `None` for non-finite inputs.
+#[cfg(feature = "png")]
+pub(super) fn negate_hotspot_coord(v: f64) -> Option<i32> {
+    v.is_finite()
+        .then(|| (-v).round().clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX)) as i32)
+}
+
 /// Like [`prepare_icon`], additionally using `wp_viewport.set_destination` when
 /// `has_viewporter` is true and fractional scaling or explicit [`DragImage::size`] cannot be
 /// represented by an integer `wl_surface.set_buffer_scale`.
@@ -152,9 +161,14 @@ pub(crate) fn prepare_icon_with_viewport(
                 || height != (dst_h as u32).saturating_mul(int_scale as u32));
         let buffer_scale = int_scale;
         let viewport_size = needs_viewport.then_some((dst_w, dst_h));
-        let (hx, hy) = match image.hotspot_point() {
-            Some((x, y)) => (x.round() as i32, y.round() as i32),
-            None => ((press.0 - frame[0]).round() as i32, (press.1 - frame[1]).round() as i32),
+        let offset = match image.hotspot_point() {
+            Some((x, y)) => {
+                (negate_hotspot_coord(f64::from(x))?, negate_hotspot_coord(f64::from(y))?)
+            }
+            None => (
+                negate_hotspot_coord(f64::from(press.0) - f64::from(frame[0]))?,
+                negate_hotspot_coord(f64::from(press.1) - f64::from(frame[1]))?,
+            ),
         };
         let argb8888 = rgba_to_premultiplied_argb8888(decoded.as_raw());
         Some(PreparedIcon {
@@ -164,7 +178,7 @@ pub(crate) fn prepare_icon_with_viewport(
             buffer_scale,
             logical_size: (dst_w, dst_h),
             viewport_size,
-            offset: (-hx, -hy),
+            offset,
         })
     }
     #[cfg(not(feature = "png"))]
@@ -178,15 +192,15 @@ pub(crate) fn prepare_icon_with_viewport(
 pub(crate) mod shm {
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
-    use wayland_client::QueueHandle;
-    use wayland_client::protocol::wl_buffer::WlBuffer;
-    use wayland_client::protocol::wl_compositor::WlCompositor;
-    use wayland_client::protocol::wl_shm::{Format, WlShm};
-    use wayland_client::protocol::wl_shm_pool::WlShmPool;
-    use wayland_client::protocol::wl_surface::WlSurface;
-    use wayland_client::{Dispatch, Proxy};
-    use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
-    use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+    use rune_wayland::QueueHandle;
+    use rune_wayland::protocol::wl_buffer::WlBuffer;
+    use rune_wayland::protocol::wl_compositor::WlCompositor;
+    use rune_wayland::protocol::wl_shm::{Format, WlShm};
+    use rune_wayland::protocol::wl_shm_pool::WlShmPool;
+    use rune_wayland::protocol::wl_surface::WlSurface;
+    use rune_wayland::{Dispatch, Proxy};
+    use rune_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+    use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 
     use super::PreparedIcon;
 

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::ColorScheme;
-use crate::app::{CloseResponse, RuntimeConfig, Shared};
+use crate::app::{AppSpec, CloseResponse, RuntimeConfig, Shared};
 use crate::compose::Compositor;
 use crate::el::Tx;
 #[cfg(target_os = "android")]
@@ -15,8 +15,8 @@ use crate::frame::clock::FrameClock;
 use crate::platform::embed_frame::EmbedDamage;
 #[cfg(target_os = "android")]
 use crate::render::Renderer;
-use crate::runtime::{HostRuntime, SharedState, SharedWindowDefaults, Waker};
-use crate::tooling::AppSpec;
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults};
+use crate::runtime::{SharedState, Waker};
 use crate::window::WindowHandle;
 use crate::windows::WindowSpec;
 
@@ -135,7 +135,7 @@ impl PageEntry {
         let pending = match shared_state {
             Some(ss) => {
                 ss.install(*state);
-                ss.set_defaults(shared_defaults.clone());
+                ss.set_defaults_any(Box::new(shared_defaults.clone()));
                 ss.set_turn_scope(runtime_config.turn_scope);
                 PendingPage::PrimaryShared {
                     spec: app_spec,
@@ -236,7 +236,7 @@ impl PageEntry {
         let on_ready = spec
             .on_ready
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
-        let defaults = shared_state.defaults();
+        let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
         let present_mode = match (spec.present_mode, spec.vsync) {
             (Some(mode), _) => Some(mode),
             (None, Some(_)) => None,

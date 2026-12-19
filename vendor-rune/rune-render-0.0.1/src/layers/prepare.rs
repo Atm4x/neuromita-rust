@@ -1,20 +1,21 @@
 //! Prepare the layer plan, commit its target moves, and paint the planned layers.
 
+use super::drop_shadow::gpu::LayersDropShadowGpuLayerFxExt as _;
 use super::*;
 
-impl Renderer {
+impl LayersPrepareFxExt for crate::Renderer {
     /// Entry point from `Renderer::prepare` for the entire per-frame layer scan/keep/reuse/sync
     /// block, dispatched through `LAYER_EFFECTS_HOOK` so plain flat frames never root `layers/**`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub(crate) fn prepare_frame_layers(
+    fn prepare_frame_layers(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
         instances: &[Instance],
         viewport: (u32, u32),
         staging: &rune_staging::Staging,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         layers_touched: bool,
         same_layer_structure: bool,
         first_changed: Option<usize>,
@@ -48,14 +49,14 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_frame_layers_impl(
+    fn prepare_frame_layers_impl(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
         instances: &[Instance],
         viewport: (u32, u32),
         staging: &rune_staging::Staging,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         layers_touched: bool,
         same_layer_structure: bool,
         first_changed: Option<usize>,
@@ -67,6 +68,9 @@ impl Renderer {
             || (has_layers
                 && if !layers_touched {
                     self.can_keep_unchanged_layers(instances.len(), viewport, staging)
+                        || (same_layer_structure
+                            && self.layers.viewport != viewport
+                            && self.try_keep_inline_only_layers(instances, viewport, staging, instances.len()))
                 } else {
                     same_layer_structure
                         && self.try_keep_inline_only_layers(
@@ -87,6 +91,7 @@ impl Renderer {
             );
         } else {
             self.tick_retained_age_and_expire_spares(device);
+            self.tick_drop_shadow_idle();
             if atlas_changed || self.layers.binding_generation() != bindings_before {
                 self.refresh_layer_bindings_impl(device);
             }
@@ -96,13 +101,13 @@ impl Renderer {
             }
             self.sync_kept_layer_reuse(staging);
         }
-        self.sync_resident_caches(&mut atlas.resident_caches);
-        self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+        self.sync_resident_caches(atlas.resident_caches_mut());
+        self.sync_resident_cache_tiles(atlas.resident_cache_tiles_mut());
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn prepare_layers(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance], viewport: (u32, u32)) {
-        if super::hooks::get().is_none()
+    fn prepare_layers(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance], viewport: (u32, u32)) {
+        if super::hooks::shader_effects().is_none()
             && (instances.iter().any(|i| i.kind() == Some(Kind::Layer))
                 || !self.layers.plan.is_empty()
                 || !self.layers.blur_atlas.cohort.is_empty())
@@ -113,15 +118,21 @@ impl Renderer {
     }
 
     #[inline]
-    pub fn prepare_layers_inner(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance], viewport: (u32, u32), scoped_scan: bool) {
+    fn prepare_layers_inner(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance], viewport: (u32, u32), scoped_scan: bool) {
         if let Some(h) = super::hooks::get() {
+            if super::hooks::shader_effects().is_none()
+                && (!self.layers.blur_atlas.cohort.is_empty()
+                    || instances.iter().any(super::scan::instance_needs_layer_shaders))
+            {
+                super::hooks::register_layer_shader_effects();
+            }
             (h.prepare_layers_inner)(self, device, queue, instances, viewport, scoped_scan);
         } else {
             self.layers.viewport = viewport;
         }
     }
 
-    pub(crate) fn prepare_layers_inner_impl(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance], viewport: (u32, u32), scoped_scan: bool) {
+    fn prepare_layers_inner_impl(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance], viewport: (u32, u32), scoped_scan: bool) {
         let staging = self.uploads.staging(device, queue);
         self.layers.viewport = viewport;
         #[cfg(any(test, feature = "test-hooks"))]
@@ -139,30 +150,36 @@ impl Renderer {
         self.layers.tiled.park_active_to_retained();
         self.layers.plan.clear();
         self.layers.stack.clear();
-        if !self.layers.pending_shaders.is_sorted_by_key(|s| s.layer_instance) { self.layers.pending_shaders.sort_unstable_by_key(|s| s.layer_instance); }
-        if !self.layers.pending_masks.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_masks.sort_unstable_by_key(|m| m.layer_instance); }
-        if !self.layers.pending_motion_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_motion_blurs.sort_unstable_by_key(|m| m.layer_instance); }
-        if !self.layers.pending_scroll_fade_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_scroll_fade_blurs.sort_unstable_by_key(|m| m.layer_instance); }
-        if !self.layers.pending_drop_shadows.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_drop_shadows.sort_unstable_by_key(|m| m.layer_instance); }
+        if !self.layers.pending_shaders.is_sorted_by_key(|s| s.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_shaders, |a, b| a.layer_instance < b.layer_instance); }
+        if !self.layers.pending_masks.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_masks, |a, b| a.layer_instance < b.layer_instance); }
+        if !self.layers.pending_motion_blurs.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_motion_blurs, |a, b| a.layer_instance < b.layer_instance); }
+        if !self.layers.pending_scroll_fade_blurs.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_scroll_fade_blurs, |a, b| a.layer_instance < b.layer_instance); }
+        if !self.layers.pending_drop_shadows.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_drop_shadows, |a, b| a.layer_instance < b.layer_instance); }
         if use_scoped {
             #[cfg(any(test, feature = "test-hooks"))]
             { self.layers.scoped_scans += 1; }
             for s in 0..self.layers.top_scopes.len() {
                 let (begin, end) = self.layers.top_scopes[s];
                 for index in begin as usize..=(end as usize).min(instances.len().saturating_sub(1)) {
-                    self.scan_layer_instance(index, &instances[index], viewport, false);
+                    self.scan_layer_instance_inner(index, &instances[index], viewport, false);
                 }
             }
         } else {
             self.layers.top_scopes.clear();
-            for (index, i) in instances.iter().enumerate() { self.scan_layer_instance(index, i, viewport, true); }
+            for (index, i) in instances.iter().enumerate() { self.scan_layer_instance_inner(index, i, viewport, true); }
         }
         let had_unclosed = !self.layers.stack.is_empty();
         debug_assert!(!use_scoped || !had_unclosed, "scoped layer scan encountered unclosed layer");
         hide_unclosed(&mut self.layers.plan, &mut self.layers.stack, instances.len());
-        self.detect_inline_cutouts(instances);
+        if super::hooks::shader_effects().is_some() {
+            self.detect_inline_cutouts(instances);
+        } else {
+            self.layers.inline_cutouts.clear();
+        }
         let (isolate, shader_waiting_isolation) = self.check_layer_features(device);
-        self.ensure_inline_cutout_pipelines(device);
+        if !self.layers.inline_cutouts.is_empty() {
+            super::hooks::ensure_inline_cutout_pipelines(self, device);
+        }
         let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
         if let Some(next) = step_budget_sync(&mut self.layers.budget_sync, self.layers.cache_budget, bpp) {
             self.layers.cache_budget = next;
@@ -375,6 +392,144 @@ impl Renderer {
         self.sync_layers_and_staging_gauges();
     }
 
+    fn prepare_layer_shader_impl(
+        &mut self,
+        device: &rune_gpu::Device,
+        staging: &rune_staging::Staging,
+        index: usize,
+        shader_idx: usize,
+        rect: [f32; 4],
+    ) {
+        let t = self.layers.targets[index].as_mut().expect("a rendering layer has its target");
+        let cache = self.layers.element_shaders.as_ref().expect("prepared element shader cache");
+        if t.shader.is_none() {
+            let tex_size = t.texture.size();
+            t.shader = Some(cache.scratch(device, tex_size));
+            self.layers.allocations += 1;
+            crate::build_obs::emit_layer_target_allocated(
+                [tex_size.width, tex_size.height],
+                t.texture.format(),
+                false,
+            );
+        }
+        let draw = &self.layers.pending_shaders[shader_idx];
+        t.shader.as_mut().unwrap().prepare(
+            device,
+            cache,
+            staging,
+            draw,
+            shader_idx,
+            draw.spec.content_hash(),
+            rect,
+            self.srgb_blend,
+            &self.images,
+            &self.layers.page_bindings,
+        );
+    }
+
+    fn check_layer_shaders_impl(&mut self, device: &rune_gpu::Device) {
+        let has_shaders = self.layers.plan.iter().any(|l| l.planned != Planned::Hidden && l.shader.is_some());
+        if has_shaders {
+            #[cfg(target_arch = "wasm32")]
+            let wake = self.uber_check_wake.clone();
+            let layer_fmt = self.layer_format();
+            #[cfg(not(target_arch = "wasm32"))]
+            let sync_compile = self.layers.sync_element_shaders;
+            let cache = self.layers.element_shaders.get_or_insert_with(|| element_shader::Cache::new(device, layer_fmt));
+            for i in 0..self.layers.plan.len() {
+                if self.layers.plan[i].planned == Planned::Hidden { continue; }
+                if self.layers.plan[i].parent.is_some_and(|p| self.layers.plan[p].planned == Planned::Hidden) {
+                    self.layers.plan[i].planned = Planned::Hidden;
+                    self.layers.plan[i].shader = None;
+                    continue;
+                }
+                let Some(idx) = self.layers.plan[i].shader else { continue };
+                let draw = &self.layers.pending_shaders[idx];
+                let spec = &draw.spec;
+                let pending = draw.pending;
+                #[cfg(target_arch = "wasm32")]
+                let status = cache.prepare_pipeline_status(device, spec, &wake);
+                #[cfg(not(target_arch = "wasm32"))]
+                let status = match (&self.frame_wake, sync_compile) {
+                    (Some(wake), false) => {
+                        cache.prepare_pipeline_async(device, spec, &mut self.element_shader_worker, wake)
+                    }
+                    _ => cache.prepare_pipeline_sync_with_worker(device, spec, &mut self.element_shader_worker),
+                };
+                match status {
+                    element_shader::PipelineStatus::Ready(_) => {}
+                    element_shader::PipelineStatus::Pending => {
+                        self.layers.plan[i].shader = None;
+                        if pending == element_shader::ShaderPending::Hidden {
+                            self.layers.plan[i].planned = Planned::Hidden;
+                        }
+                    }
+                    element_shader::PipelineStatus::Broken => {
+                        self.layers.plan[i].shader = None;
+                    }
+                }
+            }
+        } else if let Some(cache) = &mut self.layers.element_shaders {
+            #[cfg(target_arch = "wasm32")]
+            let _ = cache.poll_checks();
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = cache.poll_worker(&mut self.element_shader_worker);
+        }
+    }
+
+    /// Pre-checks the lazy layer pipelines (`Isolation`, `PlusLighter`, `LayerBlur`) that
+    /// `instances` require without acquiring a canvas texture or encoding a GPU frame.
+    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
+    #[inline]
+    fn precheck_layer_features(&mut self, device: &rune_gpu::Device, instances: &[Instance]) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if super::hooks::shader_effects().is_none()
+            && instances.iter().any(|i| i.kind() == Some(Kind::Layer))
+        {
+            super::hooks::register_layer_effects();
+        }
+        if let Some(h) = super::hooks::get() {
+            (h.precheck_layer_features)(self, device, instances);
+        } else {
+            debug_assert!(
+                !instances.iter().any(|i| i.kind() == Some(Kind::Layer)),
+                "precheck_layer_features called with Kind::Layer without LAYER_EFFECTS_HOOK registered"
+            );
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
+    fn precheck_layer_features_impl(&mut self, device: &rune_gpu::Device, instances: &[Instance]) {
+        let (isolation, plus_lighter, blur_wanted) = needed_layer_features(instances);
+        let blur = blur_wanted && super::hooks::shader_effects().is_some();
+        debug_assert!(!blur_wanted || blur, "blur layer prechecked without LAYER_SHADER_EFFECTS_HOOK registered");
+        if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return; }
+        self.check_features_inner(device, |feature| match feature {
+            breaker::Feature::Isolation => isolation,
+            breaker::Feature::PlusLighter => plus_lighter,
+            breaker::Feature::LayerBlur => blur,
+        });
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersPrepareFxExt {
+    fn prepare_frame_layers(&mut self, p0: &rune_gpu::Device, p1: &rune_gpu::Queue, p2: &[Instance], p3: (u32, u32), p4: &rune_staging::Staging, p5: &mut dyn GlyphAtlas, p6: bool, p7: bool, p8: Option<usize>, p9: bool, p10: u64);
+    fn prepare_frame_layers_impl(&mut self, p0: &rune_gpu::Device, p1: &rune_gpu::Queue, p2: &[Instance], p3: (u32, u32), p4: &rune_staging::Staging, p5: &mut dyn GlyphAtlas, p6: bool, p7: bool, p8: Option<usize>, p9: bool, p10: u64);
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn prepare_layers(&mut self, p0: &rune_gpu::Device, p1: &rune_gpu::Queue, p2: &[Instance], p3: (u32, u32));
+    fn prepare_layers_inner(&mut self, p0: &rune_gpu::Device, p1: &rune_gpu::Queue, p2: &[Instance], p3: (u32, u32), p4: bool);
+    fn prepare_layers_inner_impl(&mut self, p0: &rune_gpu::Device, p1: &rune_gpu::Queue, p2: &[Instance], p3: (u32, u32), p4: bool);
+    fn prepare_layer_shader_impl(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging, p2: usize, p3: usize, p4: [f32; 4]);
+    fn check_layer_shaders_impl(&mut self, p0: &rune_gpu::Device);
+    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
+    fn precheck_layer_features(&mut self, p0: &rune_gpu::Device, p1: &[Instance]);
+    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
+    fn precheck_layer_features_impl(&mut self, p0: &rune_gpu::Device, p1: &[Instance]);
+}
+
+impl LayersPreparePrivFxExt for crate::Renderer {
+
     /// Carries out the moves the plan decided, in its order: the one place a target changes pool.
     fn commit(&mut self, device: &rune_gpu::Device) {
         for i in 0..self.layers.planner.moves.len() {
@@ -557,117 +712,6 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn prepare_layer_shader_impl(
-        &mut self,
-        device: &rune_gpu::Device,
-        staging: &rune_staging::Staging,
-        index: usize,
-        shader_idx: usize,
-        rect: [f32; 4],
-    ) {
-        let t = self.layers.targets[index].as_mut().expect("a rendering layer has its target");
-        let cache = self.layers.element_shaders.as_ref().expect("prepared element shader cache");
-        if t.shader.is_none() {
-            let tex_size = t.texture.size();
-            t.shader = Some(cache.scratch(device, tex_size));
-            self.layers.allocations += 1;
-            crate::build_obs::emit_layer_target_allocated(
-                [tex_size.width, tex_size.height],
-                t.texture.format(),
-                false,
-            );
-        }
-        let draw = &self.layers.pending_shaders[shader_idx];
-        t.shader.as_mut().unwrap().prepare(
-            device,
-            cache,
-            staging,
-            draw,
-            shader_idx,
-            draw.spec.content_hash(),
-            rect,
-            self.srgb_blend,
-            &self.images,
-            &self.layers.page_bindings,
-        );
-    }
-
-    pub(crate) fn check_layer_shaders_impl(&mut self, device: &rune_gpu::Device) {
-        let has_shaders = self.layers.plan.iter().any(|l| l.planned != Planned::Hidden && l.shader.is_some());
-        if has_shaders {
-            #[cfg(target_arch = "wasm32")]
-            let wake = self.uber_check_wake.clone();
-            let layer_fmt = self.layer_format();
-            #[cfg(not(target_arch = "wasm32"))]
-            let sync_compile = self.layers.sync_element_shaders;
-            let cache = self.layers.element_shaders.get_or_insert_with(|| element_shader::Cache::new(device, layer_fmt));
-            for i in 0..self.layers.plan.len() {
-                if self.layers.plan[i].planned == Planned::Hidden { continue; }
-                if self.layers.plan[i].parent.is_some_and(|p| self.layers.plan[p].planned == Planned::Hidden) {
-                    self.layers.plan[i].planned = Planned::Hidden;
-                    self.layers.plan[i].shader = None;
-                    continue;
-                }
-                let Some(idx) = self.layers.plan[i].shader else { continue };
-                let draw = &self.layers.pending_shaders[idx];
-                let spec = &draw.spec;
-                let pending = draw.pending;
-                #[cfg(target_arch = "wasm32")]
-                let status = cache.prepare_pipeline_status(device, spec, &wake);
-                #[cfg(not(target_arch = "wasm32"))]
-                let status = match (&self.frame_wake, sync_compile) {
-                    (Some(wake), false) => {
-                        cache.prepare_pipeline_async(device, spec, &mut self.element_shader_worker, wake)
-                    }
-                    _ => cache.prepare_pipeline_sync_with_worker(device, spec, &mut self.element_shader_worker),
-                };
-                match status {
-                    element_shader::PipelineStatus::Ready(_) => {}
-                    element_shader::PipelineStatus::Pending => {
-                        self.layers.plan[i].shader = None;
-                        if pending == element_shader::ShaderPending::Hidden {
-                            self.layers.plan[i].planned = Planned::Hidden;
-                        }
-                    }
-                    element_shader::PipelineStatus::Broken => {
-                        self.layers.plan[i].shader = None;
-                    }
-                }
-            }
-        } else if let Some(cache) = &mut self.layers.element_shaders {
-            #[cfg(target_arch = "wasm32")]
-            let _ = cache.poll_checks();
-            #[cfg(not(target_arch = "wasm32"))]
-            let _ = cache.poll_worker(&mut self.element_shader_worker);
-        }
-    }
-
-    /// Pre-checks the lazy layer pipelines (`Isolation`, `PlusLighter`, `LayerBlur`) that
-    /// `instances` require without acquiring a canvas texture or encoding a GPU frame.
-    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
-    #[inline]
-    pub fn precheck_layer_features(&mut self, device: &rune_gpu::Device, instances: &[Instance]) {
-        if let Some(h) = super::hooks::get() {
-            (h.precheck_layer_features)(self, device, instances);
-        } else {
-            debug_assert!(
-                !instances.iter().any(|i| i.kind() == Some(Kind::Layer)),
-                "precheck_layer_features called with Kind::Layer without LAYER_EFFECTS_HOOK registered"
-            );
-        }
-    }
-
-    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
-    pub(crate) fn precheck_layer_features_impl(&mut self, device: &rune_gpu::Device, instances: &[Instance]) {
-        let (isolation, plus_lighter, blur) = needed_layer_features(instances);
-        if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return; }
-        self.check_features(device, |feature| match feature {
-            breaker::Feature::Isolation => isolation,
-            breaker::Feature::PlusLighter => plus_lighter,
-            breaker::Feature::LayerBlur => blur,
-        });
-    }
-
     /// Builds and checks the pipelines this frame's layers need (`breaker`), and plans the frame
     /// without the ones the device refused or hasn't taken yet: a dissolve as source-over, a blur
     /// unblurred. Whether layers can isolate; when they can't, each group draws in its parent.
@@ -690,9 +734,11 @@ impl Renderer {
         let has_cohort = !self.layers.blur_atlas.cohort.is_empty();
         let isolation = shown().any(|(index, _)| self.isolates(index)) || has_cohort;
         let plus_lighter = shown().any(|(_, l)| l.blend == Blend::PlusLighter);
-        let blur = shown().any(|(_, l)| l.blur > 0.0) || has_cohort;
+        let blur_wanted = shown().any(|(_, l)| l.blur > 0.0) || has_cohort;
+        let blur = blur_wanted && super::hooks::shader_effects().is_some();
+        debug_assert!(!blur_wanted || blur, "blur layer prepared without LAYER_SHADER_EFFECTS_HOOK registered");
         if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return (false, false); }
-        self.check_features(device, |feature| match feature {
+        self.check_features_inner(device, |feature| match feature {
             breaker::Feature::Isolation => isolation,
             breaker::Feature::PlusLighter => plus_lighter,
             breaker::Feature::LayerBlur => blur,
@@ -722,7 +768,17 @@ impl Renderer {
                 l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal; l.isolated = false;
             }
         }
-        if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); self.ensure_motion_blur_layer_pipelines(device, add && plus_lighter); self.ensure_scroll_fade_blur_pipelines(device, add && plus_lighter); self.ensure_drop_shadow_layer_pipelines(device, add && plus_lighter); }
+        if isolate {
+            self.ensure_blend_mode_pipelines(device);
+            super::hooks::ensure_shader_layer_pipelines(self, device, add && plus_lighter);
+        }
         (isolate, shader_waiting_isolation)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersPreparePrivFxExt {
+    fn commit(&mut self, p0: &rune_gpu::Device);
+    fn paint_layers(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging, p2: Option<[u32; 2]>, p3: Option<[u32; 2]>);
+    fn check_layer_features(&mut self, p0: &rune_gpu::Device) -> (bool, bool);
 }

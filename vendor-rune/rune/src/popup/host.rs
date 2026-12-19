@@ -17,9 +17,9 @@ mod effects;
 mod input;
 mod motion;
 mod runtime;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod unix;
-#[cfg(not(any(test, target_os = "macos", target_os = "windows", x11)))]
+#[cfg(not(any(test, target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))))]
 use backend::BackendOpenRequest;
 use backend::HostBackend;
 #[cfg(target_os = "macos")]
@@ -30,13 +30,13 @@ pub(crate) use backend::PresentOutcome;
     all(unix, not(target_os = "ios"), not(target_os = "android"))
 )))]
 use backend::UnsupportedBackend;
-#[cfg(wayland_only)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
 use backend::WaylandBackend;
 #[cfg(target_os = "windows")]
 use backend::Win32Backend;
-#[cfg(any(test, target_os = "macos", target_os = "windows", x11))]
+#[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 pub(crate) use backend::{BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupBackend};
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 use unix::UnixDesktopBackend;
 use content::PopupContent;
 use input::HostPointerFocus;
@@ -124,6 +124,30 @@ impl PopupEntry {
             ScaleAuthority::Parent => self.state.scale_factor().unwrap_or(fallback),
         }
     }
+
+    pub(super) fn surface_size(&self, effective_bleed: f32) -> (f32, f32) {
+        let (w, h) = self
+            .state
+            .rect()
+            .map_or(self.initial_size, |r| (r.width(), r.height()));
+        let pad = effective_bleed * 2.0;
+        (w + pad, h + pad)
+    }
+}
+
+pub(super) fn expand_surface_rect(
+    logical_rect: PopupAnchorRect,
+    effective_bleed: f32,
+) -> PopupAnchorRect {
+    if effective_bleed <= 0.0 {
+        return logical_rect;
+    }
+    PopupAnchorRect::new(
+        logical_rect.x() - effective_bleed,
+        logical_rect.y() - effective_bleed,
+        logical_rect.width() + effective_bleed * 2.0,
+        logical_rect.height() + effective_bleed * 2.0,
+    )
 }
 
 fn is_notification_evictable_first(n: &PopupNotification) -> bool {
@@ -184,9 +208,9 @@ impl PopupHost {
         let _host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
         #[cfg(target_os = "macos")]
         let backend = HostBackend::Mac(MacBackend::new(_host_id));
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         let backend = HostBackend::Unix(UnixDesktopBackend::new(_host_id));
-        #[cfg(wayland_only)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
         let backend = HostBackend::Wayland(WaylandBackend::new(_host_id));
         #[cfg(target_os = "windows")]
         let backend = HostBackend::Win32(Win32Backend::new());
@@ -437,6 +461,8 @@ impl PopupHost {
                 grab_required: spec.grab_policy() == PopupGrabPolicy::RequireGrab,
                 passive: spec.is_passive(),
                 dismiss_on_escape: spec.dismisses_on_escape(),
+                native_shadow: spec.has_native_shadow(),
+                shadow_insets: spec.get_shadow_insets(),
             },
         ) {
             Ok(attached) => attached,

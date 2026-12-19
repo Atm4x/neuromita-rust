@@ -1,9 +1,13 @@
 //! Exact analytic winding scan-conversion and 5-tap LCD FIR subpixel filtering
 //! for [`super::Mask`].
 
+use rune_core::sort::{f32_sort_key, small_sort_unstable_by};
+
 use crate::geom::{Fill, Format, Origin, Placement};
 /// Cap on distinct Y-crossing events per pixel row to bound pathological self-intersections.
 const MAX_ROW_Y_EVENTS: usize = 64;
+/// Cap on backward active-edge crossing probes per pixel row to bound worst-case `O(n^2)` scans.
+const MAX_ROW_CROSSING_PROBES: usize = 4_096;
 
 pub(super) struct RenderPlan {
     pub(super) placement: Placement,
@@ -349,16 +353,25 @@ pub(super) fn rasterize_segments(
                 x1: e.x_at(row1_f),
             });
         }
-        scan.row_edges
-            .sort_unstable_by(|a, b| a.x0.total_cmp(&b.x0).then_with(|| a.x1.total_cmp(&b.x1)));
+        small_sort_unstable_by(&mut scan.row_edges, |a, b| {
+            (f32_sort_key(a.x0), f32_sort_key(a.x1)) < (f32_sort_key(b.x0), f32_sort_key(b.x1))
+        });
 
         let mut max_x1 = f32::NEG_INFINITY;
         let mut crossing_events = 0usize;
+        let mut probes = 0usize;
         for j in 0..scan.row_edges.len() {
+            if crossing_events >= MAX_ROW_Y_EVENTS || probes >= MAX_ROW_CROSSING_PROBES {
+                break;
+            }
             let rj = scan.row_edges[j];
-            if rj.x1 < max_x1 && crossing_events < MAX_ROW_Y_EVENTS {
+            if rj.x1 < max_x1 {
                 let ej = scan.edges[rj.edge_idx as usize];
                 for i in (0..j).rev() {
+                    if probes >= MAX_ROW_CROSSING_PROBES {
+                        break;
+                    }
+                    probes += 1;
                     let ri = scan.row_edges[i];
                     if ri.x1 <= rj.x1 {
                         continue;
@@ -382,12 +395,13 @@ pub(super) fn rasterize_segments(
                         }
                     }
                 }
-            } else {
-                max_x1 = rj.x1;
             }
+            max_x1 = max_x1.max(rj.x1);
         }
 
-        scan.slab_ys.sort_unstable_by(f32::total_cmp);
+        small_sort_unstable_by(&mut scan.slab_ys, |&a, &b| {
+            f32_sort_key(a) < f32_sort_key(b)
+        });
         let mut unique_len = 0usize;
         for i in 0..scan.slab_ys.len() {
             let y = scan.slab_ys[i];
@@ -429,10 +443,9 @@ pub(super) fn rasterize_segments(
             if scan.slab_edges.len() < 2 {
                 continue;
             }
-            scan.slab_edges.sort_unstable_by(|a, b| {
-                a.x_mid
-                    .total_cmp(&b.x_mid)
-                    .then_with(|| a.x_top.total_cmp(&b.x_top))
+            small_sort_unstable_by(&mut scan.slab_edges, |a, b| {
+                (f32_sort_key(a.x_mid), f32_sort_key(a.x_top))
+                    < (f32_sort_key(b.x_mid), f32_sort_key(b.x_top))
             });
 
             let mut winding: i32 = 0;

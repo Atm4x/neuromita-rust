@@ -18,7 +18,9 @@ pub use rune_transfer::drag_out::{
     DRAG_THRESHOLD, DragImage, DragItem, DragOperation, DragOperations, DragOutcome,
     MAX_CUSTOM_DATA_BYTES, MAX_CUSTOM_DATA_ENTRIES, PromisedFile,
 };
-pub(crate) use rune_transfer::drag_out::{DragEnds, DragOutStart, encode_png, past_threshold};
+pub(crate) use rune_transfer::drag_out::{DragEnds, DragOutStart, past_threshold};
+#[cfg(test)]
+pub(crate) use rune_transfer::drag_out::encode_png;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use rune_transfer::drag_out::{
@@ -26,16 +28,15 @@ pub(crate) use rune_transfer::drag_out::{
 };
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use snapshot::snapshot;
-#[cfg(target_os = "macos")]
-pub(crate) use start::consume_macos_escape;
-#[cfg(x11)]
-pub(crate) use start::{pump_x11, shutdown_x11};
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+pub(crate) use start::ensure_portal_probe;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(unused_imports)]
-pub(crate) use start::{SnapshotSource, begin_from, capture_and_notify};
+pub(crate) use start::SnapshotSource;
 
 /// Registers the OS drag-out host hooks on first `El::drag_out`, `Tx::handoff_drag_out`, or
 /// `text_input` construction.
+#[cfg_attr(not(any(feature = "text-edit", test)), allow(dead_code))]
 #[inline]
 pub(crate) fn register_drag_out() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -58,6 +59,7 @@ pub(crate) fn drag_out_hook_registered() -> bool {
     )),
     allow(unused_variables)
 )]
+#[cfg_attr(target_os = "macos", allow(unsafe_code))]
 pub(crate) fn begin(
     window: &winit::window::Window,
     start: DragOutStart,
@@ -65,7 +67,7 @@ pub(crate) fn begin(
     wake: Arc<dyn Fn() + Send + Sync>,
     done: Box<dyn FnOnce(DragOutcome)>,
 ) {
-    #[cfg(not(x11))]
+    #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
     let _ = &wake;
     #[cfg(target_os = "macos")]
     {
@@ -102,7 +104,7 @@ pub(crate) fn begin(
     ))]
     {
         let picture = picture(&start.item, snapshot);
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if crate::platform::x11::window_ids(window).is_some() {
             crate::platform::x11::drag_source::begin_drag(window, start, picture, wake, done);
             return;

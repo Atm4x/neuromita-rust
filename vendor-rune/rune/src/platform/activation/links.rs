@@ -1,12 +1,12 @@
 //! External-link launches: one `xdg_activation_v1` token per queued link, with a bounded fallback.
 
-use wayland_backend::client::ObjectId;
-use wayland_client::Proxy;
-use wayland_client::protocol::wl_surface::WlSurface;
+use rune_wayland::backend::ObjectId;
+use rune_wayland::Proxy;
+use rune_wayland::protocol::wl_surface::WlSurface;
 
 use crate::machine::Attempt;
-use crate::open_url::Link;
-use crate::open_url::wayland::{ExternalLinkEffect, ExternalLinkEvent};
+use rune_el::open_url::Link;
+use crate::app::shell_hooks::{ExternalLinkEffect, ExternalLinkEvent};
 use crate::platform::wayland::activation::{InputContext, begin_token_request};
 use crate::platform::wayland::drain_queue;
 use crate::time::Instant;

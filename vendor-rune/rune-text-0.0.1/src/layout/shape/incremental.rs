@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rune_core::tok::{Family, OpticalSize};
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 use crate::engine::breaker::splice::{
     IncrementalBreakDiff, rebreak_incremental_from, scan_broken_top2,
@@ -75,6 +75,7 @@ pub(crate) struct IncrementalConfigKey {
     hanging_indent_bits: (u8, u32),
     allow_keyboard_route: bool,
     chosen_language: Option<Language>,
+    explicit_language: bool,
 }
 
 impl IncrementalConfigKey {
@@ -126,6 +127,7 @@ impl IncrementalConfigKey {
             hanging_indent_bits: spec.hanging_indent.hash_bits(),
             allow_keyboard_route,
             chosen_language,
+            explicit_language: spec.language.is_some(),
         }
     }
 
@@ -425,8 +427,8 @@ impl TextSystem {
         if verified_default_faces.iter().any(|vf| crate::fonts::platform_face::is_blob(vf.blob_id)) { return; }
 
         let config = IncrementalConfigKey::build(
-            self.shaped_epoch, self.family_features_hash, spec, scale, base,
-            byte_order, no_wrap_analysis, allow_keyboard_route, self.language,
+            self.shaped_epoch, self.font_state.family_features_hash, spec, scale, base,
+            byte_order, no_wrap_analysis, allow_keyboard_route, spec.language.or(self.font_state.language),
         );
         let hint = lookup_edit_hint(text);
         let model_id = hint.map(|h| h.model_id);
@@ -540,14 +542,15 @@ impl TextSystem {
             || !spec.span_styles.is_empty() || !no_inline_extras || !spec.inline_boxes.is_empty()
             || fit || has_indented_blocks || pretty || !spec.line_layouts.is_empty()
             || spec.code_block != CodeBlockLayout::DEFAULT || spec.style.size <= 0.0
-            || !self.script_fallbacks.is_empty()
+            || !self.font_state.script_fallbacks.is_empty()
             || (matches!(spec.style.family, Family::Mono | Family::SystemMono) && !text.is_ascii())
         {
             return None;
         }
+        let base_lang = spec.language.or(self.font_state.language);
         let cfg = IncrementalConfigKey::build(
-            self.shaped_epoch, self.family_features_hash, spec, scale, base,
-            byte_order, no_wrap_analysis, allow_keyboard_route, self.language,
+            self.shaped_epoch, self.font_state.family_features_hash, spec, scale, base,
+            byte_order, no_wrap_analysis, allow_keyboard_route, base_lang,
         );
         let hint_model = lookup_edit_hint(text).map(|h| h.model_id);
         let (slot_idx, old_cache_key) =
@@ -560,7 +563,7 @@ impl TextSystem {
             if edit_start == old_edit_end && edit_start == new_edit_end { return None; }
             let removed = &slot.text.as_str()[edit_start..old_edit_end];
             if !removed.is_ascii()
-                && self.language.is_none()
+                && base_lang.is_none()
                 && slot.default_span.locale.is_some()
                 && super::prepare::TextScanFlags::scan(removed).may_have_cjk_lang
             {
@@ -569,7 +572,7 @@ impl TextSystem {
             let inserted = &text[edit_start..new_edit_end];
             if !inserted.is_ascii() {
                 if slot.is_plain_ascii
-                    || (self.language.is_none() && inserted_may_change_cjk_lang(inserted, slot.default_span.locale))
+                    || (base_lang.is_none() && inserted_may_change_cjk_lang(inserted, slot.default_span.locale))
                 {
                     return None;
                 }
@@ -619,10 +622,16 @@ impl TextSystem {
                 verified_faces: Some(&slot.verified_default_faces),
             };
             self.engine_scratch.shaper.ascii_font_hint = slot.default_span.ascii_font_hint;
-            let res = self.engine_scratch.try_shape_incremental(&self.fonts, &params);
+            let res = self.engine_scratch.try_shape_incremental(&self.font_state.fonts, &params);
             self.engine_scratch.shaper.ascii_font_hint = None;
             res?
         };
+        if keep != Keep::Secret
+            && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES
+            && self.engine_scratch.is_oversized()
+        {
+            self.engine_scratch.note_oversized_shape();
+        }
 
         let diff = IncrementalBreakDiff {
             diff_start_byte: s1.diff_start_byte,
@@ -668,8 +677,11 @@ impl TextSystem {
             max_width.filter(|w| w.is_finite() && *w >= 0.0).map(|_| scan_broken_top2(target))
         };
 
-        if !self.has_unresolved_fallback && s1.window_has_notdef {
-            self.has_unresolved_fallback = true;
+        let window_has_notdef = s1.window_has_notdef;
+        // Drop `s1.shaped` before caching so `Arc::strong_count` is 1 and `layout_cost` counts Stage-1 bytes.
+        drop(s1);
+        if !self.font_state.has_unresolved_fallback && window_has_notdef {
+            self.font_state.has_unresolved_fallback = true;
         }
         let finished = self.finish_cold_layout(
             layout_rc, recycled_cap, text, max_width, keep, stamp_id, plain_single,
@@ -757,6 +769,18 @@ impl TextSystem {
             slot.layout_id = layout_id;
             slot.top2_width = Some(top2);
             slot.same_commit_diff = None;
+        }
+    }
+
+    /// Rebinds any [`IncrementalEditCache`] slot referencing `old` to `new` after a fractional-`y`
+    /// re-break restamps a paragraph's [`LayoutId`].
+    pub(crate) fn rebind_incremental_layout_id(&mut self, old: LayoutId, new: LayoutId) {
+        if old == 0 || new == 0 || old == new { return; }
+        for slot in self.incremental_edit.slots.iter_mut().flatten() {
+            if slot.layout_id == old { slot.layout_id = new; }
+            if let Some(scd) = slot.same_commit_diff.as_mut() && scd.prev_definite_layout_id == old {
+                scd.prev_definite_layout_id = new;
+            }
         }
     }
 }

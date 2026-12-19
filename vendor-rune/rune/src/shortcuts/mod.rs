@@ -1,85 +1,40 @@
 //! System-wide shortcuts. Native registrations belong to the app's event-loop thread.
 //! Nothing connects to the desktop until the first registration.
-mod double_tap;
-mod hold;
-mod parse;
-mod keys;
-#[cfg(target_os = "macos")]
+pub(crate) use rune_el::shortcuts::double_tap;
+pub(crate) use rune_el::shortcuts::hold;
+pub(crate) use rune_el::shortcuts::parse;
+pub(crate) use rune_el::shortcuts::keys;
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod layout_macos;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", test, target_os = "macos"))]
 pub(crate) use layout_macos::force as force_layout;
 pub use keys::{PhysicalKeyCode, modifier_keycaps};
-pub(crate) use keys::us_char;
+#[cfg(any(test, target_arch = "wasm32", all(target_os = "windows", feature = "desktop-shell"), all(unix, not(target_os = "android"))))] pub(crate) use keys::us_char;
 mod service;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod macos;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 mod windows;
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(feature = "desktop-shell", target_os = "linux", feature = "x11"))]
 mod x11;
-#[cfg(any(all(target_os = "linux", x11), test))]
+#[cfg(all(feature = "desktop-shell", any(all(target_os = "linux", feature = "x11"), test)))]
 mod x11_repeat;
-#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[cfg(all(feature = "desktop-shell", target_os = "linux", feature = "dbus"))]
 mod wayland;
-#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+#[cfg(all(feature = "desktop-shell", any(all(target_os = "linux", feature = "dbus"), test)))]
 mod wayland_session;
 
 pub use double_tap::{DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, ShortcutModifier};
 pub use hold::{GlobalShortcutEvent, ShortcutPhase};
 pub use parse::Shortcut;
-pub(crate) use service::{Guard, Hub, HubCore, register_shortcuts};
-use service::ShortcutHandler;
+#[allow(unused_imports)]
+pub(crate) use crate::app::shell_hooks::ShortcutsGuard as Guard;
+pub(crate) use service::{HubCore, core_new, guard_attach, hub_new, register_shortcuts};
+use service::{Hub, ShortcutHandler};
 use std::sync::Arc;
 
-/// An opaque registration, unique within this process. It is not an accelerator hash.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ShortcutId(u32);
-
-/// Registration failures callers can act on without inspecting platform error strings.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ShortcutError {
-    Conflict,
-    Unsupported,
-    InvalidAccelerator(String),
-    /// Runtime registration requires a running app. Static builders work before run().
-    NotRunning,
-    UnknownId,
-    /// The user declined the portal's shortcut permission dialog.
-    PermissionDenied,
-    Backend(String),
-}
-
-impl std::fmt::Display for ShortcutError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Conflict => f.write_str("shortcut is already registered"),
-            Self::Unsupported => f.write_str("global shortcuts are unsupported in this desktop session"),
-            Self::InvalidAccelerator(s) => write!(f, "invalid accelerator: {s}"),
-            Self::NotRunning => f.write_str("the shortcut's app is not running"),
-            Self::UnknownId => f.write_str("unknown shortcut registration"),
-            Self::PermissionDenied => f.write_str("shortcut permission was declined"),
-            Self::Backend(s) => write!(f, "shortcut backend: {s}"),
-        }
-    }
-}
-impl std::error::Error for ShortcutError {}
-
-/// What a global shortcut registration listens for.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Trigger {
-    Chord(Shortcut),
-    DoublePress(DoublePress),
-}
-
-impl Trigger {
-    pub(super) fn conflicts_with(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Chord(a), Self::Chord(b)) => a == b,
-            (Self::DoublePress(a), Self::DoublePress(b)) => a.modifier().conflicts_with(b.modifier()),
-            _ => false,
-        }
-    }
-}
+pub use rune_el::shortcuts::{ShortcutError, ShortcutId};
+pub(super) use rune_el::shortcuts::Trigger;
 
 /// Optional desktop metadata and phase preference for a global shortcut registration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -200,7 +155,7 @@ fn open_linux_backend<T>(
 /// Number of keycodes to request from X11 `GetKeyboardMapping` without `u8` overflow or
 /// underflow when a server reports degenerate bounds (`min_keycode == 0 && max_keycode == 255` or
 /// `max_keycode < min_keycode`).
-#[cfg(any(test, all(target_os = "linux", x11)))]
+#[cfg(any(test, all(target_os = "linux", feature = "x11")))]
 pub(super) fn x11_keyboard_mapping_count(min_keycode: u8, max_keycode: u8) -> u8 {
     if max_keycode < min_keycode {
         return 0;
@@ -211,7 +166,7 @@ pub(super) fn x11_keyboard_mapping_count(min_keycode: u8, max_keycode: u8) -> u8
 
 /// Keycodes mapped to `XK_Num_Lock` (`0xff7f`) in an X11 `GetKeyboardMapping` reply, guarding
 /// against `keysyms_per_keycode == 0` (`chunks(0)` panic) and `u8` keycode addition overflow.
-#[cfg(any(test, all(target_os = "linux", x11)))]
+#[cfg(any(test, all(target_os = "linux", feature = "x11")))]
 pub(super) fn x11_numlock_keycodes(
     min_keycode: u8,
     keysyms_per_keycode: u8,
@@ -239,7 +194,7 @@ pub(super) fn x11_numlock_keycodes(
 
 /// Modifier mask bits for any of the 8 X11 modifier rows containing a NumLock keycode, guarding
 /// against `keycodes_per_modifier == 0` and shift overflow on malformed server replies.
-#[cfg(any(test, all(target_os = "linux", x11)))]
+#[cfg(any(test, all(target_os = "linux", feature = "x11")))]
 pub(super) fn x11_numlock_mask(
     numcodes: &[u8],
     keycodes_per_modifier: u8,
@@ -276,7 +231,7 @@ fn cached_linux_env() -> &'static CachedLinuxEnv {
 }
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(any(x11, feature = "dbus")), allow(unused_variables))]
+#[cfg_attr(not(all(feature = "desktop-shell", any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), feature = "dbus"))), allow(unused_variables))]
 fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
     let cached = cached_linux_env();
     let env = LinuxEnv {
@@ -289,15 +244,15 @@ fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutErr
     open_linux_backend(
         env,
         || {
-            #[cfg(feature = "dbus")]
+            #[cfg(all(feature = "desktop-shell", feature = "dbus"))]
             { Ok(Box::new(wayland::Native::new(sink.clone())?) as NativeBackend) }
-            #[cfg(not(feature = "dbus"))]
+            #[cfg(not(all(feature = "desktop-shell", feature = "dbus")))]
             { Err(ShortcutError::Unsupported) }
         },
         || {
-            #[cfg(x11)]
+            #[cfg(all(feature = "desktop-shell", unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             { Ok(Box::new(x11::Native::new(sink.clone())?) as NativeBackend) }
-            #[cfg(not(x11))]
+            #[cfg(not(all(feature = "desktop-shell", unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
             { Err(ShortcutError::Unsupported) }
         },
     )
@@ -305,21 +260,21 @@ fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutErr
 
 fn backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
     let _ = wayland;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
     return Ok(Box::new(macos::Native::new(sink)?));
-    #[cfg(target_os = "windows")]
+    #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
     return Ok(Box::new(windows::Native::new(sink)?));
     #[cfg(target_os = "linux")]
     return linux_backend(wayland, sink);
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "linux", all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows")))))]
     { let _ = sink; Err(ShortcutError::Unsupported) }
 }
 
 /// The desktop's own claim on a chord. Only macOS publishes one (its symbolic hotkeys).
 fn system_owner(shortcut: &Shortcut) -> Option<String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
     return macos::system_owner(shortcut);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(feature = "desktop-shell", target_os = "macos")))]
     { let _ = shortcut; None }
 }
 
@@ -333,193 +288,92 @@ fn native_status(code: i64, conflict: i64) -> Result<(), ShortcutError> {
     }
 }
 
-impl<S: 'static> crate::App<S> {
-    /// Register when the app starts, on the same thread and state as its windows.
-    /// Errors are reported once to stderr and retained by `AppHandle::take_shortcut_errors`.
-    /// Headless scripts register virtually, without connecting to the desktop.
-    ///
-    /// On Wayland, all startup shortcuts bind together in one GlobalShortcuts portal session.
-    /// Each shortcut defaults to its canonical accelerator string as its portal id and
-    /// `"Shortcut <chord>"` as its description; use [`Self::global_shortcut_named`] to give it
-    /// a custom stable id and user-facing description.
-    pub fn global_shortcut(self, accelerator: &str, handler: fn(&mut S, &mut crate::Tx)) -> Self {
-        self.shared.shortcuts.pending(accelerator.parse().map(Trigger::Chord), ShortcutDetails::default(), ShortcutHandler::Press(Arc::new(handler)));
-        self
-    }
+fn downcast_hub(hub: &crate::app::shell_hooks::ErasedShellCore) -> &Hub {
+    hub.downcast_ref::<Hub>().expect("ShortcutsHub backing type")
+}
 
-    /// Register a startup global shortcut with a stable desktop `id` and a user-facing
-    /// `description` shown in Wayland's GlobalShortcuts consent dialog and desktop Settings.
-    ///
-    /// A blank `id` falls back to the canonical accelerator string; a blank `description` falls
-    /// back to `"Shortcut <chord>"`. Other platforms ignore `id` and `description`.
-    pub fn global_shortcut_named(
-        self,
-        accelerator: &str,
-        id: impl Into<String>,
-        description: impl Into<String>,
-        handler: fn(&mut S, &mut crate::Tx),
-    ) -> Self {
-        self.shared.shortcuts.pending(accelerator.parse().map(Trigger::Chord), ShortcutDetails::named(id, description), ShortcutHandler::Press(Arc::new(handler)));
-        self
-    }
-
-    /// Register a startup global shortcut that reports both press and release phases (for
-    /// hold-to-talk). Unregistering while held synthesizes a clean `ShortcutPhase::Released`.
-    pub fn global_shortcut_hold(
-        self,
-        accelerator: &str,
-        handler: fn(&mut S, GlobalShortcutEvent, &mut crate::Tx),
-    ) -> Self {
-        self.shared.shortcuts.pending(accelerator.parse().map(Trigger::Chord), ShortcutDetails::hold(), ShortcutHandler::Phase(Arc::new(handler)));
-        self
-    }
-
-    /// Like [`Self::global_shortcut_hold`], with a stable desktop `id` and user-facing
-    /// `description` for Wayland's GlobalShortcuts portal.
-    pub fn global_shortcut_hold_named(
-        self,
-        accelerator: &str,
-        id: impl Into<String>,
-        description: impl Into<String>,
-        handler: fn(&mut S, GlobalShortcutEvent, &mut crate::Tx),
-    ) -> Self {
-        self.shared.shortcuts.pending(accelerator.parse().map(Trigger::Chord), ShortcutDetails::named_hold(id, description), ShortcutHandler::Phase(Arc::new(handler)));
-        self
-    }
-
-    /// Register a startup modifier double-press shortcut (for example `ShortcutModifier::Alt`
-    /// or `DoublePress::new(ShortcutModifier::RightAlt).within(Duration::from_millis(300))`).
-    ///
-    /// Fires when the modifier is tapped twice within its interval without any intervening key.
-    /// Wayland's GlobalShortcuts portal has no modifier-only API and reports
-    /// `ShortcutError::Unsupported` via `take_shortcut_errors`.
-    pub fn global_double_press(
-        self,
-        trigger: impl Into<DoublePress>,
-        handler: fn(&mut S, &mut crate::Tx),
-    ) -> Self {
-        self.shared.shortcuts.pending(Ok(Trigger::DoublePress(trigger.into())), ShortcutDetails::default(), ShortcutHandler::Press(Arc::new(handler)));
-        self
-    }
-
-    /// Like [`Self::global_double_press`], delivering [`ShortcutPhase::Pressed`] when the second
-    /// tap starts and [`ShortcutPhase::Released`] when the modifier is released (hold-to-talk
-    /// after double-tap).
-    pub fn global_double_press_hold(
-        self,
-        trigger: impl Into<DoublePress>,
-        handler: fn(&mut S, GlobalShortcutEvent, &mut crate::Tx),
-    ) -> Self {
-        self.shared.shortcuts.pending(Ok(Trigger::DoublePress(trigger.into())), ShortcutDetails::hold(), ShortcutHandler::Phase(Arc::new(handler)));
-        self
-    }
-
-    /// Let `global_shortcut` and `register_shortcut` take a chord without ⌘, ⌃ or ⌥ (Ctrl, Alt
-    /// or Super elsewhere), such as Space or ⇧A, which then can't be typed in any app. By
-    /// default those fail with `InvalidAccelerator`; F1–F24 and Print Screen are always allowed
-    /// alone.
-    pub fn allow_unmodified_shortcuts(self) -> Self {
-        register_shortcuts(); self.shared.shortcuts.allow_unmodified();
-        self
+fn details_for(named: Option<(String, String)>, hold: bool) -> ShortcutDetails {
+    match (named, hold) {
+        (Some((id, description)), false) => ShortcutDetails::named(id, description),
+        (Some((id, description)), true) => ShortcutDetails::named_hold(id, description),
+        (None, false) => ShortcutDetails::default(),
+        (None, true) => ShortcutDetails::hold(),
     }
 }
 
-impl<S: 'static> crate::AppHandle<S> {
-    /// Register a shortcut and return the actual backend result. On the app thread this is
-    /// immediate; on macOS/Windows other threads wait for the loop to process the request.
-    /// Do not join such callers from the app thread. Linux registrations can run off-thread;
-    /// use a worker for Wayland consent dialogs to keep the UI responsive. Portal consent is
-    /// bounded to two minutes and the user may choose a different trigger.
-    pub fn register_shortcut(&self, shortcut: Shortcut, handler: impl Fn(&mut S, &mut crate::Tx) + Send + Sync + 'static) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(Trigger::Chord(shortcut), ShortcutDetails::default(), ShortcutHandler::Press(Arc::new(handler)))
-    }
-
-    /// Register a shortcut at runtime with a stable desktop `id` and user-facing `description`
-    /// for Wayland's GlobalShortcuts portal. A blank `id` falls back to the canonical chord and
-    /// a blank `description` falls back to `"Shortcut <chord>"`.
-    pub fn register_shortcut_named(
-        &self,
-        shortcut: Shortcut,
-        id: impl Into<String>,
-        description: impl Into<String>,
-        handler: impl Fn(&mut S, &mut crate::Tx) + Send + Sync + 'static,
-    ) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(Trigger::Chord(shortcut), ShortcutDetails::named(id, description), ShortcutHandler::Press(Arc::new(handler)))
-    }
-
-    /// Register a global shortcut that delivers both [`ShortcutPhase::Pressed`] on key-down and
-    /// [`ShortcutPhase::Released`] on key-up (for hold-to-talk). Unregistering while held
-    /// synthesizes a clean `Released` event.
-    pub fn register_hold_shortcut(
-        &self,
-        shortcut: Shortcut,
-        handler: impl Fn(&mut S, GlobalShortcutEvent, &mut crate::Tx) + Send + Sync + 'static,
-    ) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(Trigger::Chord(shortcut), ShortcutDetails::hold(), ShortcutHandler::Phase(Arc::new(handler)))
-    }
-
-    /// Like [`Self::register_hold_shortcut`], with a stable desktop `id` and user-facing
-    /// `description` for Wayland's GlobalShortcuts portal.
-    pub fn register_hold_shortcut_named(
-        &self,
-        shortcut: Shortcut,
-        id: impl Into<String>,
-        description: impl Into<String>,
-        handler: impl Fn(&mut S, GlobalShortcutEvent, &mut crate::Tx) + Send + Sync + 'static,
-    ) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(Trigger::Chord(shortcut), ShortcutDetails::named_hold(id, description), ShortcutHandler::Phase(Arc::new(handler)))
-    }
-
-    /// Register a global modifier double-press shortcut (default 350 ms interval, configurable
-    /// via [`DoublePress::within`]). Cancelled if another key is pressed in between.
-    /// Returns `ShortcutError::Unsupported` on Wayland's GlobalShortcuts portal.
-    pub fn register_double_press(
-        &self,
-        trigger: impl Into<DoublePress>,
-        handler: impl Fn(&mut S, &mut crate::Tx) + Send + Sync + 'static,
-    ) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(Trigger::DoublePress(trigger.into()), ShortcutDetails::default(), ShortcutHandler::Press(Arc::new(handler)))
-    }
-
-    /// Like [`Self::register_double_press`], delivering [`ShortcutPhase::Pressed`] on the second
-    /// modifier press and [`ShortcutPhase::Released`] when that modifier is released (hold-to-talk
-    /// after double-tap).
-    pub fn register_double_press_hold(
-        &self,
-        trigger: impl Into<DoublePress>,
-        handler: impl Fn(&mut S, GlobalShortcutEvent, &mut crate::Tx) + Send + Sync + 'static,
-    ) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(Trigger::DoublePress(trigger.into()), ShortcutDetails::hold(), ShortcutHandler::Phase(Arc::new(handler)))
-    }
-
-    /// Release a registration owned by this app. Already queued activations become no-ops.
-    pub fn unregister_shortcut(&self, id: ShortcutId) -> Result<(), ShortcutError> {
-        register_shortcuts(); self.shared.shortcuts.unregister(id)
-    }
-
-    /// Who holds `shortcut`, when Rune or the desktop can say: this App or another Rune App in
-    /// the process (its title), or on macOS a system shortcut ("Spotlight", "Mission Control",
-    /// "macOS" for others). None when unknown, including other apps' Carbon, Win32, X11 and
-    /// portal grabs, before the app runs and for chords headless runs didn't register.
-    /// Ask after `ShortcutError::Conflict` to name the owner in a message.
-    pub fn shortcut_owner(&self, shortcut: &Shortcut) -> Option<String> {
-        register_shortcuts(); self.shared.shortcuts.owner(shortcut)
-    }
-
-    /// Drain startup registration failures. Runtime methods return their errors directly.
-    pub fn take_shortcut_errors(&self) -> Vec<ShortcutError> {
-        register_shortcuts(); self.shared.shortcuts.errors()
-    }
+pub(crate) fn hub_pending(
+    hub: &crate::app::shell_hooks::ErasedShellCore,
+    trigger: Result<Trigger, ShortcutError>,
+    named: Option<(String, String)>,
+    handler: crate::app::shell_hooks::ErasedShortcutHandler,
+) {
+    let hold = matches!(handler, crate::app::shell_hooks::ErasedShortcutHandler::Phase(_));
+    let details = details_for(named, hold);
+    downcast_hub(hub).pending(trigger, details, ShortcutHandler::from(handler));
 }
 
-impl crate::Tx {
-    /// Wayland's compositor-issued token for this shortcut activation. Forward it to
-    /// `AppHandle::activate(token)` to show and focus the quick panel. None on other backends.
-    pub fn activation_token(&self) -> Option<&str> { self.cold().and_then(|cold| cold.shortcut_activation_token.as_deref()) }
+pub(crate) fn hub_register(
+    hub: &crate::app::shell_hooks::ErasedShellCore,
+    trigger: Trigger,
+    named: Option<(String, String)>,
+    handler: crate::app::shell_hooks::ErasedShortcutHandler,
+) -> Result<ShortcutId, ShortcutError> {
+    let hold = matches!(handler, crate::app::shell_hooks::ErasedShortcutHandler::Phase(_));
+    let details = details_for(named, hold);
+    downcast_hub(hub).register(trigger, details, ShortcutHandler::from(handler))
 }
+
+pub(crate) fn hub_unregister(
+    hub: &crate::app::shell_hooks::ErasedShellCore,
+    id: ShortcutId,
+) -> Result<(), ShortcutError> {
+    register_shortcuts();
+    downcast_hub(hub).unregister(id)
+}
+
+pub(crate) fn core_allow_unmodified(hub: &Arc<HubCore>) {
+    register_shortcuts();
+    hub.allow_unmodified();
+}
+
+pub(crate) fn core_owner(hub: &Arc<HubCore>, shortcut: &Shortcut) -> Option<String> {
+    register_shortcuts();
+    hub.owner(shortcut)
+}
+
+pub(crate) fn core_errors(hub: &Arc<HubCore>) -> Vec<ShortcutError> {
+    register_shortcuts();
+    hub.errors()
+}
+
 
 #[cfg(test)]
 pub(crate) use service::shortcuts_hook_registered;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "."]
+mod double_tap_tests_wrap {
+    #[allow(unused_imports)] use rune_el::shortcuts::double_tap::*;
+    #[allow(unused_imports)] use rune_el::shortcuts::double_tap::Effect;
+    #[allow(unused_imports)] use std::time::Duration;
+    #[allow(unused_imports)] use crate::{ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase, DoublePress, KeyPlatform, KeySide, Modifier, PhysicalKeyCode, DEFAULT_DOUBLE_PRESS_INTERVAL};
+    #[allow(unused_imports)] use std::rc::Rc;
+    mod double_tap_tests;
+}
+#[cfg(test)]
+#[path = "."]
+mod hold_tests_wrap {
+    #[allow(unused_imports)] use rune_el::shortcuts::hold::*;
+    #[allow(unused_imports)] use crate::*;
+    #[allow(unused_imports)] use std::rc::Rc;
+    mod hold_tests;
+}
+
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
+pub(crate) fn macos_shortcut_label(shortcut: &Shortcut, name: &str) -> Option<String> {
+    crate::ensure_el_hooks();
+    macos::keycode(name).and_then(|key| layout_macos::label(key, macos::carbon_mods(shortcut)))
+}

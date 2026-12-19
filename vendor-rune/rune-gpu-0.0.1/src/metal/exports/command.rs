@@ -10,9 +10,8 @@ use core::ops::{Range, RangeBounds};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSRange;
-use objc2_metal::{MTLBlitCommandEncoder, MTLEvent, MTLRenderCommandEncoder, MTLScissorRect, MTLViewport};
+use rune_objc::NSRange;
+use rune_objc::metal::{MTLEvent, MTLScissorRect, MTLViewport};
 
 use crate::types::{
     BindGroupLayoutEntry, BufferAddress, BufferAsyncError, BufferSize, BufferTransition, Color,
@@ -204,6 +203,29 @@ impl Hash for CommandEncoder {
     }
 }
 
+const USED_BUFFER_DEDUP_TAIL: usize = 8;
+
+fn push_used_buffer(used_buffers: &Mutex<Vec<Buffer>>, buffer: &Buffer) {
+    let mut used = used_buffers.lock().unwrap_or_else(|e| e.into_inner());
+    let start = used.len().saturating_sub(USED_BUFFER_DEDUP_TAIL);
+    if !used[start..].contains(buffer) {
+        used.push(buffer.clone());
+    }
+}
+
+fn push_used_buffers(used_buffers: &Mutex<Vec<Buffer>>, buffers: &[Buffer]) {
+    if buffers.is_empty() {
+        return;
+    }
+    let mut used = used_buffers.lock().unwrap_or_else(|e| e.into_inner());
+    for buffer in buffers {
+        let start = used.len().saturating_sub(USED_BUFFER_DEDUP_TAIL);
+        if !used[start..].contains(buffer) {
+            used.push(buffer.clone());
+        }
+    }
+}
+
 impl CommandEncoder {
     pub(super) fn new(shared: Arc<super::super::device::Shared>, raw: MetalEncoder) -> Self {
         Self {
@@ -228,29 +250,18 @@ impl CommandEncoder {
         }
     }
 
-    fn check_gpu_buffer(&self, op: &str, buffer: &Buffer) -> bool {
-        if buffer.is_mapped_or_pending() {
-            self.shared.report(
-                crate::types::ErrorFilter::Validation,
-                format!("CommandEncoder::{op}: cannot access a mapped or pending-map buffer on the GPU"),
-            );
-            return false;
-        }
-        self.used_buffers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(buffer.clone());
-        true
+    fn track_buffer(&self, buffer: &Buffer) {
+        push_used_buffer(&self.used_buffers, buffer);
     }
 
     /// Encodes an `MTLSharedEvent` acquire wait before subsequent passes on this encoder.
-    pub fn wait_for_metal_event(&mut self, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+    pub fn wait_for_metal_event(&mut self, event: &MTLEvent, value: u64) {
         if !self.ensure_unlocked("wait_for_metal_event") { return; }
         self.raw.wait_for_event(event, value);
     }
 
     /// Encodes an `MTLSharedEvent` release signal when this encoder's command buffer finishes.
-    pub fn signal_metal_event_on_finish(&mut self, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+    pub fn signal_metal_event_on_finish(&mut self, event: &MTLEvent, value: u64) {
         if !self.ensure_unlocked("signal_metal_event_on_finish") { return; }
         self.raw.signal_on_finish(event, value);
     }
@@ -263,12 +274,9 @@ impl CommandEncoder {
         destination_offset: BufferAddress,
         copy_size: impl Into<Option<BufferAddress>>,
     ) {
-        if !self.ensure_unlocked("copy_buffer_to_buffer")
-            || !self.check_gpu_buffer("copy_buffer_to_buffer", source)
-            || !self.check_gpu_buffer("copy_buffer_to_buffer", destination)
-        {
-            return;
-        }
+        if !self.ensure_unlocked("copy_buffer_to_buffer") { return; }
+        self.track_buffer(source);
+        self.track_buffer(destination);
         let size = copy_size
             .into()
             .unwrap_or_else(|| source.size().saturating_sub(source_offset));
@@ -287,7 +295,7 @@ impl CommandEncoder {
             };
             // SAFETY: caller bounds validated against Metal buffer sizes.
             unsafe {
-                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                blit.copy_from_buffer_to_buffer(
                     &src.raw,
                     source_offset as usize,
                     &dst.raw,
@@ -305,11 +313,8 @@ impl CommandEncoder {
         destination: TexelCopyTextureInfo<&Texture>,
         copy_size: Extent3d,
     ) {
-        if !self.ensure_unlocked("copy_buffer_to_texture")
-            || !self.check_gpu_buffer("copy_buffer_to_texture", source.buffer)
-        {
-            return;
-        }
+        if !self.ensure_unlocked("copy_buffer_to_texture") { return; }
+        self.track_buffer(source.buffer);
         self.raw.copy_buffer_to_texture_direct(
             &source.buffer.raw,
             source.layout,
@@ -327,11 +332,8 @@ impl CommandEncoder {
         destination: TexelCopyBufferInfo<&Buffer>,
         copy_size: Extent3d,
     ) {
-        if !self.ensure_unlocked("copy_texture_to_buffer")
-            || !self.check_gpu_buffer("copy_texture_to_buffer", destination.buffer)
-        {
-            return;
-        }
+        if !self.ensure_unlocked("copy_texture_to_buffer") { return; }
+        self.track_buffer(destination.buffer);
         self.raw.copy_texture_to_buffer_direct(
             &source.texture.raw,
             source.mip_level,
@@ -364,11 +366,8 @@ impl CommandEncoder {
     }
 
     pub fn clear_buffer(&mut self, buffer: &Buffer, offset: BufferAddress, size: Option<BufferAddress>) {
-        if !self.ensure_unlocked("clear_buffer")
-            || !self.check_gpu_buffer("clear_buffer", buffer)
-        {
-            return;
-        }
+        if !self.ensure_unlocked("clear_buffer") { return; }
+        self.track_buffer(buffer);
         let len = size.unwrap_or_else(|| buffer.size().saturating_sub(offset));
         if len == 0 {
             return;
@@ -380,7 +379,7 @@ impl CommandEncoder {
             let Some(blit) = rec.blit("clear_buffer") else {
                 return;
             };
-            blit.fillBuffer_range_value(&raw.raw, NSRange::new(offset as usize, len as usize), 0);
+            blit.fill_buffer(&raw.raw, NSRange::new(offset as usize, len as usize), 0);
             rec.keep([raw as _]);
         });
     }
@@ -406,11 +405,8 @@ impl CommandEncoder {
         destination: &Buffer,
         destination_offset: BufferAddress,
     ) {
-        if !self.ensure_unlocked("resolve_query_set")
-            || !self.check_gpu_buffer("resolve_query_set", destination)
-        {
-            return;
-        }
+        if !self.ensure_unlocked("resolve_query_set") { return; }
+        self.track_buffer(destination);
         let count = query_range.end.saturating_sub(query_range.start);
         if count == 0 || !query_set.raw.raw.is_valid() || !destination.raw.store.is_valid() {
             return;
@@ -469,7 +465,6 @@ impl CommandEncoder {
             );
             return RenderPass {
                 raw: None,
-                shared: Arc::clone(&self.shared),
                 active_pass: None,
                 used_buffers: Arc::clone(&self.used_buffers),
                 _marker: core::marker::PhantomData,
@@ -520,7 +515,6 @@ impl CommandEncoder {
         };
         RenderPass {
             raw: Some(MetalPass::begin_direct(self.raw.rec().clone(), &raw_desc)),
-            shared: Arc::clone(&self.shared),
             active_pass: Some(Arc::clone(&self.active_pass)),
             used_buffers: Arc::clone(&self.used_buffers),
             _marker: core::marker::PhantomData,
@@ -540,7 +534,6 @@ impl CommandEncoder {
             );
             return ComputePass {
                 raw: None,
-                shared: Arc::clone(&self.shared),
                 active_pass: None,
                 used_buffers: Arc::clone(&self.used_buffers),
                 _marker: core::marker::PhantomData,
@@ -555,7 +548,6 @@ impl CommandEncoder {
                 desc.label,
                 ts_writes,
             )),
-            shared: Arc::clone(&self.shared),
             active_pass: Some(Arc::clone(&self.active_pass)),
             used_buffers: Arc::clone(&self.used_buffers),
             _marker: core::marker::PhantomData,
@@ -586,7 +578,6 @@ impl CommandEncoder {
 
 pub struct RenderPass<'a> {
     raw: Option<MetalPass>,
-    shared: Arc<super::super::device::Shared>,
     active_pass: Option<Arc<AtomicBool>>,
     used_buffers: Arc<Mutex<Vec<Buffer>>>,
     _marker: core::marker::PhantomData<&'a mut CommandEncoder>,
@@ -608,26 +599,22 @@ impl RenderPass<'_> {
     pub fn forget_lifetime(mut self) -> RenderPass<'static> {
         RenderPass {
             raw: self.raw.take(),
-            shared: Arc::clone(&self.shared),
             active_pass: self.active_pass.take(),
             used_buffers: Arc::clone(&self.used_buffers),
             _marker: core::marker::PhantomData,
         }
     }
 
-    fn check_buf(&self, op: &str, buffer: &Buffer) -> bool {
-        if buffer.is_mapped_or_pending() {
-            self.shared.report(
-                crate::types::ErrorFilter::Validation,
-                format!("RenderPass::{op}: cannot bind a mapped or pending-map buffer"),
-            );
-            return false;
+    fn track_buffer(&self, buffer: &Buffer) {
+        if self.raw.is_some() {
+            push_used_buffer(&self.used_buffers, buffer);
         }
-        self.used_buffers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(buffer.clone());
-        true
+    }
+
+    fn track_buffers(&self, buffers: &[Buffer]) {
+        if self.raw.is_some() {
+            push_used_buffers(&self.used_buffers, buffers);
+        }
     }
 
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
@@ -638,11 +625,7 @@ impl RenderPass<'_> {
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
         let bg = bind_group.into();
         if let Some(b) = bg {
-            for buf in &b.buffers {
-                if !self.check_buf("set_bind_group", buf) {
-                    return;
-                }
-            }
+            self.track_buffers(&b.buffers);
         }
         if let Some(p) = &mut self.raw {
             let group = bg.and_then(|b| b.raw.as_ref()).map(|g| &g.raw);
@@ -650,13 +633,13 @@ impl RenderPass<'_> {
         }
     }
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'_>) {
-        if !self.check_buf("set_vertex_buffer", buffer_slice.buffer) { return; }
+        self.track_buffer(buffer_slice.buffer);
         if let Some(p) = &mut self.raw {
             p.set_vertex_buffer_raw(slot, Some(&buffer_slice.buffer.raw.store), buffer_slice.offset);
         }
     }
     pub fn set_index_buffer(&mut self, buffer_slice: BufferSlice<'_>, index_format: IndexFormat) {
-        if !self.check_buf("set_index_buffer", buffer_slice.buffer) { return; }
+        self.track_buffer(buffer_slice.buffer);
         if let Some(p) = &mut self.raw {
             p.set_index_buffer_raw(&buffer_slice.buffer.raw.store, index_format, buffer_slice.offset);
         }
@@ -667,21 +650,21 @@ impl RenderPass<'_> {
     pub fn set_blend_constant(&mut self, c: Color) {
         if let Some(p) = &mut self.raw {
             if let Some(enc) = &p.raw {
-                enc.setBlendColorRed_green_blue_alpha(c.r as f32, c.g as f32, c.b as f32, c.a as f32);
+                enc.set_blend_color(c.r as f32, c.g as f32, c.b as f32, c.a as f32);
             }
         }
     }
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
         if let Some(p) = &mut self.raw {
             if let Some(enc) = &p.raw {
-                enc.setScissorRect(MTLScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize });
+                enc.set_scissor_rect(MTLScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize });
             }
         }
     }
     pub fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) {
         if let Some(p) = &mut self.raw {
             if let Some(enc) = &p.raw {
-                enc.setViewport(MTLViewport {
+                enc.set_viewport(MTLViewport {
                     originX: x.into(), originY: y.into(), width: width.into(), height: height.into(),
                     znear: min_depth.into(), zfar: max_depth.into(),
                 });
@@ -690,7 +673,7 @@ impl RenderPass<'_> {
     }
     pub fn set_stencil_reference(&mut self, reference: u32) {
         if let Some(p) = &mut self.raw {
-            if let Some(enc) = &p.raw { enc.setStencilReferenceValue(reference); }
+            if let Some(enc) = &p.raw { enc.set_stencil_reference_value(reference); }
         }
     }
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
@@ -712,7 +695,6 @@ impl RenderPass<'_> {
 
 pub struct ComputePass<'a> {
     raw: Option<MetalComputePass>,
-    shared: Arc<super::super::device::Shared>,
     active_pass: Option<Arc<AtomicBool>>,
     used_buffers: Arc<Mutex<Vec<Buffer>>>,
     _marker: core::marker::PhantomData<&'a mut CommandEncoder>,
@@ -733,26 +715,22 @@ impl ComputePass<'_> {
     pub fn forget_lifetime(mut self) -> ComputePass<'static> {
         ComputePass {
             raw: self.raw.take(),
-            shared: Arc::clone(&self.shared),
             active_pass: self.active_pass.take(),
             used_buffers: Arc::clone(&self.used_buffers),
             _marker: core::marker::PhantomData,
         }
     }
 
-    fn check_buf(&self, op: &str, buffer: &Buffer) -> bool {
-        if buffer.is_mapped_or_pending() {
-            self.shared.report(
-                crate::types::ErrorFilter::Validation,
-                format!("ComputePass::{op}: cannot bind a mapped or pending-map buffer"),
-            );
-            return false;
+    fn track_buffer(&self, buffer: &Buffer) {
+        if self.raw.is_some() {
+            push_used_buffer(&self.used_buffers, buffer);
         }
-        self.used_buffers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(buffer.clone());
-        true
+    }
+
+    fn track_buffers(&self, buffers: &[Buffer]) {
+        if self.raw.is_some() {
+            push_used_buffers(&self.used_buffers, buffers);
+        }
     }
 
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
@@ -763,11 +741,7 @@ impl ComputePass<'_> {
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
         let bg = bind_group.into();
         if let Some(b) = bg {
-            for buf in &b.buffers {
-                if !self.check_buf("set_bind_group", buf) {
-                    return;
-                }
-            }
+            self.track_buffers(&b.buffers);
         }
         if let Some(p) = &mut self.raw {
             let group = bg.and_then(|b| b.raw.as_ref()).map(|g| &g.raw);
@@ -781,7 +755,7 @@ impl ComputePass<'_> {
         if let Some(p) = &mut self.raw { p.dispatch_workgroups_direct(x, y, z); }
     }
     pub fn dispatch_workgroups_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
-        if !self.check_buf("dispatch_workgroups_indirect", indirect_buffer) { return; }
+        self.track_buffer(indirect_buffer);
         if let Some(p) = &mut self.raw {
             p.dispatch_workgroups_indirect_direct(&indirect_buffer.raw, indirect_offset);
         }

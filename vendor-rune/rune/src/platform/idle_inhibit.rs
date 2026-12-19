@@ -12,6 +12,8 @@
 //!      on the shared process-wide worker thread
 //!    - **Linux Wayland:** `zwp_idle_inhibit_manager_v1.create_inhibitor(wl_surface)` via `SharedGlobals`
 //!    - **Linux X11:** D-Bus `org.freedesktop.ScreenSaver.Inhibit` / `UnInhibit` (when `dbus` is enabled)
+//!    - **iOS:** `UIApplication.sharedApplication.idleTimerDisabled` (`ios::IosIdleInhibit`),
+//!      refcounted across `RuneView` instances on the main thread with host baseline restore
 //!    - **Web (`wasm32`):** handled in `platform::web` via the Screen Wake Lock API
 //! 2. **Standalone process-wide RAII leases** ([`KeepAwakeGuard`] + [`KeepAwakeScope`]):
 //!    acquirable from any thread with or without a running [`App`](crate::App), surviving hidden,
@@ -23,6 +25,8 @@
 //!      [`KeepAwakeError::Unsupported`].
 
 mod guard;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) mod ios;
 #[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
 pub(crate) mod linux;
 pub(crate) mod machine;
@@ -32,7 +36,7 @@ pub(crate) mod macos;
 mod wayland;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod win32;
-#[cfg(all(target_os = "linux", feature = "dbus", x11))]
+#[cfg(all(target_os = "linux", feature = "dbus", feature = "x11"))]
 mod x11;
 
 pub use guard::{KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported};
@@ -52,7 +56,7 @@ enum PlatformGuard {
     Win32(win32::Win32Guard),
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     Wayland(wayland::WaylandGuard),
-    #[cfg(all(target_os = "linux", feature = "dbus", x11))]
+    #[cfg(all(target_os = "linux", feature = "dbus", feature = "x11"))]
     X11(x11::X11Guard),
 }
 
@@ -176,14 +180,14 @@ fn acquire_platform(
                 .map(PlatformGuard::Wayland)
                 .map_err(str::to_owned);
         }
-        #[cfg(all(target_os = "linux", feature = "dbus", x11))]
+        #[cfg(all(target_os = "linux", feature = "dbus", feature = "x11"))]
         {
-            let app = crate::tooling::app_id().unwrap_or("rune");
+            let app = crate::app::app_id().unwrap_or("rune");
             return x11::X11Guard::acquire(app, reason)
                 .map(PlatformGuard::X11)
                 .map_err(str::to_owned);
         }
-        #[cfg(not(all(target_os = "linux", feature = "dbus", x11)))]
+        #[cfg(not(all(target_os = "linux", feature = "dbus", feature = "x11")))]
         {
             let _ = (window, reason);
             return Ok(PlatformGuard::None);

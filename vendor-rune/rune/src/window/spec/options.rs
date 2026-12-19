@@ -665,7 +665,7 @@ pub(crate) fn sanitize_aspect_ratio(ratio: Option<(f32, f32)>) -> Option<(f32, f
 /// Normalizes a represented-file path so empty paths clear the represented file, matching AppKit's
 /// `NSWindow.representedFilename = ""` semantics.
 pub(crate) fn normalize_represented_file(path: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
-    path.filter(|p| !p.as_os_str().is_empty())
+    rune_el::runtime_pods::window::normalize_represented_file(path)
 }
 
 /// Normalizes a per-window desktop application id: trims surrounding whitespace and turns empty
@@ -686,7 +686,7 @@ pub(crate) fn effective_app_id<'a>(window: Option<&'a str>, process: Option<&'a 
 pub(crate) fn apply_unix_app_id(mut attrs: winit::window::WindowAttributes, window: Option<&str>, process: Option<&str>) -> winit::window::WindowAttributes {
     if let Some(id) = effective_app_id(window, process) {
         attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         { attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, id, id); }
     }
     attrs

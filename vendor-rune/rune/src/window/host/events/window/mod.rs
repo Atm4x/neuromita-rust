@@ -18,6 +18,9 @@ mod geometry_tests;
 #[path = "ime_tests.rs"]
 mod ime_tests;
 mod pointer;
+#[cfg(test)]
+#[path = "pointer_tests.rs"]
+mod pointer_tests;
 
 /// Whether `handle_window_event` defers `note_input_now`, `timer_frame.no_longer_quiet`, and
 /// `loop_frame.touched` until the event's handler confirms a redraw is needed.
@@ -430,6 +433,7 @@ impl Host {
             }
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
             WindowEvent::CursorLeft { .. } => self.on_cursor_left(),
+            WindowEvent::CaptureLost => self.on_capture_lost(),
             WindowEvent::Touch(touch) => self.on_touch(touch, event_loop),
             WindowEvent::MouseInput { state, button, .. }
                 if self.app.rt().diverts_pointer_input() =>
@@ -497,17 +501,19 @@ impl Host {
         if (outcome.sync_host || is_left)
             && let Some(l) = self.win.as_mut()
         {
-            let rt = self.app.rt_mut();
-            if let Some(action) = rt.take_titlebar_action() {
-                l.run_titlebar_action(rt, action);
+            if let Some(action) = self.app.rt_mut().take_titlebar_action()
+                && l.run_titlebar_action(self.app.rt_mut(), action)
+            {
+                finish_host_titlebar_action(&mut *self.app, action);
             }
-            if let Some(edge) = rt.take_window_resize_drag()
+            if let Some(edge) = self.app.rt_mut().take_window_resize_drag()
                 && l.drag_resize_window(edge)
             {
-                rt.cancel_pointer();
+                cancel_os_grab_pointer(&mut *self.app);
             }
             if can_sync_cursor {
                 let focused = l.window.has_focus();
+                let rt = self.app.rt_mut();
                 l.apply_pointer_lock_core(rt, focused);
                 l.apply_cursor_core(rt, focused);
             }
@@ -568,10 +574,9 @@ impl Host {
                 // Vendored winit updates `preferred_theme` in `set_theme`, so `WM_SETTINGCHANGE`
                 // skips overridden windows; keep the restore in case a queued `ThemeChanged`
                 // raced `set_theme`.
-                if let Some(explicit) = self
-                    .color_scheme
-                    .effective_for_window(crate::window::app_color_scheme())
-                    .winit_theme()
+                if let Some(explicit) = crate::window::color_scheme::winit_theme(
+                    self.color_scheme.effective_for_window(crate::window::app_color_scheme()),
+                )
                 {
                     l.window.set_theme(Some(explicit));
                 }

@@ -10,7 +10,7 @@ fn alt_key(k: Key) -> KeyEvent {
     KeyEvent { key: k, mods: Mods { alt: true, ..Mods::default() } }
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, k: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, k: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == k {
         return Some(v);
     }
@@ -489,7 +489,6 @@ fn keyboard_cross_group_move_skips_locked_restores_origin_and_uses_custom_announ
         SortableAnnouncement::Cancelled { label, group, position, total, .. } => {
             format!("CANCEL:{label}:{}:{position}/{total}", group.unwrap_or("-"))
         }
-        _ => String::new(),
     });
     let mut st = SortableState::new().announcement_formatter_fn(custom);
     assert_eq!(st, st.clone());
@@ -847,4 +846,105 @@ fn auto_scroll_tick_in_groups_revalidates_locks_before_clock_init_and_zero_delta
             origin_index: 0,
         }]
     );
+}
+
+#[test]
+fn step_keyboard_and_announcements_handle_huge_counts_in_o_groups() {
+    let groups = vec![
+        SortableGroupBounds::new("a", usize::MAX),
+        SortableGroupBounds::new("locked", usize::MAX).locked(true),
+        SortableGroupBounds::new("b", usize::MAX),
+        SortableGroupBounds::new("collapsed", usize::MAX).collapsed(true),
+    ];
+    assert_eq!(
+        step_keyboard_in_groups(&groups, Some("a"), Some("a"), 0, isize::MAX),
+        Some(SortableTarget::header("collapsed", usize::MAX))
+    );
+    assert_eq!(
+        step_keyboard_in_groups(&groups, Some("a"), Some("collapsed"), usize::MAX, isize::MIN),
+        Some(SortableTarget::gap(Some("a".into()), 0))
+    );
+    assert_eq!(
+        step_keyboard_in_groups(&groups, Some("a"), Some("a"), usize::MAX - 1, 1),
+        Some(SortableTarget::gap(Some("b".into()), 0))
+    );
+    assert_eq!(
+        step_keyboard_in_groups(&groups, Some("a"), Some("b"), 0, -1),
+        Some(SortableTarget::gap(Some("a".into()), usize::MAX - 1))
+    );
+    assert_eq!(
+        step_keyboard_in_groups(&groups, Some("a"), Some("b"), usize::MAX, 1),
+        Some(SortableTarget::header("collapsed", usize::MAX))
+    );
+    assert_eq!(
+        step_keyboard_in_groups(&groups, Some("a"), Some("b"), usize::MAX, 0),
+        Some(SortableTarget::gap(Some("b".into()), usize::MAX))
+    );
+    assert_eq!(step_keyboard_in_groups(&groups, Some("locked"), Some("locked"), 0, 1), None);
+    assert_eq!(step_keyboard_in_groups(&groups, Some("a"), None, 0, 1), None);
+
+    let mut st = SortableState::new();
+    assert!(st.handle_key_in_groups(&key(Key::Enter), "x", "Item", "a", 0, &groups).0);
+    let (h, fx) = st.handle_key_in_groups(&key(Key::End), "x", "Item", "a", 0, &groups);
+    assert!(h && !fx.is_empty());
+    assert_eq!(st.target(), Some(SortableTarget::header("collapsed", usize::MAX)));
+    let (h, fx) = st.handle_key_in_groups(&key(Key::Enter), "x", "Item", "a", 0, &groups);
+    assert!(h && fx.into_iter().any(|e| matches!(e, SortableEffect::CommitMove(_))));
+
+    let mut flat = SortableState::new();
+    assert!(flat.handle_key(&key(Key::Enter), "x", "Item", None, 0, usize::MAX).0);
+    assert!(flat.handle_key(&key(Key::End), "x", "Item", None, 0, usize::MAX).0);
+    assert_eq!(flat.target(), Some(SortableTarget::gap(None, usize::MAX - 1)));
+    assert!(flat.handle_key(&key(Key::Home), "x", "Item", None, 0, usize::MAX).0);
+    assert_eq!(flat.target(), Some(SortableTarget::gap(None, 0)));
+}
+
+#[test]
+fn sortable_pointer_and_auto_scroll_guard_non_finite_and_negative_inputs() {
+    let items = flat_items();
+    let mut st = SortableState::new();
+
+    st.step(SortableEvent::PointerDown {
+        item_ids: vec!["a".into()],
+        group: None,
+        index: 0,
+        pointer: [f32::NAN, 10.0],
+        scroll_offset: f32::NAN,
+    });
+    assert_eq!((st.phase(), st.scroll_offset), (&SortablePhase::Idle, 0.0));
+
+    st.step(SortableEvent::PointerDown {
+        item_ids: vec!["a".into()],
+        group: None,
+        index: 0,
+        pointer: [10.0, f32::INFINITY],
+        scroll_offset: -25.0,
+    });
+    assert_eq!((st.phase(), st.scroll_offset), (&SortablePhase::Idle, 0.0));
+
+    st.step(SortableEvent::PointerDown {
+        item_ids: vec!["a".into()],
+        group: None,
+        index: 0,
+        pointer: [10.0, 10.0],
+        scroll_offset: -5.0,
+    });
+    assert_eq!(st.scroll_offset, 0.0);
+    st.step(SortableEvent::PointerMove { pointer: [f32::NAN, 200.0], items: &items, scroll_offset: f32::INFINITY });
+    assert!(!st.is_dragging() && st.scroll_offset == 0.0);
+
+    st.step(SortableEvent::PointerMove { pointer: [10.0, 155.0], items: &items, scroll_offset: 10.0 });
+    assert!(st.is_dragging());
+    let before = st.phase().clone();
+    st.step(SortableEvent::PointerMove { pointer: [10.0, f32::NEG_INFINITY], items: &items, scroll_offset: -10.0 });
+    assert_eq!((st.phase(), st.scroll_offset), (&before, 0.0));
+
+    let tick = |st: &mut SortableState, now: f64| {
+        st.step(SortableEvent::AutoScrollTick { now, viewport_start: 0.0, viewport_extent: 160.0, max_scroll: 200.0, items: &items })
+    };
+    assert!(tick(&mut st, f64::NAN).is_empty());
+    assert!(tick(&mut st, 1.0).is_empty());
+    assert!(tick(&mut st, f64::INFINITY).is_empty());
+    let fx: Vec<_> = tick(&mut st, 1.05).into_iter().collect();
+    assert!(matches!(fx.as_slice(), [SortableEffect::ScrollTo(off)] if off.is_finite() && *off > 0.0));
 }

@@ -26,6 +26,11 @@ pub(crate) mod transport;
 pub(crate) mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+    any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test),
+))]
+pub(crate) mod desktop_host;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) mod mobile;
@@ -55,8 +60,17 @@ pub(crate) const PROTOCOL_VERSION: u32 = 2;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const RUNE_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Rune git revision captured at compile time (empty when built outside git/Cargo git checkout).
+#[cfg(feature = "devtools")]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) const RUNE_BUILD_REV: &str = env!("RUNE_BUILD_REV");
+pub(crate) const RUNE_BUILD_REV: &str = rune_preview::RUNE_BUILD_REV;
+/// Rune git revision captured at compile time (empty unless `RUNE_BUILD_REV` is set in the
+/// build environment when `devtools` is disabled).
+#[cfg(not(feature = "devtools"))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const RUNE_BUILD_REV: &str = match option_env!("RUNE_BUILD_REV") {
+    Some(rev) => rev,
+    None => "",
+};
 /// Maximum byte length of a single newline-delimited JSON-RPC request line (1 MiB).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -220,7 +234,7 @@ pub(crate) struct VirtualClock {
     pending_dt: f64,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
+#[allow(dead_code)]
 impl VirtualClock {
     /// Whether this window is currently driven by manual virtual clock steps instead of wall time.
     #[inline]
@@ -274,7 +288,7 @@ impl VirtualClock {
 }
 
 /// Per-window state maintained for live inspector socket commands (`Host::inspect`).
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
+#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub(crate) struct HostInspectState {
     pub(crate) last_down: (f32, f32),
@@ -291,7 +305,7 @@ pub(crate) struct HostInspectState {
     pub(crate) offscreen_presents: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
+#[allow(dead_code)]
 impl HostInspectState {
     #[inline]
     pub(crate) const fn virtual_clock_enabled(&self) -> bool {
@@ -338,10 +352,11 @@ mod live_helpers {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use serde_json::json;
+    use rune_json::json;
 
     use crate::frame::capture::{CaptureKind, CapturedData};
     use crate::runtime::RuntimeCore;
+    use crate::tooling::PreferPrefsExt;
 
     use super::protocol::{ERR_GUARD_REQUIRED, ERR_RECORDING, WaitCondition};
     use super::query::AppearancePatch;
@@ -387,7 +402,7 @@ mod live_helpers {
             window: &str,
             width: f32,
             height: f32,
-        ) -> serde_json::Value {
+        ) -> rune_json::Value {
             json!({ "frame": frame, "window": window, "width": width, "height": height, "presented": false })
         }
 

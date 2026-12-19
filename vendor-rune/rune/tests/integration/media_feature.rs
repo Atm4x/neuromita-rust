@@ -1,8 +1,9 @@
 //! Compile and manifest guards for Rune's default-on `media` feature:
 //! - Default builds keep `rune-media`, `NativeSurface`, `Player`, `El::native_surface`, and
 //!   `El::video` enabled with zero breaking changes.
-//! - Opting out via `default-features = false` omits `rune-media` from both `rune` and
-//!   `rune-render` (including when `metal-backend` is enabled), while preserving `SurfaceFit`,
+//! - `rune-render` never depends on `rune-media` (it exposes a `media = []` hook seam so both
+//!   crates compile in parallel), and opting out via `default-features = false` omits `rune-media`
+//!   from `rune` (including when `metal-backend` is enabled), while preserving `SurfaceFit`,
 //!   `SurfacePlace`, `ColorInfo`, `capture_color_info`, `El::pixels_fit`, `El::surface_anchor`,
 //!   `El::surface_unscaled`, and the `El`/`Tx` size contracts.
 
@@ -20,8 +21,8 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
     .expect("read crates/rune-render/Cargo.toml");
 
     assert!(
-        rune_manifest.contains(r#"media = ["dep:rune-media", "rune-render/media"]"#),
-        "rune must define media feature enabling dep:rune-media and rune-render/media"
+        rune_manifest.contains(r#"media = ["full-runtime", "dep:rune-media", "rune-render/media", "rune-el/media", "rune-runtime/media"]"#),
+        "rune must define media feature enabling full-runtime, dep:rune-media, rune-render/media, and rune-el/media"
     );
 
     let rune_default = rune_manifest
@@ -61,7 +62,7 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         "macos-media must imply media and use weak rune-media?/macos-media"
     );
     assert!(
-        rune_manifest.contains(r#"web-video = ["media", "rune-media?/web-video"]"#),
+        rune_manifest.contains(r#"web-video = ["media", "rune-media?/web-video", "rune-runtime/web-video"]"#),
         "web-video must imply media and use weak rune-media?/web-video"
     );
     assert!(
@@ -74,8 +75,8 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
     );
 
     assert!(
-        render_manifest.contains(r#"media = ["dep:rune-media"]"#),
-        "rune-render must define media feature enabling dep:rune-media"
+        render_manifest.lines().any(|line| line.trim() == "media = []"),
+        "rune-render must define media = [] with zero rune-media dependency"
     );
     let render_default = render_manifest
         .lines()
@@ -85,22 +86,24 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         render_default.contains(r#""media""#),
         "media must stay enabled by default in crates/rune-render/Cargo.toml: {render_default}"
     );
-    let render_media_dep = render_manifest
-        .lines()
-        .find(|line| line.trim_start().starts_with("rune-media = {"))
-        .expect("crates/rune-render/Cargo.toml must declare rune-media dependency");
     assert!(
-        render_media_dep.contains("optional = true"),
-        "rune-media must be optional in crates/rune-render/Cargo.toml: {render_media_dep}"
+        !render_default.contains("rune-media"),
+        "crates/rune-render/Cargo.toml default must not reference rune-media: {render_default}"
+    );
+    assert!(
+        !render_manifest
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .any(|line| line.contains("rune-media")),
+        "crates/rune-render/Cargo.toml must have zero non-comment rune-media references"
     );
     let render_metal = render_manifest
         .lines()
         .find(|line| line.trim_start().starts_with("metal-backend = ["))
         .expect("crates/rune-render/Cargo.toml must define metal-backend feature");
     assert!(
-        render_metal.contains(r#""rune-media?/metal-backend""#)
-            && !render_metal.contains(r#""rune-media/metal-backend""#),
-        "rune-render metal-backend must use weak rune-media?/metal-backend: {render_metal}"
+        !render_metal.contains("rune-media"),
+        "rune-render metal-backend must not reference rune-media: {render_metal}"
     );
 }
 
@@ -288,4 +291,49 @@ fn media_feature_reexports_timeline_audio_clock_frame_thumbnail_and_voice_helper
     assert_ne!(TypeId::of::<TrackId>(), TypeId::of::<AudioTrackId>());
     assert_eq!(TypeId::of::<AudioTrackId>(), TypeId::of::<rune::media::TrackId>());
     assert_eq!(TypeId::of::<AudioTrackId>(), TypeId::of::<rune::media::audio::TrackId>());
+}
+
+#[test]
+fn apple_gpu_backend_features_stay_default_on_and_docs_match_contract() {
+    let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/rune/Cargo.toml");
+    let gpu_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-gpu/Cargo.toml"
+    ))
+    .expect("read crates/rune-gpu/Cargo.toml");
+
+    for (name, manifest) in [
+        ("crates/rune/Cargo.toml", &rune_manifest),
+        ("crates/rune-gpu/Cargo.toml", &gpu_manifest),
+    ] {
+        let default_line = manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("default = ["))
+            .unwrap_or_else(|| panic!("{name} must define default features"));
+        assert!(
+            default_line.contains(r#""metal-backend""#),
+            "metal-backend must stay enabled in default in {name}: {default_line}"
+        );
+        assert!(
+            !default_line.contains(r#""wgpu-metal-fallback""#),
+            "retired no-op wgpu-metal-fallback must stay out of default in {name}: {default_line}"
+        );
+        assert!(
+            !manifest.contains("default-features = false` draws with wgpu")
+                && !manifest.contains("default-features = false draws with wgpu"),
+            "{name} must not contain stale 'default-features = false draws with wgpu' wording"
+        );
+    }
+
+    if let Ok(pages) = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../site/src/pages.tsx"
+    )) {
+        assert!(
+            !pages.contains("default-features = false</code> draws with wgpu")
+                && !pages.contains("default-features = false draws with wgpu"),
+            "site/src/pages.tsx must not contain stale 'default-features = false draws with wgpu' wording"
+        );
+    }
 }

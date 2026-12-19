@@ -4,9 +4,7 @@ use super::Painter;
 use super::segments::{centres, row_segments};
 use super::super::blend;
 use super::super::shade::Clip;
-use crate::render::Instance;
-use crate::render::instance::shader_consts;
-use crate::render::variant::LCD_MEAN_EPSILON;
+use rune_paint::{Instance, LCD_MEAN_EPSILON, shader_consts};
 
 /// Number of distinct sums for a raw `(r, g, b)` LCD subpixel byte triplet (`0..=765`).
 pub(in super::super) const LCD_MEAN_ENTRIES: usize = 255 * 3 + 1;
@@ -113,8 +111,8 @@ impl Painter<'_, '_> {
     pub(super) fn glyph(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         if i.radii[3] > 0.0 { return self.outline(i, r, clip); }
         let Some(mask) = self.scene.glyph_pages.get(i.params[2] as usize).map(std::borrow::Cow::as_ref) else { return };
-        let side = crate::text::ATLAS_SIZE as i32;
-        let rows = (mask.len() / crate::text::ATLAS_SIZE as usize) as i32;
+        let side = rune_paint::ATLAS_SIZE as i32;
+        let rows = (mask.len() / rune_paint::ATLAS_SIZE as usize) as i32;
         let load = |x: i32, y: i32| -> u8 { if x < 0 || y < 0 || x >= side || y >= rows { 0 } else { mask[(y * side + x) as usize] } };
         let e = i.params[3];
         let turn = i.params[0];
@@ -304,7 +302,8 @@ impl Painter<'_, '_> {
             (mean, kc)
         };
         if by_channel {
-            if mean < LCD_MEAN_EPSILON {
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            if !(mean >= LCD_MEAN_EPSILON) {
                 return 1;
             }
             let f = i.fill.map(|v| v * a);
@@ -332,7 +331,7 @@ impl Painter<'_, '_> {
         let e = i.params[3];
         let bgr = mode == shader_consts::OUTLINE_MODE_BGR;
         let subpixel = (mode == shader_consts::OUTLINE_MODE_RGB || bgr) && self.scene.lcd && self.depth == 0;
-        let cover = |local: [f32; 2]| crate::text::outline::coverage(store, rec, hint, local, i.radii[2], radius, hw);
+        let cover = |local: [f32; 2]| rune_text::outline::coverage(store, rec, hint, local, i.radii[2], radius, hw);
         let segs = self.segments(r, None, clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
@@ -348,7 +347,8 @@ impl Painter<'_, '_> {
                     let third = dir * 2.0 * hw / shader_consts::OUTLINE_SUBPIXEL_STRIDE;
                     let c3 = [cover([local[0] - third, local[1]]), cover(local), cover([local[0] + third, local[1]])];
                     let mean = ((c3[0] + c3[1] + c3[2]) / shader_consts::OUTLINE_SUBPIXEL_STRIDE).powf(e);
-                    if mean < LCD_MEAN_EPSILON { continue; }
+                    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                    if !(mean >= LCD_MEAN_EPSILON) { continue; }
                     let kc = c3.map(|v| v.powf(e));
                     let f = i.fill.map(|v| v * a);
                     self.surface.blend_lcd(x, y, [f[0] * kc[0], f[1] * kc[1], f[2] * kc[2], f[3] * mean], kc.map(|v| f[3] * v));

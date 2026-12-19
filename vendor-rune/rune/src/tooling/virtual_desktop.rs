@@ -24,7 +24,7 @@ mod window;
 use composite::Slot;
 pub(crate) use frames::run;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] pub(crate) use overlay::DesktopOverlay;
-pub(crate) use window::{Changes, Member, Window};
+pub(crate) use window::{AnyWindowSpecDesktopExt, Changes, Member, Window};
 
 /// Bound on rounds of windows asking things of each other within one frame.
 const PASSES: usize = 8;
@@ -128,7 +128,7 @@ impl Desk {
         self.z.retain(|&j| j != i);
         self.z.push(i);
         let members = &self.members;
-        self.z.sort_by_key(|&j| members[j].z_rank());
+        rune_core::sort::sort_by_u64_key_stable(&mut self.z, |&j| u64::from(members[j].z_rank()));
     }
 
     /// The window that gets the keyboard when no window asks for it: the topmost visible one
@@ -205,7 +205,9 @@ impl Desk {
                 self.opened_on_frame.push(opened_on_frame);
                 self.z.push(idx);
                 let members = &self.members;
-                self.z.sort_by_key(|&j| members[j].z_rank());
+                rune_core::sort::sort_by_u64_key_stable(&mut self.z, |&j| {
+                    u64::from(members[j].z_rank())
+                });
                 if is_target { *selected = Some(idx); }
                 if visible {
                     self.front(idx);

@@ -1,12 +1,14 @@
 //! The glyph atlas: shelf-packed greyscale pages of glyph and icon masks, aged and evicted by
 //! use, and the quads that sample them.
 
+pub(crate) mod cache_gauge;
 pub(crate) mod fill;
 #[doc(hidden)]
 pub mod fill_bench;
 pub(crate) mod glyph_emit;
-pub(crate) mod path_emit;
 pub mod mask_cache;
+pub(crate) mod path_emit;
+pub(crate) mod place;
 mod shelf;
 mod sparse;
 #[cfg(test)]
@@ -21,7 +23,7 @@ use shelf::Shelf;
 pub use sparse::AtlasBacking;
 use sparse::{SparsePage, clamp_rows, mark_dirty, union_rows};
 
-pub const ATLAS_SIZE: u32 = 2048;
+pub use rune_paint::atlas::ATLAS_SIZE;
 /// Monotonic unique identity generator for each [`Atlas`] instance (`0` is reserved as unowned).
 static NEXT_ATLAS_OWNER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// Initial CPU backing rows allocated on a glyph atlas page's first mask (2048 × 128 = 256 KiB);
@@ -646,21 +648,17 @@ impl Atlas {
     }
 }
 
-impl TextSystem {
-    /// Like [`Self::emit_key`], excluding single-page atlas evictions and overflow-page additions
-    /// so callers tracking per-page generations (`PaintKeep`) invalidate only subtrees on evicted
-    /// pages instead of turning caching off window-wide.
-    #[doc(hidden)]
-    pub fn emit_key_global(&self) -> u64 {
+impl crate::raster::RasterState {
+    pub(crate) fn emit_key_global(&self, atlas: &Atlas, smoothing: FontSmoothing, shaped_epoch: u64) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rune_motion::Fx::default();
         (
-            self.atlas.global_clock(),
+            atlas.global_clock(),
             self.color_epoch,
-            self.shaped_epoch,
-            self.smoothing,
+            shaped_epoch,
+            smoothing,
             self.apple.pipeline(),
-            self.atlas.lcd,
+            atlas.lcd,
             self.subpixel_order(),
             self.outline_gliding,
         )
@@ -670,19 +668,15 @@ impl TextSystem {
         h.finish()
     }
 
-    /// Like [`Self::emit_key_global`], omitting `color_epoch` for pure alpha-mask caches
-    /// (`TextQuads`) that never store colour glyphs (`q.color != 0`) and validate per-page
-    /// generations separately.
-    #[doc(hidden)]
-    pub fn emit_key_alpha_atlas(&self) -> u64 {
+    pub(crate) fn emit_key_alpha_atlas(&self, atlas: &Atlas, smoothing: FontSmoothing, shaped_epoch: u64) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rune_motion::Fx::default();
         (
-            self.atlas.global_clock(),
-            self.shaped_epoch,
-            self.smoothing,
+            atlas.global_clock(),
+            shaped_epoch,
+            smoothing,
             self.apple.pipeline(),
-            self.atlas.lcd,
+            atlas.lcd,
             self.subpixel_order(),
             self.outline_gliding,
         )

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::app::{Shared, SharedCore, WindowRequest, WindowRequests};
 use crate::compose::Compositor;
@@ -10,7 +10,8 @@ use crate::desktop::Slot;
 use crate::desktop::displays::VirtualDesktop;
 use crate::frame::encoded::{FrameReports, OnFrameEncoded};
 use crate::render::{Gpu, Renderer};
-use crate::runtime::{AppDriver, Env, HostRuntime, RuntimeCore, SharedWindowDefaults};
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults};
+use crate::runtime::{AppDriver, Env, RuntimeCore};
 #[cfg(test)]
 use crate::runtime::Runtime;
 use crate::time::Instant;
@@ -19,6 +20,10 @@ use crate::window::Life;
 use crate::{WindowHandle, WindowSpec};
 
 mod member;
+mod spec;
+pub(crate) use spec::AnyWindowSpecDesktopExt;
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
+pub(super) use spec::ErasedDesktopApp;
 
 /// Corner radius of a titled window, in points.
 const RADIUS: f32 = 10.0;
@@ -345,6 +350,7 @@ impl Window {
         Self::try_new(spec, handle, args, selected, main, scale).unwrap()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn try_new<S: 'static>(spec: WindowSpec<S>, handle: Option<WindowHandle>, args: &Args, selected: bool, main: bool, scale: f32) -> Result<Self, crate::tooling::StartError> {
         let WindowSpec { key, mut app, mut options, .. } = spec;
         if let Some(after) = options.apply_pending_extra(
@@ -584,7 +590,7 @@ impl Window {
         if let Some(d) = desktop.displays.iter().find(|d| d.id == display) {
             self.visible = d.frame.map(|v| v as f32);
         }
-        let record = json!({ "t": t, "window": self.key, "display": display, "frame": frame });
+        let record = json!({ "t": t, "window": &self.key, "display": display, "frame": frame });
         println!("rune-placed {record}");
         self.placed = Some(record);
         self.position = None;

@@ -17,6 +17,7 @@ use crate::window::chrome::{self, sync_chrome_core, sync_platform_core};
 use crate::window::chrome::mac;
 use crate::window::file_drop::{FileDrop, FileStep};
 use crate::window::keys::map_mods;
+use crate::window::shell_hooks::ShortcutsGuard;
 use crate::window::state::{Cover, RestEvent, ResumeAction, resume_action};
 #[cfg(not(target_os = "macos"))]
 use crate::window::surface::RedrawEvent;
@@ -118,14 +119,15 @@ impl Host {
         // cannot take quiet-timer, loop-only, macOS satisfied-paint, or stale handover skips.
         self.idle = false;
         if let Some(l) = self.win.as_mut() {
-            let rt = self.app.rt_mut();
-            if let Some(action) = rt.take_titlebar_action() {
-                l.run_titlebar_action(rt, action);
+            if let Some(action) = self.app.rt_mut().take_titlebar_action()
+                && l.run_titlebar_action(self.app.rt_mut(), action)
+            {
+                finish_host_titlebar_action(&mut *self.app, action);
             }
-            if let Some(edge) = rt.take_window_resize_drag()
+            if let Some(edge) = self.app.rt_mut().take_window_resize_drag()
                 && l.drag_resize_window(edge)
             {
-                rt.cancel_pointer();
+                cancel_os_grab_pointer(&mut *self.app);
             }
             crate::window::Presented::invalidate(&mut l.presented);
             l.timer_frame.no_longer_quiet();
@@ -178,9 +180,49 @@ impl Host {
 
 /// Runs the updates queued before launch with `run`, as the host `shortcuts` guards, as every
 /// later drain does, so an activation queued before launch runs in its place among them.
-pub(in crate::window) fn startup_updates<S: 'static>(shared: &Shared<S>, shortcuts: &crate::shortcuts::Guard, run: impl FnMut(crate::app::Update<S>)) {
+pub(in crate::window) fn startup_updates<S: 'static>(shared: &Shared<S>, shortcuts: &ShortcutsGuard, run: impl FnMut(crate::app::Update<S>)) {
     let _receiving = shortcuts.receiving();
     shared.take_updates().into_iter().for_each(run);
+}
+
+/// Cancels all active touchscreen contacts before cancelling pointer capture when an OS-level grab
+/// (window drag, resize, or system window menu) takes over, so `RuntimeCore::touching()` cannot
+/// stay stuck `true` and suppress subsequent mouse input.
+pub(in crate::window) fn cancel_os_grab_pointer(app: &mut dyn WindowApp) {
+    if app.rt().touching() {
+        app.driver(|rt, driver| rt.cancel_touch(driver));
+    }
+    app.rt_mut().cancel_pointer();
+}
+
+/// Cancels active touch and pointer state for an OS-level grab and immediately pushes the updated
+/// OS cursor onto `win`.
+pub(in crate::window) fn finish_os_grab(app: &mut dyn WindowApp, win: &mut Win) {
+    cancel_os_grab_pointer(app);
+    let focused = win.window.has_focus();
+    win.apply_cursor_core(app.rt(), focused);
+}
+
+/// Releases host-side pointer and touch state after an OS window drag starts so a swallowed
+/// button-up or touch-end cannot leave contacts, buttons, or captures stuck. Cancels touch and
+/// pointer outright when any touch contact or element pointer interaction is active; on a bare
+/// mouse titlebar drag, releases via `release_off_plane(Primary)` so `buttons_down` and hover
+/// clear while keeping `TitlebarPress::Armed(Pair)` intact for double-click zoom. Leaves
+/// `TitlebarAction::DoubleClick` untouched. Returns `true` when `action` was
+/// `TitlebarAction::Drag`.
+pub(in crate::window) fn finish_host_titlebar_action(
+    app: &mut dyn WindowApp,
+    action: crate::runtime::TitlebarAction,
+) -> bool {
+    if action != crate::runtime::TitlebarAction::Drag {
+        return false;
+    }
+    if app.rt().touching() || app.rt().has_active_pointer_interaction() {
+        cancel_os_grab_pointer(app);
+    } else if app.rt().any_button_down() {
+        let _ = app.release_off_plane(crate::PointerButton::Primary);
+    }
+    true
 }
 
 /// Logical-point deadzone for pure-hover subpixel jitter while a viewport is actively scrolling
@@ -264,7 +306,7 @@ pub(super) fn cursor_moved_core(
     loop_frame: &mut crate::window::surface::LoopFrame,
     x: f32,
     y: f32,
-) -> (bool, Option<crate::drag_out::DragOutStart>) {
+) -> (bool, Option<rune_transfer::drag_out::DragOutStart>) {
     let window_id = app.rt().residency_window_id();
     if is_subpixel_scroll_hover_jitter(app.rt(), x, y) {
         SUPPRESSED_SCROLL_HOVER.with(|c| c.set(Some((window_id, x, y))));
@@ -289,7 +331,7 @@ pub(super) fn cursor_moved_physical_core(
     loop_frame: &mut crate::window::surface::LoopFrame,
     px: f64,
     py: f64,
-) -> (bool, Option<crate::drag_out::DragOutStart>) {
+) -> (bool, Option<rune_transfer::drag_out::DragOutStart>) {
     let Some((x, y)) = app.map_physical_point(px, py) else {
         clear_suppressed_scroll_hover(app.rt().residency_window_id());
         let redraw = app.rt_mut().observe_pointer_leave();

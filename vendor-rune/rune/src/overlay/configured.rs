@@ -27,7 +27,7 @@ impl<T: 'static> OverlaySpec<T> {
     /// non-interactive) and default runtime/platform options.
     pub fn new(name: &'static str, size: (f32, f32), view: fn(&T, &mut Cx<T>) -> El) -> Self {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        crate::runtime::hooks::register_overlay();
+        crate::overlay::runtime_hooks::register_overlay();
         Self {
             name, size, edge: ScreenEdge::Top, margin: 0.0, align: Align::Center, inset: 0.0, interactive: false, view,
             options: OverlayOptions::default(), on_key: None, on_created: None, on_availability: None, poll: None, compositor: None,
@@ -292,7 +292,7 @@ impl<T: 'static> OverlaySpec<T> {
         /// [`ExclusiveZone::Reserve`](crate::ExclusiveZone::Reserve) (positive zone), overlay-local
         /// holes are ignored while `bands` still apply. Ignored on other platforms.
         outside_hole_frame(frame: crate::OutsideHoleFrame) => outside_hole_frame;
-        /// Named review states, as [`AppSpec::scenes`](crate::tooling::AppSpec::scenes):
+        /// Named review states, as [`AppSpec::scenes`](crate::app::AppSpec::scenes):
         /// `--window <overlay key> --scene NAME` shows the overlay with this state applied before its
         /// first frame.
         scenes(scenes: &'static [(&'static str, fn(&mut T))]) => scenes;
@@ -316,7 +316,7 @@ impl<T: 'static> OverlaySpec<T> {
     ///     .on_field_menu(|_: &mut (), _req: FieldMenuRequest, _tx: &mut Tx| {});
     /// ```
     #[inline]
-    pub fn on_field_menu(mut self, f: fn(&mut T, crate::FieldMenuRequest, &mut crate::Tx)) -> Self {
+    pub fn on_field_menu(mut self, f: fn(&mut T, rune_el::popup_menu::FieldMenuRequest, &mut crate::Tx)) -> Self {
         crate::runtime::hooks::register_edit();
         self.runtime.on_field_menu = Some(f);
         self
@@ -333,7 +333,7 @@ impl<T: 'static> OverlaySpec<T> {
         ///     .options(OverlayOptions::default())
         ///     .on_popup_menu(|_: &mut (), _req: PopupMenuRequest, _tx: &mut Tx| {});
         /// ```
-        on_popup_menu(f: fn(&mut T, crate::PopupMenuRequest, &mut crate::Tx)) => runtime.on_popup_menu;
+        on_popup_menu(f: fn(&mut T, rune_el::popup_menu::PopupMenuRequest, &mut crate::Tx)) => runtime.on_popup_menu;
         /// Routes pop-up and context menus in this overlay to `on_popup_menu` / `on_field_menu` on
         /// macOS and Windows too, overriding the app's
         /// [`App::in_window_popup_menus`](crate::App::in_window_popup_menus) (default `false`).
@@ -529,7 +529,7 @@ impl<T: 'static> OverlaySpec<T> {
         ///     }
         /// });
         /// ```
-        on_materials(f: impl FnMut(crate::MaterialFrame<'_>) + 'static) => on_materials;
+        on_materials(f: impl FnMut(crate::app::shell_hooks::MaterialFrame<'_>) + 'static) => on_materials;
     }
 
     overlay_setters! { @map
@@ -548,7 +548,7 @@ impl<T: 'static> OverlaySpec<T> {
         ///     .options(OverlayOptions::default())
         ///     .max_native_materials(8);
         /// ```
-        max_native_materials(max: usize) => runtime.max_native_materials = crate::system_material::clamp_max_native_materials(max);
+        max_native_materials(max: usize) => runtime.max_native_materials = rune_el::runtime_pods::system_material::clamp_max_native_materials(max);
         /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation in
         /// this overlay (`0.0`, default = full display rate; positive finite values clamp to at least
         /// `1.0` Hz, non-positive or non-finite values normalize to `0.0`), like

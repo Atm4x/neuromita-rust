@@ -1,6 +1,6 @@
 //! Re-exports the resolved 128-byte device-pixel GPU ABI from [`rune_paint`], alongside the
 //! cross-crate outline texture width assertion and `end_layer` scope folding (which touches
-//! `SurfaceDraw` from `rune-media`).
+//! `SurfaceDraw` from `rune-image`).
 
 pub use rune_paint::ClipCurve;
 pub use rune_paint::Globals;
@@ -57,7 +57,7 @@ pub use rune_paint::unturn_point_3x3;
 pub use rune_paint::word;
 
 const _: () = {
-    assert!(shader_consts::OUTLINE_TEX_WIDTH == rune_text::outline::WIDTH);
+    assert!(shader_consts::OUTLINE_TEX_WIDTH == rune_paint::atlas::OUTLINE_WIDTH);
 };
 
 /// Maximum pairwise-disjoint leaf primitives eligible for inline clip/fade/opacity folding in
@@ -69,11 +69,11 @@ const MAX_DISJOINT_FOLD_PRIMITIVES: usize = 8;
 const DISJOINT_AA_APRON_PX: f32 = 1.0;
 
 /// Internal surface-draw element type threaded through paint layer scopes: resolves to
-/// `rune_media::native_surface::SurfaceDraw` when `media` is enabled, and an uninhabited
-/// zero-sized type when `media` is disabled so empty `Vec<PaintSurfaceDraw>` slices carry
-/// zero allocation and zero codegen cost.
+/// `rune_image::place::SurfaceDraw` when `media` is enabled, and an uninhabited zero-sized
+/// type when `media` is disabled so empty `Vec<PaintSurfaceDraw>` slices carry zero allocation
+/// and zero codegen cost.
 #[cfg(feature = "media")]
-pub type PaintSurfaceDraw = rune_media::native_surface::SurfaceDraw;
+pub type PaintSurfaceDraw = rune_image::place::SurfaceDraw<crate::surface_hooks::DefaultSurface>;
 
 #[cfg(not(feature = "media"))]
 #[doc(hidden)]
@@ -294,6 +294,7 @@ fn try_fold_disjoint_layer(
 /// Close a runtime scope, folding empty, single-draw, or small (`2..=8`) pairwise-disjoint pure
 /// opaque (`opacity == 1.0`) clip/fade non-LCD leaf groups back into the direct path. Only the
 /// trailing scope records move, so video insertions before this scope keep their indices.
+#[inline]
 pub fn end_layer(
     instances: &mut Vec<Instance>,
     surfaces: &mut [PaintSurfaceDraw],
@@ -301,28 +302,36 @@ pub fn end_layer(
     start: usize,
     surface_start: usize,
 ) {
-    let primitives = instances.len() - start - 1;
     #[cfg(feature = "media")]
-    let videos = surfaces.len() - surface_start;
+    end_layer_generic(instances, surfaces, marks, start, surface_start);
     #[cfg(not(feature = "media"))]
-    let videos = {
+    {
         let _ = (surfaces, surface_start);
-        0usize
-    };
+        end_layer_generic::<PaintSurfaceDraw>(instances, &mut [], marks, start, 0);
+    }
+}
+
+/// Generic counterpart to [`end_layer`] for hosts supplying custom `SurfaceDraw<S>` handles.
+#[doc(hidden)]
+pub fn end_layer_generic<S>(
+    instances: &mut Vec<Instance>,
+    surfaces: &mut [rune_image::place::SurfaceDraw<S>],
+    marks: &mut Vec<u32>,
+    start: usize,
+    surface_start: usize,
+) {
+    if start >= instances.len() || surface_start > surfaces.len() {
+        return;
+    }
+    let primitives = instances.len() - start - 1;
+    let videos = surfaces.len() - surface_start;
     let scope = instances[start];
     let unmasked = if primitives == 1 {
         instances[start + 1].clip == NO_CLIP && instances[start + 1].fade == [0; 4]
+    } else if videos == 1 {
+        surfaces[surface_start].clip == NO_CLIP && surfaces[surface_start].fade == [0; 4]
     } else {
-        #[cfg(feature = "media")]
-        if videos == 1 {
-            surfaces[surface_start].clip == NO_CLIP && surfaces[surface_start].fade == [0; 4]
-        } else {
-            true
-        }
-        #[cfg(not(feature = "media"))]
-        {
-            true
-        }
+        true
     };
     let transfer_clip = scope.fade[3] == 0 && unmasked;
     // A lone effect slot or backdrop blur keeps a faded scope: an effect compositor can't take
@@ -347,7 +356,11 @@ pub fn end_layer(
                     || scope.layer_fade_stops().is_some())))
         && (transfer_clip || (scope.clip == NO_CLIP && scope.fade == [0; 4]))
     {
-        let opacity = scope.fill[3];
+        let opacity = if scope.fill[3].is_finite() && scope.fill[3] > 0.0 {
+            scope.fill[3].min(1.0)
+        } else {
+            0.0
+        };
         if primitives == 1 {
             let i = &mut instances[start + 1];
             if transfer_clip {
@@ -356,14 +369,19 @@ pub fn end_layer(
             }
             i.scale_opacity(opacity);
         }
-        #[cfg(feature = "media")]
         if videos == 1 {
+            let surface = &mut surfaces[surface_start];
             if transfer_clip {
-                surfaces[surface_start].clip = scope.clip;
-                surfaces[surface_start].fade = scope.fade;
+                surface.clip = scope.clip;
+                surface.fade = scope.fade;
             }
-            surfaces[surface_start].opacity *= opacity;
-            surfaces[surface_start].before_instance -= 1;
+            // Preserve the sign-bit Smart Invert flag stored on `SurfaceDraw::opacity`, clamp its
+            // magnitude to `0.0..=1.0`, and collapse non-finite opacities to `0.0` so `Inf * 0.0`
+            // never produces `NaN`.
+            let prev = surface.opacity;
+            let mag = if prev.is_finite() { prev.abs().min(1.0) } else { 0.0 };
+            surface.opacity = (mag * opacity).copysign(prev);
+            surface.before_instance = surface.before_instance.saturating_sub(1);
         }
         instances.remove(start);
         if marks.len() > start {

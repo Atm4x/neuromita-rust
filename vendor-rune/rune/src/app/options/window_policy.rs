@@ -5,7 +5,7 @@ use super::{App, app_setters};
 impl<S: 'static> App<S> {
     app_setters! { @set
         /// Configure this window's frame. Overlays retain their own native behaviour.
-        chrome(chrome: crate::Chrome) => chrome;
+        chrome(chrome: crate::app::Chrome) => chrome;
         /// Native window policy, also retained by a single-window App.
         macos_window(options: crate::MacWindowOptions) => macos_window;
         /// Win32 native window policy, retained across recreation and ignored on other platforms.
@@ -36,8 +36,8 @@ impl<S: 'static> App<S> {
         /// macOS uses `IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep)`,
         /// Windows uses refcounted `SetThreadExecutionState`, Linux Wayland binds
         /// `zwp_idle_inhibit_manager_v1` on the window's `wl_surface`, Linux X11 uses D-Bus
-        /// `org.freedesktop.ScreenSaver` when `dbus` is enabled, and web uses the Screen Wake Lock
-        /// API (`navigator.wakeLock`). Fails soft if the platform manager is unavailable.
+        /// `org.freedesktop.ScreenSaver` when `dbus` is enabled, iOS toggles refcounted
+        /// `UIApplication.idleTimerDisabled` (restoring baseline), and web uses Wake Lock. Fails soft.
         ///
         /// To inhibit **system** sleep without keeping the display lit—or while windows are hidden,
         /// minimized, or closed—use [`KeepAwakeGuard::system`](crate::KeepAwakeGuard::system).
@@ -192,7 +192,7 @@ impl<S: 'static> App<S> {
         /// Installed once per process when the first window of an app with it starts. With the
         /// default `macos-standard-menus` feature on, regular apps whose bar is still winit's
         /// default get these items automatically; off, call this or configure menus. macOS only.
-        standard_menus => standard_menus, crate::native_menu::register_native_menu;
+        standard_menus => standard_menus, super::super::shell_hooks::menu_register;
     }
 
     app_setters! { @map

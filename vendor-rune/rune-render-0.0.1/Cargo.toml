@@ -13,7 +13,7 @@
 edition = "2024"
 name = "rune-render"
 version = "0.0.1"
-build = "build.rs"
+build = false
 autolib = false
 autobins = false
 autoexamples = false
@@ -29,36 +29,54 @@ alloc-sites = [
     "rune-gpu/test-gpu-counters",
 ]
 default = [
+    "layer-effects",
     "media",
     "metal-backend",
     "metal-wgsl-compiler",
+    "partial-damage",
+    "uber-shaders",
     "wgsl-compiler",
     "rune-core/default",
     "rune-gpu/default",
     "rune-image/default",
-    "rune-media?/default",
-    "rune-text/default",
+    "rune-present/default",
 ]
 direct-dx12 = ["rune-gpu/direct-dx12"]
 direct-metal = ["metal-backend"]
 direct-vulkan = []
 frame-profile = []
 gles = []
-media = ["dep:rune-media"]
+layer-effects = [
+    "uber-shaders",
+    "rune-gpu/effects-shaders",
+]
+media = []
 metal-backend = [
     "rune-gpu/metal-backend",
-    "rune-media?/metal-backend",
+    "uber-shaders",
 ]
 metal-wgsl-compiler = [
     "wgsl-compiler",
     "rune-gpu/metal-wgsl-compiler",
 ]
+partial-damage = []
 test-gpu-counters = ["rune-gpu/test-gpu-counters"]
 test-gpu-noop = ["rune-gpu/test-gpu-noop"]
-test-hooks = ["rune-image/test-hooks"]
+test-hooks = [
+    "layer-effects",
+    "partial-damage",
+    "rune-image/test-hooks",
+    "rune-paint/test-hooks",
+    "uber-shaders",
+    "wgsl-compiler",
+]
+uber-shaders = ["rune-gpu/uber-shaders"]
 webgl = []
 wgpu-metal-fallback = []
-wgsl-compiler = []
+wgsl-compiler = [
+    "dep:rune-wgsl",
+    "rune-gpu/wgsl-compiler",
+]
 
 [lib]
 name = "rune_render"
@@ -83,11 +101,6 @@ default-features = false
 path = '..\rune-image'
 default-features = false
 
-[dependencies.rune-media]
-path = '..\rune-media'
-optional = true
-default-features = false
-
 [dependencies.rune-motion]
 path = '..\rune-motion'
 
@@ -96,12 +109,21 @@ path = '..\rune-paint'
 
 [dependencies.rune-present]
 path = '..\rune-present'
+default-features = false
 
 [dependencies.rune-staging]
 path = '..\rune-staging'
 
-[dependencies.rune-text]
+[dependencies.rune-wgsl]
+path = '..\rune-wgsl'
+optional = true
+
+[dev-dependencies.rune-shape]
+path = '..\rune-shape'
+
+[dev-dependencies.rune-text]
 path = '..\rune-text'
+features = ["embedded-fonts"]
 default-features = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -110,15 +132,11 @@ default-features = false
 version = "0.3"
 features = ["console"]
 
-[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
-version = "0.61"
-features = [
-    "Win32_Foundation",
-    "Win32_System_Threading",
-]
+[target.'cfg(target_os = "windows")'.dependencies.rune-win32]
+path = '..\rune-win32'
 
-[target.'cfg(target_vendor = "apple")'.dependencies.objc2]
-version = "0.6"
+[target.'cfg(target_vendor = "apple")'.dependencies.rune-objc]
+path = '..\rune-objc'
 
 [target."cfg(unix)".dependencies.libc]
 version = "0.2.191"
@@ -158,3 +176,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

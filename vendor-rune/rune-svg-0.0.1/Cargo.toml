@@ -25,32 +25,28 @@ license = "MIT AND BSD-3-Clause"
 
 [features]
 default = []
-svg = []
+svg = ["dep:rune-deflate"]
 text = [
     "svg",
-    "dep:skrifa",
-    "dep:harfrust",
+    "dep:rune-font",
 ]
 
 [lib]
 name = "rune_svg"
 path = "src/lib.rs"
 
-[dependencies.harfrust]
-version = "0.12"
-features = ["std"]
-optional = true
-default-features = false
-
 [dependencies.rune-core]
 path = '..\rune-core'
 default-features = false
 
-[dependencies.skrifa]
-version = "0.44"
-features = ["std"]
+[dependencies.rune-deflate]
+path = '..\rune-deflate'
 optional = true
 default-features = false
+
+[dependencies.rune-font]
+path = '..\rune-font'
+optional = true
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -87,3 +83,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

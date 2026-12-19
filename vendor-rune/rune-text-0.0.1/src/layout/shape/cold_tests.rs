@@ -357,6 +357,8 @@ fn plain_ascii_plan_cache_reuses_matches_cold_invalidates_and_tracks_heap_bytes(
     assert_eq!(ts.family_stacks.heap_bytes(), 0);
     assert_eq!(ts.family_stacks.gauge_bytes(), 0);
 
+    // Desktop `ActiveSoft` keeps `incremental_edit` warm; clear it so the next layout repopulates `plain_ascii_plan`.
+    ts.incremental_edit.clear();
     drop(ts.layout_rich("before rest", &[], sans, 1.0, None));
     assert!(ts.family_stacks.plain_ascii_plan_bytes() > 0);
     ts.rest();
@@ -457,7 +459,7 @@ fn inject_sfnt_tables(base: &[u8], extra: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
 
 #[test]
 fn plain_ascii_plan_cache_marks_trak_font_ineligible_and_preserves_parity() {
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     let chars: Vec<char> = (' '..='~').collect();
     let base = make_test_font("TrackedTestSans", &chars, false);
@@ -532,14 +534,14 @@ fn plain_ascii_plan_cache_invalidates_across_sibling_shared_collection_weight_re
     let before_blob = layout_sig(&before).runs[0].0;
     assert_eq!(ts_b.family_stacks.plain_ascii_plan.builds, 1);
 
-    let families_before = ts_b.fonts.family_count();
+    let families_before = ts_b.font_state.fonts.family_count();
     let epoch_before = ts_b.shaped_epoch;
 
     // Sibling A registers Inter-SemiBold into the EXISTING shared "Inter" family.
     let added = ts_a.add_static_font_bytes(INTER_SEMIBOLD);
     assert!(added.iter().any(|n| n.eq_ignore_ascii_case("Inter")));
     assert_eq!(
-        ts_b.fonts.family_count(),
+        ts_b.font_state.fonts.family_count(),
         families_before,
         "adding a new weight to an existing family must not change family count",
     );

@@ -6,7 +6,7 @@ use winit::event_loop::{ControlFlow, EventLoop};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::app::App;
-use crate::tooling::Args;
+use crate::app::Args;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::windows::WindowSpec;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -173,28 +173,22 @@ fn run_configured(
     start_prewarm_init: Option<Box<dyn FnOnce()>>,
 ) -> Result<(), String> {
     let _ = (config.accessory, config.open_inactive, config.single_instance_dbus);
-    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     if args.inspect_socket.is_some() {
-        crate::tooling::inspect_socket::check_launch_support(crate::tooling::dev_tooling_enabled())?;
+        super::tooling_hooks::check_inspect_launch_support()?;
     }
     #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
-    {
-        if args.inspect_socket.is_some() {
-            return Err(crate::tooling::inspect_socket::TOOLING_DISABLED_ERROR.to_owned());
-        }
-        if args.window_script.is_some() || args.trace.is_some() {
-            return Err(crate::tooling::WITHOUT_TOOLING.to_owned());
-        }
+    if args.window_script.is_some() || args.trace.is_some() {
+        return Err(crate::app::WITHOUT_TOOLING.to_owned());
     }
     // Enter lazy update-handoff (`'M'` + Linux `'G'` gate) before waiting on `RUNE_RELAUNCH_AFTER`.
     rune_core::handoff::enter_if_not_yet();
     // A relaunch goes on once the app it restarts has exited.
     crate::render::reopen_prewarm();
     crate::relaunch::wait_for_previous();
-    crate::handoff::drain_prev_pid_asn();
+    super::shell_hooks::handoff_drain_prev_pid_asn();
     super::displays::reset();
     super::display_queue::reset_closed();
-    crate::tooling::perf_warn::launch::run_starts();
+    super::tooling_hooks::launch_run_starts();
     crate::platform::ready_signal::run_starts();
     // Start GPU and font prewarm before macOS `NSUserDefaults` / `launch::begin` and
     // `EventLoop::build()` (`NSApplication::sharedApplication`). Neither touches AppKit or
@@ -230,7 +224,7 @@ fn run_configured(
         std::env::var_os("RUNE_OPEN_INACTIVE").is_some(),
     )
     .with_inspect_background(
-        args.inspect_background && crate::tooling::dev_tooling_enabled(),
+        args.inspect_background && super::tooling_hooks::dev_tooling_enabled(),
     );
     // AppKit's saved window state would hold the first window off the screen until the app has
     // launched.
@@ -281,7 +275,7 @@ fn run_configured(
     // while winit keeps its built-in default Application menu (`⌘Q`, `⌘H`, About, Services).
     #[cfg(all(target_os = "macos", feature = "macos-standard-menus"))]
     if !config.accessory && !activation.prohibited_policy {
-        crate::native_menu::register_native_menu();
+        crate::overlay::runtime_hooks::shell_presenters::native_menu_register_standard();
     }
     // A regular app's menu bar is made once its first window's first frame is on its way, in
     // the same turn of the launch (`native_menu::hooks::bar_ready`): winit's default menu, which
@@ -292,7 +286,7 @@ fn run_configured(
     if !config.accessory
         && !activation.prohibited_policy
         && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none()
-        && crate::native_menu::hooks::bar_waits()
+        && crate::overlay::runtime_hooks::shell_presenters::native_menu_bar_waits()
     {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
@@ -317,7 +311,7 @@ fn run_configured(
     #[cfg(target_os = "windows")]
     {
         // SAFETY: no arguments; this thread runs the loop.
-        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let thread = unsafe { rune_win32::Win32::System::Threading::GetCurrentThreadId() };
         std::thread::Builder::new().name("rune-keyboard-layout".into()).spawn(move || winit::platform::windows::warm_keyboard_layout(thread)).ok();
     }
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -325,7 +319,7 @@ fn run_configured(
     crate::platform::app_icon::launched();
     let proxy = event_loop.create_proxy();
     let turn = proxy.clone();
-    crate::popup_menu::start(std::sync::Arc::new(move || {
+    crate::overlay::runtime_hooks::shell_presenters::popup_menu_start(std::sync::Arc::new(move || {
         // Coalesce pending turns while a modal loop's timer fires so at most one `WakeEvent::Turn`
         // waits in the queue at a time.
         if !TURN_QUEUED.swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -340,12 +334,12 @@ fn run_configured(
         let wake: crate::runtime::Waker = std::sync::Arc::new(move || {
             wake_proxy.send_event(WakeEvent::InspectSocket).ok();
         });
-        let server = crate::tooling::inspect_socket::transport::InspectServer::bind(
+        Some(super::tooling_hooks::start_inspect_bridge(
             path,
-            crate::tooling::dev_tooling_enabled(),
             wake,
-        )?;
-        Some(super::host::inspect::InspectBridge::new(server, args.window.clone(), args.inspect_background))
+            args.window.clone(),
+            args.inspect_background,
+        )?)
     } else {
         None
     };
@@ -373,8 +367,8 @@ fn run_configured(
         wayland_wake: super::wayland_wake::State::default(),
         on_display_close: Vec::new(),
         display_watch: super::displays::DisplayWatch::default(),
-        power_watch: crate::power::PowerWatch::default(),
-        clipboard_watch: crate::clipboard::watch::ClipboardWatch::default(),
+        power_watch: super::shell_hooks::PowerWatch::default(),
+        clipboard_watch: Default::default(),
         memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch::default(),
         network_watch: crate::platform::network::NetworkWatch::default(),
         clock_watch: crate::clock::ClockWatch::default(),
@@ -389,9 +383,9 @@ fn run_configured(
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         inspect,
     };
-    crate::open_url::incoming::prepare();
+    super::shell_hooks::incoming_prepare();
     crate::app::service::prepare(&config.service_messages);
-    crate::open_url::instance::start_dbus(config.single_instance_dbus);
+    super::shell_hooks::instance_start_dbus(config.single_instance_dbus);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let wayland_display_ptr = winit::raw_window_handle::HasDisplayHandle::display_handle(&event_loop)
         .ok()
@@ -415,7 +409,7 @@ fn run_configured(
     #[cfg(not(target_os = "linux"))]
     let desktop_pointer_wayland = false;
     let desktop_pointer_proxy = windows.proxy.clone();
-    let _desktop_pointer_guard = crate::desktop_pointer::enter_running(
+    let _desktop_pointer_guard = super::shell_hooks::desktop_pointer_enter_running(
         desktop_pointer_wayland,
         std::sync::Arc::new(move || {
             desktop_pointer_proxy.send_event(WakeEvent::DesktopPointer).is_ok()
@@ -433,14 +427,14 @@ fn run_configured(
         drop(dead_display_guard);
         windows.session_lock.forget_wayland();
         crate::platform::wayland::teardown::shutdown_globals();
-        #[cfg(x11)]
-        crate::drag_out::shutdown_x11();
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        crate::overlay::runtime_hooks::shell_presenters::drag_out_shutdown_x11();
     }
     // The windows' interaction timing queued its last rollups as they closed.
-    crate::tooling::interaction::flush();
+    super::tooling_hooks::flush_interaction();
     let warm_shutdown = crate::render::shutdown_prewarm();
     crate::app::service::shutdown();
-    crate::clipboard::shutdown(); // Also cover an event-loop error before `exiting`.
+    crate::overlay::runtime_hooks::shell_presenters::clipboard_shutdown(); // Also cover an event-loop error before `exiting`.
     crate::platform::ready_signal::clear();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let display_error = windows.display_error.take();

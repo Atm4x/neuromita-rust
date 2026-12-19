@@ -1,9 +1,9 @@
 //! Window descriptions shared by the native shell and deterministic headless selection.
-use crate::{App, AppSpec};
+use crate::app::{App, AppSpec};
 
 mod display;
 mod erased;
-mod limits;
+pub(crate) mod limits;
 mod options;
 mod resize_edges;
 mod shared;
@@ -13,9 +13,12 @@ pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement
 pub use erased::{AnyWindowSpec, open_window};
 pub use options::{LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 pub use resize_edges::ResizeEdges;
-pub use shared::SharedWindowSpec;
+pub use shared::{SharedWindowSpec, scene_window};
 pub use transient::{TransientOutcome, TransientParent};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use shared::{downcast_scene_windows, new_shared_window_request};
+pub(crate) use shared::take_shared_window_request;
 pub(crate) use transient::TransientSpec;
 #[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 pub(crate) use transient::is_valid_wayland_handle;
@@ -27,7 +30,7 @@ pub(crate) use display::macos_visible_frame_to_work_area;
 pub(crate) use display::native_bounds_for;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) use erased::flatten;
-pub(crate) use erased::{has_opened, take_opened, validate};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))] pub(crate) use erased::{has_opened, take_opened, validate};
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(unused_imports))]
 pub(crate) use erased::flatten_with_overlays;
 pub(crate) use limits::WindowSizeLimits;
@@ -102,7 +105,7 @@ impl<S: 'static> WindowSpec<S> {
     }
     forward_app_builders! {
         /// Configure this window's frame, including headless traffic-light placement.
-        chrome(chrome: crate::Chrome);
+        chrome(chrome: crate::app::Chrome);
         /// This window draws its own titlebar, like `App::titlebar`.
         titlebar(titlebar: crate::Titlebar);
         /// Composite this window's translucent fills, blurs, shadows, images and video in sRGB
@@ -359,7 +362,7 @@ impl<S: 'static> WindowSpec<S> {
         /// Predictive back gesture handler for this window, like [`App::on_back_gesture`].
         on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut crate::Tx) -> bool);
         /// In-window handler for text-field menus, like [`App::on_field_menu`].
-        on_field_menu(f: fn(&mut S, crate::FieldMenuRequest, &mut crate::Tx));
+        on_field_menu(f: fn(&mut S, rune_el::popup_menu::FieldMenuRequest, &mut crate::Tx));
         /// In-window handler for pop-up and context menus, like [`App::on_popup_menu`].
         ///
         /// ```no_run
@@ -368,7 +371,7 @@ impl<S: 'static> WindowSpec<S> {
         /// let _spec = WindowSpec::new("main", AppSpec::new("Main", (480.0, 320.0), || (), |_, _| el()))
         ///     .on_popup_menu(|_: &mut (), _req: PopupMenuRequest, _tx: &mut Tx| {});
         /// ```
-        on_popup_menu(f: fn(&mut S, crate::PopupMenuRequest, &mut crate::Tx));
+        on_popup_menu(f: fn(&mut S, rune_el::popup_menu::PopupMenuRequest, &mut crate::Tx));
         /// Routes pop-up and context menus to `on_popup_menu` / `on_field_menu` on macOS and
         /// Windows too (default `false`), like [`App::in_window_popup_menus`].
         ///
@@ -439,7 +442,7 @@ impl<S: 'static> WindowSpec<S> {
         /// Runs when the app is reopened, like `App::on_reopen`.
         on_reopen(f: fn(&mut S, bool, &mut crate::Tx) -> bool);
         /// Runs when the system sleeps, wakes, locks/unlocks the screen, or changes the active user session, like [`App::on_power`].
-        on_power(f: fn(&mut S, crate::PowerEvent, &mut crate::Tx));
+        on_power(f: fn(&mut S, crate::app::shell_hooks::PowerEvent, &mut crate::Tx));
         /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
         /// [`App::on_clock_change`].
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut crate::Tx));
@@ -460,12 +463,12 @@ impl<S: 'static> WindowSpec<S> {
         on_open_files(f: fn(&mut S, &[std::path::PathBuf], &mut crate::Tx));
         /// Receives raw command-line arguments and caller `cwd` from secondary launches, like
         /// [`App::on_open_args`].
-        on_open_args(f: impl Fn(&mut S, crate::LaunchArgs, &mut crate::Tx) + 'static);
+        on_open_args(f: impl Fn(&mut S, crate::app::shell_hooks::LaunchArgs, &mut crate::Tx) + 'static);
         /// Receives CoreSpotlight item identifiers opened from Spotlight on macOS, like
         /// [`App::on_spotlight_open`].
         on_spotlight_open(f: impl Fn(&mut S, String, &mut crate::Tx) + 'static);
         /// Receives content shared into the app from another app, like [`App::on_share`].
-        on_share(f: impl Fn(&mut S, crate::SharedContent, &mut crate::Tx) + 'static);
+        on_share(f: impl Fn(&mut S, crate::app::shell_hooks::SharedContent, &mut crate::Tx) + 'static);
         /// Receives macOS `NSServices` invocations for `message`, like [`App::on_service`].
         on_service(message: impl Into<String>, handler: impl FnMut(&mut S, &crate::ServiceInput, &mut crate::Tx) + 'static);
         /// Opts this window into catching panics in its `view`, `poll`, handlers, and updates,
@@ -641,7 +644,7 @@ impl<S: 'static> WindowSpec<S> {
         dev_stats(stats: fn() -> String);
         /// This window's playground, like `App::playground`.
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
-        playground(playground: crate::Playground<S>);
+        playground(playground: impl Into<crate::app::tooling_hooks::ErasedPlayground<S>>);
     }
     #[inline]
     fn flush_pending_options(&mut self) {
@@ -784,3 +787,6 @@ impl<S: 'static> WindowSpec<S> {
 #[cfg(test)]
 #[path = "spec_tests.rs"]
 mod tests;
+
+#[cfg(all(not(any(target_os = "ios", target_os = "android")), any(test, not(any(target_arch = "wasm32", target_os = "macos")))))]
+pub(crate) use display::resize_direction;

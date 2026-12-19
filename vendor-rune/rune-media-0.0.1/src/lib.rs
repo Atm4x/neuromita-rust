@@ -3,18 +3,31 @@
 
 pub mod audio;
 pub mod clock;
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video",
+    test
+))]
 mod dxbc_archive;
 #[cfg(test)]
 mod dxbc_archive_tests;
 pub mod frame;
 pub mod grade;
-mod lock;
 pub mod native_surface;
+pub(crate) use native_surface::lock;
 pub mod recorder;
 pub mod remote;
 pub mod thumbnail;
 pub mod video;
 pub mod voice;
+#[cfg(feature = "wgsl-compiler")]
+mod wgsl_bridge;
+
+#[inline]
+pub(crate) fn register_wgsl_compiler() {
+    #[cfg(feature = "wgsl-compiler")]
+    wgsl_bridge::install();
+}
 #[cfg(all(target_os = "windows", feature = "windows-media"))]
 pub(crate) mod win_com;
 #[cfg(all(test, not(all(target_os = "windows", feature = "windows-media"))))]

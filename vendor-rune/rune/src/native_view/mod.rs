@@ -51,28 +51,44 @@
 //!   while layout, clipping, and [`Runtime::native_views`] remain identical so apps compile
 //!   without `#[cfg]` clutter.
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(feature = "desktop-shell", any(target_os = "macos", target_os = "ios")))]
 pub(crate) mod apple_mask;
 pub(crate) mod cutout;
 mod draw;
 pub(crate) mod focus;
-#[cfg(target_os = "ios")]
+#[cfg(all(feature = "desktop-shell", target_os = "ios"))]
 pub(crate) mod ios;
-#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))] pub(crate) mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+pub(crate) mod linux;
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) mod macos;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+#[cfg(any(not(feature = "desktop-shell"), not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))))]
 mod stub;
-#[cfg(any(test, target_arch = "wasm32"))] pub(crate) mod web;
-#[cfg(any(test, target_os = "windows"))] pub(crate) mod windows;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "../desktop_shell_stubs/native_view.rs"]
+mod stubs;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "ios"))]
+pub(crate) use stubs::ios;
+#[cfg(all(not(feature = "desktop-shell"), unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) use stubs::linux;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
+pub(crate) use stubs::macos;
+#[cfg(all(not(feature = "desktop-shell"), target_arch = "wasm32"))]
+pub(crate) use stubs::web;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "windows"))]
+pub(crate) use stubs::windows;
+#[cfg(all(feature = "desktop-shell", any(test, target_arch = "wasm32")))]
+pub(crate) mod web;
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "windows")))]
+pub(crate) mod windows;
 
 #[cfg(test)]
 mod focus_tests;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", test, target_os = "macos"))]
 mod macos_occlusion_tests;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", test, target_os = "macos"))]
 mod macos_tests;
-#[cfg(test)]
+#[cfg(all(feature = "desktop-shell", test))]
 mod occlusion_tests;
 #[cfg(test)]
 mod tests;
@@ -81,32 +97,29 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use self::draw::NativeViewDraw;
 #[allow(unused_imports)]
 pub(crate) use self::draw::{
-    AppliedState, NativeViewStamp, clip_and_inner_frames, dedup_last_indices, present_draws,
-    shown_matches_draws,
+    AppliedState, clip_and_inner_frames, dedup_last_indices, present_draws,
+    shown_matches_draws, upgrade_inner,
 };
 use self::focus::{FocusDir, FocusInbox, PlatformFocusEvent};
 
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 
-#[cfg(target_os = "ios")]
+#[cfg(all(feature = "desktop-shell", target_os = "ios"))]
 use self::ios::Backend;
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(all(feature = "desktop-shell", unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 use self::linux::Backend;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 use self::macos::Backend;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "desktop-shell", target_arch = "wasm32"))]
 use self::web::Backend;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 use self::windows::Backend;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+#[cfg(any(not(feature = "desktop-shell"), not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))))]
 use self::stub::Backend;
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Registers the native-view paint and host coordinator hooks on first [`NativeView`],
 /// [`El::native_view`](crate::El::native_view), or [`El::native_view_under`](crate::El::native_view_under)
@@ -129,52 +142,37 @@ pub(crate) fn register_native_view() {
     web::register_native_views();
 }
 
-/// Where a hosted [`NativeView`] composites relative to Rune's canvas.
-///
-/// - [`Self::Above`] (the default, used by [`El::native_view`](crate::El::native_view)) stacks
-///   the hosted container above Rune's canvas.
-/// - [`Self::Under`] (used by [`El::native_view_under`](crate::El::native_view_under) on targets
-///   where [`NativeView::under_supported`] is `true`) stacks the hosted container beneath Rune's
-///   canvas and punches a transparent hole at the element's paint position so Rune's UI, overlays,
-///   and glass composite cleanly over it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum NativeViewPlacement {
-    /// Hosted above Rune's canvas (default).
-    #[default]
-    Above,
-    /// Hosted beneath Rune's canvas so Rune's UI and glass draw over it.
-    Under,
-}
-
-/// Stable process-unique identifier for a [`NativeView`] slot.
-///
-/// Every clone of a [`NativeView`] shares the same [`NativeViewId`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NativeViewId(u64);
-
-impl NativeViewId {
-    fn next() -> Self {
-        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
-    }
-
-    /// Raw numeric identifier (always non-zero).
-    #[inline]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    #[inline]
-    pub(crate) const fn from_raw(raw: u64) -> Option<Self> {
-        if raw == 0 { None } else { Some(Self(raw)) }
-    }
-}
+pub use rune_el::runtime_pods::native_view::{NativeViewId, NativeViewPlacement};
 
 pub(crate) struct NativeViewInner {
     pub(crate) id: NativeViewId,
     pub(crate) backend: Backend,
     pub(crate) inbox: RefCell<Option<Weak<FocusInbox>>>,
     pub(crate) occupied: Cell<bool>,
+}
+
+impl crate::el::HostedNativeViewSlot for NativeViewInner {
+    #[inline]
+    fn takes_tab_focus(&self) -> bool {
+        self.backend.supports_tab_focus() && (self.occupied.get() || self.backend.has_subviews())
+    }
+
+    #[inline]
+    fn has_windows_hwnd_child(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.backend.has_subviews()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn under_supported(&self) -> bool {
+        NativeView::under_supported()
+    }
 }
 
 /// A cloneable slot that hosts an app-owned platform view (`NSView` on macOS, `UIView` on iOS)
@@ -238,12 +236,15 @@ impl NativeView {
     /// backing is always available.
     #[inline]
     pub const fn is_supported() -> bool {
-        cfg!(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "windows",
-            target_arch = "wasm32",
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        cfg!(all(
+            feature = "desktop-shell",
+            any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "windows",
+                target_arch = "wasm32",
+                all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+            )
         ))
     }
 
@@ -251,20 +252,7 @@ impl NativeView {
     /// [`El::native_view_under`](crate::El::native_view_under) (`true` on macOS and Windows).
     #[inline]
     pub const fn under_supported() -> bool {
-        cfg!(any(target_os = "macos", target_os = "windows"))
-    }
-
-    #[inline]
-    pub(crate) const fn placement(&self) -> NativeViewPlacement {
-        self.placement
-    }
-
-    #[inline]
-    fn with_placement(&self, placement: NativeViewPlacement) -> Self {
-        Self {
-            inner: Rc::clone(&self.inner),
-            placement,
-        }
+        cfg!(all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows")))
     }
 
     /// Stable process-unique identifier shared across all clones of this slot.
@@ -328,16 +316,10 @@ impl NativeView {
     /// so [`El::native_view_under`](crate::El::native_view_under) falls back to
     /// [`NativeViewPlacement::Above`] when a child `HWND` is attached instead of punching a black
     /// hole through Rune's canvas.
+    #[cfg(all(test, target_os = "windows", feature = "desktop-shell"))]
     #[inline]
     pub(crate) fn has_windows_hwnd_child(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            self.inner.backend.has_subviews()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            false
-        }
+        self.inner.backend.has_subviews()
     }
 
     /// Returns this slot's non-owning DirectComposition container `IDCompositionVisual*` on
@@ -426,21 +408,12 @@ impl NativeView {
         *self.inner.inbox.borrow_mut() = inbox;
     }
 
-    /// Whether this slot participates in Rune's Tab order (occupied by at least one subview and
-    /// backed by a platform that supports programmatic keyboard focus handoff).
-    #[inline]
-    pub(crate) fn takes_tab_focus(&self) -> bool {
-        if !self.inner.backend.supports_tab_focus() {
-            return false;
-        }
-        self.has_subviews()
-    }
-
     #[cfg(test)]
     pub(crate) fn set_test_occupied(&self, occupied: bool) {
         self.set_occupied(occupied);
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn downgrade(&self) -> Weak<NativeViewInner> {
         Rc::downgrade(&self.inner)
@@ -480,7 +453,7 @@ impl Hash for NativeView {
 impl fmt::Debug for NativeView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeView")
-            .field("id", &self.inner.id.0)
+            .field("id", &self.inner.id.get())
             .field("backed", &self.is_backed())
             .field("in_window", &self.in_window())
             .finish()
@@ -499,106 +472,208 @@ impl HasDisplayHandle for NativeView {
     }
 }
 
-impl crate::El {
-    /// Hosts an app-owned platform view (`NSView` on macOS, `UIView` on iOS, `HWND` on Windows,
-    /// X11/Wayland child on Linux, DOM `<div>` on web) at this element's laid-out box using a
-    /// cloneable [`NativeView`] slot.
-    ///
-    /// The slot's container is positioned, clipped to enclosing rectangular clips and the window,
-    /// rounded to this element's corner radius, faded to its effective opacity, stacked above
-    /// Rune's GPU content in paint order, hidden while unmounted or behind an active
-    /// [`El::modal`](Self::modal), and made non-hit-testable inside [`El::inert`](Self::inert).
-    ///
-    /// On Windows, direct child `HWND`s auto-resize to fill the container: same-process children
-    /// resize synchronously, while cross-process `SetParent` children pass `SWP_ASYNCWINDOWPOS` so
-    /// resizes post asynchronously when the foreign thread runs on an unattached input queue
-    /// (Win32 input-queue attachment—explicit `AttachThreadInput` or implicit cross-process
-    /// parent/child input attachment—can still synchronize the two threads).
-    ///
-    /// Occupied hosts participate in Rune's Tab order: entering via `Tab`, `Shift+Tab`, or
-    /// programmatic focus hands platform first responder to the hosted subview tree after the
-    /// frame (first key view forward, last key view backward on macOS; `becomeFirstResponder`
-    /// on iOS), leaving restores first responder to Rune's view, and tabbing past the hosted
-    /// view's first/last key view advances back into Rune's Tab order.
-    ///
-    /// On unsupported targets (such as Android) and in headless runs, the element lays out
-    /// normally, draws its own fill and border, and reports its placement through
-    /// [`Runtime::native_views`](crate::Runtime::native_views).
-    ///
-    /// ```
-    /// use rune::{NativeView, el};
-    ///
-    /// let slot = NativeView::new();
-    /// let _host = el().size(320.0, 200.0).radius(8.0).native_view(&slot);
-    /// ```
-    pub fn native_view(mut self, view: &NativeView) -> Self {
+impl crate::el::AsHostedNativeView for NativeView {
+    #[inline]
+    fn to_hosted_native_view(&self, under: bool) -> crate::el::HostedNativeView {
         register_native_view();
-        rune_render::layers::register_layer_effects();
-        self.cold_mut().native_view = Some(view.with_placement(NativeViewPlacement::Above));
-        self
+        let slot: Rc<dyn crate::el::HostedNativeViewSlot> = self.inner.clone();
+        crate::el::HostedNativeView::from_slot(
+            slot,
+            self.inner.id.get(),
+            under && NativeView::under_supported(),
+        )
     }
+}
 
-    /// Hosts an app-owned platform view beneath Rune's canvas so Rune's UI, borders, overlays,
-    /// and glass draw over it on targets where [`NativeView::under_supported`] is `true` (macOS
-    /// and Windows).
-    ///
-    /// Punches a transparent hole through Rune's canvas at this element's paint position (after
-    /// ancestor backgrounds and outer shadows, before borders, outlines, and children). While
-    /// inside an isolated layer (rotated, cached, or group-isolated), the under-host hides rather
-    /// than flipping above. Behind an active [`El::modal`](Self::modal), the under-host stays
-    /// visible with hit-testing and assistive focus disabled so the modal renders over it.
-    ///
-    /// On Windows, Rune hosts a DirectComposition visual beneath its swap chain and exposes its
-    /// container via `NativeView::dcomp_visual`, `NativeView::dcomp_device`, and
-    /// `NativeView::dcomp_generation` (suitable for WebView2 visual hosting and custom DXGI
-    /// visuals). If a classic Win32 child `HWND` is attached via `HasWindowHandle`, Rune
-    /// automatically degrades to [`NativeViewPlacement::Above`] so child `HWND`s never show a
-    /// punched black hole.
-    ///
-    /// On targets where [`NativeView::under_supported`] is `false`, records
-    /// [`NativeViewPlacement::Above`] gracefully.
-    pub fn native_view_under(mut self, view: &NativeView) -> Self {
-        register_native_view();
-        rune_render::layers::register_layer_effects();
-        let placement = if NativeView::under_supported() {
-            NativeViewPlacement::Under
-        } else {
-            NativeViewPlacement::Above
-        };
-        self.cold_mut().native_view = Some(view.with_placement(placement));
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn native_view_with_placement(
-        mut self,
-        view: &NativeView,
-        placement: NativeViewPlacement,
-    ) -> Self {
-        register_native_view();
-        self.cold_mut().native_view = Some(view.with_placement(placement));
+#[cfg(test)]
+pub(crate) trait NativeViewTestExt {
+    fn native_view_with_placement(self, view: &NativeView, placement: NativeViewPlacement) -> Self;
+}
+#[cfg(test)]
+impl NativeViewTestExt for crate::El {
+    fn native_view_with_placement(mut self, view: &NativeView, placement: NativeViewPlacement) -> Self {
+        crate::native_view::register_native_view();
+        crate::el::used::mark_native_view();
+        let slot: Rc<dyn crate::el::HostedNativeViewSlot> = view.inner.clone();
+        self.cold_mut().native_view = Some(crate::el::HostedNativeView::from_slot(
+            slot,
+            view.id().get(),
+            matches!(placement, NativeViewPlacement::Under),
+        ));
         self
     }
 }
 
-impl<S: 'static> crate::Runtime<S> {
-    /// The visible [`El::native_view`](crate::El::native_view) elements of the last built frame,
-    /// in paint order and physical pixels ([`NativeViewDraw`]).
-    ///
-    /// ```
-    /// # use rune::{Env, NativeView, Runtime, el};
-    /// let slot = NativeView::new();
-    /// let mut rt = Runtime::new(
-    ///     slot,
-    ///     |s, _| el().child(el().size(120.0, 80.0).radius(10.0).native_view(s)),
-    ///     (200.0, 200.0),
-    ///     Env::default(),
-    /// );
-    /// rt.frame(0.0);
-    /// let draw = &rt.native_views()[0];
-    /// assert_eq!(draw.points(rt.window_scale()), ([0.0, 0.0, 120.0, 80.0], None, 10.0));
-    /// ```
-    pub fn native_views(&self) -> &[NativeViewDraw] {
-        self.core().native_views()
+#[cfg(target_os = "macos")]
+impl crate::window::shell_hooks::NativeViewsHost for macos::NativeViews {
+    fn set_wake(&self, wake: Rc<dyn Fn()>) {
+        macos::NativeViews::set_wake(self, wake);
+    }
+
+    fn schedule_focus(&self, cmd: rune_el::runtime_pods::native_view::ResponderCommand) {
+        macos::NativeViews::schedule_focus(self, cmd);
+    }
+
+    fn take_focus_events(&self) -> Vec<PlatformFocusEvent> {
+        macos::NativeViews::take_focus_events(self)
+    }
+
+    fn has_hosted_first_responder(&self) -> bool {
+        macos::NativeViews::has_hosted_first_responder(self)
+    }
+
+    fn schedule_reclaim_on_rune_press(&self) {
+        macos::NativeViews::schedule_reclaim_on_rune_press(self);
+    }
+
+    fn requires_sync(&self) -> bool {
+        macos::NativeViews::requires_sync(self)
+    }
+
+    fn requires_quiet_sync(
+        &self,
+        draws: &[NativeViewDraw],
+        scale: f32,
+        ignore_live_resize: bool,
+    ) -> bool {
+        macos::NativeViews::requires_quiet_sync(self, draws, scale, ignore_live_resize)
+    }
+
+    fn presents_plainly(&self) -> bool {
+        macos::NativeViews::presents_plainly(self)
+    }
+
+    fn update_draws(
+        &mut self,
+        draws: &[NativeViewDraw],
+        scale: f32,
+        window: &winit::window::Window,
+        surface: &rune_gpu::Surface<'_>,
+    ) -> bool {
+        macos::NativeViews::update_draws(self, draws, scale, window, surface)
+    }
+
+    fn present(&mut self, draws: &[NativeViewDraw], scale: f32, present: &mut dyn FnMut()) {
+        macos::NativeViews::present(self, draws, scale, present);
+    }
+
+    fn present_cpu(
+        &mut self,
+        window: &winit::window::Window,
+        draws: &[NativeViewDraw],
+        scale: f32,
+        present: &mut dyn FnMut(),
+    ) {
+        macos::NativeViews::present_cpu(self, window, draws, scale, present);
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl crate::window::shell_hooks::NativeViewsHost for windows::NativeViews {
+    fn set_wake(&self, wake: Rc<dyn Fn()>) {
+        windows::NativeViews::set_wake(self, wake);
+    }
+
+    fn schedule_focus(&self, cmd: rune_el::runtime_pods::native_view::ResponderCommand) {
+        windows::NativeViews::schedule_focus(self, cmd);
+    }
+
+    fn take_focus_events(&self) -> Vec<PlatformFocusEvent> {
+        windows::NativeViews::take_focus_events(self)
+    }
+
+    fn has_hosted_first_responder(&self) -> bool {
+        windows::NativeViews::has_hosted_first_responder(self)
+    }
+
+    fn schedule_reclaim_on_rune_press(&self) {
+        windows::NativeViews::schedule_reclaim_on_rune_press(self);
+    }
+
+    fn has_active_under_visuals(&self) -> bool {
+        windows::NativeViews::has_active_under_visuals(self)
+    }
+
+    fn clear_under_visuals(
+        &mut self,
+        handover: Option<&crate::platform::win32::dcomp_handover::Handover>,
+    ) {
+        windows::NativeViews::clear_under_visuals(self, handover);
+    }
+
+    fn sync(&mut self, parent: rune_win32::Win32::Foundation::HWND, draws: &[NativeViewDraw]) {
+        windows::NativeViews::sync(self, parent, draws);
+    }
+
+    fn sync_with_handover(
+        &mut self,
+        parent: rune_win32::Win32::Foundation::HWND,
+        draws: &[NativeViewDraw],
+        handover: Option<&crate::platform::win32::dcomp_handover::Handover>,
+        defer_dcomp_commit: bool,
+    ) -> bool {
+        windows::NativeViews::sync_with_handover(
+            self,
+            parent,
+            draws,
+            handover,
+            defer_dcomp_commit,
+        )
+    }
+
+    fn detach_all(&mut self) {
+        windows::NativeViews::detach_all(self);
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+impl crate::window::shell_hooks::NativeViewsHost for linux::NativeViews {
+    fn set_owned_display(&mut self, display: winit::event_loop::OwnedDisplayHandle) {
+        linux::NativeViews::set_owned_display(self, display);
+    }
+
+    fn set_wake(&self, wake: Rc<dyn Fn()>) {
+        linux::NativeViews::set_wake(self, wake);
+    }
+
+    fn schedule_focus(&self, cmd: rune_el::runtime_pods::native_view::ResponderCommand) {
+        linux::NativeViews::schedule_focus(self, cmd);
+    }
+
+    fn take_focus_events(&self) -> Vec<PlatformFocusEvent> {
+        linux::NativeViews::take_focus_events(self)
+    }
+
+    fn has_hosted_first_responder(&self) -> bool {
+        linux::NativeViews::has_hosted_first_responder(self)
+    }
+
+    fn schedule_reclaim_on_rune_press(&self) {
+        linux::NativeViews::schedule_reclaim_on_rune_press(self);
+    }
+
+    fn on_host_focus_change(&mut self, focused: bool) {
+        linux::NativeViews::on_host_focus_change(self, focused);
+    }
+
+    fn poll(&mut self) {
+        linux::NativeViews::poll(self);
+    }
+
+    fn sync(&mut self, window: &winit::window::Window, draws: &[NativeViewDraw], scale: f32) {
+        linux::NativeViews::sync(self, window, draws, scale);
+    }
+
+    fn detach_all(&mut self) {
+        linux::NativeViews::detach_all(self);
+    }
+
+    fn detach_destroyed(&mut self) {
+        linux::NativeViews::detach_destroyed(self);
     }
 }

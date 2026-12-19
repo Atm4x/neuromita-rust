@@ -7,7 +7,9 @@
 
 #![cfg_attr(target_os = "windows", allow(unsafe_code))]
 
-use crate::{Key, Modifier, PhysicalKeyCode};
+use rune_el::shortcuts::PhysicalKeyCode;
+
+use crate::{Key, Modifier};
 
 /// Win32 virtual key constants used by the pure chord classifier.
 pub(crate) const VK_TAB_CODE: u32 = 0x09;
@@ -77,12 +79,12 @@ mod native {
     use std::ptr;
     use std::sync::Arc;
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+    use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetForegroundWindow, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
         SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
         WM_SYSKEYDOWN, WM_SYSKEYUP,

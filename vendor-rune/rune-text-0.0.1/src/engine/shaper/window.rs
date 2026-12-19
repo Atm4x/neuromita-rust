@@ -5,17 +5,22 @@
 
 use std::ops::Range;
 
+use rune_font::{Direction, FontRef, Language as FontLanguage, ShapePlan, ShaperData, ShaperInstance};
+
 use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Language, Script, Synthesis};
 
 use super::super::analyze::Analysis;
 use super::super::ascii_table::scan_plain_ascii;
 use super::super::incremental::VerifiedFace;
-use super::super::shaped::ShapedParagraphBuilder;
+use super::super::shaped::{ShapedParagraphBuilder, snap_sorted_offsets};
 use super::super::spans::{FlattenedSpans, FlattenedStyles, SpanInput};
-use super::super::unicode::script_to_harfrust;
+use super::super::unicode::{
+    is_cjk_common_char, is_cjk_script, is_neutral_script, script_to_iso15924, script_to_opentype,
+};
+use super::super::{BidiLevel, InlineBox};
 use super::cache::{DataKey, InstanceKeyRef, PlanKeyRef};
-use super::{AsciiTableState, Shaper, build_harfrust_features, itemize_segments_in, variations_iter};
+use super::{AsciiTableState, Shaper, build_shaper_features, variations_iter};
 
 /// Policy governing face admission and contextual-face `AsciiShapeTable` certification during
 /// windowed Stage-1 shaping.
@@ -32,7 +37,7 @@ impl Shaper {
     ///
     /// Returns `false` (aborting to full-run shaping) if an unseen face outside `verified_faces`
     /// is selected, or if a face is contextual (`!window_safe`) and cannot be shaped strictly via
-    /// `AsciiShapeTable::can_shape` without falling through to HarfRust.
+    /// `AsciiShapeTable::can_shape` without falling through to `rune-font`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn shape_window_into(
         &mut self,
@@ -55,11 +60,21 @@ impl Shaper {
             char_style_indices: &[],
             has_multiple_styles: false,
         };
-        let segments = itemize_segments_in(full_text, win_byte_range, analysis, &flattened, &[]);
+        let mut segments = std::mem::take(&mut self.segments_scratch);
+        let mut box_splits = std::mem::take(&mut self.box_splits_scratch);
+        itemize_segments_into(
+            full_text,
+            win_byte_range,
+            analysis,
+            &flattened,
+            &[],
+            &mut box_splits,
+            &mut segments,
+        );
         let policy = WindowPolicy { verified_faces, require_ascii_table };
         let mut grew = false;
         let mut ok = true;
-        for seg in segments {
+        for seg in &segments {
             let style = &flattened.styles[seg.style_index as usize];
             if !self.shape_segment(
                 full_text,
@@ -67,8 +82,8 @@ impl Shaper {
                 &flattened,
                 style,
                 seg.style_index,
-                seg.byte_range,
-                seg.char_range,
+                seg.byte_range.clone(),
+                seg.char_range.clone(),
                 seg.script,
                 seg.bidi_level,
                 collection,
@@ -81,6 +96,8 @@ impl Shaper {
                 break;
             }
         }
+        self.segments_scratch = segments;
+        self.box_splits_scratch = box_splits;
         if grew || self.retained_bytes() != self.last_reported_bytes {
             self.sync_retained_bytes();
         }
@@ -109,7 +126,7 @@ impl Shaper {
         else {
             return false;
         };
-        build_harfrust_features(style, &mut self.features_scratch);
+        build_shaper_features(style, blob_data, face_index, &mut self.features_scratch);
         let script = Script::from_bytes(*b"Latn");
         let inst_key = InstanceKeyRef {
             blob_id,
@@ -133,28 +150,30 @@ impl Shaper {
                 AsciiTableState::Ineligible | AsciiTableState::Cold(_) => false,
             };
         }
-        let Ok(font_ref) = harfrust::FontRef::from_index(blob_data, face_index) else {
+        let Ok(font_ref) = FontRef::from_index(blob_data, face_index) else {
             return false;
         };
-        let hb_script = script_to_harfrust(script);
-        let hb_lang = style.locale.and_then(|l| l.as_str().parse::<harfrust::Language>().ok());
+        let hb_script = script_to_opentype(script);
+        let hb_lang = style.locale.and_then(|l| l.as_str().parse::<FontLanguage>().ok());
         let (shaper_data, _) = self.data_cache.get_or_insert_with(
             DataKey { blob_id, index: face_index },
-            || harfrust::ShaperData::new(&font_ref),
+            || ShaperData::new(&font_ref),
         );
         let (instance, _) = self.instance_cache.get_or_insert_with(inst_key, || {
-            harfrust::ShaperInstance::from_variations(&font_ref, variations_iter(synthesis, style.variations))
+            ShaperInstance::from_variations(&font_ref, variations_iter(synthesis, style.variations))
         });
         let harf_shaper = shaper_data.shaper(&font_ref).instance(Some(instance)).build();
-        let (plan, _) = self.plan_cache.get_or_insert_with(plan_key, || {
-            harfrust::ShapePlan::new(
+        let Ok((plan, _)) = self.plan_cache.try_get_or_insert_with(plan_key, || {
+            ShapePlan::for_shaper(
                 &harf_shaper,
-                harfrust::Direction::LeftToRight,
+                Direction::LeftToRight,
                 Some(hb_script),
                 hb_lang.as_ref(),
                 &self.features_scratch,
             )
-        });
+        }) else {
+            return false;
+        };
         let buffer = self.buffer.take().unwrap_or_default();
         let (built, returned) = super::super::ascii_table::AsciiShapeTable::build(
             blob_data,
@@ -176,5 +195,136 @@ impl Shaper {
         );
         self.sync_retained_bytes();
         certified
+    }
+}
+
+pub(super) struct ItemizedSegment {
+    pub(super) byte_range: Range<usize>,
+    pub(super) char_range: Range<usize>,
+    pub(super) style_index: u32,
+    pub(super) script: Script,
+    pub(super) bidi_level: BidiLevel,
+}
+
+pub(super) fn itemize_segments_into(
+    text: &str,
+    byte_range: Range<usize>,
+    analysis: &Analysis,
+    flattened: &FlattenedSpans<'_, '_>,
+    inline_boxes: &[InlineBox],
+    box_splits: &mut Vec<usize>,
+    out: &mut Vec<ItemizedSegment>,
+) {
+    out.clear();
+    box_splits.clear();
+    let infos = analysis.char_info();
+    let char_count = infos.len();
+    if char_count == 0 {
+        return;
+    }
+    for b in inline_boxes {
+        if !b.is_transparent_overlay() {
+            let clamped = b.index.clamp(byte_range.start, byte_range.end);
+            if clamped > byte_range.start && clamped < byte_range.end {
+                box_splits.push(clamped);
+            }
+        }
+    }
+    if !box_splits.is_empty() {
+        rune_core::sort::sort_usize(box_splits);
+        box_splits.dedup();
+        snap_sorted_offsets(
+            &text[byte_range.clone()],
+            byte_range.start,
+            infos,
+            box_splits.iter_mut(),
+            |slot| **slot,
+            |slot, snapped| {
+                *slot = snapped;
+                true
+            },
+        );
+        box_splits.retain(|&b| b > byte_range.start && b < byte_range.end);
+        box_splits.dedup();
+    }
+    if analysis.is_plain_ascii
+        && analysis.bidi_levels().is_empty()
+        && analysis.paragraph_level().is_ltr()
+        && !flattened.has_multiple_styles
+        && box_splits.is_empty()
+    {
+        let style_index = flattened.runs.first().map_or(0, |r| r.style_index);
+        out.push(ItemizedSegment {
+            byte_range,
+            char_range: 0..char_count,
+            style_index,
+            script: Script::from_bytes(*b"Latn"),
+            bidi_level: BidiLevel::new(0),
+        });
+        return;
+    }
+    let slice = &text[byte_range.clone()];
+    let mut box_idx = 0_usize;
+    let mut chars = slice.char_indices().enumerate().peekable();
+    let (mut seg_start_c, mut seg_start_b) = (0_usize, byte_range.start);
+    while seg_start_c < char_count {
+        let start_si = flattened.char_style_index(seg_start_c);
+        let start_style = &flattened.styles[start_si as usize];
+        let start_lvl = analysis.level_at(seg_start_c);
+        let mut resolved_script = infos[seg_start_c].script;
+        let start_ch = chars.next().map(|(_, (_, ch))| ch);
+        let mut cjk_common_seen = start_ch.is_some_and(|ch| is_cjk_common_char(ch, resolved_script));
+        while box_idx < box_splits.len() && box_splits[box_idx] <= seg_start_b {
+            box_idx += 1;
+        }
+        let (end_c, end_b) = loop {
+            let Some(&(ci, (rel_bi, ch))) = chars.peek() else { break (char_count, byte_range.end) };
+            let bi = byte_range.start + rel_bi;
+            if analysis.level_at(ci) != start_lvl {
+                break (ci, bi);
+            }
+            if !infos[ci].is_grapheme_start() {
+                chars.next();
+                continue;
+            }
+            if box_idx < box_splits.len() && box_splits[box_idx] == bi {
+                break (ci, bi);
+            }
+            let si = flattened.char_style_index(ci);
+            if si != start_si && !flattened.styles[si as usize].same_shaping_as(start_style) {
+                break (ci, bi);
+            }
+            let sc = infos[ci].script;
+            if is_cjk_common_char(ch, sc) {
+                if !is_neutral_script(resolved_script) && !is_cjk_script(resolved_script) {
+                    break (ci, bi);
+                }
+                cjk_common_seen = true;
+            } else if !is_neutral_script(sc) {
+                if cjk_common_seen && !is_cjk_script(sc) {
+                    break (ci, bi);
+                }
+                if is_neutral_script(resolved_script) {
+                    resolved_script = sc;
+                } else if sc != resolved_script {
+                    break (ci, bi);
+                }
+            }
+            chars.next();
+        };
+        let iso = if is_neutral_script(resolved_script) {
+            if cjk_common_seen { Script::from_bytes(*b"Hani") } else { Script::from_bytes(*b"Latn") }
+        } else {
+            script_to_iso15924(resolved_script)
+        };
+        out.push(ItemizedSegment {
+            byte_range: seg_start_b..end_b,
+            char_range: seg_start_c..end_c,
+            style_index: start_si,
+            script: iso,
+            bidi_level: start_lvl,
+        });
+        seg_start_c = end_c;
+        seg_start_b = end_b;
     }
 }

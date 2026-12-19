@@ -10,21 +10,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
-use wayland_client::protocol::wl_callback::{self, WlCallback};
-use wayland_client::protocol::wl_region::WlRegion;
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::protocol::{wl_seat::{self, WlSeat}, wl_pointer::{self, WlPointer}, wl_keyboard::{self, WlKeyboard}, wl_touch::{self, WlTouch}};
-use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
-use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
-use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1};
-use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
-use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
-use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
-use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1};
+use rune_wayland::protocol::wl_callback::{self, WlCallback};
+use rune_wayland::protocol::wl_region::WlRegion;
+use rune_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_wayland::protocol::{wl_seat::{self, WlSeat}, wl_pointer::{self, WlPointer}, wl_keyboard::{self, WlKeyboard}, wl_touch::{self, WlTouch}};
+use rune_wayland::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
+use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
+use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
+use rune_wayland::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1};
+use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use rune_wayland::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
+use rune_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_wayland::wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
+use rune_wayland::wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1};
 
 use super::layer_shell_machine::{activation as activation_machine, connection, frame_callback, idle_inhibit as idle_inhibit_machine, key_watchdog, keyboard, output as output_machine, outside as outside_machine, pinch, placement as placement_machine, pointer, readiness::{self, CloseKind}, repeat, scale as scale_machine, text_input as text_input_machine, touch};
 use crate::overlay::Placement;
@@ -51,12 +51,13 @@ pub(crate) use winit::unix::xkb;
 mod xkb_tests;
 pub(crate) use activation::PendingActivationToken;
 pub(crate) use dead::classify_turn_error;
-pub(crate) use dead::display_error;
+#[cfg(test)]
+pub(crate) use crate::platform::wayland::teardown::display_error;
 pub(crate) use globals::{SharedGlobals, SharedGlobalsHandle};
 #[cfg(test)]
 pub(crate) use surface::wayland_input_rect;
 pub(crate) use sync::{HideSync, SyncPoll};
-#[cfg_attr(wayland_only, allow(unused_imports))]
+#[cfg_attr(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")), allow(unused_imports))]
 pub(crate) use watch::Watch;
 use keymap::{key_event, key_modifier_state, key_mods, read_keymap_fd, unmodified_text};
 pub(crate) use keymap::{modifier_keysym, named_keysym};
@@ -203,7 +204,7 @@ pub(in crate::platform) struct State {
 
 impl Dispatch<WlSeat, ()> for State {
     fn event(state: &mut Self, seat: &WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        if let wl_seat::Event::Capabilities { capabilities: wayland_client::WEnum::Value(caps) } = event {
+        if let wl_seat::Event::Capabilities { capabilities: rune_wayland::WEnum::Value(caps) } = event {
             state.capabilities = Some(caps);
             state.update_seat(seat, qh);
         }
@@ -238,7 +239,7 @@ impl State {
         }
     }
 
-    fn resolve_output_name(&self, output: &wayland_client::protocol::wl_output::WlOutput) -> Option<u32> {
+    fn resolve_output_name(&self, output: &rune_wayland::protocol::wl_output::WlOutput) -> Option<u32> {
         if let Some(globals::OutputGlobal(name)) = output.data::<globals::OutputGlobal>() {
             return Some(*name);
         }
@@ -336,7 +337,7 @@ impl State {
         let Some(keycode) = keyboard::xkb_keycode(key) else { return };
         let Some(xkb) = &self.xkb else { return };
         let masks = self.xkb_mod_masks;
-        let physical = match crate::PhysicalKeyCode::from_scancode(key) {
+        let physical = match rune_el::shortcuts::PhysicalKeyCode::from_scancode(key) {
             winit::keyboard::PhysicalKey::Code(code) => Some(code),
             _ => None,
         };
@@ -486,6 +487,7 @@ fn shape(c: crate::el::Cursor) -> Shape {
         Cursor::Help => Shape::Help,
         Cursor::Progress => Shape::Progress,
         Cursor::Wait => Shape::Wait,
+        _ => Shape::Default,
     }
 }
 impl Dispatch<WlCallback, u64> for State {

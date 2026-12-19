@@ -116,7 +116,7 @@ mod live {
     /// Owned resources returned to `Host::try_create` if `Frames::new_macos` cannot attach a layer.
     pub(in crate::window) type CpuOpenRejected = (
         Arc<Window>,
-        Option<crate::a11y::Adapter>,
+        Option<crate::a11y_host::Adapter>,
         Option<crate::platform::macos::Panel>,
     );
 
@@ -147,7 +147,7 @@ mod live {
             &mut self,
             event_loop: &ActiveEventLoop,
             window: Arc<Window>,
-            a11y: Option<crate::a11y::Adapter>,
+            a11y: Option<crate::a11y_host::Adapter>,
             panel: Option<crate::platform::macos::Panel>,
             stage: OpenStage,
         ) -> Result<(), CpuOpenRejected> {
@@ -179,9 +179,9 @@ mod live {
             }).flatten();
             let full_screen = mac::FullScreenWatch::new(&window);
             let prime = if visible && panel.is_none() { native::Prime::launching() } else { native::Prime::Steady };
-            let materials = crate::system_material::macos::Materials::new();
+            let materials = crate::window::shell_hooks::MacosMaterials::new();
             let native_views = {
-                let nv = crate::native_view::macos::NativeViews::new(materials.present_flag());
+                let nv = crate::window::shell_hooks::MacosNativeViews::new(materials.present_flag());
                 let handle = self.native_handle.clone();
                 nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
                 nv
@@ -387,11 +387,12 @@ mod live {
             }
         }
 
+        #[allow(unsafe_code)]
         fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut PreparedFrame) -> bool {
             let Some(plan) = prepared.as_ref() else { return false };
             let rt = host.app.rt();
-            let (mat_draws, mat_scale) = crate::system_material::present_draws(rt);
-            let (nv_draws, nv_scale) = crate::native_view::present_draws(rt);
+            let (mat_draws, mat_scale) = crate::window::shell_hooks::system_material_present_draws(rt);
+            let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(rt);
             let Some(l) = host.win.as_mut() else { return false };
             let size = (l.config.width, l.config.height);
             let win_ref = &l.window;
@@ -408,9 +409,12 @@ mod live {
                 && state.owed
                 && host.options.transparent
                 && let Some(ns) = crate::platform::macos::ns_window(&l.window)
-                && ns.hasShadow()
             {
-                ns.invalidateShadow();
+                // SAFETY: `ns` is a live `NSWindow` on the main thread; `hasShadow` returns `BOOL`.
+                let has_shadow: rune_objc::BOOL = unsafe { rune_objc::msg_send![&*ns, hasShadow] };
+                if rune_objc::from_objc_bool(has_shadow) {
+                    ns.invalidate_shadow();
+                }
             }
             false
         }

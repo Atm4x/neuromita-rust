@@ -36,7 +36,7 @@
 //! Headless work never touches the person's store: [`Credentials::system`] hands it one
 //! in-memory store shared by the process, so a scripted run, an agent session or a test can
 //! write and read without a prompt and leaves nothing behind. That is the case once the process
-//! has a headless run (`--snap`, `--script`, `--tree`, `--html`; [`crate::tooling::headless_run`]
+//! has a headless run (`--snap`, `--script`, `--tree`, `--html`; [`headless_run`](fn@crate::app::headless_run)
 //! or [`crate::is_headless`]), once it has built an app with `App::headless_runtime`, and under
 //! `RUNE_CREDENTIALS=memory`. Windows, overlays and an app's own [`Runtime::new`](crate::Runtime::new)
 //! (for thumbnails or an export, say) keep the platform's store. So a test that drives a
@@ -54,12 +54,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-#[cfg(not(test))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 #[cfg(test)]
 mod account_tests;
@@ -299,105 +296,17 @@ impl Credentials {
     }
 }
 
-#[cfg(not(test))]
-static HEADLESS_RUNTIME: AtomicBool = AtomicBool::new(false);
-// Per test thread, so tests that start headless runs don't change what other tests see.
-#[cfg(test)]
-thread_local!(static HEADLESS_RUNTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-// Thread-local scope for fallible `try_run*` headless runs across all builds (including
-// integration tests and downstream `cargo test`, where `cfg!(test)` inside `rune` is false).
-thread_local!(static SCOPED_HEADLESS_RUNTIME: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
-// Count of active `HeadlessRuntimeGuard` instances across all threads so worker threads calling
-// standalone `open_path` / `reveal_path` during a scoped `try_run*` stay suppressed without
-// weakening thread-local `headless_runtime_noted()` isolation.
-static ACTIVE_SCOPED_HEADLESS: AtomicUsize = AtomicUsize::new(0);
-
-/// Scopes headless runtime and headless audio flags to the current thread, restoring both on drop
-/// (including during unwind) without latching the process-wide atomics.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
-#[must_use = "hold the guard for the duration of the scoped headless run"]
-pub(crate) struct HeadlessRuntimeGuard {
-    prev_runtime: Option<bool>,
-    prev_core: Option<bool>,
-    #[cfg(feature = "media")]
-    prev_audio: Option<bool>,
-}
-
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
-impl HeadlessRuntimeGuard {
-    pub(crate) fn enter() -> Self {
-        let prev_runtime = SCOPED_HEADLESS_RUNTIME.with(|slot| slot.replace(Some(true)));
-        let prev_core = rune_core::headless::swap_headless_for_thread(Some(true));
-        rune_core::headless::enter_scoped_headless();
-        #[cfg(feature = "media")]
-        let prev_audio = crate::audio::swap_headless_audio_for_thread(Some(true));
-        ACTIVE_SCOPED_HEADLESS.fetch_add(1, Ordering::Relaxed);
-        Self {
-            prev_runtime,
-            prev_core,
-            #[cfg(feature = "media")]
-            prev_audio,
-        }
-    }
-}
-
-impl Drop for HeadlessRuntimeGuard {
-    fn drop(&mut self) {
-        #[cfg(feature = "media")]
-        crate::audio::set_headless_audio_for_thread(self.prev_audio);
-        rune_core::headless::set_headless_for_thread(self.prev_core);
-        rune_core::headless::exit_scoped_headless();
-        SCOPED_HEADLESS_RUNTIME.with(|slot| slot.set(self.prev_runtime));
-        ACTIVE_SCOPED_HEADLESS.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-/// Called by Rune's headless entry points (a scripted or snapshot run, the HTML export,
-/// `App::headless_runtime`) before the app's state is made: from then on
-/// [`Credentials::system`] is the in-memory store. Never called for a window, an overlay or an
-/// app's own `Runtime::new`.
-pub(crate) fn note_headless_runtime() {
-    if SCOPED_HEADLESS_RUNTIME.with(std::cell::Cell::get) == Some(true) {
-        return;
-    }
-    #[cfg(not(test))]
-    {
-        HEADLESS_RUNTIME.store(true, Ordering::Relaxed);
-        rune_core::headless::set_headless(true);
-        #[cfg(feature = "media")]
-        crate::audio::set_headless_audio(true);
-    }
-    #[cfg(test)]
-    {
-        HEADLESS_RUNTIME.with(|h| h.set(true));
-        rune_core::headless::set_headless_for_thread(Some(true));
-        #[cfg(feature = "media")]
-        crate::audio::set_headless_audio_for_thread(Some(true));
-    }
-}
-
-/// Whether [`note_headless_runtime`] ran (or a scoped headless run is active on this thread).
-pub(crate) fn headless_runtime_noted() -> bool {
-    if let Some(scoped) = SCOPED_HEADLESS_RUNTIME.with(std::cell::Cell::get) {
-        return scoped;
-    }
-    #[cfg(not(test))]
-    { HEADLESS_RUNTIME.load(Ordering::Relaxed) }
-    #[cfg(test)]
-    { HEADLESS_RUNTIME.with(std::cell::Cell::get) }
-}
-
-/// Whether any thread currently holds a [`HeadlessRuntimeGuard`] (scoped headless `try_run*`).
-pub(crate) fn any_scoped_headless_active() -> bool {
-    ACTIVE_SCOPED_HEADLESS.load(Ordering::Relaxed) > 0
-}
+#[allow(unused_imports)]
+pub(crate) use crate::app::headless_run::{
+    HeadlessRuntimeGuard, any_scoped_headless_active, headless_runtime_noted, note_headless_runtime,
+};
 
 fn headless() -> bool {
     cfg!(test)
         || headless_runtime_noted()
         || rune_core::env::var(MEMORY_ENV).is_some_and(|v| v == "memory")
-        || crate::tooling::headless_run().is_some()
-        || crate::is_headless()
+        || crate::app::headless_run().is_some()
+        || crate::app::is_headless()
 }
 
 fn check(name: &str) -> Result<(), CredentialError> {

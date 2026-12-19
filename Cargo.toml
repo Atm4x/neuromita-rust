@@ -67,9 +67,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 earshot = "1.2.2"
 cpal = "0.17"
 
-rune = { git = "https://github.com/anomalyco/rune", rev = "9899d08d02c92ea5905420889921e5b7fc7499d9", optional = true, features = ["tooling", "native-file-dialog"] }
-rune-core = { git = "https://github.com/anomalyco/rune", rev = "9899d08d02c92ea5905420889921e5b7fc7499d9", optional = true }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "9899d08d02c92ea5905420889921e5b7fc7499d9", optional = true, features = ["markdown"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "235496cf56d034f35b70ad5f64c49f50462deba6", optional = true, features = ["tooling", "native-file-dialog"] }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "235496cf56d034f35b70ad5f64c49f50462deba6", optional = true }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "235496cf56d034f35b70ad5f64c49f50462deba6", optional = true, features = ["markdown"] }
 
 [build-dependencies]
 serde = { version = "1", features = ["derive"] }

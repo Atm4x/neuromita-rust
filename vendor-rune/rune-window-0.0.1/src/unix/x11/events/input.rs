@@ -1,18 +1,20 @@
 //! X11 keyboard, XInput2 pointer/scroll/focus/touch, and raw device event handlers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Weak;
 
-use rune_core::linux_x11::{xinput, xproto};
+use rune_x11::{xinput, xproto};
 
 use crate::dpi::PhysicalPosition;
 use crate::event::{
     DeviceEvent, DeviceId, ElementState, Modifiers, MouseScrollDelta, Touch, TouchPhase,
     WindowEvent,
 };
+use crate::unix::EventSink;
 
 use super::super::input::{
-    ScrollAxis, fp1616_to_f64, fp3232_to_f64, ignores_xinput2_focus, x11_button_to_mouse,
+    DeviceValuators, ScrollAxis, fp1616_to_f64, fp3232_to_f64, ignores_xinput2_focus,
+    x11_button_to_mouse,
 };
 use super::super::make_window_id;
 use super::super::window::X11WindowInner;
@@ -40,11 +42,10 @@ impl X11EventProcessor {
     }
 
     pub(super) fn build_xkb_key_event(&mut self, keycode: u32, pressed: bool) -> Option<WindowEvent> {
-        let code_u8 = keycode as u8;
         let repeat = if pressed {
-            !self.pressed_keys.insert(code_u8)
+            !self.pressed_keys.insert(keycode)
         } else {
-            self.pressed_keys.remove(&code_u8);
+            self.pressed_keys.remove(&keycode);
             false
         };
         let state = if pressed { ElementState::Pressed } else { ElementState::Released };
@@ -115,34 +116,12 @@ impl X11EventProcessor {
         );
 
         // Decode smooth XI2 scroll valuators when present.
-        let mut val_idx = 0usize;
-        let mut scroll_x = 0.0f32;
-        let mut scroll_y = 0.0f32;
-        for (word_idx, &mask_word) in ev.valuator_mask.iter().enumerate() {
-            for bit in 0..32u16 {
-                if (mask_word & (1u32 << bit)) == 0 {
-                    continue;
-                }
-                let val_num = (word_idx as u16) * 32 + bit;
-                let Some(&raw) = ev.axisvalues.get(val_idx) else {
-                    break;
-                };
-                val_idx += 1;
-                let value = fp3232_to_f64(raw);
-                if let Some(info) = self.valuators.scroll.get_mut(&(ev.sourceid, val_num)) {
-                    if let Some(prev) = info.last_value {
-                        let delta = -((value - prev) / info.increment) as f32;
-                        if delta.is_finite() && delta != 0.0 {
-                            match info.axis {
-                                ScrollAxis::Horizontal => scroll_x += delta,
-                                ScrollAxis::Vertical => scroll_y += delta,
-                            }
-                        }
-                    }
-                    info.last_value = Some(value);
-                }
-            }
-        }
+        let (scroll_x, scroll_y) = decode_xi_scroll_valuators(
+            ev.sourceid,
+            &ev.valuator_mask,
+            &ev.axisvalues,
+            &mut self.valuators,
+        );
         if scroll_x != 0.0 || scroll_y != 0.0 {
             self.events_sink.push_window_event(
                 WindowEvent::MouseWheel {
@@ -153,6 +132,25 @@ impl X11EventProcessor {
                 wid,
             );
         }
+    }
+
+    fn unfocus_window_ime(&mut self, window: u32) {
+        self.collect_ime_events();
+        self.composing_windows.remove(&window);
+        if let Some(xim) = self.xim.as_mut() {
+            xim.unfocus(window);
+        }
+        self.collect_ime_events();
+        self.bump_ime_generation(window);
+    }
+
+    pub(crate) fn on_window_destroyed(&mut self, xwin: u32) {
+        clear_destroyed_window_focus(
+            &mut self.active_window,
+            &mut self.pressed_keys,
+            &mut self.composing_windows,
+            xwin,
+        );
     }
 
     pub(super) fn on_xi_focus_in(
@@ -167,18 +165,30 @@ impl X11EventProcessor {
         let Some(win) = windows.get(&ev.event).and_then(Weak::upgrade) else {
             return;
         };
+        if let Some(prev_win) = self.active_window.filter(|&w| w != ev.event) {
+            self.unfocus_window_ime(prev_win);
+        }
+        let handoff = apply_focus_in(
+            &mut self.active_window,
+            &mut self.pressed_keys,
+            &mut self.composing_windows,
+            &mut self.events_sink,
+            ev.event,
+        );
+        if let Some(prev_win) = handoff.prev_win {
+            if let Some(prev) = windows.get(&prev_win).and_then(Weak::upgrade) {
+                prev.state.lock().unwrap().has_focus = false;
+            }
+        }
         if let Some(xim) = self.xim.as_mut() {
             xim.focus(ev.event);
         }
-        if self.active_window != Some(ev.event) {
-            self.active_window = Some(ev.event);
+        if handoff.activate_new {
             win.state.lock().unwrap().has_focus = true;
-            let wid = make_window_id(ev.event);
-            self.events_sink.push_window_event(WindowEvent::Focused(true), wid);
             if let Some(st) = self.xkb.state_mut() {
                 self.events_sink.push_window_event(
                     WindowEvent::ModifiersChanged(Modifiers::from(st.modifiers())),
-                    wid,
+                    make_window_id(ev.event),
                 );
             }
         }
@@ -193,24 +203,16 @@ impl X11EventProcessor {
         if ignores_xinput2_focus(ev.mode, ev.detail) || !windows.contains_key(&ev.event) {
             return;
         }
-        self.collect_ime_events();
-        self.composing_windows.remove(&ev.event);
-        if let Some(xim) = self.xim.as_mut() {
-            xim.unfocus(ev.event);
-        }
-        self.collect_ime_events();
-        self.bump_ime_generation(ev.event);
-
-        if self.active_window == Some(ev.event) {
-            self.active_window = None;
-            self.pressed_keys.clear();
+        self.unfocus_window_ime(ev.event);
+        if apply_focus_out(
+            &mut self.active_window,
+            &mut self.pressed_keys,
+            &mut self.events_sink,
+            ev.event,
+        ) {
             if let Some(win) = windows.get(&ev.event).and_then(Weak::upgrade) {
                 win.state.lock().unwrap().has_focus = false;
             }
-            let wid = make_window_id(ev.event);
-            self.events_sink
-                .push_window_event(WindowEvent::ModifiersChanged(Modifiers::default()), wid);
-            self.events_sink.push_window_event(WindowEvent::Focused(false), wid);
         }
     }
 
@@ -241,31 +243,172 @@ impl X11EventProcessor {
             return;
         }
         let device_id = DeviceId(u64::from(ev.deviceid));
-        let mut dx = 0.0;
-        let mut dy = 0.0;
-        let mut idx = 0usize;
-        for (word_idx, &mask_word) in ev.valuator_mask.iter().enumerate() {
-            for bit in 0..32u32 {
-                if (mask_word & (1u32 << bit)) == 0 {
-                    continue;
-                }
-                let axis = (word_idx as u32) * 32 + bit;
-                let Some(&raw) = ev.axisvalues_raw.get(idx) else {
-                    break;
-                };
-                idx += 1;
-                let v = fp3232_to_f64(raw);
-                if axis == 0 {
-                    dx = v;
-                } else if axis == 1 {
-                    dy = v;
-                }
-                self.events_sink.push_device_event(DeviceEvent::Motion { axis, value: v }, device_id);
-            }
-        }
+        let (dx, dy) =
+            decode_xi_raw_valuators(&ev.valuator_mask, &ev.axisvalues_raw, |axis, value| {
+                self.events_sink.push_device_event(DeviceEvent::Motion { axis, value }, device_id);
+            });
         if dx != 0.0 || dy != 0.0 {
             self.events_sink
                 .push_device_event(DeviceEvent::MouseMotion { delta: (dx, dy) }, device_id);
         }
     }
+}
+
+/// Outcome of applying an X11 `FocusIn` transition onto `active_window`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FocusHandoff {
+    /// Previously active window defocused during handoff before activating the new window.
+    pub(super) prev_win: Option<u32>,
+    /// Whether the target window transitioned from unfocused to focused.
+    pub(super) activate_new: bool,
+}
+
+/// Applies an X11 `FocusIn` handoff, first clearing any distinct previously active window's
+/// composition entry, active state, and pressed keys (emitting default modifiers followed by
+/// `WindowEvent::Focused(false)`) before activating `new_win` and emitting
+/// `WindowEvent::Focused(true)`.
+pub(super) fn apply_focus_in(
+    active_window: &mut Option<u32>,
+    pressed_keys: &mut HashSet<u32>,
+    composing_windows: &mut HashSet<u32>,
+    events_sink: &mut EventSink,
+    new_win: u32,
+) -> FocusHandoff {
+    if *active_window == Some(new_win) {
+        return FocusHandoff { prev_win: None, activate_new: false };
+    }
+    let prev_win = *active_window;
+    if let Some(prev) = prev_win {
+        composing_windows.remove(&prev);
+        apply_focus_out(active_window, pressed_keys, events_sink, prev);
+    }
+    *active_window = Some(new_win);
+    events_sink.push_window_event(WindowEvent::Focused(true), make_window_id(new_win));
+    FocusHandoff { prev_win, activate_new: true }
+}
+
+/// Clears `active_window` and `pressed_keys` and emits default modifiers followed by
+/// `WindowEvent::Focused(false)` when `window` is currently active.
+pub(super) fn apply_focus_out(
+    active_window: &mut Option<u32>,
+    pressed_keys: &mut HashSet<u32>,
+    events_sink: &mut EventSink,
+    window: u32,
+) -> bool {
+    if *active_window != Some(window) {
+        return false;
+    }
+    *active_window = None;
+    pressed_keys.clear();
+    let wid = make_window_id(window);
+    events_sink.push_window_event(WindowEvent::ModifiersChanged(Modifiers::default()), wid);
+    events_sink.push_window_event(WindowEvent::Focused(false), wid);
+    true
+}
+
+/// Removes `xwin` from `composing_windows` and clears `active_window` and `pressed_keys` when
+/// `xwin` is currently focused.
+pub(super) fn clear_destroyed_window_focus(
+    active_window: &mut Option<u32>,
+    pressed_keys: &mut HashSet<u32>,
+    composing_windows: &mut HashSet<u32>,
+    xwin: u32,
+) -> bool {
+    composing_windows.remove(&xwin);
+    if *active_window == Some(xwin) {
+        *active_window = None;
+        pressed_keys.clear();
+        true
+    } else {
+        false
+    }
+}
+
+/// Computes an XI2 valuator index from `(word_idx, bit)` without overflowing or wrapping `T`.
+#[inline]
+pub(super) fn xi_valuator_index<T: TryFrom<usize>>(word_idx: usize, bit: usize) -> Option<T> {
+    word_idx.checked_mul(32).and_then(|base| base.checked_add(bit)).and_then(|i| T::try_from(i).ok())
+}
+
+/// Decodes XI2 smooth-scroll valuators for `sourceid`, consuming one `axisvalues` entry per set
+/// mask bit before skipping indices outside `0..=u16::MAX` or unregistered valuators.
+pub(super) fn decode_xi_scroll_valuators(
+    sourceid: u16,
+    valuator_mask: &[u32],
+    axisvalues: &[xinput::Fp3232],
+    valuators: &mut DeviceValuators,
+) -> (f32, f32) {
+    let mut val_idx = 0usize;
+    let mut scroll_x = 0.0f32;
+    let mut scroll_y = 0.0f32;
+    'words: for (word_idx, &mask_word) in valuator_mask.iter().enumerate() {
+        if mask_word == 0 {
+            continue;
+        }
+        for bit in 0..32usize {
+            if (mask_word & (1u32 << bit)) == 0 {
+                continue;
+            }
+            let Some(&raw) = axisvalues.get(val_idx) else {
+                break 'words;
+            };
+            val_idx += 1;
+            let Some(val_num) = xi_valuator_index::<u16>(word_idx, bit) else {
+                continue;
+            };
+            let value = fp3232_to_f64(raw);
+            if let Some(info) = valuators.scroll.get_mut(&(sourceid, val_num)) {
+                if info.increment.is_finite() && info.increment != 0.0 {
+                    if let Some(prev) = info.last_value {
+                        let delta = -((value - prev) / info.increment) as f32;
+                        if delta.is_finite() && delta != 0.0 {
+                            match info.axis {
+                                ScrollAxis::Horizontal => scroll_x += delta,
+                                ScrollAxis::Vertical => scroll_y += delta,
+                            }
+                        }
+                    }
+                }
+                info.last_value = Some(value);
+            }
+        }
+    }
+    (scroll_x, scroll_y)
+}
+
+/// Decodes XI2 raw-motion valuators, consuming one `axisvalues_raw` entry per set mask bit before
+/// skipping indices outside `0..=u32::MAX`, and returns `(dx, dy)` for axes `0` and `1`.
+pub(super) fn decode_xi_raw_valuators(
+    valuator_mask: &[u32],
+    axisvalues_raw: &[xinput::Fp3232],
+    mut emit: impl FnMut(u32, f64),
+) -> (f64, f64) {
+    let mut dx = 0.0;
+    let mut dy = 0.0;
+    let mut idx = 0usize;
+    'words: for (word_idx, &mask_word) in valuator_mask.iter().enumerate() {
+        if mask_word == 0 {
+            continue;
+        }
+        for bit in 0..32usize {
+            if (mask_word & (1u32 << bit)) == 0 {
+                continue;
+            }
+            let Some(&raw) = axisvalues_raw.get(idx) else {
+                break 'words;
+            };
+            idx += 1;
+            let Some(axis) = xi_valuator_index::<u32>(word_idx, bit) else {
+                continue;
+            };
+            let v = fp3232_to_f64(raw);
+            if axis == 0 {
+                dx = v;
+            } else if axis == 1 {
+                dy = v;
+            }
+            emit(axis, v);
+        }
+    }
+    (dx, dy)
 }

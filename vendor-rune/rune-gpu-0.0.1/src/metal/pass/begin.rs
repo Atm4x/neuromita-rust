@@ -5,10 +5,8 @@
 use std::sync::Arc;
 
 #[cfg(debug_assertions)]
-use objc2_foundation::NSString;
-#[cfg(debug_assertions)]
-use objc2_metal::MTLCommandEncoder;
-use objc2_metal::{MTLClearColor, MTLLoadAction, MTLStoreAction};
+use rune_objc::NSString;
+use rune_objc::metal::{MTLClearColor, MTLLoadAction, MTLStoreAction};
 use rune_core::sync::Mutex;
 
 use super::context::{MAX_COLOR_ATTACHMENTS, PassContext};
@@ -211,13 +209,13 @@ impl MetalPass {
             let resolve = attachment.resolve_target.map(|r| r.raw.clone());
             d.mark_color(i);
             // SAFETY: `i < desc.color_attachments.len() <= max_color_attachments <= 8`.
-            let color = unsafe { d.raw().colorAttachments().objectAtIndexedSubscript(i) };
-            color.setTexture(target.raw.as_deref());
+            let color = unsafe { d.raw().color_attachments().object_at_indexed_subscript(i) };
+            color.set_texture(target.raw.as_deref());
             if let Some(slice) = attachment.depth_slice {
-                color.setDepthPlane(slice as usize);
+                color.set_depth_plane(slice as usize);
             }
             if let Some(resolve) = &resolve {
-                color.setResolveTexture(resolve.raw.as_deref());
+                color.set_resolve_texture(resolve.raw.as_deref());
             }
             let load_op = resolve_lazy_load_op(
                 &rec,
@@ -226,15 +224,15 @@ impl MetalPass {
                 attachment.ops.store,
                 crate::types::Color::TRANSPARENT,
             );
-            color.setLoadAction(load_action(load_op, |c| {
-                color.setClearColor(MTLClearColor {
+            color.set_load_action(load_action(load_op, |c| {
+                color.set_clear_color(MTLClearColor {
                     red: c.r,
                     green: c.g,
                     blue: c.b,
                     alpha: c.a,
                 });
             }));
-            color.setStoreAction(store_action(attachment.ops.store, resolve.is_some()));
+            color.set_store_action(store_action(attachment.ops.store, resolve.is_some()));
             drawable |= target.drawable;
             retain_view(&mut keep, target);
             if let Some(resolve) = resolve {
@@ -260,10 +258,10 @@ impl MetalPass {
                     .map_or((crate::types::LoadOp::Load, crate::types::StoreOp::Store), |o| (o.load, o.store));
                 let load_op = resolve_lazy_load_op(&rec, &target, load_op, store_op, 0.0);
                 d.mark_depth();
-                let depth = d.raw().depthAttachment();
-                depth.setTexture(target.raw.as_deref());
-                depth.setLoadAction(load_action(load_op, |v| depth.setClearDepth(f64::from(v))));
-                depth.setStoreAction(store_action(store_op, false));
+                let depth = d.raw().depth_attachment();
+                depth.set_texture(target.raw.as_deref());
+                depth.set_load_action(load_action(load_op, |v| depth.set_clear_depth(f64::from(v))));
+                depth.set_store_action(store_action(store_op, false));
             }
             if has_stencil {
                 let (mut load_op, store_op) = ds
@@ -273,10 +271,10 @@ impl MetalPass {
                     load_op = resolve_lazy_load_op(&rec, &target, load_op, store_op, 0);
                 }
                 d.mark_stencil();
-                let stencil = d.raw().stencilAttachment();
-                stencil.setTexture(target.raw.as_deref());
-                stencil.setLoadAction(load_action(load_op, |v| stencil.setClearStencil(v)));
-                stencil.setStoreAction(store_action(store_op, false));
+                let stencil = d.raw().stencil_attachment();
+                stencil.set_texture(target.raw.as_deref());
+                stencil.set_load_action(load_action(load_op, |v| stencil.set_clear_stencil(v)));
+                stencil.set_store_action(store_action(store_op, false));
             }
             retain_view(&mut keep, target);
         }
@@ -292,6 +290,36 @@ impl MetalPass {
             return Self::invalid(rec);
         };
         drop(d);
+        // Match `resolve_lazy_load_op` and `clear::mark_range_initialized`: defer `Shared`
+        // resolve targets via `pending_inits` (so dropped unsubmitted encoders never publish them
+        // and `prepare_pending_cpu_zeroes` observes earlier submissions in order), and commit
+        // `Private` resolve targets eagerly after `open_pass_encoder` succeeds so pre-recorded
+        // split encoders (`[A, B]`) do not bake a lazy-clear pass or `LoadOp::Clear` into `B`.
+        let mut rec_guard = None;
+        for attachment in desc.color_attachments.iter().flatten() {
+            if let Some(resolve) = attachment.resolve_target
+                && let Some(tex) = &resolve.raw.texture
+            {
+                let range = SubresourceRange::single(
+                    resolve.raw.range.base_mip,
+                    resolve.raw.range.base_layer,
+                );
+                if tex.is_shared() {
+                    rec_guard
+                        .get_or_insert_with(|| rec.lock())
+                        .record_pending_init(tex, range);
+                } else if let Some(lazy) = &tex.lazy_init
+                    && lazy.has_uninit()
+                {
+                    let effects = lazy.step(Event::WriteFull(range));
+                    debug_assert!(
+                        effects.is_empty(),
+                        "Event::WriteFull never emits lazy-clear effects"
+                    );
+                }
+            }
+        }
+        drop(rec_guard);
         let context = PassContext::new(
             &color_formats[..desc.color_attachments.len().min(MAX_COLOR_ATTACHMENTS)],
             ds_format,
@@ -301,10 +329,14 @@ impl MetalPass {
             stencil_read_only,
         );
         #[cfg(debug_assertions)]
-        raw.setLabel(Some(&NSString::from_str(
+        raw.set_label(Some(&NSString::from_str(
             desc.label.unwrap_or("rune metal render pass"),
         )));
         let bindings = shared.pool.take_pass_bindings();
         Self::new(rec, Some(raw), context, compact_xr, keep, bindings, occlusion)
     }
 }
+
+#[cfg(test)]
+#[path = "begin_tests.rs"]
+mod tests;

@@ -4,7 +4,7 @@
 //! tests verify them on every host. The live override-redirect X11 window is gated behind
 //! `#[cfg(x11)]`.
 
-use crate::drag_out::DragImage;
+use rune_transfer::drag_out::DragImage;
 
 /// Hard pixel dimension cap for an X11 floating drag preview window.
 #[cfg(feature = "png")]
@@ -32,7 +32,7 @@ pub(crate) fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
 }
 
 /// Decodes `image` into a [`PreparedX11Icon`] with its physical hotspot offset.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) fn prepare_x11_icon(
     image: &DragImage,
     bounds: [f32; 4],
@@ -80,6 +80,18 @@ pub(crate) fn prepare_x11_icon(
     }
 }
 
+/// Computes the clamped X11 `INT16` top-left window origin placing an icon with `hotspot` under
+/// `(root_x, root_y)` so `CreateWindow` and `ConfigureWindow` cannot wrap past `i16::MIN..=i16::MAX`.
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
+#[inline]
+pub(crate) const fn icon_window_origin(
+    root_x: i16,
+    root_y: i16,
+    hotspot: (i16, i16),
+) -> (i16, i16) {
+    (root_x.saturating_sub(hotspot.0), root_y.saturating_sub(hotspot.1))
+}
+
 /// Pure X11 visual entry for picking a 32-bit ARGB or 24-bit BGRX visual without a live X server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VisualCandidate {
@@ -115,10 +127,10 @@ pub(crate) fn choose_drag_visual(
         .map(|v| (v.visual_id, 24))
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(super) mod window {
-    use rune_core::linux_x11::{
-        XcbConn,
+    use rune_x11::{
+        ConnectionError, XcbConn,
         shape::{SK, SO},
         xproto::{
             AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
@@ -127,7 +139,7 @@ pub(super) mod window {
         },
     };
 
-    use super::{PreparedX11Icon, VisualCandidate, choose_drag_visual};
+    use super::{PreparedX11Icon, VisualCandidate, choose_drag_visual, icon_window_origin};
 
     const PUT_IMAGE_HEADER: usize = 24;
 
@@ -189,8 +201,7 @@ pub(super) mod window {
             if let Some(cm) = colormap {
                 aux = aux.colormap(cm);
             }
-            let x = root_x.saturating_sub(icon.hotspot.0);
-            let y = root_y.saturating_sub(icon.hotspot.1);
+            let (x, y) = icon_window_origin(root_x, root_y, icon.hotspot);
             if conn
                 .create_window(
                     depth,
@@ -292,13 +303,21 @@ pub(super) mod window {
             self.window
         }
 
-        pub(crate) fn move_to(&self, conn: &XcbConn, root_x: i16, root_y: i16) {
-            let x = i32::from(root_x) - i32::from(self.hotspot.0);
-            let y = i32::from(root_y) - i32::from(self.hotspot.1);
+        pub(crate) fn move_to(
+            &self,
+            conn: &XcbConn,
+            root_x: i16,
+            root_y: i16,
+        ) -> Result<(), ConnectionError> {
+            let (x, y) = icon_window_origin(root_x, root_y, self.hotspot);
             conn.configure_window(
                 self.window,
-                &ConfigureWindowAux::new().x(x).y(y).stack_mode(StackMode::ABOVE),
-            ).ok();
+                &ConfigureWindowAux::new()
+                    .x(i32::from(x))
+                    .y(i32::from(y))
+                    .stack_mode(StackMode::ABOVE),
+            )?;
+            Ok(())
         }
 
         pub(crate) fn destroy(self, conn: &XcbConn) {

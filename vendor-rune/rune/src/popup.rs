@@ -48,7 +48,7 @@
 //!   descriptor structs (`LayerSpec`, `WindowSpec`, `WindowOptions`, `OverlaySpec`).
 
 mod actions;
-#[cfg(any(test, target_os = "windows", x11))]
+#[cfg(any(test, target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 pub(crate) mod desktop_geometry;
 #[cfg(any(
     target_os = "windows",
@@ -59,10 +59,28 @@ mod host;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod mac_keyboard;
 mod machine;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "popup/macos"]
+pub(crate) mod macos {
+    pub(crate) mod geometry;
+    pub(crate) mod lifecycle;
+}
 mod placement;
 mod retry;
 mod types;
-#[cfg(any(test, x11))]
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+pub(crate) mod wayland;
+#[cfg(target_os = "windows")]
+pub(crate) mod win32;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "popup/win32"]
+pub(crate) mod win32 {
+    pub(crate) mod geometry;
+    pub(crate) mod machine;
+}
+#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 pub(crate) mod x11;
 
 pub use actions::{MAX_ACTIONS_PER_HOST, PopupAction, PopupActionSender, PopupContext};
@@ -72,7 +90,7 @@ pub use host::PopupHost;
     all(unix, not(target_os = "ios"), not(target_os = "android"))
 ))]
 pub(crate) use host::PresentOutcome;
-#[cfg(any(target_os = "macos", target_os = "windows", x11))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 pub(crate) use host::{BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupBackend};
 pub use machine::{
     CommitOrigin, DismissPhase, PopupEffect, PopupEffects, PopupEvent, PopupState,
@@ -87,8 +105,15 @@ pub use retry::{
     all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
 ))]
 pub(crate) use types::AxisSide;
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(unix, not(target_os = "ios"), not(target_os = "android"))
+))]
+pub(crate) use types::sanitize_shadow_insets;
 pub use types::{
-    MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH, MAX_POPUPS_PER_HOST, PopupAnchorEdge,
+    MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH, MAX_POPUP_SHADOW_INSETS, MAX_POPUPS_PER_HOST,
+    PopupAnchorEdge,
     PopupAnchorRect, PopupConstraintAdjustment, PopupDismissReason, PopupFallbackReason,
     PopupGrabPolicy, PopupGravity, PopupHandle, PopupId, PopupInputKind, PopupNotification,
     PopupOutcome, PopupParent, PopupSerial, PopupSpec,

@@ -6,17 +6,17 @@
 
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU32};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 use rune_core::com::{
     BStr, ComInterface, ComPtr, ComResult, ComServer, Guid, HResult, base_from_slot, ffi_guard_or,
 };
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     System::{Com::SAFEARRAY, Variant::VARIANT},
     UI::Accessibility::*,
 };
-use windows_sys::core::{BOOL, BSTR};
+use rune_win32::core::{BOOL, BSTR};
 
 use crate::long_text::{
     Text, Unit, bounding_boxes, drawn_state, is_visual_line_end, long_text, spelling_in_range,
@@ -33,13 +33,14 @@ use super::com::{
 use super::context::Context;
 use super::node::com_out_ptr;
 use super::text_move::{
-    State, position_from_endpoint, runs, set_endpoint_position, set_long_endpoint, uia_catch,
-    upgrade_range, upgrade_range_node, weak_comparable_position_from_endpoint,
+    State, long_endpoint, position_from_endpoint, runs, set_endpoint_position, set_long_endpoint,
+    uia_catch, upgrade_range, upgrade_range_node,
 };
 use super::util::{
-    AnnotationTypes, StringBuffer, Variant, WideString, element_not_available, invalid_arg,
-    invalid_operation, reserved_not_supported_value, safe_array_from_com_slice,
-    safe_array_from_f64_slice,
+    AnnotationTypes, StringBuffer, Variant, WideString, bstr_from_str_max_utf16,
+    element_not_available, element_not_enabled, invalid_arg, invalid_operation,
+    locale_lcid_variant, range_culture_variant, reserved_not_supported_value,
+    safe_array_from_com_slice, safe_array_from_f64_slice,
 };
 
 pub(crate) struct PlatformRange {
@@ -217,9 +218,14 @@ impl PlatformRange {
     ) -> ComResult<()> {
         uia_catch(|| {
             let context = self.upgrade_context()?;
+            if context.is_placeholder.load(Ordering::SeqCst) { return Err(element_not_enabled()); }
             let tree = context.read_tree();
             let (id, start, end) = self.long_endpoints().ok_or_else(invalid_arg)?;
             let node = tree.node_by_id(id).ok_or_else(element_not_available)?;
+            if node.is_disabled() { return Err(element_not_enabled()); }
+            let (text, _) = long_text(&node).ok_or_else(element_not_available)?;
+            let start = text.clamp(start);
+            let end = text.clamp(end).max(start);
             let (target_node, target_tree) = node.locate();
             let data = data(node, start, end);
             drop(tree);
@@ -228,7 +234,7 @@ impl PlatformRange {
         })
     }
 
-    fn upgrade_context(&self) -> ComResult<Arc<Context>> {
+    pub(super) fn upgrade_context(&self) -> ComResult<Arc<Context>> {
         Context::upgrade(&self.context)
     }
 
@@ -293,8 +299,10 @@ impl PlatformRange {
     {
         uia_catch(|| {
             let context = self.upgrade_context()?;
+            if context.is_placeholder.load(Ordering::SeqCst) { return Err(element_not_enabled()); }
             let tree = context.read_tree();
             let range = self.upgrade_for_read(&tree)?;
+            if range.node().is_disabled() { return Err(element_not_enabled()); }
             let request = f(range, &tree);
             drop(tree);
             context.do_action(request);
@@ -306,60 +314,12 @@ impl PlatformRange {
         if self.context.ptr_eq(&other.context) { Ok(()) } else { Err(invalid_arg()) }
     }
 
-    fn compare_endpoints(
-        &self,
-        endpoint: TextPatternRangeEndpoint,
-        other: &PlatformRange,
-        other_endpoint: TextPatternRangeEndpoint,
-    ) -> ComResult<i32> {
-        if self.is_long() || other.is_long() {
-            let mine_ctx = self.upgrade_context()?;
-            let their_ctx = other.upgrade_context()?;
-            if !Arc::ptr_eq(&mine_ctx, &their_ctx) {
-                return Err(invalid_arg());
-            }
-            let (Some(mine), Some(theirs)) = (self.long_endpoints(), other.long_endpoints()) else {
-                return Err(invalid_arg());
-            };
-            let at = |e: TextPatternRangeEndpoint, (node, start, end): (NodeId, usize, usize)| {
-                if node != mine.0 {
-                    return Err(invalid_arg());
-                }
-                match e {
-                    TextPatternRangeEndpoint_Start => Ok(start),
-                    TextPatternRangeEndpoint_End => Ok(end),
-                    _ => Err(invalid_arg()),
-                }
-            };
-            return Ok(at(endpoint, mine)?.cmp(&at(other_endpoint, theirs)?) as i32);
-        }
-        if ptr::eq(ptr::from_ref(other), ptr::from_ref(self)) {
-            let state = self.read_state();
-            let other_state = other.read_state();
-            let pos = weak_comparable_position_from_endpoint(runs(&state)?, endpoint)?;
-            let other_pos =
-                weak_comparable_position_from_endpoint(runs(&other_state)?, other_endpoint)?;
-            return Ok(pos.cmp(other_pos) as i32);
-        }
-        self.require_same_context(other)?;
-        self.with_tree(|tree| {
-            let range = self.upgrade_for_read(tree)?;
-            let other_range = other.upgrade_for_read(tree)?;
-            if range.node().id() != other_range.node().id() {
-                return Err(invalid_arg());
-            }
-            let pos = position_from_endpoint(&range, endpoint)?;
-            let other_pos = position_from_endpoint(&other_range, other_endpoint)?;
-            let result = pos.partial_cmp(&other_pos).ok_or_else(invalid_arg)?;
-            Ok(result as i32)
-        })
-    }
-
     fn get_attribute_value(&self, id: UIA_TEXTATTRIBUTE_ID) -> ComResult<VARIANT> {
         if self.is_long() {
             return self.long_read(|text, node, _, start, end| {
                 let val: Variant = match id {
                     UIA_IsReadOnlyAttributeId => node.is_read_only().into(),
+                    UIA_CultureAttributeId => locale_lcid_variant(node.language()),
                     UIA_CaretPositionAttributeId => {
                         let at = start;
                         let state = drawn_state(&node, text);
@@ -395,6 +355,7 @@ impl PlatformRange {
         self.read(|range| {
             let val: Variant = match id {
                 UIA_IsReadOnlyAttributeId => range.node().is_read_only().into(),
+                UIA_CultureAttributeId => range_culture_variant(range.language()),
                 UIA_CaretPositionAttributeId => {
                     let mut value = CaretPosition_Unknown;
                     if range.is_degenerate() {
@@ -442,15 +403,23 @@ impl PlatformRange {
             if rects.is_empty() {
                 return Ok(ptr::null_mut());
             }
-            let origin = context.client_top_left();
+            let origin = context.client_top_left()?;
             let mut out = Vec::<f64>::with_capacity(rects.len() * 4);
             for rect in rects {
-                out.extend_from_slice(&[
-                    rect.x0 + origin.x,
-                    rect.y0 + origin.y,
-                    rect.width(),
-                    rect.height(),
-                ]);
+                let (left, top) = (rect.x0 + origin.x, rect.y0 + origin.y);
+                let (width, height) = (rect.width(), rect.height());
+                if left.is_finite()
+                    && top.is_finite()
+                    && width.is_finite()
+                    && height.is_finite()
+                    && width >= 0.0
+                    && height >= 0.0
+                {
+                    out.extend_from_slice(&[left, top, width, height]);
+                }
+            }
+            if out.is_empty() {
+                return Ok(ptr::null_mut());
             }
             safe_array_from_f64_slice(&out)
         };
@@ -477,25 +446,21 @@ impl PlatformRange {
     }
 
     fn get_text(&self, max_length: i32) -> ComResult<BStr> {
+        if max_length < -1 { return Err(invalid_arg()); }
         if self.is_long() {
             return self.long_read(|text, _, _, start, end| {
-                let s = text.slice(start, end);
-                let s = match usize::try_from(max_length) {
-                    Ok(n) => s.char_indices().nth(n).map_or(s, |(k, _)| &s[..k]),
-                    Err(_) => s,
-                };
-                BStr::new(s)
+                bstr_from_str_max_utf16(text.slice(start, end), max_length)
             });
         }
         self.read(|range| {
             let mut buffer = StringBuffer::acquire();
             let mut result = WideString::new(&mut buffer);
             range.write_text(&mut result).unwrap();
-            result.to_bstr()
+            result.to_bstr_max(max_length)
         })
     }
 
-    fn move_endpoint_by_range(
+    pub(super) fn move_endpoint_by_range(
         &self,
         endpoint: TextPatternRangeEndpoint,
         other: &PlatformRange,
@@ -508,20 +473,29 @@ impl PlatformRange {
             if !Arc::ptr_eq(&mine_ctx, &their_ctx) {
                 return Err(invalid_arg());
             }
-            let (Some(mine), Some((node, a, b))) = (self.long_endpoints(), other.long_endpoints())
+            if !matches!(endpoint, TextPatternRangeEndpoint_Start | TextPatternRangeEndpoint_End) {
+                return Err(invalid_arg());
+            }
+            let Some(mine) = self.long_endpoints() else {
+                return Err(invalid_arg());
+            };
+            let Some((node, a, b)) =
+                (if ptr::eq(self, other) { Some(mine) } else { other.long_endpoints() })
             else {
                 return Err(invalid_arg());
             };
             if node != mine.0 {
                 return Err(invalid_arg());
             }
-            let at = match other_endpoint {
-                TextPatternRangeEndpoint_Start => a,
-                TextPatternRangeEndpoint_End => b,
-                _ => return Err(invalid_arg()),
-            };
+            long_endpoint(a, b, other_endpoint)?;
             return self.long_write(|text, _, _, start, end| {
-                set_long_endpoint(start, end, endpoint, text.clamp(at));
+                let (s, e) = if ptr::eq(self, other) {
+                    (*start, *end)
+                } else {
+                    let s = text.clamp(a);
+                    (s, text.clamp(b).max(s))
+                };
+                set_long_endpoint(start, end, endpoint, long_endpoint(s, e, other_endpoint)?);
                 Ok(())
             });
         }
@@ -665,7 +639,7 @@ unsafe extern "system" fn range_compare(this: *mut c_void, other: *mut c_void, r
     let body = |me: &PlatformRange| {
         // SAFETY: COM caller guarantees non-null `other` is a valid live `ITextRangeProvider`.
         let other = unsafe { downcast_range(&other) }?;
-        Ok(i32::from(me.context.ptr_eq(&other.context) && *me.read_state() == *other.read_state()))
+        Ok(i32::from(me.compare(other)?))
     };
     // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer and `ret_val` is writable when non-null.
     unsafe { range_out(this, ret_val, 0, body) }

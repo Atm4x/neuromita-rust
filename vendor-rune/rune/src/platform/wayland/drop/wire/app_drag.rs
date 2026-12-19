@@ -6,11 +6,11 @@
 //! any unexpected external `wl_data_source.send` immediately closes the pipe descriptor with EOF.
 
 use rune_core::fx::FxHashMap;
-use wayland_backend::client::ObjectId;
-use wayland_client::protocol::wl_data_device_manager::DndAction;
-use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_wayland::backend::ObjectId;
+use rune_wayland::protocol::wl_data_device_manager::DndAction;
+use rune_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
 
 use super::super::app_drag::{
     self, AppDragStep, AppDragStepMap, Effect as AdEffect, Event as AdEvent, State as AdState,
@@ -19,7 +19,7 @@ use super::super::app_drag::{
 use super::super::machine::{Event, OfferId, OfferInfo, SelectedAction, SurfaceId, WindowToken};
 use super::super::watch::{wayland_ids, wayland_surface_id};
 use super::{CONTROLLERS, Controller, QueueState};
-use crate::app_drag::AppDragId;
+use rune_el::app_drag::AppDragId;
 use crate::platform::wayland::serial;
 
 /// User-data tag distinguishing a private `app_drag` `wl_data_source` from `drag_out` and

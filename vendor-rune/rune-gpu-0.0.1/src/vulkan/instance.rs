@@ -333,8 +333,9 @@ impl VulkanInstance {
         if let Some(surface) = compatible_surface {
             candidates.retain(|a| surface.is_adapter_supported(a));
         }
-        candidates.sort_by_key(|a| adapter_rank(a.info.device_type, power));
-        Ok(candidates.into_iter().next())
+        // `min_by_key` returns the first minimum, preserving driver enumeration order on ties
+        // without instantiating a full sort over `VulkanAdapter`.
+        Ok(candidates.into_iter().min_by_key(|a| adapter_rank(a.info.device_type, power)))
     }
 }
 
@@ -481,6 +482,12 @@ pub struct VulkanAdapter {
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
 }
 
+/// Whether a Vulkan graphics queue family advertises usable GPU timestamp queries.
+#[inline]
+pub(crate) const fn vulkan_supports_timestamp_query(timestamp_valid_bits: u32, timestamp_period: f32) -> bool {
+    timestamp_valid_bits > 0 && timestamp_period.is_finite() && timestamp_period > 0.0
+}
+
 impl VulkanAdapter {
     fn probe(
         instance: Arc<VulkanInstanceShared>,
@@ -589,6 +596,8 @@ impl VulkanAdapter {
         limits.max_compute_workgroup_size_z = props.limits.max_compute_work_group_size[2];
         limits.max_compute_invocations_per_workgroup =
             props.limits.max_compute_work_group_invocations;
+        limits.max_color_attachments = limits.max_color_attachments.min(props.limits.max_color_attachments);
+        limits.max_vertex_buffers = limits.max_vertex_buffers.min(props.limits.max_vertex_input_bindings);
         limits.max_immediate_size = props.limits.max_push_constants_size;
 
         // SAFETY: `physical_device` is valid on `instance.raw`.
@@ -610,6 +619,12 @@ impl VulkanAdapter {
             && supported_extensions.iter().any(|e| e.as_c_str() == vk::KHR_EXTERNAL_MEMORY_FD_NAME)
         {
             features |= Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        }
+        if qfamilies
+            .get(graphics_queue_family as usize)
+            .is_some_and(|q| vulkan_supports_timestamp_query(q.timestamp_valid_bits, props.limits.timestamp_period))
+        {
+            features |= Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
         }
         features |= Features::PIPELINE_CACHE;
 

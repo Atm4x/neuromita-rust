@@ -1,11 +1,8 @@
 //! Opt-in headless phase timings. No clocks or allocator hooks in ordinary builds.
 //! Commit and Layout include their nested phases; these overlapping times must not be summed.
-#[derive(Clone, Copy)]
-pub(crate) enum Phase { View, Commit, Layout, Text, Paint, Apply }
-
-/// Phases timed, each with a wall and a CPU column.
-#[cfg_attr(not(feature = "frame-profile"), allow(dead_code))]
-pub const PHASES: usize = 6;
+pub(crate) use rune_core::runtime_pods::frame_profile::Phase;
+#[cfg_attr(not(feature = "frame-profile"), allow(unused_imports))]
+pub use rune_core::runtime_pods::frame_profile::PHASES;
 
 /// Converts raw `thread_cpu` units (cycles on Windows, ns elsewhere) to nanoseconds, or
 /// `None` until Windows knows the cycles' rate or where there is no CPU clock.
@@ -57,8 +54,8 @@ mod enabled {
             if self.3 {
                 crate::frame::stage::emit_phase(self.0, crate::frame::stage::StageBoundary::End);
             }
-            if crate::tooling::perf_warn::budget::on() { crate::tooling::perf_warn::budget::add(self.0, wall_ms); }
-            if crate::tooling::interaction::active() { crate::tooling::interaction::add(self.0, wall_ms); }
+            if crate::runtime::tooling_hooks::budget_on() { crate::runtime::tooling_hooks::budget_add(self.0, wall_ms); }
+            if crate::runtime::tooling_hooks::interaction_active() { crate::runtime::tooling_hooks::interaction_add(self.0, wall_ms); }
             WALL.with(|wall| {
                 let mut row = wall.get();
                 row[self.0 as usize] += wall_ms;
@@ -164,7 +161,7 @@ impl Log {
     /// Means over the logged frames (first frame left out when more than one ran). CPU means
     /// average only rows that had a CPU reading, so early frames before Windows knows the
     /// cycles' rate neither null out the summary nor drag the averages down with zeros.
-    pub(crate) fn summary(&self) -> serde_json::Value {
+    pub(crate) fn summary(&self) -> rune_json::Value {
         let rows = &self.rows[usize::from(self.rows.len() > 1)..];
         let n = rows.len() as f64;
         let avg = |f: &dyn Fn(&Row) -> f64| rows.iter().map(f).sum::<f64>() / n;
@@ -176,7 +173,7 @@ impl Log {
                 rows.iter().filter(|r| r.cpu_ms.is_some()).map(|r| r.phases[PHASES + i]).sum::<f64>() / cpu_n
             })
         };
-        serde_json::json!({
+        rune_json::json!({
             "view_ms": avg(&|r| r.phases[0]), "commit_inclusive_ms": avg(&|r| r.phases[1]),
             "layout_inclusive_ms": avg(&|r| r.phases[2]), "shape_ms": avg(&|r| r.phases[3]),
             "paint_ms": avg(&|r| r.phases[4]), "apply_ms": avg(&|r| r.phases[5]),
@@ -195,7 +192,7 @@ impl Log {
         if let Some(mut out) = self.out.take() {
             use std::io::Write;
             let mem = procwatch::snapshot();
-            let line = serde_json::json!({
+            let line = rune_json::json!({
                 "end": true, "frames": self.rows.len(),
                 "footprint": mem.as_ref().map(|m| m.footprint), "footprint_peak": mem.as_ref().map(|m| m.footprint_peak),
                 "resident": mem.as_ref().map(|m| m.resident),
@@ -208,14 +205,13 @@ impl Log {
     }
 }
 
-/// Streams one frame's JSON line without a per-frame `serde_json::Value` tree. Keys stay in the
-/// sorted order `serde_json::json!` printed them in, numbers go through `serde_json` (a non-finite
+/// Streams one frame's JSON line without a per-frame `rune_json::Value` tree. Keys stay in the
+/// sorted order `json!` originally printed them in, numbers go through `rune_json` (a non-finite
 /// one is `null`), and `why` follows only frames that committed.
 #[cfg(feature = "frame-profile")]
 fn write_row(out: &mut dyn std::io::Write, k: usize, row: &Row) -> std::io::Result<()> {
     fn num(out: &mut dyn std::io::Write, key: &str, value: Option<f64>) -> std::io::Result<()> {
-        write!(out, ",\"{key}\":")?;
-        serde_json::to_writer(out, &value).map_err(std::io::Error::from)
+        write!(out, ",\"{key}\":{}", rune_json::Value::from(value))
     }
     let p = &row.phases;
     write!(
@@ -237,8 +233,16 @@ fn write_row(out: &mut dyn std::io::Write, k: usize, row: &Row) -> std::io::Resu
     num(out, "update_ms", Some(row.update_ms))?;
     num(out, "view_cpu", Some(p[PHASES]))?;
     if row.commits > 0 {
-        out.write_all(b",\"why\":")?;
-        serde_json::to_writer(&mut *out, &crate::runtime::CommitWhy::names(row.why))?;
+        let mut buf = String::from(",\"why\":");
+        let mut w = rune_json::JsonWriter::compact(&mut buf);
+        let to_io = std::io::Error::other;
+        w.begin_array().map_err(to_io)?;
+        for name in crate::runtime::CommitWhy::names(row.why) {
+            w.str(name).map_err(to_io)?;
+        }
+        w.end_array().map_err(to_io)?;
+        w.finish().map_err(to_io)?;
+        out.write_all(buf.as_bytes())?;
     }
     out.write_all(b"}\n")
 }
@@ -279,37 +283,20 @@ pub fn thread_cpu_ns() -> Option<f64> {
     #[cfg(not(any(unix, windows)))]
     None
 }
-/// A reading of this thread's CPU clock in its raw units ([`thread_cpu_mark`]), taken now and
-/// converted later ([`thread_cpu_since`]): a mark taken before Windows knows the cycles' rate still
-/// measures from that moment once it does.
-#[derive(Clone, Copy, Debug)]
-pub struct ThreadCpuMark(
-    // Only unix/windows CPU clocks or frame-profile read the raw timestamp.
-    #[cfg_attr(not(any(unix, windows, feature = "frame-profile")), allow(dead_code))]
-    u64,
-);
 
-#[cfg(feature = "frame-profile")]
-impl ThreadCpuMark {
-    /// Raw thread-CPU units elapsed from `self` to `later` (cycles on Windows, ns elsewhere).
-    pub(crate) fn raw_delta(self, later: Self) -> u64 {
-        later.0.saturating_sub(self.0)
-    }
-
-    /// Nanoseconds of thread CPU from `self` to `later`, or `None` until Windows knows the
-    /// cycles' rate or where there is no CPU clock.
-    pub(crate) fn delta_ns(self, later: Self) -> Option<f64> {
-        raw_cpu_ns(self.raw_delta(later))
-    }
-}
+pub use rune_core::runtime_pods::frame_profile::ThreadCpuMark;
 
 /// This thread's CPU clock now, raw; `None` where there is none or it can't be read. On Windows it
 /// also starts measuring the cycles' rate (no wait).
 pub fn thread_cpu_mark() -> Option<ThreadCpuMark> {
     #[cfg(windows)]
-    super::host_clock::cycles_per_ns();
+    {
+        super::host_clock::cycles_per_ns();
+        #[cfg(feature = "frame-profile")]
+        rune_core::runtime_pods::frame_profile::register_raw_cpu_ns(raw_cpu_ns);
+    }
     #[cfg(any(unix, windows))]
-    return super::host_clock::thread_cpu().map(ThreadCpuMark);
+    return super::host_clock::thread_cpu().map(ThreadCpuMark::from_raw);
     #[cfg(not(any(unix, windows)))]
     None
 }
@@ -318,7 +305,7 @@ pub fn thread_cpu_mark() -> Option<ThreadCpuMark> {
 /// rate is known (Windows, the first 20 ms) or when the clock can't be read.
 pub fn thread_cpu_since(mark: ThreadCpuMark) -> Option<f64> {
     #[cfg(any(unix, windows))]
-    return super::host_clock::thread_cpu().and_then(|now| super::host_clock::cpu_ns(now.saturating_sub(mark.0)));
+    return super::host_clock::thread_cpu().and_then(|now| super::host_clock::cpu_ns(now.saturating_sub(mark.raw())));
     #[cfg(not(any(unix, windows)))]
     {
         let _ = mark;
@@ -335,7 +322,7 @@ pub(crate) struct Scope(Option<(Phase, crate::time::Instant)>, Option<Phase>);
 impl Scope {
     #[inline(always)]
     pub(crate) fn new(phase: Phase) -> Self {
-        let timed = (crate::tooling::perf_warn::budget::on() || crate::tooling::interaction::active())
+        let timed = (crate::runtime::tooling_hooks::budget_on() || crate::runtime::tooling_hooks::interaction_active())
             .then(|| (phase, crate::time::now()));
         let staged = if crate::frame::stage::active() {
             crate::frame::stage::emit_phase(phase, crate::frame::stage::StageBoundary::Begin);
@@ -352,8 +339,8 @@ impl Drop for Scope {
     fn drop(&mut self) {
         if let Some((phase, start)) = self.0 {
             let ms = start.elapsed().as_secs_f64() * 1000.0;
-            if crate::tooling::perf_warn::budget::on() { crate::tooling::perf_warn::budget::add(phase, ms); }
-            if crate::tooling::interaction::active() { crate::tooling::interaction::add(phase, ms); }
+            if crate::runtime::tooling_hooks::budget_on() { crate::runtime::tooling_hooks::budget_add(phase, ms); }
+            if crate::runtime::tooling_hooks::interaction_active() { crate::runtime::tooling_hooks::interaction_add(phase, ms); }
         }
         if let Some(phase) = self.1 {
             crate::frame::stage::emit_phase(phase, crate::frame::stage::StageBoundary::End);
@@ -372,7 +359,7 @@ fn enter_text_phase() -> crate::text::profile::Token {
     #[cfg(not(feature = "frame-profile"))]
     {
         let need_profile =
-            crate::tooling::perf_warn::budget::on() || crate::tooling::interaction::active();
+            crate::runtime::tooling_hooks::budget_on() || crate::runtime::tooling_hooks::interaction_active();
         if !need_profile {
             if !crate::frame::stage::active() {
                 return 0;
@@ -442,6 +429,41 @@ pub(crate) fn install_text_hook() {
         crate::text::profile::set_text_phase_hooks(enter_text_phase, exit_text_phase);
         crate::text::profile::set_text_stage_hooks(enter_text_stage, exit_text_stage);
     }
+}
+
+thread_local! {
+    static HOST_SCOPES: std::cell::RefCell<Vec<Scope>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Enters a phase scope for `crate::runtime::host_hooks`, returning `0` when inactive.
+#[inline(always)]
+pub(crate) fn enter_phase(phase: Phase) -> u8 {
+    #[cfg(not(feature = "frame-profile"))]
+    if !crate::runtime::tooling_hooks::budget_on()
+        && !crate::runtime::tooling_hooks::interaction_active()
+        && !crate::frame::stage::active()
+    {
+        return 0;
+    }
+    HOST_SCOPES.with_borrow_mut(|scopes| {
+        if scopes.len() == scopes.capacity() {
+            scopes.reserve(8);
+        }
+    });
+    let scope = Scope::new(phase);
+    HOST_SCOPES.with_borrow_mut(|scopes| scopes.push(scope));
+    1
+}
+
+/// Exits the phase scope previously entered by [`enter_phase`].
+#[inline]
+pub(crate) fn exit_phase(token: u8) {
+    if token == 0 {
+        return;
+    }
+    let scope = HOST_SCOPES.try_with(|scopes| scopes.borrow_mut().pop()).ok().flatten();
+    drop(scope);
 }
 
 #[cfg(all(test, feature = "frame-profile"))]

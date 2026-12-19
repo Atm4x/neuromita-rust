@@ -8,7 +8,7 @@ use std::sync::{
 
 use rune_core::com::ComResult;
 use rune_core::fx::FxHashMap;
-use windows_sys::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::HWND;
 
 use crate::{A11yTree, ActionHandler, ActionRequest, NodeId, Point, SharedA11yTree, TreeId};
 
@@ -250,7 +250,7 @@ impl Context {
         self.tree.write()
     }
 
-    pub(crate) fn client_top_left(&self) -> Point {
+    pub(crate) fn client_top_left(&self) -> ComResult<Point> {
         client_top_left(self.hwnd)
     }
 

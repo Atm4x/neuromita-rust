@@ -16,7 +16,7 @@ mod pipeline_direct;
 pub mod resources;
 pub mod surface;
 
-#[cfg(direct_metal)]
+#[cfg(not(feature = "test-gpu-noop"))]
 pub use surface::MetalSurfaceLease;
 pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
 
@@ -27,9 +27,8 @@ use core::sync::atomic::Ordering;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTexture};
+use rune_objc::Retained;
+use rune_objc::metal::{MTLDevice, MTLPixelFormat, MTLTexture};
 
 pub use raw_window_handle as rwh;
 
@@ -304,14 +303,14 @@ impl Device {
     /// Direct typed borrow of the underlying Apple `id<MTLDevice>`.
     #[inline]
     #[must_use]
-    pub fn raw_metal_device(&self) -> &ProtocolObject<dyn MTLDevice> {
+    pub fn raw_metal_device(&self) -> &MTLDevice {
         &self.0.shared.device
     }
 
     /// Fallible borrow of the underlying Apple `id<MTLDevice>` (uniform across `direct_metal` and `direct_noop`).
     #[inline]
     #[must_use]
-    pub fn try_raw_metal_device(&self) -> Option<&ProtocolObject<dyn MTLDevice>> {
+    pub fn try_raw_metal_device(&self) -> Option<&MTLDevice> {
         Some(&self.0.shared.device)
     }
 
@@ -320,11 +319,11 @@ impl Device {
     #[must_use]
     pub fn texture_from_metal(
         &self,
-        raw: Retained<ProtocolObject<dyn MTLTexture>>,
+        raw: Retained<MTLTexture>,
         desc: &TextureDescriptor<'_>,
         owner: Owner,
     ) -> Texture {
-        Texture::new(MetalTexture::from_raw(raw, desc, owner))
+        Texture::new(MetalTexture::from_raw(raw, desc, owner, Some(self.0.shared.clone())))
     }
 
     /// Zero-copy `IOSurfaceRef` -> `MTLTexture` import via
@@ -408,20 +407,91 @@ impl Device {
 
     #[must_use]
     pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Buffer {
-        Buffer::new(
-            MetalBuffer::new(
-                &self.0.shared,
-                desc.size,
-                desc.usage,
-                desc.label,
-            ),
-            desc.mapped_at_creation,
-        )
+        let name = desc.label.unwrap_or("buffer");
+        let max = self.0.limits.max_buffer_size;
+        if desc.size > max {
+            self.0.shared.report(
+                ErrorFilter::Validation,
+                format!("{name}: buffer size {} exceeds max_buffer_size ({max})", desc.size),
+            );
+            return Buffer::new(MetalBuffer::invalid(&self.0.shared, desc.size, desc.usage), false);
+        }
+        if desc.mapped_at_creation && !desc.size.is_multiple_of(crate::types::COPY_BUFFER_ALIGNMENT) {
+            self.0.shared.report(
+                ErrorFilter::Validation,
+                format!(
+                    "{name}: mapped_at_creation buffer size {} must be a multiple of {}",
+                    desc.size,
+                    crate::types::COPY_BUFFER_ALIGNMENT,
+                ),
+            );
+            return Buffer::new(MetalBuffer::invalid(&self.0.shared, desc.size, desc.usage), false);
+        }
+        let raw = MetalBuffer::new(&self.0.shared, desc.size, desc.usage, desc.label);
+        let mapped = desc.mapped_at_creation && raw.store.is_valid();
+        Buffer::new(raw, mapped)
     }
 
     #[must_use]
     pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
-        Texture::new(MetalTexture::new(&self.0.shared, self.0.features, desc))
+        use crate::types::{TextureDimension, TextureUsages};
+        if desc.sample_count > 1
+            && !desc.format.is_depth_stencil_format()
+            && !desc.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+        {
+            let name = desc.label.unwrap_or("texture");
+            self.0.shared.report(
+                ErrorFilter::Validation,
+                format!("{name}: multisampled {:?} texture requires RENDER_ATTACHMENT usage", desc.format),
+            );
+            return Texture::new(MetalTexture::invalid(&self.0.shared, desc));
+        }
+        let texture = MetalTexture::new(&self.0.shared, self.0.features, desc);
+        let raw = texture.raw.clone();
+        if !raw.is_valid() || raw.is_shared() || raw.is_lazy() {
+            return Texture::new(texture);
+        }
+        if raw.format.is_depth_stencil_format() && raw.dimension == TextureDimension::D2 {
+            let subs = (0..raw.layers).flat_map(|layer| {
+                (0..raw.mips).map(move |mip| crate::lazy_init::Subresource { mip, layer })
+            });
+            self.0.shared.clear_subresources(&raw, subs);
+        } else if raw.sample_count > 1 {
+            let can_render_clear = raw.dimension == TextureDimension::D2
+                && raw.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+                && !raw.format.is_compressed()
+                && !raw.format.is_multi_planar_format()
+                && raw.format != TextureFormat::Rgb9e5Ufloat;
+            if can_render_clear {
+                let subs = (0..raw.layers).flat_map(|layer| {
+                    (0..raw.mips).map(move |mip| crate::lazy_init::Subresource { mip, layer })
+                });
+                self.0.shared.clear_subresources(&raw, subs);
+            } else {
+                let name = desc.label.unwrap_or("texture");
+                self.0.shared.report(
+                    ErrorFilter::Validation,
+                    format!(
+                        "{name}: multisampled {:?} texture (sample_count={}) cannot be zero-initialized",
+                        raw.format, raw.sample_count,
+                    ),
+                );
+                drop(raw);
+                return Texture::new(MetalTexture::invalid(&self.0.shared, desc));
+            }
+        } else {
+            let Some(zeros) = self.0.shared.zeros() else {
+                drop(raw);
+                return Texture::new(MetalTexture::invalid(&self.0.shared, desc));
+            };
+            self.0.shared.upload(
+                "zero_texture",
+                |blit| super::encode::zero_texture(blit, zeros, &raw),
+                [raw.clone() as _],
+                None,
+            );
+        }
+        Texture::new(texture)
     }
 
     #[must_use]
@@ -551,13 +621,13 @@ mod tests;
 /// Zero-copy `IOSurfaceRef` -> `MTLTexture` import via
 /// `-[MTLDevice newTextureWithDescriptor:iosurface:plane:]` without `CVMetalTextureCache`.
 unsafe fn new_texture_from_iosurface(
-    device: &ProtocolObject<dyn MTLDevice>,
+    device: &MTLDevice,
     io_surface: *mut c_void,
     plane: usize,
     metal_format: MTLPixelFormat,
     desc: &TextureDescriptor<'_>,
-) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
-    use objc2_metal::{MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
+) -> Result<Retained<MTLTexture>, String> {
+    use rune_objc::metal::{MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
     if io_surface.is_null() {
         return Err("texture_from_iosurface: null IOSurfaceRef".to_owned());
     }
@@ -598,15 +668,15 @@ unsafe fn new_texture_from_iosurface(
         }
     }
     let mtl_desc = MTLTextureDescriptor::new();
-    mtl_desc.setTextureType(MTLTextureType::Type2D);
-    mtl_desc.setPixelFormat(metal_format);
+    mtl_desc.set_texture_type(MTLTextureType::Type2D);
+    mtl_desc.set_pixel_format(metal_format);
     // SAFETY: validated non-zero width/height for a single-mip 2D IOSurface plane.
     unsafe {
-        mtl_desc.setWidth(desc.size.width as usize);
-        mtl_desc.setHeight(desc.size.height as usize);
-        mtl_desc.setDepth(1);
-        mtl_desc.setArrayLength(1);
-        mtl_desc.setMipmapLevelCount(1);
+        mtl_desc.set_width(desc.size.width as usize);
+        mtl_desc.set_height(desc.size.height as usize);
+        mtl_desc.set_depth(1);
+        mtl_desc.set_array_length(1);
+        mtl_desc.set_mipmap_level_count(1);
     }
     let mut usage = MTLTextureUsage::Unknown;
     if desc.usage.intersects(crate::types::TextureUsages::TEXTURE_BINDING | crate::types::TextureUsages::STORAGE_BINDING) {
@@ -618,11 +688,12 @@ unsafe fn new_texture_from_iosurface(
     if desc.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT) {
         usage |= MTLTextureUsage::RenderTarget;
     }
-    mtl_desc.setUsage(usage);
-    mtl_desc.setStorageMode(MTLStorageMode::Shared);
+    if desc.view_formats.iter().any(|&vf| vf != desc.format) {
+        usage |= MTLTextureUsage::PixelFormatView;
+    }
+    mtl_desc.set_usage(usage);
+    mtl_desc.set_storage_mode(MTLStorageMode::Shared);
     // SAFETY: caller guarantees `io_surface` is a valid `IOSurfaceRef` compatible with `mtl_desc` and `plane`.
-    let tex: Option<Retained<ProtocolObject<dyn MTLTexture>>> = unsafe {
-        objc2::msg_send![device, newTextureWithDescriptor: &*mtl_desc, iosurface: io_surface, plane: plane]
-    };
+    let tex = unsafe { device.new_texture_with_iosurface_raw(&mtl_desc, io_surface, plane) };
     tex.ok_or_else(|| format!("-[MTLDevice newTextureWithDescriptor:iosurface:plane:{plane}] returned nil ({}x{}, format={metal_format:?})", desc.size.width, desc.size.height))
 }

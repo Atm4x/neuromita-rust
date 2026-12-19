@@ -9,6 +9,7 @@ use super::*;
 #[test]
 #[ignore]
 fn dump_uber_msl() {
+    crate::gpu::register_wgsl_compiler();
     let wgsl = uber_wgsl();
     let wgsl_hash = uber_wgsl_hash(&wgsl);
     println!("---BEGIN_WGSL_BLAKE3---\n{}\n---END_WGSL_BLAKE3---", wgsl_hash.to_hex());
@@ -106,7 +107,7 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
 
     // Offscreen layer effects and backdrop blur live in lazy effects_table.rs, not core builtin_table.rs.
     let effects_table = include_str!("../../../rune-gpu/src/metal/effects_table.rs");
-    let effects_recorded = parse_sources(effects_table, "const SOURCES:");
+    let effects_recorded = parse_sources(effects_table, "static SOURCES:");
     assert!(!effects_recorded.is_empty(), "effects_table.rs SOURCES must not be empty");
     let effects_shaders: [(&str, String); 3] = [
         ("rune/backdrop_blur.wgsl", include_str!("../../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned()),
@@ -227,7 +228,6 @@ fn uber_shader_loads_precompiled_metallib_and_falls_back_cleanly() {
         try_uber_metallib(&gpu.device, b"MTLBcorrupt-payload", UBER_WGSL_BLAKE3, |_| ()).is_none(),
         "foreign or corrupt metallib must be rejected before passing bytes to the driver"
     );
-    let _r_fallback = Renderer::new(&no_pt_device, OFFSCREEN_FORMAT);
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
@@ -241,8 +241,14 @@ fn native_backend_loads_its_metallib_and_falls_back_cleanly() {
     let _on = with_metallib_enabled(true, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
     assert_eq!(thread_loads(), before + 1, "Renderer::new must load uber_native.metallib");
 
-    assert!(try_uber_metallib(&gpu.device, UBER_NATIVE_METALLIB, UBER_WGSL_BLAKE3, |_| ()).is_none(),
-        "wgpu-hal's vertex-pulling library must not load on Rune's backend");
+    assert!(
+        try_uber_metallib(&gpu.device, &[], UBER_WGSL_BLAKE3, |_| ()).is_none(),
+        "empty metallib must not load on Rune's backend"
+    );
+    assert!(
+        try_uber_metallib(&gpu.device, b"MTLBforeign-library", UBER_WGSL_BLAKE3, |_| ()).is_none(),
+        "non-matching metallib must not load on Rune's backend"
+    );
     let module = |bytes: &'static [u8], names: &'static [&'static str]| {
         let entry_points: Vec<_> = names.iter().map(|&n| (n, [0u32; 3])).collect();
         gpu.device

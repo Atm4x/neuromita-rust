@@ -11,20 +11,7 @@ pub const GUTTER: u32 = 1;
 /// Atlas texture dimension rounding step (matches `layers::plan::BUCKET`).
 pub const ATLAS_BUCKET: u32 = 64;
 
-/// One viewport-visible entering/exiting presence-blur reservation collected during paint
-/// (including delayed nodes still waiting at `opacity == 0`) so Frame 1 packs the full cohort
-/// into a single atlas allocation with zero mid-entrance reallocations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlurCohortSlot {
-    /// Stable node identity (`NodeId.0`).
-    pub node_id: u64,
-    /// Resting padded bounding box `[x, y, w, h]` in device pixels (including child drop-shadow
-    /// bleed and initial `ceil(3 * max_sigma_px)` blur halo).
-    pub rect: [i32; 4],
-    /// True when the slot's initial presence sigma exceeds `SMALL_SIGMA_MAX` (needs Direct/Reduced
-    /// scratch when it wakes so staggered rows never drop and reallocate `ScratchPool::primary`).
-    pub needs_direct_scratch: bool,
-}
+pub use rune_paint::BlurCohortSlot;
 
 /// Persistent placement of one cohort reservation inside a depth-0 atlas page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +66,22 @@ pub struct PackedPage {
     /// tiles (`sigma > 3.0`) on this page, and their bucketed extent.
     pub reduced_tiles: Vec<(usize, [u32; 2], [u32; 2])>,
     pub reduced_extent: Option<[u32; 2]>,
+}
+
+impl PackedPage {
+    /// Clears all per-frame vectors and metadata while retaining inner allocations for reuse.
+    #[inline]
+    pub(super) fn clear_for_reuse(&mut self) {
+        self.depth = 0;
+        self.size = [0, 0];
+        self.reserved_padded_area = 0;
+        self.tiles.clear();
+        self.cohort_slots.clear();
+        self.direct_extent = None;
+        self.cohort_direct_reserve = None;
+        self.reduced_tiles.clear();
+        self.reduced_extent = None;
+    }
 }
 
 /// Complete frame packing result across all blur nesting depths (ordered inner-depth first).
@@ -141,88 +144,115 @@ pub fn padded_tile_area(size: [u32; 2]) -> u64 {
         .saturating_mul(u64::from(size[1].saturating_add(GUTTER)))
 }
 
-fn pack_one_page(
-    rem: &[PackInput],
-    page_w: u32,
-    max_dim: u32,
-) -> (Vec<PackedTile>, [u32; 2], Vec<usize>) {
-    let mut tiles = Vec::new();
-    let mut placed_indices = Vec::new();
-    let mut shelf_x = 0u32;
-    let mut shelf_y = 0u32;
-    let mut shelf_h = 0u32;
-    let mut used_w = 0u32;
-    let mut used_h = 0u32;
+#[derive(Default)]
+struct ShelfCursor {
+    x: u32,
+    y: u32,
+    h: u32,
+    used_w: u32,
+    used_h: u32,
+}
 
-    for (idx, &item) in rem.iter().enumerate() {
+impl ShelfCursor {
+    #[inline]
+    fn place(&mut self, item: PackInput, page_w: u32, max_dim: u32) -> Option<[u32; 2]> {
         if item.width > page_w || item.height > max_dim {
-            continue;
+            return None;
         }
-        let (ax, ay, next_shelf_x, next_shelf_y, next_shelf_h) = if shelf_x == 0 {
-            if shelf_y.saturating_add(item.height) > max_dim {
-                continue;
+        let (ax, ay, next_x, next_y, next_h) = if self.x == 0 {
+            if self.y.saturating_add(item.height) > max_dim {
+                return None;
             }
-            (0, shelf_y, item.width.saturating_add(GUTTER), shelf_y, item.height)
-        } else if shelf_x.saturating_add(item.width) <= page_w
-            && shelf_y.saturating_add(shelf_h.max(item.height)) <= max_dim
+            (0, self.y, item.width.saturating_add(GUTTER), self.y, item.height)
+        } else if self.x.saturating_add(item.width) <= page_w
+            && self.y.saturating_add(self.h.max(item.height)) <= max_dim
         {
             (
-                shelf_x,
-                shelf_y,
-                shelf_x.saturating_add(item.width).saturating_add(GUTTER),
-                shelf_y,
-                shelf_h.max(item.height),
+                self.x,
+                self.y,
+                self.x.saturating_add(item.width).saturating_add(GUTTER),
+                self.y,
+                self.h.max(item.height),
             )
         } else {
-            let new_y = shelf_y.saturating_add(shelf_h).saturating_add(GUTTER);
+            let new_y = self.y.saturating_add(self.h).saturating_add(GUTTER);
             if new_y.saturating_add(item.height) > max_dim {
-                continue;
+                return None;
             }
             (0, new_y, item.width.saturating_add(GUTTER), new_y, item.height)
         };
 
-        used_w = used_w.max(ax.saturating_add(item.width));
-        used_h = used_h.max(ay.saturating_add(item.height));
-        shelf_x = next_shelf_x;
-        shelf_y = next_shelf_y;
-        shelf_h = next_shelf_h;
-        tiles.push(PackedTile {
-            layer_index: item.layer_index,
-            atlas_pos: [ax, ay],
-            size: [item.width, item.height],
-            capture_rect: [0, 0, item.width as i32, item.height as i32],
-            sub_offset: [0, 0],
-            sub_size: [item.width, item.height],
-        });
-        placed_indices.push(idx);
+        self.used_w = self.used_w.max(ax.saturating_add(item.width));
+        self.used_h = self.used_h.max(ay.saturating_add(item.height));
+        self.x = next_x;
+        self.y = next_y;
+        self.h = next_h;
+        Some([ax, ay])
     }
-
-    let size = if tiles.is_empty() {
-        [0, 0]
-    } else {
-        [bucket_dim(used_w, max_dim), bucket_dim(used_h, max_dim)]
-    };
-    (tiles, size, placed_indices)
 }
 
-fn best_page(rem: &[PackInput], max_dim: u32) -> (Vec<PackedTile>, [u32; 2], Vec<usize>) {
-    if rem.len() == 1 {
-        let item = rem[0];
-        if item.width > max_dim || item.height > max_dim {
-            return Default::default();
+/// Pure scalar shelf simulation for one candidate page width with zero heap allocations.
+pub(super) fn measure_one_page(rem: &[PackInput], page_w: u32, max_dim: u32) -> (usize, [u32; 2]) {
+    let mut cursor = ShelfCursor::default();
+    let mut placed = 0usize;
+    for &item in rem {
+        if cursor.place(item, page_w, max_dim).is_some() {
+            placed += 1;
         }
-        return (
-            vec![PackedTile {
+    }
+    let size = if placed == 0 {
+        [0, 0]
+    } else {
+        [bucket_dim(cursor.used_w, max_dim), bucket_dim(cursor.used_h, max_dim)]
+    };
+    (placed, size)
+}
+
+/// Materializes one shelf-packed page for the winning `page_w` into caller-supplied scratch
+/// vectors, writing every unplaced item in order into `out_keep`.
+pub(super) fn emit_one_page_into(
+    rem: &[PackInput],
+    page_w: u32,
+    max_dim: u32,
+    out_tiles: &mut Vec<PackedTile>,
+    out_keep: &mut Vec<PackInput>,
+) -> [u32; 2] {
+    out_tiles.clear();
+    out_keep.clear();
+    let mut cursor = ShelfCursor::default();
+    for &item in rem {
+        if let Some(atlas_pos) = cursor.place(item, page_w, max_dim) {
+            out_tiles.push(PackedTile {
                 layer_index: item.layer_index,
-                atlas_pos: [0, 0],
+                atlas_pos,
                 size: [item.width, item.height],
                 capture_rect: [0, 0, item.width as i32, item.height as i32],
                 sub_offset: [0, 0],
                 sub_size: [item.width, item.height],
-            }],
-            [bucket_dim(item.width, max_dim), bucket_dim(item.height, max_dim)],
-            vec![0],
-        );
+            });
+        } else {
+            out_keep.push(item);
+        }
+    }
+    if out_tiles.is_empty() {
+        [0, 0]
+    } else {
+        [bucket_dim(cursor.used_w, max_dim), bucket_dim(cursor.used_h, max_dim)]
+    }
+}
+
+/// Returns `(best_width, placed_count)` across up to 12 deduplicated candidate widths using exact
+/// `(placed DESC, bucketed_area ASC, first_candidate ASC)` tie-breaking with zero heap allocations.
+fn best_page_width(rem: &[PackInput], max_dim: u32) -> Option<(u32, usize)> {
+    if rem.is_empty() || max_dim == 0 {
+        return None;
+    }
+    if rem.len() == 1 {
+        let item = rem[0];
+        if item.width > max_dim || item.height > max_dim {
+            return None;
+        }
+        return Some((bucket_dim(item.width, max_dim), 1));
     }
     let mut max_w = 1u32;
     let mut total_area = 0u64;
@@ -245,7 +275,7 @@ fn best_page(rem: &[PackInput], max_dim: u32) -> (Vec<PackedTile>, [u32; 2], Vec
     };
     push_cand(sqrt_w);
     for delta in -3i32..=4i32 {
-        let cols = (base_cols as i32 + delta).max(1) as u32;
+        let cols = base_cols.saturating_add_signed(delta).max(1);
         let raw = cols
             .saturating_mul(step_w)
             .saturating_sub(GUTTER)
@@ -254,82 +284,130 @@ fn best_page(rem: &[PackInput], max_dim: u32) -> (Vec<PackedTile>, [u32; 2], Vec
     }
     push_cand(max_dim);
 
-    let mut best: Option<(Vec<PackedTile>, [u32; 2], Vec<usize>)> = None;
+    let mut best: Option<(u32, usize, [u32; 2])> = None;
     for &cw in &candidates[..cand_len] {
-        let (tiles, size, placed) = pack_one_page(rem, cw, max_dim);
-        if tiles.is_empty() {
+        let (placed, size) = measure_one_page(rem, cw, max_dim);
+        if placed == 0 {
             continue;
         }
-        let better = match &best {
+        let better = match best {
             None => true,
-            Some((bt, bs, _)) => {
-                tiles.len() > bt.len()
-                    || (tiles.len() == bt.len() && area_u64(size) < area_u64(*bs))
+            Some((_, best_len, best_size)) => {
+                placed > best_len
+                    || (placed == best_len && area_u64(size) < area_u64(best_size))
             }
         };
         if better {
-            best = Some((tiles, size, placed));
+            best = Some((cw, placed, size));
         }
     }
-    best.unwrap_or_default()
+    best.map(|(cw, placed, _)| (cw, placed))
+}
+
+#[inline]
+fn sort_pack_inputs(items: &mut [PackInput]) {
+    rune_core::sort::small_sort_unstable_by(items, |a, b| {
+        (b.height, b.width, a.layer_index) < (a.height, a.width, b.layer_index)
+    });
+}
+
+/// Scratch-backed variant of [`pack_depth_pages`] that reuses `scratch_rem`, `scratch_keep`, and
+/// recycled [`PackedPage`] shells from `page_pool`, appending packed pages onto `out_pages`.
+pub(super) fn pack_depth_pages_into(
+    items: &[PackInput],
+    depth: u16,
+    max_dim: u32,
+    scratch_rem: &mut Vec<PackInput>,
+    scratch_keep: &mut Vec<PackInput>,
+    page_pool: &mut Vec<PackedPage>,
+    out_pages: &mut Vec<PackedPage>,
+) {
+    if items.is_empty() || max_dim == 0 {
+        return;
+    }
+    scratch_rem.clear();
+    scratch_rem.extend(
+        items
+            .iter()
+            .copied()
+            .filter(|i| i.width > 0 && i.height > 0 && i.width <= max_dim && i.height <= max_dim),
+    );
+    if scratch_rem.is_empty() {
+        return;
+    }
+    sort_pack_inputs(scratch_rem);
+
+    while !scratch_rem.is_empty() {
+        let Some((best_cw, best_placed)) = best_page_width(scratch_rem, max_dim) else {
+            break;
+        };
+        let mut page = page_pool.pop().unwrap_or_default();
+        page.clear_for_reuse();
+        let size = emit_one_page_into(scratch_rem, best_cw, max_dim, &mut page.tiles, scratch_keep);
+        debug_assert_eq!(page.tiles.len(), best_placed);
+        if page.tiles.is_empty() {
+            break;
+        }
+        page.depth = depth;
+        page.size = size;
+        page.reserved_padded_area = page
+            .tiles
+            .iter()
+            .fold(0u64, |acc, t| acc.saturating_add(padded_tile_area(t.size)));
+        rune_core::sort::small_sort_unstable_by(&mut page.tiles, |a, b| {
+            a.layer_index < b.layer_index
+        });
+        let done = page.tiles.len() == scratch_rem.len();
+        out_pages.push(page);
+        if done {
+            break;
+        }
+        std::mem::swap(scratch_rem, scratch_keep);
+    }
 }
 
 /// Packs all `items` (at nesting `depth`) into as many `<= max_dim × max_dim` pages as needed.
 pub fn pack_depth_pages(items: &[PackInput], depth: u16, max_dim: u32) -> Vec<PackedPage> {
-    if items.is_empty() || max_dim == 0 {
-        return Vec::new();
-    }
-    let mut rem: Vec<PackInput> = items
-        .iter()
-        .copied()
-        .filter(|i| i.width > 0 && i.height > 0 && i.width <= max_dim && i.height <= max_dim)
-        .collect();
-    if rem.is_empty() {
-        return Vec::new();
-    }
-    rem.sort_unstable_by(|a, b| {
-        b.height
-            .cmp(&a.height)
-            .then_with(|| b.width.cmp(&a.width))
-            .then_with(|| a.layer_index.cmp(&b.layer_index))
-    });
-
+    let mut rem = Vec::new();
+    let mut keep = Vec::new();
+    let mut pool = Vec::new();
     let mut pages = Vec::new();
-    while !rem.is_empty() {
-        let (mut tiles, size, placed) = best_page(&rem, max_dim);
-        if tiles.is_empty() {
-            break;
-        }
-        let reserved_padded_area = tiles
-            .iter()
-            .fold(0u64, |acc, t| acc.saturating_add(padded_tile_area(t.size)));
-        tiles.sort_unstable_by_key(|t| t.layer_index);
-        pages.push(PackedPage {
-            depth,
-            size,
-            reserved_padded_area,
-            tiles,
-            cohort_slots: Vec::new(),
-            direct_extent: None,
-            cohort_direct_reserve: None,
-            reduced_tiles: Vec::new(),
-            reduced_extent: None,
-        });
-        if placed.len() == rem.len() {
-            break;
-        }
-        let mut keep = Vec::with_capacity(rem.len() - placed.len());
-        let mut p_cursor = 0usize;
-        for (i, item) in rem.into_iter().enumerate() {
-            if p_cursor < placed.len() && placed[p_cursor] == i {
-                p_cursor += 1;
-            } else {
-                keep.push(item);
-            }
-        }
-        rem = keep;
-    }
+    pack_depth_pages_into(items, depth, max_dim, &mut rem, &mut keep, &mut pool, &mut pages);
     pages
+}
+
+/// Scratch-backed variant of [`pack_reduced_layout`] that writes the winning layout into `out`
+/// without heap allocation once scratch capacities are warm.
+pub(super) fn pack_reduced_layout_into(
+    items: &[PackInput],
+    max_dim: u32,
+    scratch_sort: &mut Vec<PackInput>,
+    scratch_keep: &mut Vec<PackInput>,
+    scratch_tiles: &mut Vec<PackedTile>,
+    out: &mut Vec<(usize, [u32; 2], [u32; 2])>,
+) -> Option<[u32; 2]> {
+    out.clear();
+    if items.is_empty()
+        || max_dim == 0
+        || items.iter().any(|i| i.width > max_dim || i.height > max_dim)
+    {
+        return None;
+    }
+    scratch_sort.clear();
+    scratch_sort.extend_from_slice(items);
+    sort_pack_inputs(scratch_sort);
+    let (best_cw, best_placed) = best_page_width(scratch_sort, max_dim)?;
+    if best_placed != scratch_sort.len() {
+        return None;
+    }
+    let size = emit_one_page_into(scratch_sort, best_cw, max_dim, scratch_tiles, scratch_keep);
+    debug_assert_eq!(scratch_tiles.len(), scratch_sort.len());
+    rune_core::sort::small_sort_unstable_by(scratch_tiles, |a, b| a.layer_index < b.layer_index);
+    out.reserve(scratch_tiles.len());
+    for t in scratch_tiles.iter() {
+        out.push((t.layer_index, t.atlas_pos, t.size));
+    }
+    Some(size)
 }
 
 /// Packs the reduced-resolution extents of all Reduced tiles on one atlas page into one tight
@@ -338,25 +416,11 @@ pub fn pack_reduced_layout(
     items: &[PackInput],
     max_dim: u32,
 ) -> Option<(Vec<(usize, [u32; 2], [u32; 2])>, [u32; 2])> {
-    if items.is_empty() || max_dim == 0 {
-        return None;
-    }
-    let mut sorted = items.to_vec();
-    sorted.sort_unstable_by(|a, b| {
-        b.height
-            .cmp(&a.height)
-            .then_with(|| b.width.cmp(&a.width))
-            .then_with(|| a.layer_index.cmp(&b.layer_index))
-    });
-    let (mut tiles, size, placed) = best_page(&sorted, max_dim);
-    if placed.len() != sorted.len() || tiles.is_empty() {
-        return None;
-    }
-    tiles.sort_unstable_by_key(|t| t.layer_index);
-    let out = tiles
-        .into_iter()
-        .map(|t| (t.layer_index, t.atlas_pos, t.size))
-        .collect();
+    let mut sort = Vec::new();
+    let mut keep = Vec::new();
+    let mut tiles = Vec::new();
+    let mut out = Vec::new();
+    let size = pack_reduced_layout_into(items, max_dim, &mut sort, &mut keep, &mut tiles, &mut out)?;
     Some((out, size))
 }
 
@@ -465,5 +529,32 @@ mod tests {
         assert_eq!(atlas_page_size(Some(have), [768, 768], below, 8192), [768, 768]);
         // Exact-bucket small tile does not thrash.
         assert_eq!(atlas_page_size(Some([64, 64]), [64, 64], 512, 8192), [64, 64]);
+    }
+
+    #[test]
+    fn best_page_width_and_reduced_layout_guard_zero_max_dim_and_oversized() {
+        let one = [PackInput { layer_index: 0, width: 16, height: 16 }];
+        let zero = [PackInput { layer_index: 0, width: 0, height: 0 }];
+        let two = [
+            PackInput { layer_index: 0, width: 16, height: 16 },
+            PackInput { layer_index: 1, width: 16, height: 16 },
+        ];
+        assert_eq!(best_page_width(&one, 0), None);
+        assert_eq!(best_page_width(&zero, 0), None);
+        assert_eq!(best_page_width(&two, 0), None);
+        assert_eq!(pack_reduced_layout(&one, 0), None);
+
+        let mixed_wide = [
+            PackInput { layer_index: 0, width: 16, height: 16 },
+            PackInput { layer_index: 1, width: 129, height: 16 },
+        ];
+        let tall = [PackInput { layer_index: 0, width: 16, height: 129 }];
+        let mut sort = Vec::new();
+        let mut keep = Vec::new();
+        let mut tiles = Vec::new();
+        let mut out = vec![(99, [0, 0], [8, 8])];
+        assert_eq!(pack_reduced_layout_into(&mixed_wide, 128, &mut sort, &mut keep, &mut tiles, &mut out), None);
+        assert!(out.is_empty(), "failed reduced pack must clear stale output");
+        assert_eq!(pack_reduced_layout(&tall, 128), None);
     }
 }

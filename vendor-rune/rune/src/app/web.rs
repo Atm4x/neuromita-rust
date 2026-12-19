@@ -3,17 +3,7 @@
 
 use super::*;
 
-/// Direction or cause when keyboard focus exits a Rune surface back to the host page under
-/// [`App::preserve_host_focus`] or [`crate::WebIsland::preserve_host_focus`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FocusExit {
-    /// `Tab` reached the end of Rune's focusable controls and is advancing to the next host element.
-    Forward,
-    /// `Shift+Tab` reached the start of Rune's focusable controls and is returning to the previous host element.
-    Backward,
-    /// An unhandled `Escape` released Rune focus back to the host page.
-    Escape,
-}
+pub use rune_el::runtime_pods::app::FocusExit;
 
 /// Which stage of a web app's GPU lifecycle permanently fell back off the GPU.
 #[non_exhaustive]
@@ -74,7 +64,7 @@ impl GpuFallback {
 }
 
 /// Default HTML attribute name emitted for [`El::test_id`](crate::El::test_id).
-pub(crate) const DEFAULT_TEST_ID_ATTRIBUTE: &str = "data-testid";
+pub(crate) use rune_core::runtime_pods::app::DEFAULT_TEST_ID_ATTRIBUTE;
 
 /// Default idle delay before a Chromium WebGPU canvas reconfigures its swapchain to release spare
 /// swap-chain buffers back down to a single backing texture ([`App::web_idle_surface_reconfigure`]).
@@ -498,13 +488,15 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// On Chromium WebGPU, controls how long a visible canvas stays idle after a multi-frame
-    /// burst before Rune synchronously reconfigures its `GPUCanvasContext` inside the next
-    /// `requestAnimationFrame` and repaints once to release spare swap-chain buffers back down to
-    /// a single backing texture.
+    /// On Chromium WebGPU, controls how long a focused, visible canvas stays idle after a
+    /// multi-frame burst before Rune synchronously reconfigures its `GPUCanvasContext` in place
+    /// inside the next `requestAnimationFrame` and repaints once to release spare swap-chain
+    /// buffers back down to a single backing texture.
     ///
-    /// Defaults to `Some(Duration::from_secs(3))`. Pass `None` (or `Some(Duration::ZERO)`) to
-    /// disable automatic idle and window-blur reconfiguration while keeping explicit
+    /// Automatic idle reconfiguration runs only while the window is focused and visible (never on
+    /// `window.blur`), while hiding or occluding the tab unconfigures immediately. Defaults to
+    /// `Some(Duration::from_secs(3))`. Pass `None` (or `Some(Duration::ZERO)`) to disable
+    /// automatic idle reconfiguration while keeping explicit
     /// [`AppHandle::release_surface_buffers`] available. Sibling [`WebIsland`] canvases inherit
     /// this setting unless overridden with [`WebIsland::web_idle_surface_reconfigure`].
     /// `globalThis.RUNE_IDLE_SURFACE_RECONFIGURE` overrides both without a rebuild

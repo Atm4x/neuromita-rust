@@ -4,44 +4,64 @@
 //! When a window contains zero opt-in retained layers, `PaintState::present` stays `None`:
 //! 0 heap allocations, 0 background threads, 0 wakeups, and 0 frame-time cost.
 
+#[cfg(any(feature = "retained-layers", test))]
 use std::collections::VecDeque;
+#[cfg(any(not(target_arch = "wasm32"), feature = "retained-layers", test))]
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::AtomicBool;
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "retained-layers", test)))]
+use std::sync::{Mutex, atomic::AtomicBool};
 
+#[cfg(any(feature = "retained-layers", test))]
+use rune_core::{fx::FxHashMap, time::Instant};
 use rune_motion::{NodeId, Vec2};
+#[cfg(any(feature = "retained-layers", test))]
 use rune_paint::Instance;
-use rune_core::fx::FxHashMap;
 
-use super::composite::CompositeShifts;
-use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
-use super::feedback::PresenterFeedback;
+use super::content::{RetainedLayerContent, RetainedLayerSpec};
 use super::geom::{PopulatedRange, PresentRect};
-use super::inline::InlinePresenter;
-use super::pose::{PoseFastPathState, PoseTelemetry};
 use super::registry::TargetRegistry;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "retained-layers", test)))]
 use super::threaded::ThreadedPresenter;
-use super::types::{
-    DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits, ResourceFence,
-    RetainedLayerId, SceneGeneration, ScrollConfig, SurfaceGeneration, TargetGeneration, TargetId,
-    sanitize_scale,
+use super::types::{FallbackReason, LayerTraits, RetainedLayerId};
+#[cfg(any(feature = "retained-layers", test))]
+use super::{
+    composite::CompositeShifts,
+    content::LayerContentKey,
+    feedback::PresenterFeedback,
+    inline::InlinePresenter,
+    pose::{PoseFastPathState, PoseTelemetry},
+    types::{
+        DeviceGeneration, FrameId, HitRegion, ResourceFence, SceneGeneration, ScrollConfig,
+        SurfaceGeneration, TargetGeneration, TargetId, sanitize_scale,
+    },
 };
-use rune_core::time::Instant;
 
+#[cfg(any(feature = "retained-layers", test))]
 mod base_sync;
+#[cfg(any(feature = "retained-layers", test))]
 mod commit;
+#[cfg(any(feature = "retained-layers", test))]
 mod executor;
+#[cfg(any(feature = "retained-layers", test))]
 pub(crate) mod host_hit;
+mod latch;
+#[cfg(any(feature = "retained-layers", test))]
 mod pool;
+#[cfg(any(feature = "retained-layers", test))]
+use latch::used;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(any(feature = "retained-layers", test))]
 mod pose;
+#[cfg(any(feature = "retained-layers", test))]
 pub use pose::{ArmAttemptEvent, ArmAttemptState, step_arm_attempt};
+#[cfg(not(any(feature = "retained-layers", test)))]
+mod stub;
+#[cfg(not(any(feature = "retained-layers", test)))]
+pub use stub::{ArmAttemptEvent, ArmAttemptState, PresentBridge, step_arm_attempt};
 
 /// Maximum in-flight host drawable-to-[`FrameId`] correlations retained per window.
+#[cfg(any(feature = "retained-layers", test))]
 const MAX_PENDING_HOST_FRAMES: usize = 64;
 
 /// Native callback invoked on the `ThreadedPresenter` worker thread (with zero internal presenter
@@ -51,16 +71,20 @@ const MAX_PENDING_HOST_FRAMES: usize = 64;
 pub type BridgeFrameHook =
     Arc<dyn Fn(&super::frame::PresentedFrame) -> bool + Send + Sync + 'static>;
 
+#[cfg(any(feature = "retained-layers", test))]
 static BRIDGE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.present.bridge");
 
+#[cfg(any(feature = "retained-layers", test))]
 struct BridgeGauge(procwatch::Lease);
 
+#[cfg(any(feature = "retained-layers", test))]
 impl Default for BridgeGauge {
     fn default() -> Self {
         Self(procwatch::Lease::empty(&BRIDGE_GAUGE))
     }
 }
 
+#[cfg(any(feature = "retained-layers", test))]
 impl BridgeGauge {
     #[inline]
     fn set(&mut self, bytes: usize) {
@@ -71,6 +95,7 @@ impl BridgeGauge {
 }
 
 /// Active presenter executor selected lazily on first retained layer (explicit state machine).
+#[cfg(any(feature = "retained-layers", test))]
 enum Executor {
     Inline(Box<InlinePresenter>),
     #[cfg(not(target_arch = "wasm32"))]
@@ -90,6 +115,7 @@ pub struct FallbackPose {
 
 /// Snapshot of the last committed per-layer properties used to emit minimal incremental patches
 /// without restarting active springs on unrelated view rebuilds or layout bounds changes.
+#[cfg(any(feature = "retained-layers", test))]
 #[derive(Clone, Debug)]
 struct CommittedLayerMeta {
     generation: TargetGeneration,
@@ -148,6 +174,7 @@ pub struct OpenRetainedCapture {
 
 /// In-flight correlation between a host `FrameEncoded`/`FramePresented` submission and a
 /// presenter [`FrameId`].
+#[cfg(any(feature = "retained-layers", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingHostFrame {
     frame_seq: Option<u64>,
@@ -192,6 +219,7 @@ impl AsRef<TargetRegistry> for SelectedTargets<'_> {
 
 /// Lazy per-window controller connecting Rune's paint stream, window host scanout feedback, and
 /// pointer hit-testing to `InlinePresenter` or native `ThreadedPresenter`.
+#[cfg(any(feature = "retained-layers", test))]
 pub struct PresentBridge {
     executor: Executor,
     epoch: Instant,
@@ -334,17 +362,11 @@ pub struct PresentBridge {
     gauge: BridgeGauge,
 }
 
-impl Drop for PresentBridge {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
+#[cfg(any(feature = "retained-layers", test))]
 impl PresentBridge {
-    /// Creates a new lazy bridge. In headless mode (`virtual_clock == true`), default predicted
-    /// scanout lead is `0.0` s so frame-0 hits at the same virtual timestamp resolve immediately
-    /// while explicit future `FrameEncoded::presents_at()` targets and newer frames stay rejected.
-    pub fn new(
+    #[cold]
+    #[inline(never)]
+    pub(super) fn new_cold(
         viewport: PresentRect,
         dpi_scale: f32,
         virtual_clock: bool,
@@ -463,25 +485,30 @@ impl PresentBridge {
     /// Current committed scene generation for this bridge.
     #[inline]
     pub fn scene_gen(&self) -> SceneGeneration {
+        if !used() {
+            return SceneGeneration(0);
+        }
         self.scene_gen
     }
 
     /// Converts a monotonic host [`Instant`] to seconds since [`Self::epoch`].
     #[inline]
     pub fn secs_for_instant(&self, at: Instant) -> f64 {
+        if !used() {
+            return 0.0;
+        }
         at.saturating_duration_since(self.epoch).as_secs_f64()
     }
 
     /// Returns `true` while any eligible retained layer is live (or manually driven).
     #[inline]
     pub fn has_active_layers(&self) -> bool {
-        !self.contents.is_empty() || self.manual_active
+        used() && (!self.contents.is_empty() || self.manual_active)
     }
 
-    /// Returns `true` when retained presentation is actively animating, dirty/uncomposited,
-    /// awaiting a snapshot/base-stream composite, mid-capture, or manually driven.
-    #[inline]
-    pub fn has_busy_layers(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_busy_layers_cold(&self) -> bool {
         if self.manual_active || self.open_capture.is_some() || self.needs_snapshot {
             return true;
         }
@@ -494,18 +521,9 @@ impl PresentBridge {
             || self.has_uncomposited_frame()
     }
 
-    /// Returns `true` when retained presentation state prevents certifying an `UploadPrefixProof`
-    /// over stationary non-retained chrome prefixes, suffixes, or interior clean spans.
-    ///
-    /// Unlike [`Self::has_busy_layers`], active presenter animation (`is_animating()`) alone does
-    /// not invalidate stationary base-stream prefixes, suffixes, or interior clean spans:
-    /// `single_retained_sig_for_frame` records moving retained layers with
-    /// `stationary_direct = false` so `compute_retained_certified_upload_prefix` leaves the moving
-    /// retained slice itself uncertified while still certifying stationary chrome before and after
-    /// it, and GPU `PoseOnly` bursts clear the renderer's `shadow_stamp` fail-closed in
-    /// `arm_pose_ui` / `disarm_pose`.
-    #[inline]
-    pub fn has_upload_prefix_blocker(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_upload_prefix_blocker_cold(&self) -> bool {
         if self.manual_active || self.open_capture.is_some() || self.needs_snapshot {
             return true;
         }
@@ -517,18 +535,18 @@ impl PresentBridge {
             || self.has_uncomposited_frame()
     }
 
-    /// Returns `true` when `id` was already captured (eligible or fallback) earlier in this build.
-    #[inline]
-    pub fn has_captured_id(&self, id: RetainedLayerId) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_captured_id_cold(&self, id: RetainedLayerId) -> bool {
         self.frame_captures.iter().any(|c| match c {
             CapturedLayer::Eligible { spec, .. } => spec.id == id,
             CapturedLayer::Fallback { id: fid, .. } => *fid == id,
         })
     }
 
-    /// Returns `true` when any host drawable submission is still awaiting scanout confirmation.
-    #[inline]
-    pub fn has_pending_confirmations(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_pending_confirmations_cold(&self) -> bool {
         self.pending_present
             .iter()
             .any(|p| p.drawable_seq.is_some())
@@ -537,21 +555,24 @@ impl PresentBridge {
     /// Number of currently queued host drawable/frame correlations awaiting confirmation.
     #[inline]
     pub fn pending_present_count(&self) -> usize {
+        if !used() {
+            return 0;
+        }
         self.pending_present.len()
     }
 
-    /// Highest `drawable_seq` currently awaiting scanout confirmation, if any.
-    #[inline]
-    pub fn max_pending_drawable_seq(&self) -> Option<u64> {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn max_pending_drawable_seq_cold(&self) -> Option<u64> {
         self.pending_present
             .iter()
             .filter_map(|p| p.drawable_seq)
             .max()
     }
 
-    /// Returns `true` when any live committed retained layer opted into `independent_present`.
-    #[inline]
-    pub fn has_independent_present_layer(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_independent_present_layer_cold(&self) -> bool {
         !self.contents.is_empty()
             && self.contents.iter().any(|c| {
                 self.committed
@@ -560,10 +581,9 @@ impl PresentBridge {
             })
     }
 
-    /// Returns `true` when exactly one live retained layer exists and opted into
-    /// `independent_present`.
-    #[inline]
-    pub fn single_layer_wants_independent_present(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn single_layer_wants_independent_present_cold(&self) -> bool {
         self.contents.len() == 1
             && self
                 .committed
@@ -574,6 +594,9 @@ impl PresentBridge {
     /// Records whether the hosting window currently reports real scanout confirmation feedback.
     #[inline]
     pub fn set_host_supports_present_feedback(&mut self, supported: bool) {
+        if !used() {
+            return;
+        }
         self.host_supports_present_feedback = supported;
     }
 
@@ -582,15 +605,19 @@ impl PresentBridge {
     /// against confirmed frames (`allow_predicted_fallback = false`).
     #[inline]
     pub fn uses_confirmed_only_hits(&self) -> bool {
-        self.host_supports_present_feedback
+        used()
+            && self.host_supports_present_feedback
             && self.has_confirmed_frame
-            && self.has_independent_present_layer()
+            && self.has_independent_present_layer_cold()
     }
 
     /// Updates cached composited/armed tracking after an off-UI-thread lease presents `frame_id`.
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub fn note_lease_frame_presented(&mut self, frame_id: FrameId, translation: Vec2) {
+        if !used() {
+            return;
+        }
         self.saved_composited_valid = false;
         self.saved_composited_lens = None;
         self.last_composited_frame_id = Some(frame_id);
@@ -600,9 +627,10 @@ impl PresentBridge {
         }
     }
 
-    /// Copies waiting host drawable sequences into `out` (used by Windows DXGI polling).
     #[cfg(target_os = "windows")]
-    pub fn extend_waiting_drawables(&self, out: &mut Vec<u64>) {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn extend_waiting_drawables_cold(&self, out: &mut Vec<u64>) {
         for p in &self.pending_present {
             if let Some(seq) = p.drawable_seq
                 && !out.contains(&seq)
@@ -614,13 +642,19 @@ impl PresentBridge {
 
     /// Clears pending host drawable correlations (called on surface loss, hide, or unsupported clock).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
     pub fn clear_pending_confirmations(&mut self) {
-        self.pending_present.clear();
+        if used() {
+            self.pending_present.clear();
+        }
     }
 
     /// Bitmask of glyph atlas pages sampled across all live retained layer slices.
     #[inline]
     pub fn pinned_glyph_pages(&self) -> u32 {
+        if !used() {
+            return 0;
+        }
         self.glyph_pages
     }
 
@@ -628,20 +662,19 @@ impl PresentBridge {
     /// opened at `layer_start` during the current `build()`.
     #[inline]
     pub fn drained_after(&self, layer_start: usize) -> bool {
-        self.drained_z_slots.iter().any(|&slot| slot > layer_start)
+        used() && self.drained_z_slots.iter().any(|&slot| slot > layer_start)
     }
 
     /// Returns `true` when `begin_paint` will swap a saved pre-composite base stream back into
     /// `RuntimeCore::instances`.
     #[inline]
     pub fn has_base_stream(&self) -> bool {
-        self.has_base_stream
+        used() && self.has_base_stream
     }
 
-    /// Returns `true` when the presenter has published a newer `PresentedFrame` than the one last
-    /// composited into `RuntimeCore::instances`.
-    #[inline]
-    pub fn has_uncomposited_frame(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_uncomposited_frame_cold(&self) -> bool {
         self.has_base_stream
             && !self.contents.is_empty()
             && self
@@ -649,9 +682,9 @@ impl PresentBridge {
                 .is_some_and(|f| Some(f.frame_id) != self.last_composited_frame_id)
     }
 
-    /// Restores the non-retained base instance, mark, and overlay-hit streams before
-    /// `PaintKeep::keep_swap()` so sibling non-retained subtrees keep exact byte-identical ranges.
-    pub fn begin_paint(
+    #[cold]
+    #[inline(never)]
+    pub(super) fn begin_paint_cold(
         &mut self,
         instances: &mut Vec<Instance>,
         marks: &mut Vec<u32>,
@@ -705,15 +738,17 @@ impl PresentBridge {
     /// out-of-band mutation to `base_instances` or live `contents`.
     #[inline]
     pub fn invalidate_base_fingerprint(&mut self) {
+        if !used() {
+            return;
+        }
         self.saved_base_fingerprint = None;
         self.saved_composited_valid = false;
         self.saved_composited_lens = None;
     }
 
-    /// Clears per-pass capture scratch before a same-frame fresh fallback paint retry while
-    /// preserving `fallback_fresh_ids`.
-    #[inline]
-    pub fn reset_retry_pass(&mut self) {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reset_retry_pass_cold(&mut self) {
         self.open_capture = None;
         self.open_fallback_baked = None;
         self.frame_captures.clear();
@@ -727,12 +762,12 @@ impl PresentBridge {
     /// Clears `built_this_frame` and returns whether `build()` already ran and composited this turn.
     #[inline]
     pub fn take_built_this_frame(&mut self) -> bool {
-        core::mem::take(&mut self.built_this_frame)
+        used() && core::mem::take(&mut self.built_this_frame)
     }
 
-    /// Clears saved base stream when no eligible retained layers remain in the frame.
-    #[inline]
-    pub fn clear_base_stream(&mut self) {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn clear_base_stream_cold(&mut self) {
         self.has_base_stream = false;
         self.saved_base_fingerprint = None;
         self.prev_base_fingerprint = None;

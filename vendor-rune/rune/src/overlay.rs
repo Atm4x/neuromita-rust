@@ -141,6 +141,8 @@ mod presence;
 mod requests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod retire_tests;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) mod runtime_hooks;
 pub(crate) mod sizing;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/surface.rs"]
@@ -154,9 +156,9 @@ pub(crate) mod wayland_layer;
 pub(crate) mod xwayland;
 
 #[cfg(test)]
-use crate::compose::{Compositor, Frame};
+use crate::app::AppSpec;
 #[cfg(test)]
-use crate::tooling::AppSpec;
+use crate::compose::{Compositor, Frame};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::window::retire::Retire;
 #[cfg(test)]
@@ -302,7 +304,7 @@ enum Backing {
     /// Wayland without layer-shell: an X11 window on XWayland, for overlays that take no input
     /// or whose host opted in to pointer input there. Without that either, a Wayland toplevel
     /// (`Window`, `toplevel.rs`).
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     Xwayland(Box<crate::platform::x11::xwayland::XwaylandSurface>),
 }
 
@@ -316,7 +318,7 @@ impl Backing {
                 not(any(target_os = "macos", target_os = "ios", target_os = "android"))
             ))]
             Backing::Layer(_) => None,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Backing::Xwayland(_) => None,
         }
     }
@@ -326,7 +328,7 @@ impl Backing {
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 struct Live {
     /// The OS accessibility adapter for this surface.
-    a11y: Option<crate::a11y::Adapter>,
+    a11y: Option<crate::a11y_host::Adapter>,
     /// Per-surface Wayland behind-window blur controller; drops strictly before `backing`.
     #[cfg(all(
         unix,
@@ -352,10 +354,10 @@ struct Live {
     pacing: Option<crate::platform::display_link::DisplayLink>,
     /// `El::system_material` views behind the Metal layer.
     #[cfg(target_os = "macos")]
-    materials: crate::system_material::macos::Materials,
+    materials: crate::window::shell_hooks::MacosMaterials,
     /// Hosted `El::native_view` containers above the Metal layer.
     #[cfg(target_os = "macos")]
-    native_views: crate::native_view::macos::NativeViews,
+    native_views: crate::window::shell_hooks::MacosNativeViews,
     /// Fn presses, which winit doesn't send, while the overlay wants modifier keys.
     #[cfg(target_os = "macos")]
     fn_key: Option<crate::input::fn_key::FnKey>,
@@ -367,10 +369,10 @@ struct Live {
     hidden_drawable: crate::window::HiddenDrawable,
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-    materials: crate::system_material::windows::Materials,
+    materials: crate::window::shell_hooks::WindowsMaterials,
     /// Hosted `El::native_view` child `HWND` containers above the overlay's surface.
     #[cfg(target_os = "windows")]
-    native_views: crate::native_view::windows::NativeViews,
+    native_views: crate::window::shell_hooks::WindowsNativeViews,
     /// Opt-in Win11 `DCompositionWaitForCompositorClock` pacer; drops before `surface`.
     #[cfg(target_os = "windows")]
     compositor_pace: crate::window::CompositorPace,
@@ -430,11 +432,11 @@ pub(in crate::overlay) struct OverlayCore {
     #[cfg(target_os = "windows")]
     backdrop_tracker: crate::platform::win32::backdrop::BackdropTracker,
     shared: Arc<SharedCore>,
-    clipboard: crate::clipboard::Client,
+    clipboard: runtime_hooks::shell_presenters::ClipboardSlot,
     frame_capture: crate::frame::capture::CaptureClient,
     pub(in crate::overlay) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
-    popup: crate::popup_menu::Presenter,
-    pub(in crate::overlay) file_dialog: crate::file_dialog::Presenter,
+    popup: runtime_hooks::shell_presenters::PopupMenuSlot,
+    pub(in crate::overlay) file_dialog: runtime_hooks::shell_presenters::FileDialogSlot,
     /// `OverlaySpec::suspend_during_file_dialog` or the last `set_suspend_during_file_dialog`.
     pub(in crate::overlay) suspend_during_file_dialog: bool,
     /// Whether this overlay is currently temporarily hidden while a file dialog is open.
@@ -447,11 +449,11 @@ pub(in crate::overlay) struct OverlayCore {
     panel: Option<crate::platform::macos::Panel>,
     #[cfg(target_os = "windows")]
     native: Option<crate::platform::win32::OverlayWindow>,
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     x11: Option<crate::platform::x11::overlay::InputWindow>,
     /// Registers an X11 overlay window for `DragItem::within_app` muting and origin-close drag
     /// cancellation (`platform::x11::drag_source::WindowGuard`). Held for its `Drop` impl.
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     #[allow(dead_code)]
     x11_drag_window: Option<crate::platform::x11::drag_source::WindowGuard>,
     /// File drags gathered from winit `HoveredFile` / `DroppedFile` events or native drop steps.
@@ -514,7 +516,7 @@ pub(in crate::overlay) struct OverlayCore {
     pinned_monitor: Option<winit::monitor::MonitorHandle>,
     /// Most recent physical desktop pointer sample observed during continuous pointer tracking,
     /// reused by live `ContentSizing::Fit*` resizes to re-clamp without waiting for another move.
-    #[cfg_attr(not(any(target_os = "windows", x11, test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
     last_pointer: Option<(i32, i32)>,
     /// Whether placement requests or a user window drag owns this overlay's position.
     position_owner: input::PositionOwner,
@@ -545,7 +547,7 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) pointer_dispatch: crate::PointerDispatch,
     pub(in crate::overlay) frame_hold: crate::window::FrameHoldState,
     /// `OverlaySpec::on_materials`, called before each present.
-    on_materials: Option<crate::system_material::OnMaterials>,
+    on_materials: Option<crate::window::shell_hooks::OnMaterials>,
     /// `OverlaySpec::renderer` (defaults to `RendererKind::Gpu`).
     pub(in crate::overlay) requested_renderer: crate::RendererKind,
     /// Windows: latched once if layered CPU setup fails so the overlay falls back to GPU once.
@@ -653,6 +655,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) test_layer_can_present: Option<bool>,
     #[cfg(test)]
     test_window_backing: bool,
+    #[cfg(test)]
+    test_window_drag_fail: bool,
     #[cfg(test)]
     test_window_drags: u32,
     #[cfg(test)]

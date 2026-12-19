@@ -1,63 +1,25 @@
 //! A clip's shared state: the control a `step` machine drives, the facts read once when it
 //! opens, and what one pull tells the runtime.
 
+#[doc(hidden)]
+pub use crate::native_surface::{Pulled, Snapshot, fold};
+
 use super::phases::{Event, Run, Stage, step};
-use super::player::{Clock, Kind, PlayerState};
+use super::player::{Clock, Kind};
 use super::source::MediaSource;
 use super::{Backend, DEFAULT_FRAME, VirtualFrameRequest, WakerSlot, backend, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::NativeSurface;
 use rune_core::machine::Seq;
-use rune_core::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-
-/// What one pull tells the runtime.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pulled {
-    /// Keep drawing frames: playing, or waiting on a seek.
-    pub active: bool,
-    /// Changes when state, duration or size change, so views reading them re-run.
-    pub generation: u64,
-    /// While active: no frame is needed before this, when the next picture is due. None asks
-    /// for every refresh.
-    pub due: Option<Instant>,
-    /// Wall time spent opening or decoding a virtual-clock frame during this pull.
-    /// Always `Duration::ZERO` on live display-clock pulls and cached frames.
-    pub decode: Duration,
-}
-
-/// Folds one drawn video's `generation` into a frame's signature, which changes, re-running
-/// views, only when some video's state does. Order-free, so paint order doesn't count.
-#[doc(hidden)]
-pub fn fold(signature: u64, generation: u64, key: usize) -> u64 {
-    signature.wrapping_add((generation ^ (key as u64).rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31))
-}
 
 /// [`fold`] for an element that isn't pulled this frame (out of sight, transparent): what it
 /// last heard, without pulling a frame. Nothing for a surface with no video.
 #[doc(hidden)]
 pub fn fold_unpulled(signature: u64, surface: &NativeSurface) -> u64 {
-    match surface.video() {
-        Some(video) => fold(signature, lock(&video.ctl).generation, surface.key()),
-        None => signature,
-    }
-}
-
-/// What `--tree` reports for a media element.
-#[doc(hidden)]
-#[derive(Clone, Debug, PartialEq)]
-pub struct Snapshot {
-    pub kind: Kind,
-    pub state: PlayerState,
-    pub time: f64,
-    pub duration: Option<f64>,
-    pub size: Option<(u32, u32)>,
-    pub rate: f32,
-    pub looping: bool,
-    pub muted: bool,
+    surface.fold_unpulled_video(signature)
 }
 
 /// Clip facts read once when it opens.
@@ -264,8 +226,15 @@ impl Meta {
     pub(crate) fn frame_step(&self) -> f64 {
         self.frame.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(DEFAULT_FRAME)
     }
+    /// Finite, strictly positive clip duration in seconds, or `None` when unknown.
+    pub(crate) fn known_duration(&self) -> Option<f64> {
+        (self.duration.is_finite() && self.duration > 0.0).then_some(self.duration)
+    }
     pub(crate) fn frames(&self) -> i64 {
-        ((self.duration / self.frame_step()).round() as i64).max(1)
+        let Some(duration) = self.known_duration() else {
+            return i64::MAX;
+        };
+        ((duration / self.frame_step()).round() as i64).max(1)
     }
     pub(crate) fn frame_index(&self, t: f64) -> i64 {
         let t = if t.is_finite() { t.max(0.0) } else { 0.0 };
@@ -273,12 +242,14 @@ impl Meta {
     }
     /// The middle of frame `i`, so decoders never land on a neighbour's boundary.
     pub(crate) fn frame_time(&self, i: i64) -> f64 {
-        ((i as f64 + 0.5) * self.frame_step()).min(self.duration)
+        let t = (i.max(0) as f64 + 0.5) * self.frame_step();
+        self.known_duration().map_or(t, |d| t.min(d))
     }
     /// The start timestamp of frame `i`, centred in Windows `Landing::keeps`'s window.
     #[cfg(all(target_os = "windows", feature = "windows-media"))]
     pub(crate) fn frame_start(&self, i: i64) -> f64 {
-        (i as f64 * self.frame_step()).min(self.duration)
+        let t = i.max(0) as f64 * self.frame_step();
+        self.known_duration().map_or(t, |d| t.min(d))
     }
     /// Target frame index and clamped step delta from `base`, or `None` when `frames == 0` or
     /// already at the clamped clip end.

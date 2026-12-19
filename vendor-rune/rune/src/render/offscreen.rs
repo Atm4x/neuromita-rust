@@ -3,6 +3,17 @@
 pub use rune_render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
 
 impl super::Renderer {
+    /// Publishes newly confirmed tiled `El::cache` residency into `atlas` immediately after
+    /// submitting a frame that encoded dirty tiles, without advertising unsubmitted tiles during
+    /// `prepare`.
+    #[inline]
+    pub(crate) fn sync_confirmed_tiled_residency(&mut self, atlas: &mut crate::text::Atlas) {
+        if self.core.has_pending_tile_renders() {
+            self.core.sync_resident_caches(&mut atlas.resident_caches);
+            self.core.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+        }
+    }
+
     #[inline(always)]
     pub fn render_runtime_to_offscreen<S: 'static>(
         &mut self,
@@ -28,7 +39,7 @@ impl super::Renderer {
         let core = rt.core_mut();
         self.upload_images(device, queue, &mut core.images);
         #[cfg(feature = "media")]
-        crate::runtime::hooks::prepare_gpu_surfaces(self, device, queue, core, size);
+        super::runtime_hooks::prepare_gpu_surfaces(self, device, queue, core, size);
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let (plan, base_stream_rev) = {
             let bridge = core
@@ -47,7 +58,7 @@ impl super::Renderer {
             )?;
             (plan, bridge.base_stream_rev())
         };
-        self.stage_pose_op(
+        self.stage_pose_op_if_latched(
             device,
             super::pose::StagedPoseOp::ArmAndDraw {
                 plan,
@@ -68,6 +79,7 @@ impl super::Renderer {
         );
         target.copy(&mut encoder);
         let _ = self.submit(queue, encoder);
+        self.sync_confirmed_tiled_residency(&mut core.text.atlas);
         if !self.is_pose_armed() {
             return Err(crate::present::PoseRejectReason::SubmitFailed);
         }
@@ -142,7 +154,7 @@ impl super::Renderer {
         let size = (target.width, target.height);
         self.upload_images(device, queue, &mut rt.images);
         #[cfg(feature = "media")]
-        crate::runtime::hooks::prepare_gpu_surfaces(self, device, queue, rt, size);
+        super::runtime_hooks::prepare_gpu_surfaces(self, device, queue, rt, size);
         self.set_fade_stops(rt.fade_stops());
         self.set_element_shaders(rt.element_shaders());
         self.set_layer_masks(rt.layer_masks());
@@ -181,6 +193,7 @@ impl super::Renderer {
         );
         before_submit(&mut encoder);
         let submission = self.submit(queue, encoder);
+        self.sync_confirmed_tiled_residency(&mut rt.text.atlas);
         if let Some(batch) = capture_batch {
             for (id, res) in batch.finish_blocking(device) {
                 rt.answer_frame_capture(id, res);
@@ -204,14 +217,13 @@ pub fn write_png(
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-        let mut enc = png::Encoder::new(file, width, height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-        let mut w = enc.write_header().map_err(std::io::Error::other)?;
-        w.write_image_data(rgba).map_err(std::io::Error::other)?;
-        Ok(())
+        let opts = rune_codecs::png::EncodeOptions {
+            srgb: Some(rune_codecs::png::SrgbIntent::Perceptual),
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        let bytes = rune_codecs::png::encode_rgba8_with_options(width, height, rgba, &opts)
+            .map_err(std::io::Error::other)?;
+        std::fs::write(path, bytes)
     }
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "png")))]
     {
@@ -233,6 +245,35 @@ pub fn write_png(
             std::io::ErrorKind::Unsupported,
             "write_png is unsupported on wasm32 without the `png` feature",
         ))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl super::Renderer {
+    /// Synchronously captures the isolated element subtree named `key` from `rt` on the GPU into
+    /// straight-alpha sRGB [`Pixels`](crate::Pixels) at `rt`'s physical scale.
+    ///
+    /// Supports all GPU-only features (layer blur, arbitrary rotation, linear blending). Call
+    /// [`Runtime::frame`](crate::Runtime::frame) before capturing. For live windowed apps, prefer
+    /// [`Tx::capture_subtree`](crate::Tx::capture_subtree) which reads back asynchronously without
+    /// blocking the UI thread.
+    pub fn capture_subtree_pixels<S: 'static>(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        rt: &mut crate::Runtime<S>,
+        key: &str,
+    ) -> Result<crate::Pixels, String> {
+        crate::el::used::mark_subtree_capture();
+        let core = rt.core_mut();
+        let capture = core.prepare_subtree_capture_bounded(key, self.max_texture_dim())?;
+        self.capture_prepared_subtree_pixels(
+            device,
+            queue,
+            &mut core.images,
+            &mut core.text.atlas,
+            &capture,
+        )
     }
 }
 

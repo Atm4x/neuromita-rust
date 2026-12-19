@@ -9,7 +9,7 @@ use bytemuck::Zeroable;
 
 use crate::Instance;
 
-use super::block_hash::{self, BLOCK, DiffOutcome, same};
+use super::block_hash::{self, BLOCK, ConsumerFirstDirty, DiffOutcome, same};
 use super::image_fast::SpanImageScan;
 use super::occlude;
 use super::prefix::UploadCleanSpans;
@@ -20,9 +20,27 @@ pub(super) fn push_dirty_bytes(
     offset: u64,
     bytes_len: usize,
 ) {
-    let stride = std::mem::size_of::<Instance>();
-    let start = (offset as usize) / stride;
-    let end = start + (bytes_len / stride);
+    push_dirty_bytes_with_stride(dirty, offset, bytes_len, std::mem::size_of::<Instance>());
+}
+
+#[inline]
+pub(super) fn push_dirty_bytes_with_stride(
+    dirty: &mut Vec<(Range<usize>, SpanImageScan)>,
+    offset: u64,
+    bytes_len: usize,
+    stride: usize,
+) {
+    if stride == 0 {
+        return;
+    }
+    let start_u64 = offset / (stride as u64);
+    let Ok(start) = usize::try_from(start_u64) else {
+        return;
+    };
+    let count = bytes_len / stride;
+    let Some(end) = start.checked_add(count) else {
+        return;
+    };
     if start >= end {
         return;
     }
@@ -62,6 +80,7 @@ pub(super) fn diff_with_shadow_clean_spans(
     occ_empty_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>,
     clean_spans: UploadCleanSpans,
+    tracked: &mut ConsumerFirstDirty,
     mut flush_span: impl FnMut(Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
     diff_shadow_clean_spans_dyn(
@@ -71,6 +90,7 @@ pub(super) fn diff_with_shadow_clean_spans(
         occ_empty_valid,
         layer_scopes,
         clean_spans,
+        Some(tracked),
         &mut flush_span,
     )
 }
@@ -94,6 +114,7 @@ pub(crate) fn diff_shadow_with_clean_spans(
         false,
         layer_scopes,
         clean_spans,
+        None,
         &mut |span, _| emit_span(span.start, &instances[span]),
     )
 }
@@ -109,6 +130,7 @@ fn scan_subblock(
     outcome: &mut DiffOutcome,
     keep_empty_occ: &mut bool,
     compared: &mut u64,
+    tracked: Option<&mut ConsumerFirstDirty>,
     flush_span: &mut dyn FnMut(Range<usize>, SpanImageScan),
 ) {
     if sub_start >= end {
@@ -152,6 +174,7 @@ fn scan_subblock(
         outcome,
         keep_empty_occ,
         compared,
+        tracked,
         flush_span,
     );
 }
@@ -167,6 +190,7 @@ fn scan_gap(
     outcome: &mut DiffOutcome,
     keep_empty_occ: &mut bool,
     compared: &mut u64,
+    mut tracked: Option<&mut ConsumerFirstDirty>,
     flush_span: &mut dyn FnMut(Range<usize>, SpanImageScan),
 ) {
     if gap_start >= gap_end {
@@ -185,6 +209,7 @@ fn scan_gap(
             outcome,
             keep_empty_occ,
             compared,
+            tracked.as_deref_mut(),
             flush_span,
         );
         aligned_block + BLOCK
@@ -202,6 +227,7 @@ fn scan_gap(
             outcome,
             keep_empty_occ,
             compared,
+            tracked.as_deref_mut(),
             flush_span,
         );
     }
@@ -215,6 +241,7 @@ fn diff_shadow_clean_spans_dyn(
     occ_empty_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>,
     clean_spans: UploadCleanSpans,
+    mut tracked: Option<&mut ConsumerFirstDirty>,
     flush_span: &mut dyn FnMut(Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
     let prev_len = held.len();
@@ -249,6 +276,7 @@ fn diff_shadow_clean_spans_dyn(
                 &mut outcome,
                 &mut keep_empty_occ,
                 &mut compared,
+                tracked.as_deref_mut(),
                 flush_span,
             );
         }
@@ -265,6 +293,7 @@ fn diff_shadow_clean_spans_dyn(
             &mut outcome,
             &mut keep_empty_occ,
             &mut compared,
+            tracked.as_deref_mut(),
             flush_span,
         );
     }
@@ -292,6 +321,7 @@ fn diff_shadow_clean_spans_dyn(
             &mut outcome,
             &mut keep_empty_occ,
             &mut compared,
+            tracked.as_deref_mut(),
             flush_span,
         );
     }
@@ -304,6 +334,7 @@ fn diff_shadow_clean_spans_dyn(
             &mut outcome,
             &mut keep_empty_occ,
             &mut compared,
+            tracked.as_deref_mut(),
             flush_span,
         );
     }
@@ -337,6 +368,7 @@ fn join_shadow_span(
     outcome: &mut DiffOutcome,
     keep_empty_occ: &mut bool,
     compared: &mut u64,
+    tracked: Option<&mut ConsumerFirstDirty>,
     flush_span: &mut dyn FnMut(Range<usize>, SpanImageScan),
 ) {
     // Keep the `BLOCK` (64-instance) staging coalesce gap in exact parity with
@@ -355,6 +387,7 @@ fn join_shadow_span(
                     outcome,
                     keep_empty_occ,
                     compared,
+                    tracked,
                     flush_span,
                 );
             }
@@ -371,6 +404,7 @@ fn write_shadow_span(
     outcome: &mut DiffOutcome,
     keep_empty_occ: &mut bool,
     compared: &mut u64,
+    tracked: Option<&mut ConsumerFirstDirty>,
     flush_span: &mut dyn FnMut(Range<usize>, SpanImageScan),
 ) {
     if *keep_empty_occ
@@ -383,13 +417,14 @@ fn write_shadow_span(
     {
         *keep_empty_occ = false;
     }
-    let scan = block_hash::classify_shadow_span_counted(
+    let scan = block_hash::classify_shadow_span_tracked(
         held,
         instances,
         span.clone(),
         scopes,
         outcome,
         compared,
+        tracked,
     );
     held[span.clone()].copy_from_slice(&instances[span.clone()]);
     outcome.uploaded_spans += 1;

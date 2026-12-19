@@ -2,13 +2,13 @@
 
 use std::sync::atomic::Ordering;
 
-use wayland_client::protocol::wl_data_device_manager::DndAction;
-use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use rune_wayland::protocol::wl_data_device_manager::DndAction;
+use rune_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use super::{DndState, Done, DragIconSurfaceTag, LAYER_SEAT_ID, LiveSource};
-use crate::drag_out::{DragImage, DragOutStart, DragOutcome};
+use rune_transfer::drag_out::{DragImage, DragOutStart, DragOutcome};
 use crate::platform::layer_shell::{LayerSurface, State};
 use crate::platform::wayland::drag_source::icon::{PreparedIcon, prepare_icon_with_viewport};
 use crate::platform::wayland::drag_source::icon::shm::build_icon_surface_with_viewport;
@@ -166,7 +166,7 @@ impl LayerSurface {
         };
         let offers: Vec<OfferedMime> = offers_from_item(&start.item);
         let actions_mask = dnd_action_mask(start.item.operations());
-        let picture = crate::drag_out::picture(&start.item, snapshot);
+        let picture = rune_transfer::drag_out::picture(&start.item, snapshot);
         let has_viewporter = self.globals.has_viewporter();
         let mut prepared_icon: Option<PreparedIcon> = picture.as_ref().and_then(|img| {
             prepare_icon_with_viewport(img, start.bounds, start.press, scale, has_viewporter)

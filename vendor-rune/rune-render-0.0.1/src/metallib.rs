@@ -257,28 +257,40 @@ pub fn try_classic_uber<T>(
 
 pub fn uber_shader_and_pipeline(
     device: &rune_gpu::Device,
+    #[cfg_attr(not(any(feature = "uber-shaders", test)), allow(unused_mut))]
     mut make_pipeline: impl FnMut(&super::dxbc::Shaders) -> rune_gpu::RenderPipeline,
 ) -> Result<(super::dxbc::Shaders, rune_gpu::RenderPipeline), super::shader_check::ShaderError> {
-    #[cfg(any(test, feature = "test-hooks"))]
-    let refuse_classic = super::shader_check::refuse_classic();
-    #[cfg(all(not(any(test, feature = "test-hooks")), target_os = "macos"))]
-    let refuse_classic = false;
-    #[cfg(target_os = "macos")]
-    if !refuse_classic
-        && let Some(pair) = try_classic_uber(device, &mut make_pipeline)
+    #[cfg(not(any(feature = "uber-shaders", test)))]
     {
-        return Ok(pair);
+        let _ = (device, &mut make_pipeline);
+        Err(super::shader_check::ShaderError {
+            kind: super::shader_check::ShaderErrorKind::Rejected,
+            message: "uber shaders disabled; enable `uber-shaders`".into(),
+        })
     }
-    #[cfg(any(test, feature = "test-hooks"))]
-    let wgsl = if refuse_classic { super::shader_check::INVALID_WGSL } else { uber_wgsl() };
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    let wgsl = uber_wgsl();
-    // Windows ships bytecode for Windfoil alone (render/dxbc.rs): Classic compiles its WGSL there.
-    super::shader_check::checked_sync(device, || {
-        let shaders = super::dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
-        let pipeline = make_pipeline(&shaders);
-        (shaders, pipeline)
-    })
+    #[cfg(any(feature = "uber-shaders", test))]
+    {
+        #[cfg(any(test, feature = "test-hooks"))]
+        let refuse_classic = super::shader_check::refuse_classic();
+        #[cfg(all(not(any(test, feature = "test-hooks")), target_os = "macos"))]
+        let refuse_classic = false;
+        #[cfg(target_os = "macos")]
+        if !refuse_classic
+            && let Some(pair) = try_classic_uber(device, &mut make_pipeline)
+        {
+            return Ok(pair);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        let wgsl = if refuse_classic { super::shader_check::INVALID_WGSL } else { uber_wgsl() };
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let wgsl = uber_wgsl();
+        // Windows ships bytecode for Windfoil alone (render/dxbc.rs): Classic compiles its WGSL there.
+        super::shader_check::checked_sync(device, || {
+            let shaders = super::dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
+            let pipeline = make_pipeline(&shaders);
+            (shaders, pipeline)
+        })
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -320,12 +332,17 @@ const ABI_MATCHES: bool = uber_abi_hash() == UBER_ABI_FNV64;
 #[cfg(all(
     target_os = "macos",
     any(feature = "metal-backend", feature = "wgpu-metal-fallback"),
-    rune_require_precompiled_shaders
 ))]
-const _: () = assert!(
-    ABI_MATCHES,
-    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and uber.metallib was compiled for another pipeline layout: run scripts/precompile-metal-shaders.sh on a Mac"
-);
+const _: () = if super::uber_wgsl::REQUIRE_PRECOMPILED_SHADERS {
+    assert!(
+        ABI_MATCHES,
+        "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and uber.metallib was compiled for another pipeline layout: run scripts/precompile-metal-shaders.sh on a Mac"
+    );
+    assert!(
+        super::uber_wgsl::same(super::uber_wgsl::CLASSIC_BLAKE3, UBER_WGSL_BLAKE3),
+        "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and uber.metallib was compiled from other WGSL: run scripts/precompile-metal-shaders.sh on a Mac"
+    );
+};
 
 #[cfg(target_os = "macos")]
 fn emit_metallib_fallback(message: &str) {
@@ -353,8 +370,8 @@ pub fn try_uber_metallib<T>(
         emit_metallib_fallback("uber.metallib does not match this build's layout; compiling uber shader from WGSL");
         return None;
     }
-    // The build hashed the WGSL it joined (render/uber_wgsl.rs), so nothing is hashed here.
-    if !super::uber_wgsl::same(super::uber_wgsl::CLASSIC_BLAKE3, expected_wgsl_hash) {
+    // Compare against the lazily cached live BLAKE3 of the embedded WGSL sources.
+    if super::uber_wgsl::classic_blake3() != expected_wgsl_hash {
         emit_metallib_fallback("uber.metallib WGSL hash is stale; compiling uber shader from WGSL");
         return None;
     }
@@ -429,6 +446,7 @@ pub fn with_metallib_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     feature = "metal-wgsl-compiler",
 ))]
 pub fn native_uber_msl(wgsl: &str) -> [String; 2] {
+    crate::register_wgsl_compiler();
     let (vs, fs) = rune_gpu::metal::render_msl(wgsl, &[&uber_bind_entries()], NATIVE_MSL_VERSION).expect("render_msl");
     [vs, fs]
 }

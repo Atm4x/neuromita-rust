@@ -13,7 +13,7 @@
 edition = "2024"
 name = "rune-kit-core"
 version = "0.0.1"
-build = "build.rs"
+build = false
 autolib = false
 autobins = false
 autoexamples = false
@@ -29,11 +29,11 @@ chart = []
 code-editor = []
 default = ["syntax"]
 frame-profile = ["rune/frame-profile"]
-markdown = ["dep:pulldown-cmark"]
+markdown = ["dep:rune-markdown"]
 math = [
     "markdown",
-    "dep:rune-core",
-    "dep:skrifa",
+    "dep:rune-deflate",
+    "dep:rune-font",
     "dep:rune-svg",
     "dep:wasmi",
     "dep:js-sys",
@@ -82,33 +82,36 @@ path = "src/lib.rs"
 name = "code_editor_gutter_typing_alloc"
 path = "tests/code_editor_gutter_typing_alloc.rs"
 
-[dependencies.icu_normalizer]
-version = "2"
-features = ["compiled_data"]
-default-features = false
-
 [dependencies.procwatch]
 path = '..\procwatch'
 
-[dependencies.pulldown-cmark]
-version = "0.13"
-optional = true
-default-features = false
-
 [dependencies.rune]
 path = '..\rune'
+features = [
+    "full-runtime",
+    "text-full",
+    "virtual-list",
+]
 default-features = false
 
-[dependencies.rune-core]
-path = '..\rune-core'
+[dependencies.rune-deflate]
+path = '..\rune-deflate'
 optional = true
 default-features = false
+
+[dependencies.rune-font]
+path = '..\rune-font'
+optional = true
 
 [dependencies.rune-headless]
 path = '..\rune-headless'
 
 [dependencies.rune-highlights]
 path = '..\rune-highlights'
+optional = true
+
+[dependencies.rune-markdown]
+path = '..\rune-markdown'
 optional = true
 
 [dependencies.rune-mermaid]
@@ -118,11 +121,8 @@ optional = true
 [dependencies.rune-motion]
 path = '..\rune-motion'
 
-[dependencies.skrifa]
-version = "0.44"
-features = ["std"]
-optional = true
-default-features = false
+[dependencies.rune-unicode]
+path = '..\rune-unicode'
 
 [dev-dependencies.rune]
 path = '..\rune'
@@ -130,9 +130,6 @@ default-features = true
 
 [dev-dependencies.rune-theme-opencode]
 path = '..\..\themes\opencode'
-
-[dev-dependencies.serde_json]
-version = "1"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"
@@ -216,3 +213,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

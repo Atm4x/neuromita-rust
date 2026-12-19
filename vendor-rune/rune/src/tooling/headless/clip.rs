@@ -1,5 +1,5 @@
 //! Idle-stop state and the machine-readable clip sidecar.
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::tooling::{Args, Ev, Kind};
 use super::{frame::HeadlessLoop, windows::{HostedWindow, WindowPool}};
@@ -46,15 +46,15 @@ pub(super) fn write(
     let Some(path) = &args.clip_out else { return Ok(()) };
     let mut cpu = state.cpu_ms.clone();
     // `total_cmp` ties are bit-identical, so the unstable sort yields the same order.
-    cpu.sort_unstable_by(f64::total_cmp);
+    rune_core::sort::small_sort_unstable_by(&mut cpu, |a, b| a.total_cmp(b).is_lt());
     let q = |p: f64| if cpu.is_empty() { 0.0 } else { cpu[((cpu.len() - 1) as f64 * p).round() as usize] };
     let marks: Vec<Value> = script.iter().filter_map(|ev| match &ev.kind {
         Kind::Mark(name) => Some(json!({ "name": name, "timeSec": ev.t, "frame": (ev.t * args.fps).round() as usize })),
         _ => None,
     }).collect();
     let mut value = json!({
-        "scene": args.scene, "story": args.playground.as_ref().and_then(|s| s.as_deref()),
-        "variant": args.variant, "sizePt": [state.size.0, state.size.1], "scale": state.scale,
+        "scene": args.scene.as_deref(), "story": args.playground.as_ref().and_then(|s| s.as_deref()),
+        "variant": args.variant.as_deref(), "sizePt": [state.size.0, state.size.1], "scale": state.scale,
         "pixelSize": [pixel_size.0, pixel_size.1], "cropPx": state.clip_crop.get(),
         "fps": args.fps, "videoFps": args.video_rate(), "framesWritten": frames,
         "durationSec": frames as f64 / args.video_rate(),
@@ -67,7 +67,7 @@ pub(super) fn write(
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| crate::tooling::path_error(parent, &e))?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?)
+    std::fs::write(path, rune_json::to_vec_pretty(&value).map_err(|e| e.to_string())?)
         .map_err(|e| crate::tooling::path_error(path, &e))
 }
 

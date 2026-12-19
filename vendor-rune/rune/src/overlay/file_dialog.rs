@@ -280,7 +280,7 @@ impl OverlayCore {
             crate::FileDialogKind,
             bool,
             crate::FileDialogOptions,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::file_dialog::DialogOutcome>>>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = rune_el::file_dialog::choice::DialogOutcome>>>,
     {
         if !(self.presence.shown() || self.dialog_suspend.is_suspended()) {
             return false;
@@ -307,9 +307,9 @@ impl super::OverlayHost {
     }
 
     /// Summary entry exposed to `--inspect-socket` `hello` and `windows`.
-    pub(crate) fn inspect_summary(&self) -> serde_json::Value {
+    pub(crate) fn inspect_summary(&self) -> rune_json::Value {
         let rt = self.app.rt();
-        serde_json::json!({
+        rune_json::json!({
             "key": self.core.name,
             "overlay": true,
             "frame": self.inspect_presented_frame(),
@@ -324,21 +324,48 @@ impl super::OverlayHost {
         })
     }
 
+    #[inline]
+    pub(crate) fn inspect_rt(&self) -> &RuntimeCore {
+        self.app.rt()
+    }
+
+    #[inline]
+    pub(crate) fn inspect_is_idle(&self) -> bool {
+        self.core.idle
+    }
+
+    pub(crate) fn inspect_with_dispatch_parts(
+        &mut self,
+        f: &mut dyn FnMut(
+            &mut RuntimeCore,
+            &mut dyn crate::runtime::AppDriver,
+            &str,
+            &mut dyn super::runtime_hooks::shell_presenters::FileDialogPresenter,
+            &mut dyn super::runtime_hooks::shell_presenters::PopupMenuPresenter,
+        ),
+    ) {
+        let key = self.core.name;
+        let (file_dialog, popup) = (&mut self.core.file_dialog, &mut self.core.popup);
+        self.app.with_driver(&mut |rt, driver| {
+            f(rt, driver, key, file_dialog, popup);
+        });
+    }
+
+    #[inline]
+    pub(crate) fn inspect_mark_dirty_after_dispatch(&mut self) {
+        self.core.dirty = true;
+        self.core.release_frame_hold();
+    }
+
     /// Tree response payload exposed to `--inspect-socket` `tree` (including pending `fileDialog`).
-    pub(crate) fn inspect_tree_payload(&self) -> serde_json::Value {
-        let rt = self.app.rt();
-        let tree = crate::tooling::tree_json_core(rt, rt.clock);
-        serde_json::json!({
-            "frame": self.inspect_presented_frame(),
-            "revision": rt.commit_generation(),
-            "window": self.core.name,
-            "idle": self.core.idle,
-            "tree": tree,
-        })
+    #[cfg(test)]
+    pub(crate) fn inspect_tree_payload(&self) -> rune_json::Value {
+        crate::tooling::inspect_socket::desktop_host::overlay_inspect_tree_payload(self)
     }
 
     /// Dispatches one `--inspect-socket` script event (including `file-dialog` and
     /// `file-dialog-cancel`) onto this live overlay host.
+    #[cfg(test)]
     pub(crate) fn inspect_dispatch_event(
         &mut self,
         idx: usize,
@@ -347,31 +374,14 @@ impl super::OverlayHost {
         drag_target: &mut Option<(f32, f32)>,
         active_drag_out: &mut Option<crate::tooling::SyntheticDragOut>,
     ) -> Result<(), String> {
-        let key = self.core.name;
-        let (file_dialog, popup) = (&mut self.core.file_dialog, &mut self.core.popup);
-        let mut out = Ok(());
-        self.app.with_driver(&mut |rt, driver| {
-            out = crate::tooling::dispatch_inspect_one_event(
-                rt,
-                driver,
-                idx,
-                ev,
-                key,
-                last_down,
-                drag_target,
-                active_drag_out,
-                |_| Err(crate::MenuError::NotRunning),
-                |dismiss| match dismiss {
-                    crate::tooling::InspectDismiss::FileDialog => file_dialog.dismiss(),
-                    crate::tooling::InspectDismiss::PopupMenu => popup.dismiss(),
-                },
-            );
-        });
-        if out.is_ok() {
-            self.core.dirty = true;
-            self.core.release_frame_hold();
-        }
-        out
+        crate::tooling::inspect_socket::desktop_host::overlay_inspect_dispatch_event(
+            self,
+            idx,
+            ev,
+            last_down,
+            drag_target,
+            active_drag_out,
+        )
     }
 }
 

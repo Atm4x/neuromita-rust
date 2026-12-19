@@ -9,19 +9,13 @@
 
 #[doc(hidden)]
 pub mod motion_gate {
-    /// Vertical thumb geometry attached via `El::data` for observer-driven scrollbars.
     #[doc(hidden)]
-    pub struct VerticalThumbMetrics {
-        pub min_thumb: f32,
-        pub device_pixels: f32,
-        pub clear_border: f32,
-    }
+    pub use rune_el::runtime_pods::motion_gate::VerticalThumbMetrics;
 }
 
 pub(crate) mod rewind {
     /// Uninhabited zero-sized placeholder for `TxCold::rewind` when `devtools` is off.
-    #[derive(Clone, Debug)]
-    pub(crate) struct Rewind(std::convert::Infallible);
+    pub(crate) use rune_el::rewind::Rewind;
 }
 
 #[allow(dead_code)]
@@ -30,14 +24,21 @@ pub(crate) mod playground {
     use std::marker::PhantomData;
 
     /// Uninhabited zero-sized placeholder for `App::playground` when `devtools` is off.
-    pub(crate) struct Playground<S>(Infallible, PhantomData<fn(S)>);
+    pub(crate) struct Playground<S: 'static>(crate::app::tooling_hooks::ErasedPlayground<S>);
 
-    impl<S> Playground<S> {
+    impl<S: 'static> From<Playground<S>> for crate::app::tooling_hooks::ErasedPlayground<S> {
         #[inline(always)]
-        pub(crate) fn is_enabled(&self) -> bool {
-            match self.0 {}
+        fn from(playground: Playground<S>) -> Self {
+            playground.0
         }
     }
+
+    // Keep `lib.rs`'s `crate::Playground` and `crate::playground` re-exports consumed in lean
+    // builds without touching `lib.rs` ahead of the `rune-devtools` extraction.
+    const _: () = {
+        assert!(std::mem::size_of::<crate::Playground<()>>() == 0);
+        assert!(std::mem::size_of::<crate::playground::Playground<()>>() == 0);
+    };
 
     /// Uninhabited placeholder for `RuntimeHooks::playground` when `devtools` is off.
     /// `Option<Box<Live<S>>>` stays pointer-sized (8 B on 64-bit) and always `None` (never
@@ -105,9 +106,6 @@ pub(crate) mod playground {
     pub(crate) enum Moved {}
     pub(crate) enum Nav {}
     pub(crate) enum Region {}
-
-    #[derive(Clone, Debug)]
-    pub(crate) enum Request {}
 
     pub(crate) type Attach<S> = fn(
         &mut crate::Runtime<S>,

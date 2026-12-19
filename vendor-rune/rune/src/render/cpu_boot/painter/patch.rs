@@ -2,8 +2,8 @@
 //! geometry) and localized geometry/shape updates (such as live chart bars, progress fills,
 //! shimmers, and moving glyphs/rects) without re-binning or re-hashing the entire viewport.
 
-use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
-use crate::time::Instant;
+use rune_core::time::Instant;
+use rune_paint::{INSTANCE_WORDS, Instance, Kind, word};
 
 use super::super::bin::{self, Layer, TILE_H, TILE_W};
 use super::super::{Report, Scene, Target, damage, raster};
@@ -39,7 +39,7 @@ pub(super) fn glyph_page_mask(scene: &Scene<'_>) -> Option<u64> {
     }
     let mut mask = 0u64;
     for (idx, page) in scene.glyph_pages.iter().enumerate() {
-        if page.len() >= crate::text::ATLAS_SIZE as usize {
+        if page.len() >= rune_paint::ATLAS_SIZE as usize {
             mask |= 1u64 << idx;
         }
     }
@@ -154,6 +154,20 @@ impl CpuPainter {
             || self.effect_backdrops_hash != effect_backdrops_hash(scene)
             || (scene.cpu_effects && !scene.effects_unchanged && prev.bins.has_effects)
         {
+            return None;
+        }
+        let backdrop_filters_unchanged = prev.bins.blurs.iter().all(|&(at, _)| {
+            let idx = at as usize;
+            let Some(inst) = scene.instances.get(idx) else { return false };
+            let b = prev.bins.bounds[idx];
+            !(b[2] > b[0]
+                && b[3] > b[1]
+                && inst.kind() == Some(Kind::BackdropBlur)
+                && inst.params[2] == rune_paint::BACKDROP_FILTER_PARAM)
+                || damage::instance(scene, &prev.bins, idx, &mut self.image_stamps)
+                    == self.each[idx]
+        });
+        if !backdrop_filters_unchanged {
             return None;
         }
         // The whole list at memcmp's speed first: most idle frames changed nothing.
@@ -410,7 +424,7 @@ impl CpuPainter {
                 return None;
             }
         } else if self.dirty.len() > 1 {
-            self.dirty.sort_unstable();
+            rune_core::sort::sort_u32(&mut self.dirty);
         }
 
         // Yield rigid scroll/slide frames conservatively to the full path so `scroll::plan` +
@@ -453,7 +467,7 @@ impl CpuPainter {
         }
 
         if !self.patch_scratch.edits.is_empty() {
-            self.patch_scratch.edits.sort_unstable();
+            rune_core::sort::sort_u64(&mut self.patch_scratch.edits);
             bins.patch_tiles(&mut self.spare_bins, &self.patch_scratch.edits);
         }
 
@@ -482,7 +496,7 @@ impl CpuPainter {
                 damage::rehash(scene, bins, &self.each, &mut self.flats, t as usize);
             self.peak_flats = self.peak_flats.max(self.flats.len());
         }
-        let hashed = crate::time::now();
+        let hashed = rune_core::time::now();
         let extra = raster_extra_threads(self.pool.threads(), &self.dirty, bins);
         let ctx = raster::RunScratch {
             cached: Some(&self.layer_cache),
@@ -509,7 +523,7 @@ impl CpuPainter {
                 ctx,
             )
         };
-        let done = crate::time::now();
+        let done = rune_core::time::now();
         report.raster_ns = super::super::ns(done - hashed);
         report.total_ns = super::super::ns(done - start);
         report.tiles = tiles;

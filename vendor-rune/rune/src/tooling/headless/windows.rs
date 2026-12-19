@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::app::{SharedCore, WindowRequest};
 use crate::desktop::displays::VirtualDesktop;
@@ -10,12 +10,14 @@ use crate::el::Shell;
 use crate::runtime::Env;
 use crate::tooling::{Args, runtime_for_configured};
 use crate::window::{Life, Sight, WakeEvent};
-use crate::{WindowHandle, WindowSpec};
+use crate::WindowHandle;
 
 // This module is itself loaded by `#[path]`, so a child's implicit directory is `headless/`
 // rather than `headless/windows/`; name the file so it is found beside this one.
 #[path = "windows/pool.rs"] mod pool;
 #[path = "windows/quit.rs"] mod quit;
+#[path = "windows/spec.rs"] mod spec;
+pub(crate) use spec::AnyWindowSpecHeadlessExt;
 #[path = "windows/target.rs"] mod target;
 #[cfg(all(test, not(target_arch = "wasm32")))] #[path = "windows/focus_tests.rs"] mod focus_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))] #[path = "windows/quit_tests.rs"] mod quit_tests;
@@ -102,34 +104,6 @@ fn inherited_headless_args(args: &Args, selected: bool, apply_scene: bool) -> Ar
 
 impl HostedWindow {
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
-    pub(crate) fn from_spec<S: 'static>(
-        spec: WindowSpec<S>,
-        handle: Option<WindowHandle>,
-        secondary: bool,
-        args: &Args,
-        selected: bool,
-        apply_scene: bool,
-        scale: f32,
-        dark: bool,
-        wake: HeadlessWake,
-    ) -> Result<Self, crate::tooling::StartError> {
-        Self::from_app(
-            spec.key,
-            spec.app,
-            spec.options,
-            handle,
-            secondary,
-            args,
-            selected,
-            apply_scene,
-            scale,
-            dark,
-            wake,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_app<S: 'static>(
         key: String,
         mut app: crate::app::App<S>,
@@ -167,7 +141,7 @@ impl HostedWindow {
         let on_services = std::mem::take(&mut app.on_services);
         let settle_ready = app.settle_ready.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
-        let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&app);
+        let shared_defaults = crate::app::shared_runtime::SharedWindowDefaults::from_app(&app);
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
         crate::credentials::note_headless_runtime();
@@ -199,13 +173,13 @@ impl HostedWindow {
         let shortcuts_core = shared.shortcuts.core.clone();
         let min_size = spec.min_size;
         let rt = match shared_state {
-            Some(ss) => crate::runtime::HostRuntime::from_owned_with_shared(
+            Some(ss) => crate::app::shared_runtime::HostRuntime::from_owned_with_shared(
                 rt,
                 ss,
                 wake.waker(),
                 shared_defaults.clone(),
             ),
-            None => crate::runtime::HostRuntime::Owned(rt),
+            None => crate::app::shared_runtime::HostRuntime::Owned(rt),
         };
         let mut typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
             rt, shared, shared_waker: wake.waker(), shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_quit,

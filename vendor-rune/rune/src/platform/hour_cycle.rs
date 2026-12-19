@@ -152,6 +152,7 @@ pub(crate) static ANDROID_HOUR_CYCLE_TEST_LOCK: std::sync::Mutex<()> = std::sync
 /// assert_eq!(cycle.is_24_hour(), !cycle.is_12_hour());
 /// ```
 pub fn system_hour_cycle() -> HourCycle {
+    crate::ensure_el_hooks();
     current()
 }
 
@@ -342,7 +343,7 @@ pub(crate) fn store_web_cached(cycle: HourCycle) {
 
 #[cfg(target_arch = "wasm32")]
 fn platform_current() -> HourCycle {
-    let raw = crate::platform::web::platform::system_hour_cycle();
+    let raw = crate::platform::target_hooks::web_system_hour_cycle();
     let cycle = rune_core::hour_cycle::from_intl_hour_cycle(&raw).unwrap_or(HourCycle::H24);
     WEB_CACHED.store(encode(cycle), Ordering::Release);
     cycle
@@ -391,10 +392,10 @@ fn gnome_clock_format() -> Option<HourCycle> {
             |gio, settings, key_ptr| {
                 let get = gio
                     .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char>(
-                        b"g_settings_get_string\0",
+                        c"g_settings_get_string",
                     )
                     .ok()?;
-                let free = gio.get::<unsafe extern "C" fn(*mut c_void)>(b"g_free\0").ok()?;
+                let free = gio.get::<unsafe extern "C" fn(*mut c_void)>(c"g_free").ok()?;
                 let ptr = get(settings, key_ptr);
                 if ptr.is_null() {
                     return None;

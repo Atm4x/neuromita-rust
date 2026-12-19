@@ -4,7 +4,7 @@
 //! Rune makes is tracked here (weakly), so `displays()` asks the first one still open. With no
 //! window open (a tray-only app, a headless run) it gives the displays last read.
 use std::cell::RefCell;
-#[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
 use std::sync::Mutex;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::sync::{Arc, Weak};
@@ -39,22 +39,22 @@ thread_local! {
 /// Synchronized primary-display origin (physical px) and scale snapshot published whenever
 /// displays are read, allowing off-thread pointer hooks to convert physical coordinates with
 /// zero syscalls and zero torn reads across `origin_px` and `scale`.
-#[cfg(any(test, target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(test, target_os = "windows", all(target_os = "linux", feature = "x11")))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PrimaryDisplayMetrics {
     pub(crate) origin_px: (i32, i32),
     pub(crate) scale: f64,
 }
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
 impl PrimaryDisplayMetrics {
     const DEFAULT: Self = Self { origin_px: (0, 0), scale: 1.0 };
 }
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
 static PRIMARY_METRICS: Mutex<PrimaryDisplayMetrics> = Mutex::new(PrimaryDisplayMetrics::DEFAULT);
 
-#[cfg(any(test, target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(test, target_os = "windows", all(target_os = "linux", feature = "x11")))]
 pub(crate) fn primary_metrics_from(displays: &[Display]) -> Option<PrimaryDisplayMetrics> {
     let primary = displays.iter().find(|d| d.primary).or_else(|| displays.first())?;
     let scale = if primary.scale.is_finite() && primary.scale > 0.0 {
@@ -66,26 +66,26 @@ pub(crate) fn primary_metrics_from(displays: &[Display]) -> Option<PrimaryDispla
 }
 
 fn publish_primary_metrics(displays: &[Display]) {
-    #[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
     {
         let Some(metrics) = primary_metrics_from(displays) else {
             return;
         };
         *crate::sync::lock_unpoisoned(&PRIMARY_METRICS) = metrics;
     }
-    #[cfg(not(any(target_os = "windows", all(target_os = "linux", x11))))]
+    #[cfg(not(any(target_os = "windows", all(target_os = "linux", feature = "x11"))))]
     let _ = displays;
 }
 
 fn reset_primary_metrics() {
-    #[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
     {
         *crate::sync::lock_unpoisoned(&PRIMARY_METRICS) = PrimaryDisplayMetrics::DEFAULT;
     }
 }
 
 /// Reads the latest synchronized primary-display `(origin_px, scale)` snapshot without syscalls.
-#[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
 pub(crate) fn primary_display_metrics() -> PrimaryDisplayMetrics {
     *crate::sync::lock_unpoisoned(&PRIMARY_METRICS)
 }
@@ -204,20 +204,34 @@ fn primary_scale_from(list: &[Display]) -> Option<f32> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 fn platform_primary_display_scale() -> Option<f32> {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::NSScreen;
-    let mtm = MainThreadMarker::new()?;
-    let screen = NSScreen::mainScreen(mtm).or_else(|| NSScreen::screens(mtm).iter().next())?;
-    Some(screen.backingScaleFactor() as f32)
+    use rune_objc::app_kit::NSScreen;
+    use rune_objc::autoreleasepool;
+    use rune_objc::foundation::NSThread;
+
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    autoreleasepool(|| {
+        // SAFETY: `NSThread::is_main_thread()` verified we are on the AppKit main thread.
+        let screen = unsafe { NSScreen::main_screen() }.or_else(|| {
+            // SAFETY: on the AppKit main thread; `+[NSScreen screens]` returns `NSArray<NSScreen>`.
+            let screens = unsafe { NSScreen::screens() };
+            let first = screens.object_at_index(0)?;
+            // SAFETY: every element of `+[NSScreen screens]` is an `NSScreen` instance.
+            Some(unsafe { first.cast::<NSScreen>() })
+        })?;
+        Some(screen.backing_scale_factor() as f32)
+    })
 }
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn platform_primary_display_scale() -> Option<f32> {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
-    use windows_sys::Win32::UI::HiDpi::{
+    use rune_win32::Win32::Foundation::POINT;
+    use rune_win32::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+    use rune_win32::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem,
         MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
     };

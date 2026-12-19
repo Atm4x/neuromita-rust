@@ -3,8 +3,7 @@
 use winit::keyboard::{Key as WKey, ModifiersState, NativeKeyCode, PhysicalKey};
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-use crate::edit::{Key, KeyEvent};
-use crate::edit::Mods;
+use crate::edit::{Key, KeyEvent, Mods};
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn map_mods(m: ModifiersState) -> Mods {
@@ -47,7 +46,7 @@ fn remap_non_ascii_command(ev: &mut KeyEvent, physical: PhysicalKey) {
     if let Key::Command(c) = ev.key
         && !c.is_ascii()
         && let winit::keyboard::PhysicalKey::Code(code) = physical
-        && let Some(us) = crate::shortcuts::us_char(code)
+        && let Some(us) = rune_el::shortcuts::us_char(code)
     {
         ev.key = Key::Command(us);
     }
@@ -61,6 +60,7 @@ fn remap_non_ascii_command(ev: &mut KeyEvent, physical: PhysicalKey) {
 /// follow the key's Latin virtual key and macOS's switch to a Latin layout under ⌘: Ctrl+V
 /// pastes on every layout.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn map_key_event(event: &winit::event::KeyEvent, m: ModifiersState) -> Option<KeyEvent> {
     map_key_event_with_mods(event, m, map_mods(m))
 }
@@ -222,20 +222,7 @@ pub(crate) fn consumed_mods_for_key(
     consumed_from(cfg!(target_os = "windows"), mods, text, unmodified_text_ref(key_without_mods))
 }
 
-/// `unmodified` is the key's text with no modifiers held, `None` when the host doesn't know it;
-/// then any text counts as differing. Alt is spent when the text differs from it, Shift when it
-/// does and Ctrl is not held. On Windows, Ctrl+Alt that typed text is AltGr: Ctrl (with `cmd`,
-/// which is Ctrl there) and Alt are spent, and Shift too when it is held and the text differs.
-/// `logo` is never spent, and nothing is without text or for control text (Enter's `"\r"`,
-/// Tab's `"\t"`, Backspace, Escape, Delete), so Alt+Enter keeps Alt and Shift+Tab keeps Shift.
-pub(crate) fn consumed_from(windows: bool, mods: Mods, text: Option<&str>, unmodified: Option<&str>) -> Mods {
-    let Some(text) = text.filter(|t| !t.chars().any(char::is_control)) else { return Mods::default() };
-    let differs = unmodified != Some(text);
-    if windows && mods.ctrl && mods.alt {
-        return Mods { ctrl: true, cmd: mods.cmd, alt: true, shift: mods.shift && differs, logo: false };
-    }
-    Mods { alt: mods.alt && differs, shift: mods.shift && !mods.ctrl && differs, ..Mods::default() }
-}
+pub(crate) use rune_el::runtime_pods::window::consumed_from;
 
 /// Borrows the unmodified text of `key_without_mods` without cloning `Key` or `SmolStr`.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -283,6 +270,7 @@ pub(crate) fn key_base_from(
 /// The character `event`'s key types under the current layout with no modifiers, for
 /// `Tx::key_base`.
 #[cfg(test)]
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn key_base(event: &winit::event::KeyEvent, m: ModifiersState) -> Option<char> {
     key_base_from(event, key_without_modifiers_ref(event), map_mods(m))
 }
@@ -310,30 +298,10 @@ pub(crate) fn web_key_base(logical: &WKey, mods: Mods) -> Option<char> {
     }
 }
 
-/// Same rule as [`web_key_base`] for a raw DOM `KeyboardEvent.key` string (`bridge.js` -> `web_key`).
 #[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) fn web_key_base_str(name: &str, mods: Mods) -> Option<char> {
-    if name == " " {
-        return Some(' ');
-    }
-    web_char_base(name, mods)
-}
-
+use rune_el::runtime_pods::window::web_char_base;
 #[cfg(any(test, target_arch = "wasm32"))]
-fn web_char_base(s: &str, mods: Mods) -> Option<char> {
-    if mods.alt {
-        return None;
-    }
-    let mut chars = s.chars();
-    let c = chars.next().filter(|_| chars.next().is_none())?;
-    if c.is_control() {
-        return None;
-    }
-    if mods.shift && !c.is_alphabetic() {
-        return None;
-    }
-    Some(crate::input::chord::lower(c))
-}
+pub(crate) use rune_el::runtime_pods::window::web_key_base_str;
 
 #[cfg(test)]
 pub(super) fn map_web_winit_key(

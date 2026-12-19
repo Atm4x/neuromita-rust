@@ -13,20 +13,20 @@
 use std::collections::hash_map::Entry;
 
 use rune_core::fx::FxHashMap;
-use wayland_backend::client::WaylandError;
-use wayland_client::protocol::wl_callback::WlCallback;
-use wayland_client::protocol::wl_fixes::WlFixes;
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, EventQueue, Proxy};
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use rune_wayland::backend::WaylandError;
+use rune_wayland::protocol::wl_callback::WlCallback;
+use rune_wayland::protocol::wl_fixes::WlFixes;
+use rune_wayland::protocol::wl_registry::WlRegistry;
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, EventQueue, Proxy};
+use rune_wayland::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
+use rune_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use winit::window::Window;
 
 use crate::machine::{Attempt, Seq};
-use crate::open_url::Link;
-use crate::open_url::wayland::ExternalLinkQueue;
+use rune_el::open_url::Link;
+use crate::app::shell_hooks::ExternalLinkQueue;
 use crate::platform::wayland::activation::{State as ActivationState, StartFlush, Wire};
 use crate::platform::wayland::drain_queue;
 use crate::time::Instant;

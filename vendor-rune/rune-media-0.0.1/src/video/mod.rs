@@ -131,8 +131,6 @@ mod windows {
         pub refused: bool,
     }
 
-    pub(crate) fn release_removed_device() {}
-
     pub(crate) fn layer(_: &Arc<Shared>, _: Option<(u32, u32)>) -> LayerStatus {
         LayerStatus { refused: true, ..LayerStatus::default() }
     }
@@ -175,11 +173,6 @@ pub use self::android::bridge as android_bridge;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use self::windows::{LayerStatus, LayerSurface};
-#[cfg(target_os = "windows")]
-pub(crate) use self::windows::release_removed_device;
-#[cfg(all(test, any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))))]
-pub(crate) use macos::test_frames;
-
 use crate::native_surface::{ByteFrame, NativeSurface};
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -188,10 +181,8 @@ use std::sync::{Arc, OnceLock, Weak};
 /// Fallback seconds per frame for internal snapping when a stream reports no positive rate.
 pub(crate) const DEFAULT_FRAME: f64 = 1.0 / 30.0;
 
-/// A playing clip whose next picture is due sooner than this (seconds) draws every refresh;
-/// later, the window sleeps until then.
 #[doc(hidden)]
-pub const WAKE_MIN: f64 = 0.002;
+pub use crate::native_surface::WAKE_MIN;
 
 /// Parameters for one virtual-clock video frame decode.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -387,9 +378,40 @@ pub fn playback_enabled() -> bool {
 #[doc(hidden)]
 pub const IOS_MEDIA_ENABLED: bool = cfg!(feature = "ios-media");
 
-#[cfg(target_os = "linux")]
-pub(crate) fn note_surface_submitted(shared: &Shared, frame_id: u64) {
-    linux::note_surface_submitted(shared, frame_id);
+impl crate::native_surface::SurfaceVideoSource for Shared {
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+
+    fn pull(
+        self: Arc<Self>,
+        surface: &NativeSurface,
+        clock: Clock,
+        wake: &Arc<rune_core::live::Wake>,
+        drawn_px: Option<(u32, u32)>,
+    ) -> Pulled {
+        Shared::pull(&self, surface, clock, wake, drawn_px)
+    }
+
+    fn fold_unpulled(&self, signature: u64, surface_key: usize) -> u64 {
+        fold(signature, crate::lock::lock(&self.ctl).generation, surface_key)
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Shared::snapshot(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn note_surface_submitted(&self, frame_id: u64) {
+        linux::note_surface_submitted(self, frame_id);
+    }
+}
+
+#[doc(hidden)]
+pub fn surface_shared(surface: &NativeSurface) -> Option<Arc<Shared>> {
+    let source = surface.video_source()?;
+    let any: Arc<dyn std::any::Any + Send + Sync> = source;
+    any.downcast::<Shared>().ok()
 }
 
 /// Headless: the clock of the runtime stepping on this thread, and the audio clips made here.

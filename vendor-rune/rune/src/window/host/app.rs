@@ -9,9 +9,13 @@ use crate::app::WindowRequests;
 #[cfg(test)]
 use crate::el::Tx;
 #[cfg(test)]
-use crate::runtime::{HostRuntime, Runtime};
+use crate::app::shared_runtime::HostRuntime;
+#[cfg(test)]
+use crate::runtime::Runtime;
+use crate::overlay::runtime_hooks::shell_presenters::NativeMenuGuard;
 use crate::runtime::{AppDriver, RuntimeCore};
 use crate::window::DriverBridge;
+use crate::window::shell_hooks::ShortcutsGuard;
 
 mod typed;
 #[cfg(test)]
@@ -41,8 +45,8 @@ pub(super) fn keep_layout_core(
 /// dispatched item. Monomorphized once per queue payload type instead of per app state `S`.
 #[inline(never)]
 pub(super) fn drain_startup_queue<T>(
-    shortcuts: &crate::shortcuts::Guard,
-    menus: &mut crate::native_menu::MenuGuard,
+    shortcuts: &ShortcutsGuard,
+    menus: &mut dyn NativeMenuGuard,
     items: Vec<T>,
     dispatch: &mut dyn FnMut(T) -> bool,
 ) {
@@ -60,7 +64,7 @@ pub(super) fn drain_startup_queue<T>(
 #[inline(never)]
 pub(super) fn sync_native_menubar_startup(
     core: &mut RuntimeCore,
-    menus: &mut crate::native_menu::MenuGuard,
+    menus: &mut dyn NativeMenuGuard,
 ) {
     #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
     core.set_has_native_menubar(menus.has_native_menubar());
@@ -70,7 +74,7 @@ pub(super) fn sync_native_menubar_startup(
 #[inline(never)]
 pub(super) fn sync_native_menubar_after_drain(
     core: &mut RuntimeCore,
-    menus: &mut crate::native_menu::MenuGuard,
+    menus: &mut dyn NativeMenuGuard,
 ) -> bool {
     #[allow(unused_mut)]
     let mut dirtied = menus.sync_app_menu_title(core);
@@ -196,7 +200,7 @@ pub(crate) trait WindowApp {
     fn run_on_active_trim(&mut self) -> bool;
     fn queue_on_reopen(&mut self, has_visible_windows: bool) -> Option<Arc<AtomicBool>>;
     fn has_power(&self) -> bool;
-    fn queue_on_power(&mut self, event: crate::PowerEvent) -> bool;
+    fn queue_on_power(&mut self, event: crate::app::shell_hooks::PowerEvent) -> bool;
     fn has_clipboard_change(&self) -> bool;
     fn queue_on_clipboard_change(&mut self) -> bool;
     /// Whether the app set `App::on_window_event`.
@@ -217,8 +221,8 @@ pub(crate) trait WindowApp {
     fn watches_edr(&self) -> bool;
     /// Runs `App::on_edr_headroom` synchronously right before a frame's commit.
     fn run_on_edr(&mut self, headroom: crate::EdrHeadroom);
-    fn drain_startup(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard);
-    fn drain_window(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool);
+    fn drain_startup(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard);
+    fn drain_window(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) -> (WindowRequests, bool, bool);
     fn has_updates(&self) -> bool;
     /// Syncs this window's dirty flag against any shared-state mutation from a peer window.
     fn sync_shared_state(&mut self) -> bool;
@@ -259,7 +263,7 @@ impl DriverBridge for dyn WindowApp + '_ {
 impl dyn WindowApp + '_ {
     pub(in crate::window) fn covered_wake(&mut self) {
         self.driver(|rt, app| {
-            rt.set_system_screen_reader(crate::a11y::system_screen_reader_active());
+            rt.set_system_screen_reader(crate::a11y_host::system_screen_reader_active());
             rt.covered_wake(app);
         });
     }

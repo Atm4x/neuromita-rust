@@ -8,12 +8,12 @@
 
 use std::sync::Arc;
 
-use wayland_backend::client::ObjectId;
-use wayland_client::Proxy;
-use wayland_client::protocol::wl_region::WlRegion;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
-use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
+use rune_wayland::backend::ObjectId;
+use rune_wayland::Proxy;
+use rune_wayland::protocol::wl_region::WlRegion;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
+use rune_wayland::plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use super::policy::{BlurSync, SurfaceBlurTracker, WaylandBackdropInputs, WaylandBlurSeam};
@@ -200,7 +200,7 @@ impl SurfaceBlur {
         alpha_mode: Option<rune_gpu::CompositeAlphaMode>,
         cpu_painter: bool,
         region_spec: RegionSpec,
-        materials: &[crate::system_material::WaylandMaterialBlur],
+        materials: &[rune_el::runtime_pods::system_material::WaylandMaterialBlur],
         has_materials: bool,
         window_scale: f32,
         is_overlay: bool,
@@ -229,7 +229,7 @@ impl SurfaceBlur {
         alpha_mode: Option<rune_gpu::CompositeAlphaMode>,
         cpu_painter: bool,
         region_spec: RegionSpec,
-        materials: &[crate::system_material::WaylandMaterialBlur],
+        materials: &[rune_el::runtime_pods::system_material::WaylandMaterialBlur],
         has_materials: bool,
         window_scale: f32,
         is_overlay: bool,
@@ -250,10 +250,10 @@ impl SurfaceBlur {
                 needs_commit: false,
             };
         };
-        let env_mode = crate::system_material::Mode::from_env();
+        let env_mode = crate::app::shell_hooks::MaterialMode::from_env();
         let material_region = if (presenting_frame || self.tracker.accepts_backdrop_materials())
             && requested == crate::WindowBackdrop::None
-            && env_mode != crate::system_material::Mode::Off
+            && env_mode != crate::app::shell_hooks::MaterialMode::Off
         {
             build_elements_region(materials, has_materials, window_scale, region_spec.logical_size)
         } else {
@@ -313,7 +313,7 @@ impl SurfaceBlur {
         cpu_painter: bool,
         physical_size: (u32, u32),
         window_scale: f32,
-        materials: &[crate::system_material::WaylandMaterialBlur],
+        materials: &[rune_el::runtime_pods::system_material::WaylandMaterialBlur],
         has_materials: bool,
         is_overlay: bool,
     ) {
@@ -378,7 +378,3 @@ impl Drop for SurfaceBlur {
         self.mark_closed();
     }
 }
-
-/// Kept for teardown call sites; Wayland blur managers live on `SharedGlobals` and tear down
-/// automatically when the last `SurfaceBlur`, `LayerSurface`, and `SharedGlobalsHandle` drop.
-pub(crate) fn shutdown() {}

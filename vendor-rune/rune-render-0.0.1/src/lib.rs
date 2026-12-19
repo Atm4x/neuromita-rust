@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use rune_core::{Blend, BlendMode};
 pub(crate) use rune_image::pixels::ImageAtlas;
-pub(crate) use rune_text::{ATLAS_SIZE, Atlas};
+pub(crate) use rune_paint::atlas::{ATLAS_SIZE, GlyphAtlas, OutlineSurface};
 
 #[doc(hidden)]
 pub mod backdrop_blur;
@@ -19,14 +19,49 @@ pub mod build_obs;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod csd_corners;
+#[cfg(any(feature = "partial-damage", test))]
 #[doc(hidden)]
+pub mod damaged;
+#[cfg(not(any(feature = "partial-damage", test)))]
+#[doc(hidden)]
+#[path = "damaged_stub.rs"]
 pub mod damaged;
 #[doc(hidden)]
 pub mod draw;
+#[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub mod dxbc;
+#[cfg(not(target_os = "windows"))]
+#[doc(hidden)]
+#[path = "dxbc/stub.rs"]
+pub mod dxbc;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod dxbc_freshness;
+#[cfg(any(feature = "layer-effects", test))]
 #[doc(hidden)]
 pub mod effect_backdrop;
+#[cfg(not(any(feature = "layer-effects", test)))]
+#[doc(hidden)]
+pub mod effect_backdrop {
+    use crate::Instance;
+    use crate::backdrop_blur::LayerStep;
+    pub use rune_paint::backdrop_math::{
+        EffectBackdropDraw, EffectBackdropInput, EffectBackdropState, MAX_EFFECT_BACKDROP_BATCH,
+        PlannedEffectBackdrop, slot_scissor, slot_unclipped_rect_px,
+    };
+
+    pub fn plan_effect_backdrop_batches(
+        inputs: &[EffectBackdropInput],
+        _instances: &[Instance],
+        _surfaces: &[u32],
+        _layer_at: impl Fn(u32) -> Option<LayerStep>,
+    ) -> Vec<Vec<usize>> {
+        let mut order: Vec<usize> = (0..inputs.len()).collect();
+        order.sort_by_key(|&i| inputs[i].at);
+        order.into_iter().map(|i| vec![i]).collect()
+    }
+}
 #[doc(hidden)]
 pub mod effect_warm;
 #[doc(hidden)]
@@ -41,14 +76,21 @@ mod frame_profile;
 pub mod gpu_timer;
 #[cfg(test)]
 mod gpu_timer_tests;
+pub(crate) mod hash_bits;
 #[doc(hidden)]
 pub mod host;
 #[doc(hidden)]
 pub mod instance;
 #[doc(hidden)]
 pub mod layer_blur;
+#[cfg(any(feature = "layer-effects", test))]
 #[doc(hidden)]
 pub mod layers;
+#[cfg(not(any(feature = "layer-effects", test)))]
+#[doc(hidden)]
+pub use layers_core::compat as layers;
+#[doc(hidden)]
+pub mod layers_core;
 #[doc(hidden)]
 pub mod metallib;
 #[doc(hidden)]
@@ -59,7 +101,7 @@ pub mod outlines;
 pub mod pass;
 #[doc(hidden)]
 pub mod pipelines;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "partial-damage", test)))]
 #[doc(hidden)]
 pub mod pixel_check;
 #[doc(hidden)]
@@ -79,19 +121,34 @@ pub mod scaled;
 pub mod shader_check;
 #[doc(hidden)]
 pub mod surface_alpha;
+#[cfg(feature = "media")]
+#[doc(hidden)]
+pub mod surface_hooks;
 #[doc(hidden)]
 pub mod uber_wgsl;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod uber_wgsl_gen_tests;
 #[doc(hidden)]
 pub mod upload;
 #[doc(hidden)]
 pub mod variant;
 #[doc(hidden)]
 pub mod warm;
+#[cfg(feature = "wgsl-compiler")]
+#[path = "pipelines/wgsl_bridge.rs"]
+mod wgsl_bridge;
 #[cfg(test)]
 mod wgsl_minify;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod windfoil_metallib;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+use uber_wgsl_gen_tests::{
+    check_dxbc_keys, extract_escaped_const, gi_section, glass_section, parse_spv_table_keys,
+    read_lf_rel,
+};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod owned_residency_tests;
@@ -148,6 +205,12 @@ pub use upload::PlainSubmitPinGuard;
 pub use host::{NativeHostServices, register_native_host_services};
 #[cfg(target_arch = "wasm32")]
 pub use host::{WebHostServices, WebScopes, register_web_host_services};
+#[cfg(feature = "media")]
+#[doc(hidden)]
+pub use surface_hooks::{
+    ErasedSurfaceDraw, SurfaceBackendHooks, SurfaceBuildingBackend, SurfaceDrawList,
+    SurfaceImporterBackend, SurfaceRendererBackend, register_surface_backend_hooks,
+};
 pub use instance::{
     ClipCurve, Globals, INSTANCE_WORDS, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT,
     KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL,
@@ -239,7 +302,14 @@ pub const ATLAS_PAGE0_START_ROWS: u32 = ATLAS_START_ROWS;
 /// the process's exit code is 3.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn loop_pixel_check_failed() -> bool {
-    pixel_check::failed()
+    #[cfg(any(feature = "partial-damage", test))]
+    {
+        pixel_check::failed()
+    }
+    #[cfg(not(any(feature = "partial-damage", test)))]
+    {
+        false
+    }
 }
 
 /// The kinds the frame pass has a pipeline of its own for (`regen_dxbc` compiles each).
@@ -270,7 +340,7 @@ pub const CLIP_WGSL: &str = uber_wgsl::CLIP;
 pub fn uber_shader_identity() -> (&'static str, &'static str, u64) {
     (
         variant::windfoil_wgsl(),
-        uber_wgsl::WINDFOIL_BLAKE3,
+        uber_wgsl::windfoil_blake3(),
         variant::windfoil_abi_hash(),
     )
 }
@@ -328,11 +398,11 @@ macro_rules! def_renderer {
             $vis compact_glyph_draining: draw::compact_glyph::WorkerDrain,
             $vis first_frame_submitted: AtomicBool,
             #[cfg(feature = "media")]
-            $vis surfaces: Option<rune_media::native_surface::SurfaceRenderer>,
+            $vis surfaces: Option<Box<dyn surface_hooks::SurfaceRendererBackend>>,
             #[cfg(feature = "media")]
-            $vis surface_importer: Option<rune_media::native_surface::SurfaceImporter>,
+            $vis surface_importer: Option<Box<dyn surface_hooks::SurfaceImporterBackend>>,
             #[cfg(feature = "media")]
-            $vis surfaces_building: Option<rune_media::native_surface::Building>,
+            $vis surfaces_building: Option<Box<dyn surface_hooks::SurfaceBuildingBackend>>,
             #[cfg(feature = "media")]
             $vis surface_content_gen: u64,
             $vis pipeline: rune_gpu::RenderPipeline,
@@ -498,9 +568,9 @@ impl Renderer {
     }
 
     pub(crate) fn rotate_compact_glyphs(&mut self) {
-        if let Some(cg) = self.compact_glyphs.active_mut() {
-            cg.mark_force_recreate();
-        }
+        if let Some(cg) = self.compact_glyphs.active_mut() { cg.mark_force_recreate(); }
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        if let Some(s) = self.compact_glyphs.flat_shadows_slot_mut() { draw::flat_shadows::forget_slot(s, true); }
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -600,8 +670,7 @@ impl Renderer {
 
     #[doc(hidden)]
     pub fn set_presence_blur_cohort(&mut self, cohort: &[layers::blur_atlas::BlurCohortSlot]) {
-        self.layers.blur_atlas.cohort.clear();
-        self.layers.blur_atlas.cohort.extend_from_slice(cohort);
+        self.layers.set_blur_cohort(cohort);
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {
@@ -670,64 +739,145 @@ impl Renderer {
     /// Makes and drops the 5x4 color-matrix filtered backdrop composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_backdrop_filter_composite(&self, device: &rune_gpu::Device) {
-        rune_gpu::register_effects_metallib();
-        backdrop_blur::filter::compile_wgsl_now(device, &self.bind_layout, self.format);
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_backdrop_filter_composite)(device, &self.bind_layout, self.format);
+            return;
+        }
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            rune_gpu::register_effects_metallib();
+            backdrop_blur::filter::compile_wgsl_now(device, &self.bind_layout, self.format);
+        }
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let _ = device;
     }
 
     /// Makes and drops the affine/perspective layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_affine_layer(&self, device: &rune_gpu::Device) {
-        rune_gpu::register_effects_metallib();
-        layers::affine::compile_wgsl_now(device, &self.bind_layout, self.format);
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_affine_layer)(device, &self.bind_layout, self.format);
+            return;
+        }
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            rune_gpu::register_effects_metallib();
+            layers::affine::compile_wgsl_now(device, &self.bind_layout, self.format);
+        }
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let _ = device;
     }
 
     /// Makes and drops the linear-mask layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_layer_mask(&self, device: &rune_gpu::Device) {
-        rune_gpu::register_effects_metallib();
-        layers::mask::compile_wgsl_now(device, &self.bind_layout, self.format);
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_layer_mask)(device, &self.bind_layout, self.format);
+            return;
+        }
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            rune_gpu::register_effects_metallib();
+            layers::mask::compile_wgsl_now(device, &self.bind_layout, self.format);
+        }
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let _ = device;
     }
 
     /// Makes and drops the `ScrollFade::blur` Pass 1 pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_scroll_fade_blur_pass1(&self, device: &rune_gpu::Device) {
-        rune_gpu::register_effects_metallib();
-        layers::scroll_fade_blur::compile_pass1_wgsl_now(device, self.layer_format());
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_scroll_fade_blur_pass1)(device, self.layer_format());
+            return;
+        }
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            rune_gpu::register_effects_metallib();
+            layers::scroll_fade_blur::compile_pass1_wgsl_now(device, self.layer_format());
+        }
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let _ = device;
     }
 
     /// Makes and drops the `ScrollFade::blur` Pass 2 composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_scroll_fade_blur_composite(&self, device: &rune_gpu::Device) {
-        rune_gpu::register_effects_metallib();
-        layers::scroll_fade_blur::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_scroll_fade_blur_composite)(device, &self.bind_layout, self.format);
+            return;
+        }
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            rune_gpu::register_effects_metallib();
+            layers::scroll_fade_blur::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
+        }
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let _ = device;
     }
 
     /// Makes and drops the drop-shadow `R8Unorm` alpha blur pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_drop_shadow_alpha_blur(&self, device: &rune_gpu::Device) {
-        rune_gpu::register_effects_metallib();
-        layers::drop_shadow::compile_blur_wgsl_now(device);
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_drop_shadow_alpha_blur)(device);
+            return;
+        }
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            rune_gpu::register_effects_metallib();
+            layers::drop_shadow::compile_blur_wgsl_now(device);
+        }
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let _ = device;
     }
 
     /// Makes and drops the drop-shadow composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_drop_shadow_composite(&self, device: &rune_gpu::Device) {
-        rune_gpu::register_effects_metallib();
-        layers::drop_shadow::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_drop_shadow_composite)(device, &self.bind_layout, self.format);
+            return;
+        }
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            rune_gpu::register_effects_metallib();
+            layers::drop_shadow::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
+        }
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let _ = device;
     }
 
     /// Makes and drops the inline leaf cutout pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_cutout(&self, device: &rune_gpu::Device) {
-        rune_gpu::register_effects_metallib();
-        layers::cutout::compile_wgsl_now(device, &self.bind_layout, self.format);
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_cutout)(device, &self.bind_layout, self.format);
+            return;
+        }
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            rune_gpu::register_effects_metallib();
+            layers::cutout::compile_wgsl_now(device, &self.bind_layout, self.format);
+        }
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let _ = device;
     }
 
     /// Makes and drops the motion-blur layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_motion_blur(&self, device: &rune_gpu::Device) {
-        rune_gpu::register_effects_metallib();
-        layers::motion_blur::compile_wgsl_now(device, &self.bind_layout, self.format);
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_motion_blur)(device, &self.bind_layout, self.format);
+            return;
+        }
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            rune_gpu::register_effects_metallib();
+            layers::motion_blur::compile_wgsl_now(device, &self.bind_layout, self.format);
+        }
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let _ = device;
     }
 }
 
@@ -780,12 +930,18 @@ fn renderer_init_failed(error: &str) -> ! {
     panic!("{error}")
 }
 
-pub fn corner_extent(radius: f32) -> f32 {
-    if radius < 0.0 {
-        -radius * CONTINUOUS_K
-    } else {
-        radius
-    }
-}
+pub use rune_paint::corner_extent;
 
 pub const CONTINUOUS_K: f32 = instance::shader_consts::CONTINUOUS_K;
+
+/// Lazily installs the `rune-wgsl` runtime WGSL compiler hook table into `rune-gpu` across all
+/// native backends when `wgsl-compiler` is enabled.
+///
+/// Called on custom-shader entry points so lean binaries backed solely by precompiled shader
+/// archives never reference `rune-wgsl` and let Thin LTO dead-strip it completely. No-op when
+/// `wgsl-compiler` is disabled.
+#[inline]
+pub fn register_wgsl_compiler() {
+    #[cfg(feature = "wgsl-compiler")]
+    wgsl_bridge::install();
+}

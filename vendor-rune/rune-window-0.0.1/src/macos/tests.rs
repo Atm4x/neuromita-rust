@@ -1,7 +1,7 @@
 //! Unit tests for macOS state machines, keycode/modifier translation, geometry, and gestures.
 
-use objc2_app_kit::{NSEventModifierFlags, NSEventPhase, NSWindowStyleMask};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use rune_objc::app_kit::{NSEventModifierFlags, NSEventPhase, NSWindowStyleMask};
+use rune_objc::{NSPoint, NSRect, NSSize};
 
 use super::app::{device_events_allowed, should_activate_window_on_launch};
 use super::keyboard::{
@@ -228,9 +228,9 @@ fn scroll_wheel_phase_and_synthetic_motion_dedup() {
     assert!(should_emit_synthetic_mouse_motion(Some(physical_position_key(p0)), p1));
 
     let opts = mouse_moved_tracking_options();
-    assert!(opts.contains(objc2_app_kit::NSTrackingAreaOptions::MouseMoved));
-    assert!(opts.contains(objc2_app_kit::NSTrackingAreaOptions::ActiveAlways));
-    assert!(opts.contains(objc2_app_kit::NSTrackingAreaOptions::InVisibleRect));
+    assert!(opts.contains(rune_objc::app_kit::NSTrackingAreaOptions::MouseMoved));
+    assert!(opts.contains(rune_objc::app_kit::NSTrackingAreaOptions::ActiveAlways));
+    assert!(opts.contains(rune_objc::app_kit::NSTrackingAreaOptions::InVisibleRect));
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn direct_commit_rules_distinguish_ime_substitution_from_raw_keys() {
 
 #[test]
 fn standard_menu_selector_table_matches_eight_edit_and_window_actions() {
-    use objc2::sel;
+    use rune_objc::sel;
     use super::hooks::is_standard_menu_selector;
 
     for s in [
@@ -402,15 +402,22 @@ fn standard_menu_selector_table_matches_eight_edit_and_window_actions() {
 #[allow(unsafe_code)]
 fn continue_user_activity_selector_uses_typed_objc_block_encoding() {
     use std::ffi::CStr;
-    use objc2::{ClassType, sel};
+    use std::ptr;
+    use rune_objc::sel;
     use super::app::RuneApplicationDelegate;
+    use super::ffi;
 
-    let method = RuneApplicationDelegate::class()
-        .instance_method(sel!(application:continueUserActivity:restorationHandler:))
-        .expect("RuneApplicationDelegate must declare continueUserActivity:");
+    // SAFETY: `RuneApplicationDelegate::class()` is a registered Objective-C class.
+    let method = unsafe {
+        ffi::class_getInstanceMethod(
+            ptr::from_ref(RuneApplicationDelegate::class()),
+            sel!(application:continueUserActivity:restorationHandler:),
+        )
+    };
+    assert!(!method.is_null(), "RuneApplicationDelegate must declare continueUserActivity:");
     // SAFETY: `method` is a live Objective-C `Method` on `RuneApplicationDelegate`;
     // `method_getTypeEncoding` returns a process-lifetime NUL-terminated C string.
-    let raw = unsafe { objc2::ffi::method_getTypeEncoding(method) };
+    let raw = unsafe { ffi::method_getTypeEncoding(method) };
     assert!(!raw.is_null(), "method_getTypeEncoding must be non-null");
     // SAFETY: Verified non-null NUL-terminated static type-encoding string from the Obj-C runtime.
     let encoding = unsafe { CStr::from_ptr(raw) }.to_str().expect("valid UTF-8 ObjC type encoding");
@@ -489,32 +496,47 @@ fn event_loop_proxy_send_sync_requires_send_payload() {
 #[allow(unsafe_code)]
 fn rune_view_declares_native_accessibility_selectors() {
     use std::ffi::CStr;
-    use objc2::encode::Encode;
-    use objc2::{ClassType, sel};
-    use objc2_foundation::NSPoint;
+    use std::ptr;
+    use std::slice;
+    use rune_objc::sel;
+    use super::ffi;
     use super::view::RuneView;
 
-    let methods = RuneView::class().instance_methods();
+    let mut count = 0u32;
+    // SAFETY: `RuneView::class()` is a registered Objective-C class; `class_copyMethodList`
+    // returns a `malloc`-allocated array of `count` `Method` pointers freed below.
+    let list = unsafe { ffi::class_copyMethodList(ptr::from_ref(RuneView::class()), &raw mut count) };
+    let methods: Vec<_> = if list.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: `list` points to `count` valid `*mut Method` entries allocated by libobjc.
+        let copied = unsafe { slice::from_raw_parts(list, count as usize) }.to_vec();
+        // SAFETY: `list` was allocated by `class_copyMethodList` and must be freed via `free`.
+        unsafe { ffi::free(list.cast()) };
+        copied
+    };
     let bool_enc = if cfg!(target_arch = "aarch64") { "B@:" } else { "c@:" };
-    let hit_test_enc = format!("@@:{}", NSPoint::ENCODING);
-    assert_eq!(hit_test_enc, "@@:{CGPoint=dd}");
+    let hit_test_enc = "@@:{CGPoint=dd}";
 
     for (name, selector, expected_encoding) in [
         ("isAccessibilityElement", sel!(isAccessibilityElement), bool_enc),
         ("accessibilityChildren", sel!(accessibilityChildren), "@@:"),
         ("accessibilityFocusedUIElement", sel!(accessibilityFocusedUIElement), "@@:"),
-        ("accessibilityHitTest:", sel!(accessibilityHitTest:), hit_test_enc.as_str()),
+        ("accessibilityHitTest:", sel!(accessibilityHitTest:), hit_test_enc),
     ] {
         let method = methods
             .iter()
             .copied()
-            .find(|m| m.name() == selector)
+            .find(|&m| {
+                // SAFETY: `m` is a live Objective-C `Method` returned by `class_copyMethodList`.
+                unsafe { ffi::method_getName(m) == selector }
+            })
             .unwrap_or_else(|| {
                 panic!("RuneView must directly declare Objective-C selector {name} (not inherit it)")
             });
         // SAFETY: `method` is a live Objective-C `Method` directly declared on `RuneView`;
         // `method_getTypeEncoding` returns a process-lifetime NUL-terminated C string.
-        let raw = unsafe { objc2::ffi::method_getTypeEncoding(method) };
+        let raw = unsafe { ffi::method_getTypeEncoding(method) };
         assert!(!raw.is_null(), "method_getTypeEncoding must be non-null for {name}");
         // SAFETY: Verified non-null NUL-terminated static type-encoding string from the Obj-C runtime.
         let encoding = unsafe { CStr::from_ptr(raw) }
@@ -544,4 +566,132 @@ fn a11y_handler_token_clear_preserves_newer_registration() {
     assert_eq!(slot, Some((2, "second")));
     assert_eq!(clear_slot_if_token(&mut slot, 2), Some("second"));
     assert_eq!(slot, None);
+}
+
+#[test]
+fn macos_ime_multiline_dictation_commits_marked_and_direct_text() {
+    let samples = [
+        "first\nsecond",
+        "first\r\nsecond",
+        "first\rsecond",
+        "第一段\n第二段\r\n第三段",
+        "👍\n",
+        "\nleading",
+    ];
+
+    for sample in samples {
+        let mut ime = MacosIme::default();
+
+        // Direct multiline commit outside keyDown: (e.g. dictation or text replacement).
+        assert_eq!(ime.insert_text(false, sample), InsertTextAction::CommitDirect);
+
+        // Marked multiline commit outside keyDown: (AppKit dictation commit).
+        assert!(ime.set_marked_text(true));
+        assert_eq!(ime.state(), ImeState::Preedit);
+        assert_eq!(ime.insert_text(true, sample), InsertTextAction::CommitMarked);
+        assert_eq!(ime.state(), ImeState::Ground);
+
+        // Marked multiline commit inside keyDown:.
+        assert!(!ime.set_marked_text(true));
+        let old = ime.begin_key_down();
+        assert_eq!(ime.insert_text(true, sample), InsertTextAction::CommitMarked);
+        assert_eq!(ime.state(), ImeState::Committed);
+        assert!(!ime.finish_key_down(old));
+        assert_eq!(ime.state(), ImeState::Ground);
+    }
+
+    // Empty CommitMarked parity is preserved, while empty CommitDirect remains ignored.
+    let mut ime = MacosIme::default();
+    assert_eq!(ime.insert_text(false, ""), InsertTextAction::None);
+    assert!(ime.set_marked_text(true));
+    assert_eq!(ime.insert_text(true, ""), InsertTextAction::CommitMarked);
+    assert_eq!(ime.state(), ImeState::Ground);
+}
+
+#[test]
+fn macos_ime_mouse_down_recovers_multiline_marked_text_without_double_commit() {
+    let mut ime = MacosIme::default();
+
+    // Marked multiline text still active after handleEvent commits and clears.
+    assert!(ime.set_marked_text(true));
+    assert!(ime.begin_mouse_down(true));
+    assert_eq!(ime.finish_mouse_down(true, "first\nsecond"), MouseDownAction::ClearAndCommit);
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    // Marked multiline text unmarked by AppKit without insertText: still commits once.
+    assert!(!ime.set_marked_text(true));
+    assert!(ime.begin_mouse_down(true));
+    assert!(ime.unmark_text());
+    assert_eq!(
+        ime.finish_mouse_down(false, "第一段\r\n第二段"),
+        MouseDownAction::CommitUnmarked,
+    );
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    // Native commit during handleEvent takes precedence and never double-commits.
+    assert!(!ime.set_marked_text(true));
+    assert!(ime.begin_mouse_down(true));
+    assert_eq!(ime.insert_text(true, "first\nsecond"), InsertTextAction::CommitMarked);
+    assert_eq!(ime.finish_mouse_down(false, "first\nsecond"), MouseDownAction::None);
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    // Native commit that leaves stale marked text clears without committing a second time.
+    assert!(!ime.set_marked_text(true));
+    assert!(ime.begin_mouse_down(true));
+    assert_eq!(ime.insert_text(true, "first\r\nsecond"), InsertTextAction::CommitMarked);
+    assert_eq!(ime.finish_mouse_down(true, "first\r\nsecond"), MouseDownAction::ClearOnly);
+    assert_eq!(ime.state(), ImeState::Ground);
+}
+
+#[test]
+fn macos_ime_rejects_bare_line_breaks_and_control_sequences_and_keeps_committed_forwarding_strict() {
+    let rejected = [
+        "\r",
+        "\n",
+        "\r\n",
+        " \r\n ",
+        "\t",
+        "\x1b",
+        "\x7f",
+        "\0",
+        "first\n\x1b[1m",
+        "a\0b",
+        "a\u{0085}b",
+    ];
+
+    for sample in rejected {
+        let mut ime = MacosIme::default();
+        assert_eq!(ime.insert_text(false, sample), InsertTextAction::None);
+
+        assert!(ime.set_marked_text(true));
+        assert_eq!(ime.insert_text(true, sample), InsertTextAction::None);
+        assert_eq!(ime.state(), ImeState::Preedit);
+
+        assert!(ime.begin_mouse_down(true));
+        assert_eq!(ime.finish_mouse_down(true, sample), MouseDownAction::ClearOnly);
+        assert_eq!(ime.state(), ImeState::Ground);
+
+        assert!(!ime.set_marked_text(true));
+        assert!(ime.begin_mouse_down(true));
+        assert!(ime.unmark_text());
+        assert_eq!(ime.finish_mouse_down(false, sample), MouseDownAction::None);
+        assert_eq!(ime.state(), ImeState::Ground);
+    }
+
+    // Follow-up text during KeyDownPhase::Committed keeps strict !has_control forwarding:
+    // multiline or control text never forwards the keyDown:, while printable delimiters do.
+    let mut ime = MacosIme::default();
+    assert!(ime.set_marked_text(true));
+    let old = ime.begin_key_down();
+    assert_eq!(ime.insert_text(true, "日本"), InsertTextAction::CommitMarked);
+    assert_eq!(ime.insert_text(false, "a\nb"), InsertTextAction::None);
+    assert!(!ime.finish_key_down(old));
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    assert!(!ime.set_marked_text(true));
+    let old = ime.begin_key_down();
+    assert_eq!(ime.insert_text(true, "日本"), InsertTextAction::CommitMarked);
+    assert_eq!(ime.insert_text(false, " "), InsertTextAction::None);
+    assert!(ime.finish_key_down(old));
+    assert_eq!(ime.state(), ImeState::Ground);
 }

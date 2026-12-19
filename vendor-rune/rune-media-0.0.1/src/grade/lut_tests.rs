@@ -1,9 +1,12 @@
 use std::fmt::Write as _;
+use std::sync::Arc;
 
+use super::cpu::eval_lut;
 use super::lut::{
     Lut3d, LutError, LutInterpolation, MAX_CUBE_BYTES, MAX_LUT_SIZE, MIN_LUT_SIZE, f16_to_f32,
     f32_to_f16,
 };
+use super::params::LutStage;
 
 fn build_cube_text(size: u32, header: &str, f: impl Fn(f32, f32, f32) -> [f32; 3]) -> String {
     let mut out = String::new();
@@ -217,6 +220,91 @@ fn pack_rgba16f_clamps_out_of_f16_range_to_finite_max() {
     for entry in 0..8 {
         for ch in 0..4 {
             assert!(decode(entry, ch).is_finite(), "entry {entry} ch {ch} must be finite");
+        }
+    }
+}
+
+#[test]
+fn lut3d_sample_clamps_non_finite_coordinates_cleanly() {
+    let lut = Lut3d::identity(5).expect("identity lut");
+    for mode in [LutInterpolation::Trilinear, LutInterpolation::Tetrahedral] {
+        assert_eq!(
+            lut.sample([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], mode),
+            [0.0, 1.0, 0.0],
+            "mixed non-finite mode={mode:?}"
+        );
+        assert_eq!(lut.sample([f32::INFINITY; 3], mode), [1.0, 1.0, 1.0], "+Inf mode={mode:?}");
+        assert_eq!(lut.sample([f32::NEG_INFINITY; 3], mode), [0.0, 0.0, 0.0], "-Inf mode={mode:?}");
+        assert_eq!(lut.sample([f32::NAN; 3], mode), [0.0, 0.0, 0.0], "NaN mode={mode:?}");
+    }
+
+    let shared = Arc::new(lut);
+    for mode in [LutInterpolation::Trilinear, LutInterpolation::Tetrahedral] {
+        let full = LutStage::new(Arc::clone(&shared))
+            .with_intensity(1.0)
+            .with_interpolation(mode);
+        assert_eq!(
+            eval_lut([f32::INFINITY; 3], &full),
+            [1.0, 1.0, 1.0],
+            "full-strength +Inf mode={mode:?}"
+        );
+        assert_eq!(
+            eval_lut([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], &full),
+            [0.0, 1.0, 0.0],
+            "full-strength mixed mode={mode:?}"
+        );
+        assert_eq!(
+            eval_lut([f32::NEG_INFINITY; 3], &full),
+            [0.0, 0.0, 0.0],
+            "full-strength -Inf mode={mode:?}"
+        );
+    }
+}
+
+#[test]
+fn wide_domain_and_extreme_entries_sample_without_f32_overflow() {
+    let mut data = Vec::with_capacity(8);
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                data.push([
+                    if r == 0 { -f32::MAX } else { f32::MAX },
+                    if g == 0 { -f32::MAX } else { f32::MAX },
+                    if b == 0 { -f32::MAX } else { f32::MAX },
+                ]);
+            }
+        }
+    }
+    let lut = Lut3d::from_rgb_data(2, [-f32::MAX; 3], [f32::MAX; 3], data).expect("wide lut");
+    let hi = 0.5 * f32::MAX;
+    let lo = -0.5 * f32::MAX;
+    let mid = 0.0;
+    let simplex_points = [
+        [hi, mid, lo],
+        [hi, lo, mid],
+        [mid, lo, hi],
+        [lo, mid, hi],
+        [lo, hi, mid],
+        [mid, hi, lo],
+    ];
+    let tol = f32::MAX * 1e-6;
+    for mode in [LutInterpolation::Trilinear, LutInterpolation::Tetrahedral] {
+        assert_eq!(lut.sample([-f32::MAX; 3], mode), [-f32::MAX; 3], "min mode={mode:?}");
+        assert_eq!(lut.sample([f32::MAX; 3], mode), [f32::MAX; 3], "max mode={mode:?}");
+        assert_eq!(lut.sample([0.0; 3], mode), [0.0; 3], "zero mode={mode:?}");
+        assert_eq!(
+            lut.sample([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], mode),
+            [-f32::MAX, f32::MAX, -f32::MAX],
+            "non-finite mode={mode:?}"
+        );
+        for p in simplex_points {
+            let got = lut.sample(p, mode);
+            for c in 0..3 {
+                assert!(
+                    got[c].is_finite() && (got[c] - p[c]).abs() <= tol,
+                    "mode={mode:?} p={p:?} got={got:?}"
+                );
+            }
         }
     }
 }

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use raw_window_handle::{DisplayHandle, HandleError};
-use rune_core::linux_x11::{
+use rune_x11::{
     Event as XrbEvent, randr, xinput,
     xproto::{self, ConfigureWindowAux, EventMask},
 };
@@ -271,7 +271,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
             if let Some(xim) = self.processor.xim.as_mut() {
                 xim.remove_context(xwin);
             }
-            self.processor.composing_windows.remove(&xwin);
+            self.processor.on_window_destroyed(xwin);
             self.processor.ime_generations.remove(&xwin);
         }
     }

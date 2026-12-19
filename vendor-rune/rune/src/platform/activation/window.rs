@@ -1,8 +1,8 @@
 //! Window activation: an explicit token, or a non-blocking `xdg_activation_v1` token request.
 
-use wayland_backend::client::ObjectId;
-use wayland_client::Proxy;
-use wayland_client::protocol::wl_surface::WlSurface;
+use rune_wayland::backend::ObjectId;
+use rune_wayland::Proxy;
+use rune_wayland::protocol::wl_surface::WlSurface;
 
 use crate::machine::{Attempt, Effects};
 use crate::platform::wayland::activation::{

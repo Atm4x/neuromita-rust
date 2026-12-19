@@ -2,6 +2,8 @@ use super::*;
 
 pub mod classify;
 pub mod compact_glyph;
+#[cfg(not(any(feature = "uber-shaders", test)))]
+pub(crate) mod flat_shadows;
 mod frame;
 pub mod glyph_pack;
 pub mod ground;
@@ -55,9 +57,6 @@ impl Renderer {
     /// `draw_with_backdrop_load`, or `draw_target_range_with` when slots request a backdrop copy.
     pub fn draw_range_with(&self, pass: &mut rune_gpu::RenderPass<'_>, format: rune_gpu::TextureFormat, range: std::ops::Range<u32>, hook: &mut EffectHook<'_>) {
         if range.is_empty() && range.end != self.count { return; }
-        if !self.layers.plan.is_empty() {
-            layers::register_layer_effects();
-        }
         self.submit_uploads();
         self.validate_layer_range(&range);
         let mut active = ActivePass::borrowed(pass);
@@ -128,7 +127,7 @@ impl Renderer {
             {
                 let b = instance.layer_bounds();
                 let (x0, y0, x1, y1) = (b[0] - origin[0], b[1] - origin[1], b[2] - origin[0], b[3] - origin[1]);
-                if x1 <= bx as f32 || x0 >= (bx + bw) as f32 || y1 <= by as f32 || y0 >= (by + bh) as f32 {
+                if x1 <= bx as f32 || x0 >= bx.saturating_add(bw) as f32 || y1 <= by as f32 || y0 >= by.saturating_add(bh) as f32 {
                     i += 1;
                     continue;
                 }
@@ -174,7 +173,7 @@ impl Renderer {
                         Some([bx, by, bw, bh]) => {
                             let b = ninst.layer_bounds();
                             let (x0, y0, x1, y1) = (b[0] - origin[0], b[1] - origin[1], b[2] - origin[0], b[3] - origin[1]);
-                            !(x1 <= bx as f32 || x0 >= (bx + bw) as f32 || y1 <= by as f32 || y0 >= (by + bh) as f32)
+                            !(x1 <= bx as f32 || x0 >= bx.saturating_add(bw) as f32 || y1 <= by as f32 || y0 >= by.saturating_add(bh) as f32)
                         }
                         None => true,
                     };
@@ -369,6 +368,9 @@ impl Renderer {
                 );
                 &cg.wide_skipped
             }
+            (None, None) if target.is_none() && !self.uploads.orphaned_wide_skipped.is_empty() => {
+                &self.uploads.orphaned_wide_skipped
+            }
             _ => &[],
         };
         let renderer_id = self.layers.descriptor_commit.renderer_id();
@@ -383,14 +385,11 @@ impl Renderer {
                 BatchBind::Glyph(page) => (page + 1) as u32,
             };
             let bind = match (*bind_kind, target) {
-                (BatchBind::Image(page), Some(index)) => {
-                    let t = self.layers.targets[index].as_ref().unwrap();
-                    t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
-                }
+                (BatchBind::Image(page), Some(index)) => self.layers.target_image_bind(index, page),
                 (BatchBind::Image(page), None) => self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, b)| b),
                 (BatchBind::Glyph(page), Some(index)) => {
-                    let t = self.layers.targets[index].as_ref().unwrap();
-                    let Some(b) = runs::resolve_glyph_bind(t.glyphs.get(page).and_then(Option::as_ref), &t.base, runs::span_has_glyph(&self.kinds, span.clone()), page) else { continue };
+                    let (page_bind, base) = self.layers.target_glyph_bind(index, page);
+                    let Some(b) = runs::resolve_glyph_bind(page_bind, base, runs::span_has_glyph(&self.kinds, span.clone()), page) else { continue };
                     b
                 }
                 (BatchBind::Glyph(page), None) => {
@@ -413,50 +412,70 @@ impl Renderer {
                                     local_glyph_pack: &mut Option<GlyphPackStats>| match payload {
                     runs::ScheduledDrawPayload::Wide { start, end, slot } => {
                         let run = start..end;
-                        if state.set_vertex(renderer_id, wide_buf_addr) {
-                            raw_pass.set_vertex_buffer(0, self.instances.slice(..));
-                            if let Some(stats) = local_glyph_pack.as_mut() {
-                                stats.vertex_buffer_binds += 1;
-                            }
+                        #[cfg(not(any(feature = "uber-shaders", test)))]
+                        {
+                            let _ = (slot, pinned_slice);
+                            flat_shadows::draw_wide_flat_run(
+                                raw_pass,
+                                state,
+                                frame_pipeline,
+                                renderer_id,
+                                wide_buf_addr,
+                                &self.instances,
+                                &self.kinds,
+                                self.compact_glyphs.flat_shadows(),
+                                run,
+                                local_glyph_pack.as_mut(),
+                                &mut local_draws,
+                            );
                         }
-                        let resolve_lcd = |r: &std::ops::Range<u32>| {
-                            if let Some(atlas_pipe) = lcd_atlas_pipeline
-                                && self
-                                    .kinds
-                                    .get(r.start as usize..r.end as usize)
-                                    .is_some_and(|ks| {
-                                        !ks.is_empty() && ks.iter().all(|&k| k == RunKind::LcdGlyph)
-                                    })
-                            {
-                                atlas_pipe
-                            } else {
-                                lcd_pipeline.unwrap_or(frame_pipeline)
+                        #[cfg(any(feature = "uber-shaders", test))]
+                        {
+                            if state.set_vertex(renderer_id, wide_buf_addr) {
+                                raw_pass.set_vertex_buffer(0, self.instances.slice(..));
+                                if let Some(stats) = local_glyph_pack.as_mut() {
+                                    stats.vertex_buffer_binds += 1;
+                                }
                             }
-                        };
-                        let pipeline = match (pinned_slice, slot) {
-                            (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
-                            (None, RunPipeline::Lcd) => resolve_lcd(&run),
-                            (None, _) => frame_pipeline,
-                            (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                            (Some(p), RunPipeline::PinnedRectFast) => p.get(variant::PINNED_SLOT_RECT_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                            (Some(p), RunPipeline::PinnedRectOpaque) => p.get(variant::PINNED_SLOT_RECT_OPAQUE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                            (Some(p), RunPipeline::PinnedShadow) => p.get(variant::PINNED_SLOT_SHADOW).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                            (Some(p), RunPipeline::PinnedGlyph) => p.get(variant::PINNED_SLOT_GLYPH).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                            (Some(p), RunPipeline::PinnedGlyphAtlas) => p.get(variant::PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                            (Some(p), RunPipeline::PinnedImage) => p.get(variant::PINNED_SLOT_IMAGE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                            (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                            (Some(p), RunPipeline::PinnedTriangle) => p.get(variant::PINNED_SLOT_TRIANGLE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                            (Some(_), RunPipeline::General) => &self.pipeline,
-                            (Some(_), RunPipeline::Lcd) => resolve_lcd(&run),
-                        };
-                        if set_pipeline_preserving_style_block(state, renderer_id, std::ptr::from_ref(pipeline).addr()) {
-                            raw_pass.set_pipeline(pipeline);
-                            if let Some(stats) = local_glyph_pack.as_mut() {
-                                stats.pipeline_binds += 1;
+                            let resolve_lcd = |r: &std::ops::Range<u32>| {
+                                if let Some(atlas_pipe) = lcd_atlas_pipeline
+                                    && self
+                                        .kinds
+                                        .get(r.start as usize..r.end as usize)
+                                        .is_some_and(|ks| {
+                                            !ks.is_empty() && ks.iter().all(|&k| k == RunKind::LcdGlyph)
+                                        })
+                                {
+                                    atlas_pipe
+                                } else {
+                                    lcd_pipeline.unwrap_or(frame_pipeline)
+                                }
+                            };
+                            let pipeline = match (pinned_slice, slot) {
+                                (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
+                                (None, RunPipeline::Lcd) => resolve_lcd(&run),
+                                (None, _) => frame_pipeline,
+                                (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedRectFast) => p.get(variant::PINNED_SLOT_RECT_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedRectOpaque) => p.get(variant::PINNED_SLOT_RECT_OPAQUE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedShadow) => p.get(variant::PINNED_SLOT_SHADOW).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedGlyph) => p.get(variant::PINNED_SLOT_GLYPH).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedGlyphAtlas) => p.get(variant::PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedImage) => p.get(variant::PINNED_SLOT_IMAGE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedTriangle) => p.get(variant::PINNED_SLOT_TRIANGLE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(_), RunPipeline::General) => &self.pipeline,
+                                (Some(_), RunPipeline::Lcd) => resolve_lcd(&run),
+                            };
+                            if set_pipeline_preserving_style_block(state, renderer_id, std::ptr::from_ref(pipeline).addr()) {
+                                raw_pass.set_pipeline(pipeline);
+                                if let Some(stats) = local_glyph_pack.as_mut() {
+                                    stats.pipeline_binds += 1;
+                                }
                             }
+                            local_draws = local_draws.saturating_add(1);
+                            raw_pass.draw(0..4, run);
                         }
-                        local_draws = local_draws.saturating_add(1);
-                        raw_pass.draw(0..4, run);
                     }
                     runs::ScheduledDrawPayload::Compact {
                         compact_start, compact_end, style_block, is_lcd, unfaded, ..

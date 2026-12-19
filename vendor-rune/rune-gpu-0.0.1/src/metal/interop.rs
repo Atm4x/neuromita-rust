@@ -3,12 +3,16 @@
 
 #![allow(unsafe_code)]
 
-use objc2::runtime::ProtocolObject;
-use objc2_metal::MTLDevice;
+use rune_objc::AnyObject;
+#[cfg(not(feature = "test-gpu-noop"))]
+use rune_objc::metal::MTLTexture;
+use rune_objc::metal::{MTLDevice, MTLEvent};
 
+#[cfg(not(feature = "test-gpu-noop"))]
+use super::{Obj, Owner, exports};
 use super::{
-    EdrMetadata, MetalDevice, Obj, Owner, clear, encode, exports,
-    format, resource, shader, submit, surface, write_check,
+    EdrMetadata, MetalDevice, clear, encode, format, resource, shader, submit, surface,
+    write_check,
 };
 
 pub use super::builtin::{
@@ -22,47 +26,42 @@ pub use super::shader::render_msl;
 pub use crate::MetalTimeoutReason;
 
 #[inline]
-#[cfg(direct_metal)]
+#[cfg(not(feature = "test-gpu-noop"))]
 pub(super) fn as_metal_device(device: &crate::Device) -> Option<&MetalDevice> { Some(&device.0) }
 #[inline]
-#[inline]
-#[cfg(not(direct_metal))]
+#[cfg(feature = "test-gpu-noop")]
 pub(super) fn as_metal_device(_device: &crate::Device) -> Option<&MetalDevice> { None }
 
 #[inline]
-#[cfg(direct_metal)]
+#[cfg(not(feature = "test-gpu-noop"))]
 pub(super) fn as_metal_texture(texture: &crate::Texture) -> Option<&resource::MetalTexture> { Some(&texture.raw) }
 #[inline]
-#[inline]
-#[cfg(not(direct_metal))]
+#[cfg(feature = "test-gpu-noop")]
 pub(super) fn as_metal_texture(_texture: &crate::Texture) -> Option<&resource::MetalTexture> { None }
 
 #[inline]
-#[cfg(direct_metal)]
+#[cfg(not(feature = "test-gpu-noop"))]
 pub(super) fn as_metal_buffer(buffer: &crate::Buffer) -> Option<&resource::MetalBuffer> { Some(&buffer.raw) }
 #[inline]
-#[inline]
-#[cfg(not(direct_metal))]
+#[cfg(feature = "test-gpu-noop")]
 pub(super) fn as_metal_buffer(_buffer: &crate::Buffer) -> Option<&resource::MetalBuffer> { None }
 
 #[inline]
-#[cfg(direct_metal)]
+#[cfg(not(feature = "test-gpu-noop"))]
 pub(super) fn as_metal_surface<'s>(surface: &'s crate::Surface<'_>) -> Option<&'s surface::MetalSurface> { Some(&surface.raw) }
 #[inline]
-#[inline]
-#[cfg(not(direct_metal))]
+#[cfg(feature = "test-gpu-noop")]
 pub(super) fn as_metal_surface<'s>(_surface: &'s crate::Surface<'_>) -> Option<&'s surface::MetalSurface> { None }
 
 #[inline]
-#[cfg(direct_metal)]
+#[cfg(not(feature = "test-gpu-noop"))]
 pub(super) fn as_metal_encoder(encoder: &crate::CommandEncoder) -> Option<&encode::MetalEncoder> { Some(&encoder.raw) }
 #[inline]
-#[inline]
-#[cfg(not(direct_metal))]
+#[cfg(feature = "test-gpu-noop")]
 pub(super) fn as_metal_encoder(_encoder: &crate::CommandEncoder) -> Option<&encode::MetalEncoder> { None }
 
 /// The Metal device under `device`, when it's this backend's.
-pub fn raw_device(device: &crate::Device) -> Option<&ProtocolObject<dyn MTLDevice>> {
+pub fn raw_device(device: &crate::Device) -> Option<&MTLDevice> {
     as_metal_device(device).map(|d| &*d.shared.device)
 }
 
@@ -76,14 +75,14 @@ pub fn device_identity(device: &crate::Device) -> Option<usize> {
 /// (`encodeWaitForEvent`): for work another queue, device or API signals. A wait Metal gives up on
 /// fails the command buffer, which loses the device, so wait only for a signal that will come.
 /// False if `encoder` isn't this backend's.
-pub fn wait_for_event(encoder: &mut crate::CommandEncoder, event: &ProtocolObject<dyn objc2_metal::MTLEvent>, value: u64) -> bool {
+pub fn wait_for_event(encoder: &mut crate::CommandEncoder, event: &MTLEvent, value: u64) -> bool {
     as_metal_encoder(encoder).map(|e| e.wait_for_event(event, value)).is_some()
 }
 
 /// Once all of `encoder`'s work has finished, the GPU sets `event` to `value`
 /// (`encodeSignalEvent`, encoded at `finish`): for another queue, device or API to wait on. False
 /// if `encoder` isn't this backend's.
-pub fn signal_event_on_finish(encoder: &mut crate::CommandEncoder, event: &ProtocolObject<dyn objc2_metal::MTLEvent>, value: u64) -> bool {
+pub fn signal_event_on_finish(encoder: &mut crate::CommandEncoder, event: &MTLEvent, value: u64) -> bool {
     as_metal_encoder(encoder).map(|e| e.signal_on_finish(event, value)).is_some()
 }
 
@@ -128,31 +127,31 @@ pub(crate) fn set_texture_purgeable(
 ) -> Option<crate::PurgeableState> {
     let tex = as_metal_texture(texture)?;
     let raw = tex.raw.raw.as_ref()?;
-    let prev = objc2_metal::MTLResource::setPurgeableState(&**raw, state.to_mtl());
+    let prev = raw.set_purgeable_state(state.to_mtl());
     Some(crate::PurgeableState::from_mtl(prev))
 }
 
 /// A texture over `raw`, made on `raw_device`'s device and matching `desc`, which `owner` keeps valid.
-#[cfg(direct_metal)]
-pub fn texture_from_raw(raw: Obj<dyn objc2_metal::MTLTexture>, desc: &crate::TextureDescriptor<'_>, owner: Owner) -> crate::Texture {
-    exports::Texture::new(resource::MetalTexture::from_raw(raw, desc, owner))
+#[cfg(not(feature = "test-gpu-noop"))]
+pub fn texture_from_raw(raw: Obj<MTLTexture>, desc: &crate::TextureDescriptor<'_>, owner: Owner) -> crate::Texture {
+    exports::Texture::new(resource::MetalTexture::from_raw(raw, desc, owner, None))
 }
 
 /// Whether `module`, made on this backend, can make pipelines from all its entry points: false
 /// for a precompiled library Metal refused or that lacks one of them.
 pub fn module_ready(module: &crate::ShaderModule) -> bool {
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     {
         module.ready()
     }
-    #[cfg(not(direct_metal))]
+    #[cfg(feature = "test-gpu-noop")]
     {
         let _ = module;
         false
     }
 }
 
-/// Registers the runtime WGSL->MSL compiler hook (`naga`) for custom shaders (no-op when `metal-wgsl-compiler` is off).
+/// Bridges an installed `wgsl_hooks` table into the native Metal backend (no-op when `metal-wgsl-compiler` is off or no hooks are installed).
 #[inline]
 pub fn register_wgsl_compiler() { shader::register_builtin_wgsl_compiler(); }
 
@@ -174,17 +173,17 @@ pub(super) const MAX_IMMEDIATE_SIZE: u32 = 4096;
 
 /// Whether `instance` is this backend's.
 pub fn owns_instance(instance: &crate::Instance) -> bool {
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     { let _ = instance; true }
-    #[cfg(not(direct_metal))]
+    #[cfg(feature = "test-gpu-noop")]
     { let _ = instance; false }
 }
 
 /// Whether `adapter` is this backend's.
 pub(crate) fn owns_adapter(adapter: &crate::Adapter) -> bool {
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     { let _ = adapter; true }
-    #[cfg(not(direct_metal))]
+    #[cfg(feature = "test-gpu-noop")]
     { let _ = adapter; false }
 }
 
@@ -302,7 +301,7 @@ pub fn is_shared_texture_fence_complete(
     let signaled = tex
         .shared
         .as_ref()
-        .map_or(u64::MAX, |s| objc2_metal::MTLSharedEvent::signaledValue(&*s.event));
+        .map_or(u64::MAX, |s| s.event.signaled_value());
     uses.is_fence_complete(signaled, fence)
 }
 
@@ -394,8 +393,6 @@ pub fn write_shared_texture_disjoint(
 }
 
 pub(crate) fn init_direct_hooks() {
-    #[cfg(all(feature = "metal-wgsl-compiler", any(debug_assertions, test, feature = "wgpu-metal-fallback")))]
-    register_wgsl_compiler();
     crate::direct::set_direct(write_in_place);
     crate::direct::set_direct_texture_rect(write_texture_rect_in_place);
     crate::direct::set_direct_copy_texture_rows(copy_texture_rows_in_place);
@@ -403,11 +400,11 @@ pub(crate) fn init_direct_hooks() {
 
 pub fn instance() -> crate::Instance {
     init_direct_hooks();
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     {
         exports::Instance::default()
     }
-    #[cfg(not(direct_metal))]
+    #[cfg(feature = "test-gpu-noop")]
     {
         crate::Instance::default()
     }
@@ -416,14 +413,18 @@ pub fn instance() -> crate::Instance {
 /// Whether `queue` is this backend's.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn owns(queue: &crate::Queue) -> bool {
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     { let _ = queue; true }
-    #[cfg(not(direct_metal))]
+    #[cfg(feature = "test-gpu-noop")]
     { let _ = queue; false }
 }
 
 /// Staging's in-place writer: a Metal buffer the GPU only reads takes writes into its storage.
 fn write_in_place(buffer: &crate::Buffer, offset: u64, data: &[u8]) -> bool {
+    #[cfg(not(feature = "test-gpu-noop"))]
+    if buffer.is_mapped_or_pending() {
+        return false;
+    }
     let Some(b) = as_metal_buffer(buffer) else { return false };
     if !b.store.is_valid() { return true }
     if offset.checked_add(data.len() as u64).is_none_or(|end| end > b.store.size()) { return false }
@@ -540,12 +541,12 @@ pub fn create_compact_wide_color_texture(
     compact: crate::CompactWideColorFormat,
 ) -> Option<crate::Texture> {
     let dev = as_metal_device(device)?;
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     {
         let tex = resource::MetalTexture::new_compact(&dev.shared, desc, compact)?;
         Some(exports::Texture::new(tex))
     }
-    #[cfg(not(direct_metal))]
+    #[cfg(feature = "test-gpu-noop")]
     {
         let _ = (dev, desc, compact);
         None
@@ -554,6 +555,6 @@ pub fn create_compact_wide_color_texture(
 
 /// The CAMetalLayer a surface of this backend presents into.
 #[allow(dead_code)]
-pub(crate) fn layer<'s>(surface: &'s crate::Surface<'_>) -> Option<&'s objc2::runtime::AnyObject> {
-    as_metal_surface(surface).map(|s| -> &objc2::runtime::AnyObject { s.layer() })
+pub(crate) fn layer<'s>(surface: &'s crate::Surface<'_>) -> Option<&'s AnyObject> {
+    as_metal_surface(surface).map(|s| s.layer().as_any_object())
 }

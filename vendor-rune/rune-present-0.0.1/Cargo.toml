@@ -23,6 +23,10 @@ description = "Zero-GPU, zero-windowing independent presentation engine, retaine
 readme = false
 license = "MIT"
 
+[features]
+default = ["retained-layers"]
+retained-layers = []
+
 [lib]
 name = "rune_present"
 path = "src/lib.rs"
@@ -79,3 +83,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

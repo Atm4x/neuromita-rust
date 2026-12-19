@@ -163,7 +163,7 @@ fn parse_xft_scale(resources: &str) -> f32 {
 
 /// Logical size in points for an XWayland window of `size` pixels at `scale`, matching the
 /// coordinate space of `dispatch` pointer events and `regions` hit rects.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) fn logical_size(size: (u16, u16), scale: f32) -> (f32, f32) {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     (f32::from(size.0) / scale, f32::from(size.1) / scale)
@@ -172,7 +172,7 @@ pub(crate) fn logical_size(size: (u16, u16), scale: f32) -> (f32, f32) {
 /// Computes an XWayland overlay window's `(x, y, width, height)` in X11 pixels inside a RandR
 /// monitor with pixel bounds `[x0, y0, x1, y1]` at desktop `scale`, using optional display-local
 /// logical `pointer` coordinates and `policy` for pointer-anchored placements.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) fn monitor_window_rect_with_pointer_policy(
     bounds: [f64; 4],
     at: crate::overlay::Placement,
@@ -237,7 +237,7 @@ pub(crate) fn monitor_window_rect(
     monitor_window_rect_with_pointer(bounds, at, options, sizing, scale, None)
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod native {
     use std::num::NonZeroU32;
     use std::os::fd::AsRawFd;
@@ -245,7 +245,7 @@ mod native {
 
     use winit::event_loop::ActiveEventLoop;
     use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
-    use rune_core::linux_x11::{
+    use rune_x11::{
         self as x11, Event, XcbConn,
         shape::{SK, SO},
         xproto::{
@@ -403,7 +403,7 @@ mod native {
             let c = &this.connection;
             c.change_property32(PropMode::REPLACE, window, kind, AtomEnum::ATOM, &[notification]).ok()?;
             c.change_property8(PropMode::REPLACE, window, AtomEnum::WM_NAME, AtomEnum::STRING, name.as_bytes()).ok()?;
-            let id = crate::tooling::app_id().unwrap_or(name);
+            let id = crate::app::app_id().unwrap_or(name);
             let class = [id.as_bytes(), b"\0", id.as_bytes(), b"\0"].concat();
             c.change_property8(PropMode::REPLACE, window, AtomEnum::WM_CLASS, AtomEnum::STRING, &class).ok()?;
             // Start unmapped with an empty input shape: a prewarmed overlay takes no clicks before
@@ -695,7 +695,7 @@ mod native {
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) use native::XwaylandSurface;
 
 #[cfg(test)]

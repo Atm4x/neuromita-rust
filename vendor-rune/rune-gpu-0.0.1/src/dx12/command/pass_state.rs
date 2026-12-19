@@ -119,7 +119,7 @@ pub(crate) trait RootCommandSink<P, G> {
     fn set_root_signature(&mut self, pipeline: &P);
     fn set_pipeline_state(&mut self, pipeline: &P);
     fn set_sampler_heap(&mut self, root_index: u32);
-    fn prepare_bind_group(&mut self, group: &G);
+    fn prepare_bind_group(&mut self, group: &G) -> Result<(), Dx12Error>;
     fn flush_barriers(&mut self);
     fn set_descriptor_table(&mut self, root_index: u32, gpu_ptr: u64);
     fn set_root_cbv(&mut self, root_index: u32, gpu_va: u64);
@@ -465,15 +465,27 @@ impl<P, G> PassBindState<P, G> {
         Ok(())
     }
 
-    pub(crate) fn set_immediates(&mut self, offset: u32, data: &[u8]) {
+    pub(crate) fn try_set_immediates(&mut self, offset: u32, data: &[u8]) -> Result<(), Dx12Error> {
+        let align = crate::types::IMMEDIATE_DATA_ALIGNMENT;
+        if offset % align != 0 || data.len() % (align as usize) != 0 {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "set_immediates offset ({offset}) and length ({}) must be {align}-byte aligned",
+                data.len()
+            )));
+        }
+        let max_bytes = MAX_IMMEDIATE_DWORDS * 4;
+        if (offset as usize).checked_add(data.len()).is_none_or(|end| end > max_bytes) {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "set_immediates range {offset}..+{} exceeds maximum {max_bytes} bytes",
+                data.len()
+            )));
+        }
         let count = data.len() / 4;
         if count == 0 {
-            return;
+            return Ok(());
         }
         let start = (offset / 4) as usize;
-        let Some(end) = start.checked_add(count).filter(|&e| e <= MAX_IMMEDIATE_DWORDS) else {
-            return;
-        };
+        let end = start + count;
         if self.immediates.len() < end {
             self.immediates.resize(end, 0);
         }
@@ -481,6 +493,7 @@ impl<P, G> PassBindState<P, G> {
             *dst = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         self.immediates_dirty = true;
+        Ok(())
     }
 
     pub(crate) fn validate_ready(&self) -> Result<(), Dx12Error>
@@ -539,7 +552,7 @@ impl<P, G> PassBindState<P, G> {
             let bit = 1u32 << slot;
             if (self.dirty_groups & bit) != 0 && pipeline.bind_group_info(slot).is_some() {
                 if let GroupSlot::Bound(bound) = &self.groups[slot] {
-                    sink.prepare_bind_group(&bound.group);
+                    sink.prepare_bind_group(&bound.group)?;
                     active_dirty |= bit;
                 }
             }
@@ -611,7 +624,14 @@ impl<P: Dx12GraphicsPipelineRef, G> GraphicsPassState<P, G> {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: &P) { self.root.set_pipeline(pipeline); }
     pub(crate) fn clear_pipeline(&mut self) { self.root.clear_pipeline(); }
-    pub(crate) fn set_immediates(&mut self, offset: u32, data: &[u8]) { self.root.set_immediates(offset, data); }
+    pub(crate) fn try_set_immediates(&mut self, offset: u32, data: &[u8]) -> Result<(), Dx12Error> {
+        self.root.try_set_immediates(offset, data)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_immediates(&mut self, offset: u32, data: &[u8]) {
+        if self.root.try_set_immediates(offset, data).is_err() {}
+    }
 
     pub(crate) fn clear_bind_group(&mut self, index: u32, dynamic_offsets: &[u32]) -> Result<(), Dx12Error> {
         self.root.clear_bind_group(index, dynamic_offsets)

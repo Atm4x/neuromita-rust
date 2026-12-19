@@ -18,18 +18,17 @@ use std::time::Duration;
 #[cfg(test)]
 use raw_window_handle::RawDisplayHandle;
 use rune_core::fx::{FxHashMap, FxHashSet};
-use wayland_backend::client::{Backend, WaylandError};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_data_offer::WlDataOffer;
-use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_wayland::backend::{Backend, WaylandError};
+use rune_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_data_offer::WlDataOffer;
+use rune_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 use super::super::machine::{ReadOutcome, WindowToken};
 use super::super::watch::{WakePool, destroy_globals, wayland_ids};
 use super::{CONTROLLERS, Controller, QueueState};
-use crate::ClipboardOffer;
-use crate::clipboard::{MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
+use rune_transfer::clipboard::{ClipboardOffer, MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
 use crate::platform::wayland::{drain_queue, foreign_connection_is_dead, forget_foreign_connection};
 use crate::platform::wayland::pipe::unix::{CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded, make_pipe, read_fd_bounded};
 use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
@@ -159,6 +158,7 @@ fn has_data_control(display_ptr: usize) -> Option<bool> {
     }
     destroy_globals(&conn, globals);
     queue.flush().ok();
+    super::register_shutdown();
     DATA_CONTROL.with(|known| known.borrow_mut().insert(display_ptr, found));
     Some(found)
 }
@@ -189,7 +189,7 @@ pub(crate) fn ensure_clipboard_for_display(display: RawDisplayHandle) {
     ensure_clipboard_for_display_ptr(display.display.as_ptr() as usize);
 }
 
-fn ensure_clipboard_for_display_ptr(display_ptr: usize) {
+pub(crate) fn ensure_clipboard_for_display_ptr(display_ptr: usize) {
     if UNAVAILABLE_CLIPBOARD.with(|set| set.borrow().contains(&display_ptr)) {
         return;
     }
@@ -205,6 +205,7 @@ fn ensure_clipboard_for_display_ptr(display_ptr: usize) {
             }
             Entry::Vacant(entry) => {
                 let Some(mut controller) = Controller::new(display_ptr as *mut std::ffi::c_void) else {
+                    super::register_shutdown();
                     UNAVAILABLE_CLIPBOARD.with(|set| { set.borrow_mut().insert(display_ptr); });
                     return;
                 };
@@ -221,7 +222,7 @@ fn ensure_clipboard_for_display_ptr(display_ptr: usize) {
 /// spawning the clipboard worker, or `false` (leaving `offer`'s `on_lost` notice armed) so the
 /// caller falls back to the clipboard worker when off Wayland, unfocused, or on a dead display.
 pub(crate) fn try_write_focused(offer: &ClipboardOffer, secret: bool) -> bool {
-    crate::clipboard::ensure_host_hooks();
+    crate::overlay::runtime_hooks::shell_presenters::clipboard_ensure_host_hooks();
     CONTROLLERS.try_with(|map| {
         let Ok(mut map) = map.try_borrow_mut() else { return false };
         for controller in map.values_mut() {
@@ -253,6 +254,7 @@ pub(crate) fn try_write_focused(offer: &ClipboardOffer, secret: bool) -> bool {
 /// the end of each Wayland event-loop turn from `window::wayland_wake::dispatch_pending_queues`.
 /// Serves `wl_data_source.send` and `cancelled` even after the originating overlay/window closes.
 pub(crate) fn dispatch_pending_clipboard() {
+    if !super::has_any_controller() { return; }
     CONTROLLERS.try_with(|map| {
         if let Ok(mut map) = map.try_borrow_mut() {
             for controller in map.values_mut() {
@@ -266,6 +268,7 @@ pub(crate) fn dispatch_pending_clipboard() {
 /// active outgoing or in-app drag, an owned clipboard `wl_data_source`, or an active focused
 /// clipboard watch, so `window::wayland_wake` arms `wake_on_wayland_read`.
 pub(crate) fn needs_wayland_wake() -> bool {
+    if !super::has_any_controller() { return false; }
     CONTROLLERS.try_with(|map| {
         map.borrow().values().any(Controller::needs_wayland_wake)
     }).unwrap_or(false)
@@ -275,6 +278,7 @@ pub(crate) fn needs_wayland_wake() -> bool {
 /// drop/`app_drag` steps (including terminal `AppDragStep::End` after display loss) waiting to
 /// drain.
 pub(crate) fn has_pending_wayland_events() -> bool {
+    if !super::has_any_controller() { return false; }
     CONTROLLERS.try_with(|map| {
         map.borrow().values().any(Controller::has_pending_wayland_events)
     }).unwrap_or(false)
@@ -282,21 +286,27 @@ pub(crate) fn has_pending_wayland_events() -> bool {
 
 /// Whether a live controller on this thread currently owns the Wayland clipboard selection.
 pub(crate) fn owns_clipboard() -> bool {
+    if !super::has_any_controller() { return false; }
     CONTROLLERS.try_with(|map| {
         map.borrow().values().any(|c| !c.is_dead() && c.state.clipboard.is_some())
     }).unwrap_or(false)
 }
 
 /// Marks the controller for `display_ptr` dead so teardown skips all `libwayland-client` calls
-/// after a fatal display error or once winit closes `wl_display`.
+/// after a fatal display error or once winit closes `wl_display`, unlinking and draining the
+/// clipboard before notifying callers outside `CONTROLLERS`.
 pub(crate) fn mark_display_dead(display_ptr: usize) {
-    CONTROLLERS.try_with(|map| {
-        if let Ok(mut map) = map.try_borrow_mut()
-            && let Some(controller) = map.get_mut(&display_ptr)
-        {
-            controller.dead = true;
-        }
-    }).ok();
+    if !super::has_any_controller() { return; }
+    let abandoned = CONTROLLERS
+        .try_with(|map| {
+            let mut map = map.try_borrow_mut().ok()?;
+            Some(map.get_mut(&display_ptr)?.detach_dead_clipboard(true))
+        })
+        .ok()
+        .flatten();
+    if let Some(abandoned) = abandoned {
+        abandoned.notify();
+    }
 }
 
 #[cfg(test)]
@@ -334,6 +344,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for Globals {
 /// Runs clipboard commands and answers `wl_data_source.send` on the UI thread's data devices while
 /// a synchronous clipboard call (`clipboard_read_format` and kin) waits on the clipboard worker.
 pub(crate) fn pump_clipboard() {
+    if !super::has_any_controller() { return; }
     CONTROLLERS.try_with(|map| {
         if let Ok(mut map) = map.try_borrow_mut() {
             for controller in map.values_mut().filter(|c| c.clipboard_rx.is_some() || c.state.clipboard.is_some()) {
@@ -434,7 +445,7 @@ impl QueueState {
         if self.clipboard.is_none() {
             rune_transfer::clipboard::wayland::notify_external_selection(has_offer);
         }
-        crate::clipboard::watch::notify_wayland_focused_selection(seat_name, has_offer);
+        rune_transfer::clipboard::watch::notify_wayland_focused_selection(seat_name, has_offer);
     }
 
     /// A peer asked for the selection we own in `mime`: resolved and written on a worker thread,
@@ -534,13 +545,35 @@ impl Dispatch<WlDataSource, ClipboardSource> for QueueState {
     }
 }
 
+/// Detached owned offer and queued commands notified after releasing `CONTROLLERS` and `CLIPBOARD`.
+struct AbandonedClipboard {
+    owned_offer: Option<ClipboardOffer>,
+    queued: Vec<ClipboardCmd>,
+}
+
+impl AbandonedClipboard {
+    fn notify(self) {
+        if let Some(offer) = self.owned_offer {
+            offer.fire_lost();
+        }
+        for cmd in self.queued {
+            if let ClipboardCmd::Write { offer, cancelled, reply, .. } = cmd
+                && !cancelled.swap(true, Ordering::AcqRel)
+            {
+                offer.fire_lost();
+                reply.send(Err("Wayland display connection lost".into())).ok();
+            }
+        }
+    }
+}
+
 impl Controller {
-    fn hold_clipboard(&mut self, wake: Waker) -> WindowToken {
+    pub(super) fn hold_clipboard(&mut self, wake: Waker) -> WindowToken {
         self.clipboard_token += 1;
         let token = self.clipboard_token;
         self.state.wakers.add(token, wake);
         self.clipboard_holds.push(token);
-        if self.clipboard_rx.is_none() {
+        if !self.is_dead() && self.clipboard_rx.is_none() {
             let (tx, rx) = mpsc::channel();
             self.clipboard_rx = Some(rx);
             *clipboard_link() = Some((self.display_ptr, tx, self.state.wakers.clone()));
@@ -548,8 +581,17 @@ impl Controller {
         token
     }
 
+    #[cfg(test)]
+    pub(super) fn set_test_clipboard(&mut self, offer: ClipboardOffer) {
+        let mgr = self.state.manager.as_ref().expect("manager");
+        let source = mgr.create_data_source(&self.queue.handle(), ClipboardSource);
+        self.state.clipboard = Some(OwnedClipboard { offer, secret: false, source, newest: true });
+    }
+
     pub(super) fn is_dead(&self) -> bool {
-        self.dead || foreign_connection_is_dead(&self.conn)
+        self.dead
+            || !self.liveness.load(Ordering::Acquire)
+            || foreign_connection_is_dead(&self.conn)
     }
 
     pub(super) fn needs_wayland_wake(&self) -> bool {
@@ -559,7 +601,7 @@ impl Controller {
                 || self.state.app_drag.is_active()
                 || self.state.clipboard.is_some()
                 || (!self.clipboard_holds.is_empty()
-                    && crate::clipboard::watch::is_wayland_focused_active()))
+                    && rune_transfer::clipboard::watch::is_wayland_focused_active()))
     }
 
     pub(super) fn has_pending_wayland_events(&self) -> bool {
@@ -584,27 +626,25 @@ impl Controller {
         }
     }
 
-    /// Marks this controller dead and drops any owned clipboard state without touching
-    /// `libwayland-client` (`wl_data_source.destroy`).
-    pub(super) fn mark_dead_and_abandon_clipboard(&mut self, fire_lost: bool) {
+    /// Marks this controller dead, unlinks `CLIPBOARD`, and detaches owned/queued clipboard state
+    /// without touching `libwayland-client` or invoking callbacks while locks/borrows are held.
+    fn detach_dead_clipboard(&mut self, fire_lost: bool) -> AbandonedClipboard {
         self.dead = true;
         self.state.needs_flush = false;
-        if let Some(owned) = self.state.clipboard.take() {
+        let owned_offer = self.state.clipboard.take().and_then(|owned| {
             std::mem::forget(owned.source);
-            if fire_lost {
-                owned.offer.fire_lost();
-            }
-        }
-        if let Some(rx) = &self.clipboard_rx {
-            for cmd in rx.try_iter() {
-                if let ClipboardCmd::Write { offer, cancelled, reply, .. } = cmd
-                    && !cancelled.swap(true, Ordering::AcqRel)
-                {
-                    offer.fire_lost();
-                    reply.send(Err("Wayland display connection lost".into())).ok();
-                }
-            }
-        }
+            fire_lost.then_some(owned.offer)
+        });
+        let rx = self.clipboard_rx.take();
+        self.unlink_clipboard();
+        let queued = rx.map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        AbandonedClipboard { owned_offer, queued }
+    }
+
+    /// Marks this controller dead and abandons any owned or queued clipboard state without
+    /// touching `libwayland-client` (`wl_data_source.destroy`).
+    pub(super) fn mark_dead_and_abandon_clipboard(&mut self, fire_lost: bool) {
+        self.detach_dead_clipboard(fire_lost).notify();
     }
 
     /// Forgets every remaining foreign-display proxy and retains the dead backend handle so
@@ -643,14 +683,10 @@ impl Controller {
         if needs_read {
             read_socket_nonblocking(&self.queue);
             if !drain_queue(&mut self.queue, &mut self.state) || foreign_connection_is_dead(&self.conn) {
-                for cmd in cmds {
-                    if let ClipboardCmd::Write { offer, cancelled, reply, .. } = cmd
-                        && !cancelled.swap(true, Ordering::AcqRel)
-                    {
-                        offer.fire_lost();
-                        reply.send(Err("Wayland display connection lost".into())).ok();
-                    }
-                }
+                let mut abandoned = self.detach_dead_clipboard(true);
+                let tail = std::mem::replace(&mut abandoned.queued, cmds);
+                abandoned.queued.extend(tail);
+                abandoned.notify();
                 return true;
             }
         }
@@ -664,11 +700,11 @@ impl Controller {
         self.state.wakers.remove(token);
         self.clipboard_holds.retain(|t| *t != token);
         if self.clipboard_holds.is_empty() {
-            self.unlink_clipboard();
             if self.is_dead() {
                 self.mark_dead_and_abandon_clipboard(true);
                 return;
             }
+            self.unlink_clipboard();
             if !self.display_clipboard {
                 self.state.drop_clipboard(true);
                 let _ = self.flush_queue();
@@ -677,11 +713,12 @@ impl Controller {
     }
 
     pub(super) fn unlink_clipboard(&mut self) {
-        self.clipboard_rx = None;
-        let mut link = clipboard_link();
-        if link.as_ref().is_some_and(|(display, _, _)| *display == self.display_ptr) {
-            *link = None;
-        }
+        let rx = self.clipboard_rx.take();
+        let removed = {
+            let mut link = clipboard_link();
+            link.take_if(|(display, _, _)| *display == self.display_ptr)
+        };
+        drop((removed, rx));
     }
 
     fn install_clipboard_source(&mut self, offer: ClipboardOffer, secret: bool, input: CapturedSerial) -> bool {

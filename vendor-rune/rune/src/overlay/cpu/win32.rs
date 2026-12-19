@@ -20,7 +20,7 @@ fn cpu_overlay_threads() -> usize {
 /// Live state of a Windows transparent overlay running permanently on `CpuPainter` +
 /// `UpdateLayeredWindowIndirect` (`ULW_ALPHA`).
 pub(in crate::overlay) struct CpuOverlay {
-    pub(in crate::overlay) a11y: Option<crate::a11y::Adapter>,
+    pub(in crate::overlay) a11y: Option<crate::a11y_host::Adapter>,
     pub(in crate::overlay) poll_pace: crate::window::poll_pace::PollPace,
     pub(in crate::overlay) pace_grid: Option<crate::window::poll_pace::VSyncGrid>,
     pub(in crate::overlay) engine: CpuPaintEngine<RealLayeredSeam>,
@@ -151,7 +151,7 @@ impl OverlayCore {
         let a11y = if crate::a11y::env_a11y_disabled() {
             None
         } else {
-            wake.and_then(|w| crate::a11y::Adapter::new(&window, w))
+            wake.and_then(|w| crate::a11y_host::Adapter::new(&window, w))
         };
         let scale = crate::window::backing_scale(&window);
         let size = layered::bounded_layered_size(self.at.size, scale);
@@ -271,7 +271,7 @@ impl OverlayCore {
             self.apply_content_resize_cpu(app, Some(event_loop), next);
         }
         self.sync_cpu_after_step(app);
-        crate::system_material::announce(&mut self.on_materials, app.rt());
+        crate::window::shell_hooks::system_material_announce(&mut self.on_materials, app.rt());
         let origin = self.origin.map_or_else(|| self.cpu_window_origin(&window), |p| (p.x, p.y));
         let Some(hwnd) = crate::platform::win32::hwnd(&window) else {
             self.fallback_from_cpu_layered(app, event_loop, true, "overlay window has no HWND".into());
@@ -458,7 +458,7 @@ impl OverlayCore {
             self.apply_content_resize_cpu(app, event_loop, next);
         }
         self.sync_cpu_after_step(app);
-        crate::system_material::announce(&mut self.on_materials, app.rt());
+        crate::window::shell_hooks::system_material_announce(&mut self.on_materials, app.rt());
         let alpha = match self.presence {
             presence::Presence::FadingOut { until, length, .. } => {
                 fade_alpha(until, length, frame_now)

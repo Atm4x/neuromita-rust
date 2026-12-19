@@ -2,7 +2,7 @@
 //! launch and zero-invalidation atlas adoption when glyph atlas pages already carry
 //! `RENDER_ATTACHMENT`.
 
-use super::{Atlas, Event, Renderer};
+use super::{Event, GlyphAtlas, Renderer};
 #[cfg(any(target_os = "android", test))]
 use super::{Uber, register_windfoil_render};
 use crate::{ATLAS_PAGE0_START_ROWS, ATLAS_SIZE, ATLAS_START_ROWS};
@@ -35,34 +35,43 @@ pub(crate) fn atlas_needs_replacement(usage: rune_gpu::TextureUsages) -> bool {
     !usage.contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
 }
 
+/// Rounds `rows` up to the next power of two and clamps to `min_rows.min(ATLAS_SIZE)..=ATLAS_SIZE`
+/// without overflowing `u32::next_power_of_two` for inputs above `1 << 31`.
+#[inline]
+pub(crate) fn checked_atlas_rows_pow2(rows: u32, min_rows: u32) -> u32 {
+    rows.checked_next_power_of_two()
+        .unwrap_or(ATLAS_SIZE)
+        .clamp(min_rows.min(ATLAS_SIZE), ATLAS_SIZE)
+}
+
+#[inline]
+fn windfoil_page_height(page: usize, cur: u32, ext: u32, rows: u32) -> u32 {
+    let min_rows = if page == 0 { ATLAS_PAGE0_START_ROWS } else { ATLAS_START_ROWS };
+    if rows == 0 && ext == 0 { min_rows } else { cur.max(checked_atlas_rows_pow2(rows, min_rows)) }
+}
+
 /// Adopts Windfoil on `renderer`, preserving existing `self.atlas` and `self.atlas_pages`
 /// textures (and avoiding `atlas.invalidate()`) whenever their usage already includes
 /// `TextureUsages::RENDER_ATTACHMENT`.
 pub(crate) fn adopt_windfoil_preserving_atlas(
     renderer: &mut Renderer,
     device: &rune_gpu::Device,
-    atlas: &mut Atlas,
+    atlas: &mut dyn GlyphAtlas,
 ) -> (bool, bool, bool) {
     if !renderer.select_without_rebind(device, Event::OutlinesWanted) {
         return (false, false, false);
     }
     let mut glyph_dropped_or_replaced = false;
     let mut atlas_changed = false;
-    if renderer.atlas_pages.len() > atlas.pages.len() {
-        renderer.atlas_pages.truncate(atlas.pages.len());
-        renderer.uploads.atlas_external_rows.truncate(1 + atlas.pages.len());
-        renderer.layers.truncate_glyph_versions(atlas.pages.len());
+    if renderer.atlas_pages.len() > atlas.overflow_page_count() {
+        renderer.atlas_pages.truncate(atlas.overflow_page_count());
+        renderer.uploads.atlas_external_rows.truncate(1 + atlas.overflow_page_count());
+        renderer.layers.truncate_glyph_versions(atlas.overflow_page_count());
         glyph_dropped_or_replaced = true;
         atlas_changed = true;
     }
     let page_height = |page: usize, cur: u32, ext: u32| {
-        let min_rows = if page == 0 { ATLAS_PAGE0_START_ROWS } else { ATLAS_START_ROWS };
-        let rows = atlas.page_rows(page);
-        if rows == 0 && ext == 0 {
-            min_rows
-        } else {
-            cur.max(rows.next_power_of_two().clamp(min_rows, ATLAS_SIZE))
-        }
+        windfoil_page_height(page, cur, ext, atlas.page_rows(page))
     };
     let need_rt = !renderer.cpu_atlas_fills;
     let allow_t2t = renderer.allow_atlas_t2t_copy;
@@ -154,6 +163,21 @@ pub(crate) fn step_windfoil_warm(
     }
 }
 
+/// Type-erased bundle of chained warmed effect pipelines stored on [`WindfoilWarmCoordinator`].
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) trait ErasedWarmedEffects: std::any::Any + Send {
+    fn is_empty(&self) -> bool;
+    fn prune(&mut self, built: crate::effect_warm::PrewarmEffects, blur_atlas: bool);
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send>;
+}
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "layer-effects", test)))]
+impl ErasedWarmedEffects for crate::effect_warm::WarmedEffects {
+    fn is_empty(&self) -> bool { Self::is_empty(self) }
+    fn prune(&mut self, built: crate::effect_warm::PrewarmEffects, blur_atlas: bool) { Self::prune(self, built, blur_atlas); }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> { self }
+}
+
 /// Chained `WarmedEffects` retained on [`WindfoilWarmCoordinator`] until a renderer adopts
 /// Windfoil and installs them directly into its [`crate::effect_warm::EffectWarm`] state,
 /// preventing a duplicate `rune-effect-warm` worker from rebuilding secondary pipelines.
@@ -162,7 +186,7 @@ pub(crate) fn step_windfoil_warm(
 pub(crate) struct RetainedWarmedEffects {
     pub(crate) format: rune_gpu::TextureFormat,
     pub(crate) layer_format: rune_gpu::TextureFormat,
-    pub(crate) effects: crate::effect_warm::WarmedEffects,
+    pub(crate) effects: Box<dyn ErasedWarmedEffects>,
 }
 
 /// Outcome returned by a [`WindfoilWarmCoordinator`] background job.
@@ -251,7 +275,7 @@ impl WindfoilWarmCoordinator {
         &self,
         format: rune_gpu::TextureFormat,
         layer_format: rune_gpu::TextureFormat,
-    ) -> Option<crate::effect_warm::WarmedEffects> {
+    ) -> Option<Box<dyn ErasedWarmedEffects>> {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let matches = st
             .warmed_effects
@@ -394,14 +418,14 @@ impl Drop for WindfoilWarmCoordinator {
 /// is already warm) until Windfoil is actually adopted at the start-of-frame boundary.
 #[inline]
 pub(crate) const fn effective_outline_support_for(
-    base: rune_text::outline::Support,
+    base: rune_paint::atlas::OutlineSupport,
     is_android_classic: bool,
     retain_cpu: bool,
-) -> rune_text::outline::Support {
+) -> rune_paint::atlas::OutlineSupport {
     if is_android_classic {
-        rune_text::outline::Support::Unavailable
+        rune_paint::atlas::OutlineSupport::Unavailable
     } else if retain_cpu && base.draws_outlines() {
-        rune_text::outline::Support::MasksOnly
+        rune_paint::atlas::OutlineSupport::MasksOnly
     } else {
         base
     }
@@ -450,9 +474,6 @@ pub(crate) const fn should_defer_effect_warm_for_android(
     }
 }
 
-/// Installs harvested chained `WarmedEffects` directly into `effect_warm` so subsequent
-/// `warm_effects()` calls see `State::Ready` (or `State::Consumed` if empty) and never spawn a
-/// duplicate `rune-effect-warm` worker.
 /// Harvests retained chained `WarmedEffects` matching `(format, layer_format)`, prunes any
 /// pipelines already built on the renderer's active layout, and installs the remainder directly
 /// into `effect_warm` (`State::Ready` or `State::Consumed`) so normal `EffectWarm` never spawns
@@ -467,19 +488,28 @@ pub(crate) fn harvest_retained_effects_into(
     built: crate::effect_warm::PrewarmEffects,
     has_blur_atlas: bool,
 ) -> bool {
-    if !matches!(effect_warm.state, crate::effect_warm::State::Idle) || effect_warm.wanted.is_empty() {
-        return false;
+    #[cfg(any(feature = "layer-effects", test))]
+    {
+        if !matches!(effect_warm.state, crate::effect_warm::State::Idle) || effect_warm.wanted.is_empty() {
+            return false;
+        }
+        let Some(mut warmed) = coord.take_warmed_effects_for(format, layer_format) else {
+            return false;
+        };
+        warmed.prune(built, has_blur_atlas);
+        effect_warm.state = if warmed.is_empty() {
+            crate::effect_warm::State::Consumed
+        } else {
+            let Ok(warmed) = warmed.into_any().downcast::<crate::effect_warm::WarmedEffects>() else { return false };
+            crate::effect_warm::State::Ready(*warmed)
+        };
+        true
     }
-    let Some(mut warmed) = coord.take_warmed_effects_for(format, layer_format) else {
-        return false;
-    };
-    warmed.prune(built, has_blur_atlas);
-    effect_warm.state = if warmed.is_empty() {
-        crate::effect_warm::State::Consumed
-    } else {
-        crate::effect_warm::State::Ready(warmed)
-    };
-    true
+    #[cfg(not(any(feature = "layer-effects", test)))]
+    {
+        let _ = (coord, effect_warm, format, layer_format, built, has_blur_atlas);
+        false
+    }
 }
 
 /// Copyable snapshot of `EffectWarm` configuration passed to the background Windfoil worker so
@@ -504,46 +534,54 @@ fn run_chained_effect_warm(
     plan: DeferredEffectPlan,
     cancel: &Arc<AtomicBool>,
 ) -> Option<RetainedWarmedEffects> {
-    if plan.wanted.is_empty() || cancel.load(Ordering::Acquire) {
-        return None;
+    #[cfg(not(any(feature = "layer-effects", test)))]
+    {
+        let _ = (device, built, uber_key, plan, cancel);
+        None
     }
-    let hooks = crate::effect_warm::hooks::get()?;
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let job = crate::effect_warm::WarmJob {
-        device: device.clone(),
-        layout: built.layout.clone(),
-        bind_layout: built.bind_layout.clone(),
-        shader: plan.wanted.needs_uber_shader().then(|| built.shader.clone()).flatten(),
-        uber_key,
-        format: plan.format,
-        layer_format: plan.layer_format,
-        vertex_entry: "vs",
-        plan: plan.wanted,
-        cancel: Arc::clone(cancel),
-        link: Arc::new(crate::effect_warm::pace::Link::default()),
-        rest: (std::time::Duration::ZERO, std::time::Duration::ZERO),
-        sender,
-        timing: Arc::new(Mutex::new(None)),
-        observer_id: plan.observer_id,
-        #[cfg(any(test, feature = "test-hooks"))]
-        refuse: None,
-        #[cfg(any(test, feature = "test-hooks"))]
-        on_step: None,
-        #[cfg(any(test, feature = "test-hooks"))]
-        on_build: None,
-    };
-    (hooks.run_worker_for_cache)(job, plan.prefer_backdrop_blit);
-    let mut merged = crate::effect_warm::WarmedEffects::default();
-    while let Ok(part) = receiver.try_recv() {
-        merged.merge(part);
+    #[cfg(any(feature = "layer-effects", test))]
+    {
+        if plan.wanted.is_empty() || cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let hooks = crate::effect_warm::hooks::get()?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let job = crate::effect_warm::WarmJob {
+            device: device.clone(),
+            layout: built.layout.clone(),
+            bind_layout: built.bind_layout.clone(),
+            shader: plan.wanted.needs_uber_shader().then(|| built.shader.clone()).flatten(),
+            uber_key,
+            format: plan.format,
+            layer_format: plan.layer_format,
+            vertex_entry: "vs",
+            plan: plan.wanted,
+            cancel: Arc::clone(cancel),
+            link: Arc::new(crate::effect_warm::pace::Link::default()),
+            rest: (std::time::Duration::ZERO, std::time::Duration::ZERO),
+            sender,
+            timing: Arc::new(Mutex::new(None)),
+            observer_id: plan.observer_id,
+            #[cfg(any(test, feature = "test-hooks"))]
+            refuse: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            on_step: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            on_build: None,
+        };
+        (hooks.run_worker_for_cache)(job, plan.prefer_backdrop_blit);
+        let mut merged = crate::effect_warm::WarmedEffects::default();
+        while let Ok(part) = receiver.try_recv() {
+            merged.merge(part);
+        }
+        drop(receiver);
+        cache::flush_pipeline_cache_async(&device);
+        (!cancel.load(Ordering::Acquire)).then(|| RetainedWarmedEffects {
+            format: plan.format,
+            layer_format: plan.layer_format,
+            effects: Box::new(merged),
+        })
     }
-    drop(receiver);
-    cache::flush_pipeline_cache_async(&device);
-    (!cancel.load(Ordering::Acquire)).then_some(RetainedWarmedEffects {
-        format: plan.format,
-        layer_format: plan.layer_format,
-        effects: merged,
-    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -698,7 +736,10 @@ impl Renderer {
         let format = self.format;
         let layer_format = self.layer_format();
         let built = self.built_effects();
+        #[cfg(any(feature = "layer-effects", test))]
         let has_blur_atlas = self.layers.blur_atlas.pipelines.is_some();
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let has_blur_atlas = false;
         harvest_retained_effects_into(
             &c.windfoil_coordinator,
             &mut self.effect_warm,
@@ -719,7 +760,7 @@ impl Renderer {
     pub(crate) fn try_adopt_warmed_windfoil(
         &mut self,
         device: &rune_gpu::Device,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
     ) -> (bool, bool, bool) {
         if !should_adopt_windfoil_on_android(
             matches!(self.uber, Uber::Classic),

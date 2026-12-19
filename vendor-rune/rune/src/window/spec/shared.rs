@@ -1,7 +1,7 @@
 //! Secondary native windows that share an existing app's state `S`.
 
 use super::{LinuxWindowOptions, MacWindowOptions, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
-use crate::{Chrome, CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mods, Titlebar, Tx, WindowBackdrop, WindowHandle};
+use crate::{CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mods, Titlebar, Tx, WindowBackdrop, WindowHandle};
 
 /// Description of a secondary native window that renders and mutates an existing app's shared
 /// state `S` with its own view function, retained tree, focus, clocks, and accessibility tree.
@@ -59,7 +59,7 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) resize_edges: ResizeEdges,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) transient: TransientSpec,
-    pub(crate) chrome: Chrome,
+    pub(crate) chrome: crate::app::Chrome,
     pub(crate) titlebar: Option<Titlebar>,
     pub(crate) color_scheme: ColorScheme,
     pub(crate) inhibit_shortcuts: bool,
@@ -186,7 +186,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             open_as: OpenAs::Normal, macos_window: MacWindowOptions::default(),
             windows_window: WindowsWindowOptions::default(), linux_window: LinuxWindowOptions::default(),
             resize_edges: ResizeEdges::Auto,
-            transient: TransientSpec::default(), chrome: Chrome::DEFAULT, titlebar: None,
+            transient: TransientSpec::default(), chrome: crate::app::Chrome::DEFAULT, titlebar: None,
             color_scheme: ColorScheme::System, inhibit_shortcuts: false, window_backdrop: WindowBackdrop::None,
             srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, ambient_period: None,
             unfocused_period: None, rest_after: None, prewarm_shaders: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
@@ -231,7 +231,7 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// Retained across native recreation and ignored on other platforms.
         linux_window(options: LinuxWindowOptions) => linux_window;
         /// Configures this window's frame chrome, like [`App::chrome`](crate::App::chrome).
-        chrome(chrome: Chrome) => chrome;
+        chrome(chrome: crate::app::Chrome) => chrome;
         /// Overrides the light/dark appearance for this window.
         color_scheme(scheme: ColorScheme) => color_scheme;
         /// Deliver system keyboard shortcuts to this window while focused, like [`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts).
@@ -265,16 +265,16 @@ impl<S: 'static> SharedWindowSpec<S> {
 
     spec_setters! { @opt_hook
         /// Handles keys not consumed by the focused control in this window.
-        on_key(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key; rune_render::layers::register_layer_effects;
+        on_key(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key; rune_core::render_used::mark_layer_isolation;
         /// Intercepts keys before the focused control in this window.
-        on_key_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_capture; rune_render::layers::register_layer_effects;
+        on_key_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_capture; rune_core::render_used::mark_layer_isolation;
         /// Observes or intercepts key releases in this window before element dispatch, regardless of
         /// active modal scope.
-        on_key_up_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_up_capture; rune_render::layers::register_layer_effects;
+        on_key_up_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_up_capture; rune_core::render_used::mark_layer_isolation;
         /// Runs on focus transitions of this window.
-        on_focus(f: fn(&mut S, bool, &mut Tx)) => on_focus; rune_render::layers::register_layer_effects;
+        on_focus(f: fn(&mut S, bool, &mut Tx)) => on_focus; rune_core::render_used::mark_layer_isolation;
         /// Runs when modifier keys change while this window has focus.
-        on_mods(f: fn(&mut S, Mods, &mut Tx)) => on_mods; rune_render::layers::register_layer_effects;
+        on_mods(f: fn(&mut S, Mods, &mut Tx)) => on_mods; rune_core::render_used::mark_layer_isolation;
     }
 
     spec_setters! { @opt
@@ -297,9 +297,9 @@ impl<S: 'static> SharedWindowSpec<S> {
 
     spec_setters! { @opt_hook
         /// Handles predictive back gesture events in this window, like [`App::on_back_gesture`](crate::App::on_back_gesture).
-        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => on_back_gesture; rune_render::layers::register_layer_effects;
+        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => on_back_gesture; rune_core::render_used::mark_layer_isolation;
         /// Intercepts user-initiated close requests on this window.
-        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request; rune_render::layers::register_layer_effects;
+        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request; rune_core::render_used::mark_layer_isolation;
     }
 
     spec_setters! { @opt
@@ -502,4 +502,77 @@ impl<S: 'static> SharedWindowSpec<S> {
         let comp: Box<dyn crate::compose::Compositor<S>> = self.compositor.take()?;
         Some(comp)
     }
+}
+
+type SharedWindowPayload = (Box<dyn std::any::Any>, WindowHandle);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_shared_window_request<S: 'static>(
+    spec: SharedWindowSpec<S>,
+    handle: WindowHandle,
+) -> crate::el::SharedWindowRequest {
+    let payload: SharedWindowPayload = (Box::new(spec), handle);
+    crate::el::SharedWindowRequest::from_any(Box::new(payload))
+}
+
+pub(crate) fn take_shared_window_request(
+    req: &crate::el::SharedWindowRequest,
+) -> Option<(Box<dyn std::any::Any>, WindowHandle)> {
+    req.take_any()?.downcast::<SharedWindowPayload>().ok().map(|payload| *payload)
+}
+
+impl<S: 'static> crate::el::SharedWindowOpen for SharedWindowSpec<S> {
+    type Handle = WindowHandle;
+
+    fn into_shared_window_open(self) -> (WindowHandle, Option<crate::el::SharedWindowRequest>) {
+        let handle = WindowHandle::new(&self.key);
+        #[cfg(not(target_arch = "wasm32"))]
+        let request = Some(new_shared_window_request(self, handle.clone()));
+        #[cfg(target_arch = "wasm32")]
+        let request = {
+            let _ = self;
+            None
+        };
+        (handle, request)
+    }
+}
+
+/// Register a secondary window sharing the app's state `S` so it is hosted before frame 0 and
+/// selectable with `--scene <name> --window <key>`.
+///
+/// Callable from scene fns (`AppSpec::scenes`, `rune-register`), `AppSpec::init` and
+/// `AppSpec::setup`. Requested windows open in call order using the same key validation and
+/// duplicate-key handling as [`Tx::open_shared_window`](crate::Tx::open_shared_window) and
+/// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) (empty keys and keys
+/// already open are skipped). If `S` does not match the hosting app's state type, the spec is
+/// dropped cleanly (logging in debug builds). Outside a scene setup scope, in Playground previews,
+/// and on `wasm32`, the spec is dropped without opening a window.
+pub fn scene_window<S: 'static>(spec: SharedWindowSpec<S>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::runtime::push_scene_window_any(Box::new(spec));
+    #[cfg(target_arch = "wasm32")]
+    drop(spec);
+}
+
+/// Downcasts type-erased [`scene_window`] specs recorded in a scope to `SharedWindowSpec<S>`,
+/// dropping mismatched specs cleanly (logging in debug builds).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn downcast_scene_windows<S: 'static>(
+    raw: Vec<Box<dyn std::any::Any>>,
+) -> Vec<SharedWindowSpec<S>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for boxed in raw {
+        match boxed.downcast::<SharedWindowSpec<S>>() {
+            Ok(spec) => out.push(*spec),
+            Err(other) => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "rune: scene_window state type mismatch (expected {})",
+                    std::any::type_name::<S>()
+                );
+                drop(other);
+            }
+        }
+    }
+    out
 }

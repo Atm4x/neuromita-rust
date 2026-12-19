@@ -102,14 +102,14 @@ pub(crate) enum WakeEvent {
     /// System sleep, wake, or screen lock/unlock (`crate::power`); delivered to every live host's `App::on_power`.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
-    Power(crate::PowerEvent),
+    Power(crate::app::shell_hooks::PowerEvent),
     /// OS clipboard changed (`crate::clipboard::watch`); delivered to every live host's `App::on_clipboard_change`.
     #[cfg(not(target_arch = "wasm32"))]
     ClipboardChange,
     /// Windows / X11: queued global desktop pointer samples are ready for UI-thread dispatch
     /// (`crate::desktop_pointer::drain`).
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(not(any(target_os = "windows", all(target_os = "linux", x11))), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", all(target_os = "linux", feature = "x11"))), allow(dead_code))]
     DesktopPointer,
     /// Desktop OS memory-pressure warning (`crate::platform::memory_pressure`); trims Rune's own
     /// caches and runs `App::on_rest` / `App::on_memory_warning` on every live host.
@@ -185,6 +185,9 @@ pub(crate) trait AnyHost {
     fn finish_covered_app_drag_release(&mut self, _outside: bool, _screen: Option<(i32, i32)>) -> bool { false }
     /// Requests a redraw if this host has pending cross-window in-app drag outcomes or stale hover.
     fn wake_if_app_drag_pending(&mut self) {}
+    /// Whether this host is inside a Windows modal size-move loop
+    /// (`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`), where winit's `about_to_wait` does not run.
+    fn is_in_win32_size_move(&self) -> bool { false }
     /// Draws what has no redraw event (a layer surface); true while it needs more frames.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) -> bool { false }
     /// Whether this host owns a live Wayland layer-shell surface sharing winit's `wl_display`.
@@ -301,7 +304,7 @@ pub(crate) trait AnyHost {
     /// Whether this live host has `App::on_power` registered (overlays return false).
     fn has_power_hook(&self) -> bool { false }
     /// Runs `App::on_power` as an update.
-    fn power_hook(&mut self, _event_loop: &ActiveEventLoop, _event: crate::PowerEvent) {}
+    fn power_hook(&mut self, _event_loop: &ActiveEventLoop, _event: crate::app::shell_hooks::PowerEvent) {}
     /// Whether this live host has `App::on_clipboard_change` registered (overlays return false).
     fn has_clipboard_change_hook(&self) -> bool { false }
     /// Runs `App::on_clipboard_change` as an update.

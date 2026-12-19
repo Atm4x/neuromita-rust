@@ -5,19 +5,25 @@
 //! else, in opaque windows and in headless renders, the element's fill (or a neutral tint) stands
 //! in.
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
+pub(crate) mod macos;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
+#[path = "macos/live.rs"]
+#[allow(unsafe_code, dead_code)]
+mod live;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
+#[path = "../desktop_shell_stubs/system_material.rs"]
 pub(crate) mod macos;
 mod params;
-#[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+#[cfg(all(feature = "desktop-shell", any(test, all(target_os = "windows", feature = "windows-system-material"))))]
 pub(crate) mod windows;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "desktop-shell", not(target_os = "macos"))))]
 mod cpu_tests;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "desktop-shell", not(target_os = "macos"))))]
 mod params_tests;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "desktop-shell", not(target_os = "macos"))))]
 mod tests;
 
-use crate::Color;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) use params::{BoundedMaskCache, build_fade_mask_pixels};
 #[cfg(all(target_os = "macos", feature = "macos-backdrop"))]
@@ -37,187 +43,16 @@ pub(crate) use params::MAX_MATERIAL_SATURATION;
 pub use params::{MacVisualEffectMaterial, MaterialParams};
 use rune_motion::NodeId;
 
-/// A backdrop material the system composites behind a window.
-///
-/// On Windows 11 (`windows-system-material`) and Linux Wayland, the element's fill controls
-/// whether behind-window blur is requested:
-/// - **No fill**: the material draws alone (Windows 11 Acrylic supplies Microsoft's WinUI 3
-///   light/dark tint; Wayland draws transparent over compositor blur).
-/// - **Translucent fill (`alpha < 1.0`)**: draws as a tint over the live blur.
-/// - **Opaque fill (`alpha >= 1.0`)**: the fill wins and no material or blur is requested (use
-///   for surfaces that blur only when a theme makes them translucent). Drop `.fill(...)` or make
-///   it translucent to blur.
-///
-/// On Windows 11, light-theme Acrylic uses Microsoft's WinUI 3 light recipes (`#FCFCFC` /
-/// `#F3F3F3`), which are designed for dark text chosen from the active theme.
-///
-/// ```no_run
-/// use rune::{Color, El, SystemMaterial, el};
-///
-/// // No fill: platform material alone (self-tinted Acrylic on Windows 11).
-/// let _pill: El = el().size(220.0, 48.0).radius(24.0).system_material(SystemMaterial::Popover);
-///
-/// // Translucent fill: tinted over the live blur.
-/// let _tinted: El = el().w(240.0).h_full()
-///     .fill(Color::BLACK.alpha(0.35))
-///     .system_material(SystemMaterial::Sidebar);
-///
-/// // Opaque fill: stays solid and unblurred on Windows/Wayland (no material requested).
-/// let _solid: El = el().w_full().h(48.0).fill(Color::WHITE).system_material(SystemMaterial::Sidebar);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum SystemMaterial {
-    /// Liquid Glass (`NSGlassEffectView`, regular style) on macOS 26 and later; the popover
-    /// material on earlier macOS.
-    Glass,
-    /// The popover vibrancy material (`NSVisualEffectView`, `.popover`, behind window, always
-    /// active).
-    Popover,
-    /// The sidebar vibrancy material (`NSVisualEffectView`, `.sidebar`, behind window,
-    /// following the window's active state: vibrant while active and flat when inactive,
-    /// matching Finder and Mail sidebars). Kept as `.sidebar` in legacy mode and before
-    /// macOS 26.
-    Sidebar,
-    /// Tunable behind-window blur (`CABackdropLayer` + `CAFilter` on macOS when built with
-    /// the opt-in `macos-backdrop` feature, not disabled via `RUNE_MACOS_BACKDROP=off` or
-    /// `RUNE_SYSTEM_MATERIAL=legacy`, and backed by runtime QuartzCore classes). Tune blur
-    /// radius, saturation, brightness, lift, highlights, and shadows via [`MaterialParams`].
-    ///
-    /// Falls back cleanly to [`SystemMaterial::Popover`] on macOS when `macos-backdrop` is
-    /// disabled, opted out, in legacy mode, or unavailable at runtime. Maps to chromatic
-    /// Acrylic on Windows 11 (`windows-system-material`) and uses standard platform fallback
-    /// everywhere else.
-    Backdrop,
-}
+pub use rune_el::system_material::{MAX_NATIVE_MATERIALS, SystemMaterial};
+pub(crate) use rune_el::system_material::MAX_NATIVE_MATERIALS_CAP;
 
-/// Default native material views per window. Elements past the window's limit draw their
-/// fallback instead; raise or lower the per-window cap (up to 64) with
-/// [`App::max_native_materials`](crate::App::max_native_materials).
-pub const MAX_NATIVE_MATERIALS: usize = 4;
+pub use rune_el::runtime_pods::system_material::MaterialDraw;
+pub(crate) use rune_el::runtime_pods::system_material::{
+    WAYLAND_BLUR_MIN_OPACITY, WaylandMaterialBlur, clamp_radius,
+    fallback_fill, fallback_notice,
+};
 
-/// Hard upper bound on per-window native material views so a large configured limit cannot
-/// exhaust AppKit backdrop surfaces.
-pub(crate) const MAX_NATIVE_MATERIALS_CAP: usize = 64;
-
-/// Minimum effective element opacity required to remain in a Wayland compositor blur region.
-/// Wayland blur protocols (`ext_background_effect_v1`, `org_kde_kwin_blur`) have no opacity
-/// parameter, so dropping an element below 0.10 prevents a full-strength blur ghost during
-/// exit fades.
-pub(crate) const WAYLAND_BLUR_MIN_OPACITY: f32 = 0.10;
-
-/// Per-frame physical-pixel geometry and ancestor clip for one `El::system_material` element
-/// participating in Wayland compositor blur (`platform::wayland::backdrop`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct WaylandMaterialBlur {
-    pub rect: [f32; 4],
-    pub radius: f32,
-    pub clip: [f32; 4],
-    pub opacity: f32,
-}
-
-/// Clamp a configured per-window native material cap to the internal ceiling.
-pub(crate) fn clamp_max_native_materials(max: usize) -> usize {
-    max.min(MAX_NATIVE_MATERIALS_CAP)
-}
-
-/// One-time stderr notice when visible `El::system_material` elements exceed the per-window cap.
-pub(crate) fn fallback_notice(fallen: usize, total: usize, limit: usize) -> String {
-    let first = limit + 1;
-    if fallen == 1 {
-        format!(
-            "rune: native system material {first} of {total} exceeded limit {limit} and fell back to its fill (raise with App::max_native_materials)"
-        )
-    } else {
-        format!(
-            "rune: {fallen} of {total} native system materials ({first}..={total}) exceeded limit {limit} and fell back to their fill (raise with App::max_native_materials)"
-        )
-    }
-}
-
-/// One visible [`El::system_material`](crate::El::system_material) element as built this frame,
-/// in paint order and in the window's physical pixels (divide by the window scale for points).
-///
-/// On macOS Rune hosts a native material view for each of these. Elsewhere Rune draws the
-/// element's fallback fill and nothing more, but the rects are still collected, so an app can
-/// drive its own backdrop (a companion window or composition visual) under them with
-/// [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials) or
-/// [`Runtime::system_materials`](crate::Runtime::system_materials). Only elements within the
-/// window's native material limit ([`App::max_native_materials`](crate::App::max_native_materials))
-/// are listed. Read-only: Rune builds these, apps don't.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct MaterialDraw {
-    /// The element's identity, stable across frames while it stays mounted.
-    pub id: NodeId,
-    /// The element's [`SystemMaterial`].
-    pub material: SystemMaterial,
-    /// x, y, width, height from the window's top left, in physical pixels. The element's whole
-    /// rect: clipping by a scroll view or a clipping ancestor is not applied, so a backdrop
-    /// that must stop at a clip edge has to clip itself.
-    pub rect: [f32; 4],
-    /// Corner radius in physical pixels (the largest corner), already clamped to half the
-    /// shorter side.
-    pub radius: f32,
-    /// Continuous corners (`El::continuous_corners`).
-    pub continuous: bool,
-    /// The element's effective opacity, ancestors included.
-    pub opacity: f32,
-    /// Per-element appearance overrides set by [`El::system_material_with`](crate::El::system_material_with).
-    pub(crate) params: MaterialParams,
-}
-
-impl MaterialDraw {
-    /// The element's frame (x, y, width, height from the window's top left) and corner radius
-    /// in window points, given the window scale ([`MaterialFrame::scale`]).
-    pub fn points(&self, scale: f32) -> ([f64; 4], f64) {
-        let s = f64::from(scale.max(1e-3));
-        (self.rect.map(|v| f64::from(v) / s), f64::from(self.radius) / s)
-    }
-
-    /// Per-element appearance overrides set by
-    /// [`El::system_material_with`](crate::El::system_material_with), or [`MaterialParams::new`]
-    /// when built with [`El::system_material`](crate::El::system_material).
-    pub const fn params(&self) -> MaterialParams { self.params }
-}
-
-/// One presented frame's [`MaterialDraw`]s and the window scale they are measured at, as
-/// [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials) hears it.
-#[derive(Clone, Copy, Debug)]
-pub struct MaterialFrame<'a> {
-    draws: &'a [MaterialDraw],
-    scale: f32,
-}
-
-impl<'a> MaterialFrame<'a> {
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn new(draws: &'a [MaterialDraw], scale: f32) -> Self { Self { draws, scale } }
-
-    /// The frame's material elements in paint order, in physical pixels; empty when none are
-    /// visible.
-    pub fn draws(&self) -> &'a [MaterialDraw] { self.draws }
-
-    /// Physical pixels per window point (the window's scale, before the view's zoom).
-    pub fn scale(&self) -> f32 { self.scale }
-}
-
-impl<S: 'static> crate::Runtime<S> {
-    /// The visible [`El::system_material`](crate::El::system_material) elements of the last
-    /// built frame, in paint order and physical pixels ([`MaterialDraw`]), for an app that
-    /// drives its own backdrop under them where Rune hosts no native material. A window can
-    /// read them from `App::on_frame_drawn`; an overlay hears each frame's just before it
-    /// presents through [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials).
-    ///
-    /// ```
-    /// # use rune::{Env, Runtime, SystemMaterial, el};
-    /// let view = |_: &(), _: &mut rune::Cx<()>| el().size(100.0, 40.0).radius(20.0).system_material(SystemMaterial::Glass);
-    /// let mut rt = Runtime::new((), view, (100.0, 40.0), Env::default());
-    /// rt.frame(0.0);
-    /// let draw = rt.system_materials()[0];
-    /// assert_eq!(draw.points(rt.window_scale()), ([0.0, 0.0, 100.0, 40.0], 20.0));
-    /// ```
-    pub fn system_materials(&self) -> &[MaterialDraw] { self.core().system_materials() }
-}
+pub use crate::app::shell_hooks::MaterialFrame;
 
 /// The native material draws and window backing scale to hand to the platform material host.
 /// `MaterialDraw` rects and radii are in physical device pixels, while native material views
@@ -274,8 +109,8 @@ pub(crate) fn assign(views: &[(SystemMaterial, Option<NodeId>)], draws: &[(Syste
 /// Core Animation `zPosition` for the drawn UI layer (`CAMetalLayer` on Metal or
 /// `CoreAnimationSink`'s `CALayer` on CPU) so it always composites above `RuneMaterialHost`
 /// (`0.0`) and below `DotCycleLayers` (`1.5`) and `RuneNativeViewHost` (`2.0`).
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-pub(crate) const CONTENT_LAYER_Z_POSITION: f64 = 1.0;
+#[allow(unused_imports)]
+pub(crate) use crate::app::shell_hooks::CONTENT_LAYER_Z_POSITION;
 
 /// Outcome of reconciling macOS native `El::system_material` views on a CPU-rendered (`CALayer`)
 /// window (`CpuFirst::Only` or no-Metal fallback).
@@ -445,11 +280,44 @@ pub(crate) fn materials_require_sync(
     mode == Mode::Unsynced || !has_host || static_frames < STATIC_SETTLE_FRAMES
 }
 
+/// Quiet-path companion to [`materials_require_sync`] for `Gate::QuietTimer` / `quiet_tick`.
+/// When `ignore_live_resize` is `false`, delegates to [`materials_require_sync`]. When `true`
+/// (non-resize ticks during macOS live resize), ignores `PresentFlag::live` alone while still
+/// requiring a synchronous draw for non-live window transactions, `Mode::Unsynced`, pending
+/// unmount hides, missing host views, or any mismatch against the current draws.
+#[cfg_attr(not(any(test, all(target_os = "macos", feature = "desktop-shell"))), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn materials_require_quiet_sync(
+    mode: Mode,
+    active: bool,
+    has_host: bool,
+    has_shown: bool,
+    static_frames: u8,
+    flag: PresentFlag,
+    draws_match: bool,
+    ignore_live_resize: bool,
+) -> bool {
+    if !ignore_live_resize {
+        return materials_require_sync(mode, active, has_host, has_shown, static_frames, flag);
+    }
+    if flag.has_non_live_window_transaction() {
+        return true;
+    }
+    if !active {
+        return has_shown;
+    }
+    mode == Mode::Unsynced || !has_host || !draws_match
+}
+
 /// The Metal layer's `presentsWithTransaction`, which native materials, a moving window frame,
 /// a live resize, a synchronous non-live resize (such as macOS zoom / un-zoom animations), and a
 /// newly created window's order-in launch frame all need. One owner, so none turns it off under
 /// another.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) use crate::window::shell_hooks::PresentFlag;
+
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PresentFlag {
     moving: bool,
@@ -462,11 +330,18 @@ pub(crate) struct PresentFlag {
     written: bool,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+#[allow(dead_code)]
 impl PresentFlag {
     /// Whether the layer presents with transactions.
     pub(crate) fn written(&self) -> bool {
         self.written
+    }
+
+    /// Whether a non-live-resize window transaction owner (`moving`, `launch`, or `sync_resize`)
+    /// currently holds `presentsWithTransaction` open.
+    pub(crate) fn has_non_live_window_transaction(&self) -> bool {
+        self.moving || self.launch || self.sync_resize
     }
 
     /// A window frame animation started or stopped. The value to write, when it changed.
@@ -536,46 +411,73 @@ impl PresentFlag {
     }
 }
 
-/// One corner radius for a rect: native materials take a single radius, so this uses the
-/// largest corner, clamped to half the shorter side as Rune's own rounded rects are.
-pub(crate) fn clamp_radius(radii: [f32; 4], width: f32, height: f32) -> f32 {
-    radii.into_iter().fold(0.0f32, f32::max).min(width.min(height) * 0.5).max(0.0)
+/// Deferred end-of-turn `CATransaction::flush` state for non-resize transactional presents on macOS.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DeferredTxFlush {
+    #[default]
+    Idle,
+    Armed,
 }
 
-/// What a material element paints in Rune's own surface when no native view backs it: its
-/// fill, or a neutral tint close to the material's average look when it has none.
-pub(crate) fn fallback_fill(fill: Color, dark: bool) -> Color {
-    if fill.a > 0.0 { return fill; }
-    if dark { Color { r: 0.16, g: 0.16, b: 0.17, a: 0.94 } } else { Color { r: 0.96, g: 0.96, b: 0.97, a: 0.94 } }
+/// Lifecycle inputs driving [`DeferredTxFlush::step`].
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredTxFlushEvent {
+    Presented {
+        transactional: bool,
+        resizing: bool,
+        launch_waiting: bool,
+    },
+    TurnEnding,
+    Reset,
+}
+
+/// Side effect returned by [`DeferredTxFlush::step`].
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredTxFlushEffect {
+    Flush,
+}
+
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+impl DeferredTxFlush {
+    pub(crate) fn step(&mut self, event: DeferredTxFlushEvent) -> Option<DeferredTxFlushEffect> {
+        match (*self, event) {
+            (_, DeferredTxFlushEvent::Reset) => {
+                *self = Self::Idle;
+                None
+            }
+            (
+                _,
+                DeferredTxFlushEvent::Presented {
+                    transactional,
+                    resizing,
+                    launch_waiting,
+                },
+            ) => {
+                if transactional && !resizing && !launch_waiting {
+                    *self = Self::Armed;
+                } else if resizing || launch_waiting {
+                    *self = Self::Idle;
+                }
+                None
+            }
+            (Self::Armed, DeferredTxFlushEvent::TurnEnding) => {
+                *self = Self::Idle;
+                Some(DeferredTxFlushEffect::Flush)
+            }
+            (Self::Idle, DeferredTxFlushEvent::TurnEnding) => None,
+        }
+    }
 }
 
 /// How the shell hosts materials, from `RUNE_SYSTEM_MATERIAL`: unset for native views synced
 /// with the drawable; `legacy` forces the pre-26 `NSVisualEffectView` path; `unsynced` moves
 /// native views outside the drawable's transaction (to compare); `off` draws the fallback.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Mode {
-    #[default]
-    Synced,
-    Legacy,
-    Unsynced,
-    Off,
-}
+pub(crate) use crate::app::shell_hooks::MaterialMode as Mode;
 
 impl Mode {
-    pub(crate) fn parse(value: Option<&str>) -> Mode {
-        match value.map(str::trim) {
-            Some("legacy") => Mode::Legacy,
-            Some("unsynced") => Mode::Unsynced,
-            Some("off" | "0") => Mode::Off,
-            _ => Mode::Synced,
-        }
-    }
-
-    #[cfg_attr(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"), all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    pub(crate) fn from_env() -> Mode {
-        Mode::parse(rune_core::env::var("RUNE_SYSTEM_MATERIAL").as_deref())
-    }
-
     /// Resolves which native material backs `material` given whether `NSGlassEffectView` and
     /// opt-in `SystemMaterial::Backdrop` (`macos-backdrop`) are available: `Glass` falls back
     /// to `Popover` before macOS 26 and in legacy mode; `Backdrop` falls back to `Popover` when
@@ -640,4 +542,99 @@ pub(crate) fn backdrop_available(
     runtime_classes_present: bool,
 ) -> bool {
     feature_enabled && backdrop_env_enabled(env_value) && runtime_classes_present
+}
+
+#[cfg(target_os = "macos")]
+impl crate::window::shell_hooks::MaterialsHost for macos::Materials {
+    fn present_flag(&self) -> std::rc::Rc<std::cell::Cell<PresentFlag>> {
+        macos::Materials::present_flag(self)
+    }
+
+    fn native(&self) -> bool {
+        macos::Materials::native(self)
+    }
+
+    fn requires_sync(&self) -> bool {
+        macos::Materials::requires_sync(self)
+    }
+
+    fn requires_quiet_sync(
+        &self,
+        draws: &[MaterialDraw],
+        scale: f32,
+        ignore_live_resize: bool,
+    ) -> bool {
+        macos::Materials::requires_quiet_sync(self, draws, scale, ignore_live_resize)
+    }
+
+    fn note_frame_presented(&mut self, transactional: bool, resizing: bool, launch_waiting: bool) {
+        macos::Materials::note_frame_presented(self, transactional, resizing, launch_waiting);
+    }
+
+    fn reset_tx_flush(&mut self) {
+        macos::Materials::reset_tx_flush(self);
+    }
+
+    fn flush_pending_turn_transaction(&mut self) {
+        macos::Materials::flush_pending_turn_transaction(self);
+    }
+
+    fn presents_with_transaction(&self) -> bool {
+        macos::Materials::presents_with_transaction(self)
+    }
+
+    fn presents_plainly(&self) -> bool {
+        macos::Materials::presents_plainly(self)
+    }
+
+    fn set_moving(&mut self, surface: &rune_gpu::Surface<'_>, on: bool) {
+        macos::Materials::set_moving(self, surface, on);
+    }
+
+    fn set_launch(&mut self, surface: &rune_gpu::Surface<'_>, on: bool) {
+        macos::Materials::set_launch(self, surface, on);
+    }
+
+    fn set_live(&mut self, window: &winit::window::Window, surface: &rune_gpu::Surface<'_>, on: bool) {
+        macos::Materials::set_live(self, window, surface, on);
+    }
+
+    fn set_sync_resize(&mut self, surface: Option<&rune_gpu::Surface<'_>>, on: bool) {
+        macos::Materials::set_sync_resize(self, surface, on);
+    }
+
+    fn update_cpu(
+        &mut self,
+        transparent: bool,
+        found: bool,
+        window: &winit::window::Window,
+        layer: &rune_objc::Retained<rune_objc::AnyObject>,
+    ) -> bool {
+        macos::Materials::update_cpu(self, transparent, found, window, layer)
+    }
+
+    fn update(
+        &mut self,
+        transparent: bool,
+        found: bool,
+        window: &winit::window::Window,
+        surface: &rune_gpu::Surface<'_>,
+    ) -> bool {
+        macos::Materials::update(self, transparent, found, window, surface)
+    }
+
+    fn update_draws(
+        &mut self,
+        transparent: bool,
+        draws: &[MaterialDraw],
+        scale: f32,
+        window: &winit::window::Window,
+        surface: &rune_gpu::Surface<'_>,
+    ) -> bool {
+        macos::Materials::update_draws(self, transparent, draws, scale, window, surface)
+    }
+
+    fn present(&mut self, draws: &[MaterialDraw], scale: f32, present: &mut dyn FnMut()) {
+        macos::Materials::present(self, draws, scale, present);
+    }
 }

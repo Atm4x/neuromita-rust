@@ -1,6 +1,6 @@
 //! Element-tree JSON for headless snapshots.
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 #[cfg(test)]
 use crate::runtime::Runtime;
@@ -42,7 +42,7 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
         .map(|e| {
             let secure = rt.element_is_secure(&e.path);
             let mut v = json!({
-                "path": e.path,
+                "path": &e.path,
                 "role": e.role,
                 "rect": e.rect.map(r2),
                 "opacity": (e.opacity * 1000.0).round() / 1000.0,
@@ -199,15 +199,15 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
         || rt.system_reduced_transparency()
         || rt.system_increased_contrast()
     {
-        let mut prefer = serde_json::Map::new();
+        let mut prefer = Vec::new();
         if rt.system_reduced_motion() {
-            prefer.insert("reduce_motion".into(), true.into());
+            prefer.push(("reduce_motion".into(), true.into()));
         }
         if rt.system_reduced_transparency() {
-            prefer.insert("reduce_transparency".into(), true.into());
+            prefer.push(("reduce_transparency".into(), true.into()));
         }
         if rt.system_increased_contrast() {
-            prefer.insert("increase_contrast".into(), true.into());
+            prefer.push(("increase_contrast".into(), true.into()));
         }
         tree["prefer"] = Value::Object(prefer);
     }

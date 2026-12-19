@@ -16,7 +16,7 @@ use crate::frame::surface_stats::SurfaceMeter;
 use crate::render::{Gpu, Renderer};
 use crate::runtime::Waker;
 use crate::time::Instant;
-use crate::tooling::{Args, Chrome};
+use crate::app::{Args, Chrome};
 use crate::windows::WindowOptions;
 
 pub(in crate::window) mod after_presented;
@@ -30,6 +30,8 @@ pub(in crate::window) mod gpu_loss;
 mod init;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 pub(in crate::window) mod inspect;
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+pub(crate) mod inspect_state;
 pub(in crate::window) mod lifecycle;
 pub(in crate::window) mod minimized_gpu;
 mod opacity;
@@ -38,6 +40,7 @@ pub(in crate::window) mod render;
 pub(in crate::window) mod shared;
 pub(in crate::window) mod shell_requests;
 pub(in crate::window) mod stepping;
+pub(crate) mod tooling_hooks;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 pub(in crate::window) mod window_script;
 
@@ -87,7 +90,7 @@ pub(crate) struct Host {
     pub(in crate::window) macos_window: crate::MacWindowOptions,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(in crate::window) windows_window: crate::WindowsWindowOptions,
-    #[cfg_attr(not(x11), allow(dead_code))]
+    #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), allow(dead_code))]
     pub(in crate::window) linux_window: crate::LinuxWindowOptions,
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub(in crate::window) exclude_from_capture: Option<bool>,
@@ -104,7 +107,7 @@ pub(crate) struct Host {
     /// `true` only while `Host::recreate_for_transparency` calls `try_create`, so Windows holds
     /// its cloak with DWM transitions suppressed and X11 keeps the replacement window unmapped
     /// until its first frame lands.
-    #[cfg_attr(not(any(target_os = "windows", x11)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     pub(in crate::window) recreating_for_transparency: bool,
     /// Fixed edge or corner for programmatic/content resizes (`App::resize_anchor`,
     /// `Tx::set_resize_anchor`, `WindowHandle::set_resize_anchor`), retained across recreation.
@@ -174,7 +177,7 @@ pub(crate) struct Host {
     /// Per-turn accessibility gating and `FrameStage::A11y` attribution state.
     pub(in crate::window) a11y_turn: events::A11yTurnState,
     /// Its place among the windows receiving links (`App::on_open_url`) and files (`App::on_open_files`).
-    pub(in crate::window) _incoming: crate::open_url::incoming::Listeners,
+    pub(in crate::window) _incoming: super::shell_hooks::IncomingListeners,
     pub(in crate::window) release_gpu: bool,
     pub(in crate::window) release_gpu_minimized: Option<std::time::Duration>,
     pub(in crate::window) minimized_gpu: minimized_gpu::MinimizedGpu,
@@ -211,15 +214,15 @@ pub(crate) struct Host {
     pub(in crate::window) reopen: ReopenState,
     pub(in crate::window) shared: Arc<crate::app::SharedCore>,
     pub(in crate::window) overlay_defaults: crate::overlay::OverlayDefaults,
-    pub(in crate::window) shortcuts: crate::shortcuts::Guard,
-    pub(in crate::window) menus: crate::native_menu::MenuGuard,
-    pub(in crate::window) popup: crate::popup_menu::Presenter,
-    pub(in crate::window) file_dialog: crate::file_dialog::Presenter,
+    pub(in crate::window) shortcuts: super::shell_hooks::ShortcutsGuard,
+    pub(in crate::window) menus: crate::overlay::runtime_hooks::shell_presenters::MenuGuard,
+    pub(in crate::window) popup: crate::overlay::runtime_hooks::shell_presenters::PopupMenuSlot,
+    pub(in crate::window) file_dialog: crate::overlay::runtime_hooks::shell_presenters::FileDialogSlot,
     pub(in crate::window) app: Box<dyn WindowApp>,
     /// Before `win` and `gpu`: fields drop in order, and the trace waits for the window's last
     /// present times.
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-    pub(in crate::window) trace: Option<crate::tooling::Trace>,
+    pub(in crate::window) trace: Option<tooling_hooks::TraceHandle>,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(in crate::window) trace_start: Option<Instant>,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
@@ -229,7 +232,7 @@ pub(crate) struct Host {
     pub(in crate::window) window_script: Option<window_script::WindowScript>,
     /// `--inspect-socket`: per-window synthetic pointer anchor and optional virtual clock.
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,
+    pub(in crate::window) inspect: inspect_state::HostInspectState,
     pub(in crate::window) meter: SurfaceMeter,
     /// Before `win`: drops and releases the platform hold (including Wayland `zwp_idle_inhibitor_v1`) before `Win` drops.
     pub(in crate::window) idle_inhibit: crate::platform::idle_inhibit::IdleInhibit,
@@ -272,7 +275,7 @@ pub(crate) struct Host {
     pub(in crate::window) mods: ModifiersState,
     pub(in crate::window) control_click: bool,
     pub(in crate::window) files: FileDrop,
-    pub(in crate::window) clipboard: crate::clipboard::Client,
+    pub(in crate::window) clipboard: crate::overlay::runtime_hooks::shell_presenters::ClipboardSlot,
     pub(in crate::window) frame_capture: crate::frame::capture::CaptureClient,
     pub(in crate::window) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     pub(in crate::window) secure_input: crate::input::secure_input::SecureInput,
@@ -508,14 +511,28 @@ impl Host {
             if self.trace.is_some() { return; }
             let Some(l) = self.win.as_ref() else { return };
             let hz = draw::display_hz(l).unwrap_or(60.0);
-            let rt = self.app.rt_mut();
-            let mut trace = crate::tooling::Trace::open_clock(path, rt.viewport, hz, rt.env.scale, "wall");
-            trace.all = self.args.trace_all;
             #[cfg(target_os = "macos")]
-            if let Some(log) = self.present_log.clone() && l.native.present.is_some() {
-                trace.record_presents(log, now);
-            }
-            trace.record_surface(self.meter.shared(), rt.host.app_stats);
+            let present = if l.native.present.is_some() {
+                self.present_log
+                    .clone()
+                    .map(|log| (log as Arc<dyn crate::frame::present_time::Source>, now))
+            } else {
+                None
+            };
+            let rt = self.app.rt_mut();
+            let Some(trace) = tooling_hooks::open_trace(tooling_hooks::TraceOpen {
+                path,
+                size: rt.viewport,
+                fps: hz,
+                scale: rt.env.scale,
+                all: self.args.trace_all,
+                #[cfg(target_os = "macos")]
+                present,
+                surface: self.meter.shared(),
+                app_stats: rt.host.app_stats,
+            }) else {
+                return;
+            };
             self.trace = Some(trace);
             self.trace_start = Some(now);
             rt.scene.store_mut().audit_retargets(true);
@@ -538,8 +555,8 @@ impl Host {
             let target_ms = target.zip(self.trace_start).map(|(target, start)| crate::frame::present_time::ms_since(start, target));
             // A frame count keeps the trace redrawing while idle, as below.
             let continuous = !self.idle || self.args.frames.is_some();
-            let timing = crate::tooling::FrameTiming { target_ms, drawable, continuous, hz };
-            trace.frame_timed_core(
+            let timing = tooling_hooks::TraceFrameTiming { target_ms, drawable, continuous, hz };
+            trace.frame_timed(
                 self.app.rt_mut(),
                 submitted.saturating_duration_since(self.trace_start.unwrap_or(now)).as_secs_f64() * 1000.0,
                 now.elapsed().as_secs_f64() * 1000.0,

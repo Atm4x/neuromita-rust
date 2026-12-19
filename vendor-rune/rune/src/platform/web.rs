@@ -246,6 +246,9 @@ fn cpu_first_asked() -> Option<String> {
 
 pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
     panic_hook::install();
+    ensure_target_host_hooks();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::time::install_browser_clock();
     if app.web_inline() && !app.web_document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
         let canvas_id = app.canvas_id.clone().expect("inline canvas_id");
         let window_key = app.window_key.clone().unwrap_or_else(|| canvas_id.clone());
@@ -263,8 +266,11 @@ pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
 /// `web::mount_island` is called before any `App::run`.
 pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), String> {
     panic_hook::install();
+    ensure_target_host_hooks();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::time::install_browser_clock();
     #[cfg(feature = "web-video")]
-    crate::runtime::hooks::enable_video_playback();
+    crate::render::runtime_hooks::enable_video_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
@@ -302,7 +308,7 @@ fn quitting(shared: &Arc<SharedCore>) -> Box<dyn Fn() -> bool> {
 fn spawn(mut app: PendingApp) -> Result<(), String> {
     if app.shared.quitting.load(Ordering::Acquire) { return Ok(()); }
     #[cfg(feature = "web-video")]
-    crate::runtime::hooks::enable_video_playback();
+    crate::render::runtime_hooks::enable_video_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
@@ -716,5 +722,33 @@ async fn sleep_turn(delay: Duration) {
             }
         }
     });
-    wasm_bindgen_futures::JsFuture::from(promise).await.ok();
+    rune_core::web_promise::JsFuture::from(promise).await.ok();
+}
+
+/// Publishes `rune_render`'s companion web host services and the `wasm32` callbacks in
+/// `platform::target_hooks`.
+///
+/// The companion `WebHostServices` table is published strictly before `TargetHostHooks` so no
+/// reader observes `TargetHostHooks` while `rune_render` lacks its web scope/summary hooks.
+pub(crate) fn ensure_target_host_hooks() {
+    health::ensure_web_host_services();
+    crate::platform::target_hooks::register(crate::platform::target_hooks::TargetHostHooks {
+        web_sample_primary_memory: sample_primary_memory,
+        web_sample_island_memory: sample_island_memory,
+        web_notify_opened: notify_opened,
+        web_system_hour_cycle: platform::system_hour_cycle,
+        web_preferred_languages: platform::preferred_languages,
+        web_object_url: platform::object_url,
+        web_revoke_url: platform::revoke_url,
+        web_set_cursor: platform::set_cursor,
+        web_push_owned_scopes: health::push_owned_scopes,
+        web_device_summary: health::summary,
+        web_restore_webgpu: health::restore_webgpu,
+        web_current_url: current_url,
+        web_push_url_resolved: push_url_resolved,
+        web_replace_url_resolved: replace_url_resolved,
+        web_safe_area: safe_area,
+        web_hover_none: hover_none,
+        web_touch_controls: touch_controls,
+    });
 }

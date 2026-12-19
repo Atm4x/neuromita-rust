@@ -68,7 +68,8 @@ fn zero_atlas_rasterization_and_geometry_hit_clip_rounded_parity() {
                 text_input(&s.edit, TextStyle::new(14.0, 400.0))
                     .key("editor")
                     .size(200.0, 32.0)
-                    .fill(Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 }),
+                    .fill(Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 })
+                    .on_edit(|st: &mut State| &mut st.edit),
             )
             .child(
                 col()
@@ -119,6 +120,13 @@ fn zero_atlas_rasterization_and_geometry_hit_clip_rounded_parity() {
     assert_eq!(elem_geom(&rt_step), elem_geom(&rt_snap), "element geometry must match frame_snapshot");
     assert_eq!(rt_step.ime_area(), rt_snap.ime_area(), "ime_area must match frame_snapshot");
     assert!(rt_step.ime_area().is_some(), "focused input must publish ime_area");
+    assert_eq!(drawn_step.get(), drawn_snap.get(), "on_drawn_layout must match frame_snapshot on initial frame");
+    assert_eq!(vis_step.get(), vis_snap.get(), "on_visible must match frame_snapshot on initial frame");
+    // `report_drawn` and `report_visible` enqueue reports at the end of `step_motion` for the next frame.
+    assert!(rt_step.step_headless(0.0), "observer delivery step_headless must report changed");
+    let _ = rt_snap.frame_snapshot(0.0);
+    assert_eq!(rt_step.core().text.atlas.rasterized(), 0, "step_headless must not rasterize glyphs");
+    assert!(rt_step.core().instances.is_empty(), "step_headless must emit zero GPU instances");
     assert_eq!(drawn_step.get(), drawn_snap.get(), "on_drawn_layout must match frame_snapshot");
     assert!(drawn_step.get().is_some(), "on_drawn_layout must fire during step_headless");
     assert_eq!(vis_step.get(), vis_snap.get(), "on_visible must match frame_snapshot");
@@ -307,6 +315,9 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
     let mut fresh = Runtime::new(State { count: 0 }, view, (220.0, 120.0), Env::new(true, 1.0));
 
     assert!(!rt.frame(0.0));
+    // Prime `fresh` with the same initial `count = 0` frame so both runtimes share identical
+    // glyph-atlas allocation history before comparing rebuilt GPU instances for `count = 42`.
+    assert!(!fresh.frame(0.0));
     assert!(!rt.core().instances.is_empty());
     assert!(!rt.core().paint.keep.off_once);
     assert!(!rt.core().paint.fast.headless_geom_only);
@@ -329,8 +340,14 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
     assert_eq!(instance_bytes(&rt.core().instances), gpu_bytes0);
 
     // Mutating step_headless runs geometry-only build(), invalidating PaintKeep for GPU recovery.
-    rt.update(|s, _| s.count = 42);
-    fresh.update(|s, _| s.count = 42);
+    rt.update(|s, tx| {
+        s.count = 42;
+        tx.instant();
+    });
+    fresh.update(|s, tx| {
+        s.count = 42;
+        tx.instant();
+    });
     assert!(rt.step_headless(DT));
     assert!(rt.core().instances.is_empty());
     assert!(rt.core().paint.keep.off_once);
@@ -351,9 +368,9 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
 
 #[test]
 fn same_size_pixels_set_triggers_rebuild_after_step_headless_and_frame_snapshot() {
-    let red = vec![255u8, 0, 0, 255].repeat(16);
-    let green = vec![0u8, 255, 0, 255].repeat(16);
-    let blue = vec![0u8, 0, 255, 255].repeat(16);
+    let red = [255u8, 0, 0, 255].repeat(16);
+    let green = [0u8, 255, 0, 255].repeat(16);
+    let blue = [0u8, 0, 255, 255].repeat(16);
     let pixels = Pixels::from_rgba(4, 4, red);
 
     let mut rt = Runtime::new(

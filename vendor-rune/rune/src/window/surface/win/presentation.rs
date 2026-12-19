@@ -100,7 +100,7 @@ impl Win {
 
     /// Maps an X11 replacement window that was kept hidden across runtime transparency recreation
     /// until its first frame presented (or its fallback deadline elapsed).
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     pub(in crate::window) fn reveal_x11_pending(&self) {
         let Some(pending) = self.native.x11_pending_show.take() else {
             return;
@@ -126,7 +126,7 @@ impl Win {
     }
 
     /// Maps a deferred X11 replacement window if `now` reached its first-frame fallback deadline.
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     pub(in crate::window) fn lift_x11_cloak_if_due(&self, now: Instant) {
         if self
             .native
@@ -140,7 +140,7 @@ impl Win {
 
     /// Records a successfully presented GPU frame and maps any deferred X11 replacement window.
     pub(in crate::window) fn note_gpu_frame_presented(&self) {
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         self.reveal_x11_pending();
         crate::window::frame_presented();
         crate::render::gpu_events::presented();
@@ -150,21 +150,21 @@ impl Win {
     pub(in crate::window) fn cloak_deadline(&self) -> Option<Instant> {
         #[cfg(target_os = "windows")]
         return self.native.cloak.deadline();
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         return self
             .native
             .x11_pending_show
             .get()
             .map(|pending| pending.deadline);
-        #[cfg(not(any(target_os = "windows", x11)))]
+        #[cfg(not(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))))]
         None
     }
 
     pub(in crate::window) fn hide(&self) {
         #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
         {
-            crate::file_dialog::window_focus(&self.window, false);
-            crate::file_dialog::window_hidden(&self.window);
+            crate::overlay::runtime_hooks::shell_presenters::file_dialog_window_focus(&self.window, false);
+            crate::overlay::runtime_hooks::shell_presenters::file_dialog_window_hidden(&self.window);
         }
         #[cfg(target_os = "macos")]
         self.native.attention.cancel();
@@ -187,7 +187,7 @@ impl Win {
             )
         ))]
         self.reset_frame_cap();
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         self.native.x11_pending_show.set(None);
         self.window.set_visible(false);
         // Hidden before its frame: the next show cloaks it again.

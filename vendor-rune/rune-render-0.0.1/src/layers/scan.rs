@@ -4,8 +4,23 @@ use std::num::NonZeroU8;
 
 use super::*;
 
-mod keep;
-mod reuse;
+pub(crate) mod keep;
+pub(crate) mod reuse;
+
+/// Whether `i` is a `Kind::Layer` record requiring `LAYER_SHADER_EFFECTS_HOOK` (blur, mask,
+/// motion blur, scroll-fade blur, drop shadow, circular cutout, affine, or perspective).
+#[inline]
+pub(super) fn instance_needs_layer_shaders(i: &Instance) -> bool {
+    i.kind() == Some(Kind::Layer)
+        && (layer_blur::sigma(i.params[2]) > 0.0
+            || i.params[3] == LAYER_MASK_PARAM
+            || i.params[3] == LAYER_MOTION_BLUR_PARAM
+            || i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
+            || i.params[3] == LAYER_DROP_SHADOW_PARAM
+            || (i.params[3] != 1.0 && i.radii != [0.0; 4])
+            || i.is_affine_layer()
+            || i.is_perspective_layer())
+}
 
 /// Content fingerprint of an uncached isolated layer's encoded offscreen target.
 ///
@@ -66,6 +81,13 @@ pub struct PlanGuard {
     surface_hash: [u64; 2],
 }
 
+impl PlanGuard {
+    #[inline]
+    pub(super) fn matches_ignoring_viewport(self, other: Self) -> bool {
+        Self { viewport: other.viewport, ..self } == other
+    }
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(std::mem::size_of::<PlanGuard>() <= 72);
@@ -108,10 +130,10 @@ fn element_shader_eq(
             .all(|(x, y)| x.map(f32::to_bits) == y.map(f32::to_bits))
 }
 
-impl Renderer {
+impl LayersScanFxExt for crate::Renderer {
     /// Syncs per-frame shader, mask, motion-blur, scroll-fade-blur, and backdrop-filter slices
     /// into `self.layers`, skipping any slice whose pending records already match.
-    pub fn sync_effect_slices(
+    fn sync_effect_slices(
         &mut self,
         shaders: &[element_shader::ElementShaderDraw],
         masks: &[mask::LayerMaskDraw],
@@ -151,7 +173,7 @@ impl Renderer {
         }
     }
 
-    pub fn layer_plan_guard(&self, instance_len: usize, viewport: (u32, u32)) -> PlanGuard {
+    fn layer_plan_guard(&self, instance_len: usize, viewport: (u32, u32)) -> PlanGuard {
         let lost_gen = self
             .uploads
             .staging
@@ -160,7 +182,42 @@ impl Renderer {
         self.layer_plan_guard_with_lost(instance_len, viewport, lost_gen)
     }
 
-    pub(super) fn layer_plan_guard_with_lost(
+    /// Scans one instance into `self.layers.plan`, registering `LAYER_EFFECTS_HOOK` (or
+    /// `LAYER_SHADER_EFFECTS_HOOK` for shader-backed layers) when a `Kind::Layer` is pushed.
+    fn scan_layer_instance(
+        &mut self,
+        index: usize,
+        i: &Instance,
+        viewport: (u32, u32),
+        record_top_scopes: bool,
+    ) {
+        self.scan_layer_instance_impl::<true>(index, i, viewport, record_top_scopes);
+    }
+
+    /// Internal non-registering form called from `prepare_layers_inner_impl` (already behind
+    /// `LAYER_EFFECTS_HOOK`) so isolation-only paths never root `register_layer_effects()`.
+    fn scan_layer_instance_inner(
+        &mut self,
+        index: usize,
+        i: &Instance,
+        viewport: (u32, u32),
+        record_top_scopes: bool,
+    ) {
+        self.scan_layer_instance_impl::<false>(index, i, viewport, record_top_scopes);
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersScanFxExt {
+    fn sync_effect_slices(&mut self, p0: &[element_shader::ElementShaderDraw], p1: &[mask::LayerMaskDraw], p2: &[motion_blur::LayerMotionBlurDraw], p3: &[scroll_fade_blur::LayerScrollFadeBlurDraw], p4: &[drop_shadow::LayerDropShadowDraw], p5: &[backdrop_blur::BackdropFilterDraw]);
+    fn layer_plan_guard(&self, p0: usize, p1: (u32, u32)) -> PlanGuard;
+    fn scan_layer_instance(&mut self, p0: usize, p1: &Instance, p2: (u32, u32), p3: bool);
+    fn scan_layer_instance_inner(&mut self, p0: usize, p1: &Instance, p2: (u32, u32), p3: bool);
+}
+
+impl LayersScanSuperFxExt for crate::Renderer {
+
+    fn layer_plan_guard_with_lost(
         &self,
         instance_len: usize,
         viewport: (u32, u32),
@@ -347,8 +404,16 @@ impl Renderer {
             surface_hash: [h1, h2],
         }
     }
+}
 
-    pub fn scan_layer_instance(
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) trait LayersScanSuperFxExt {
+    fn layer_plan_guard_with_lost(&self, p0: usize, p1: (u32, u32), p2: u64) -> PlanGuard;
+}
+
+impl LayersScanPrivFxExt for crate::Renderer {
+
+    fn scan_layer_instance_impl<const REGISTER: bool>(
         &mut self,
         index: usize,
         i: &Instance,
@@ -356,9 +421,16 @@ impl Renderer {
         record_top_scopes: bool,
     ) {
         if i.kind() == Some(Kind::Layer) {
+            if REGISTER {
+                if instance_needs_layer_shaders(i) {
+                    super::hooks::register_layer_effects();
+                } else {
+                    super::hooks::register_layer_isolation();
+                }
+            }
             let parent = self.layers.stack.last().copied();
             let parent_cached_hit = parent.is_some_and(|p| self.layers.plan[p].cached_hit);
-            let opacity = i.fill[3].clamp(0.0, 1.0);
+            let opacity = super::policy::sanitize_layer_opacity(i.fill[3]);
             let empty_clip = !(i.clip[2] > i.clip[0] && i.clip[3] > i.clip[1]);
             let planned = match parent.map(|p| self.layers.plan[p].planned) {
                 _ if opacity == 0.0 || empty_clip => Planned::Hidden,
@@ -657,4 +729,9 @@ impl Renderer {
             union(&mut self.layers.plan[at].edges, [x0, y0, x1, y1]);
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersScanPrivFxExt {
+    fn scan_layer_instance_impl<const REGISTER: bool>(&mut self, p0: usize, p1: &Instance, p2: (u32, u32), p3: bool);
 }

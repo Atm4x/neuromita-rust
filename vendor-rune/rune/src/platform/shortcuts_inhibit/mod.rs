@@ -28,32 +28,15 @@ pub(crate) mod macos;
 mod wayland;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod win32;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod x11;
 
-/// Live platform status of per-window system shortcut inhibition, read via
-/// [`Cx::shortcuts_inhibit_status`](crate::Cx::shortcuts_inhibit_status).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ShortcutsInhibitStatus {
-    /// System shortcut inhibition is not currently active (not requested, window unfocused,
-    /// hidden, minimized, closed, compositor inactive, or web outside fullscreen).
-    #[default]
-    Inactive,
-    /// System shortcut inhibition is active for this focused window.
-    Active,
-    /// System shortcut inhibition requires an OS permission that is not currently granted (for
-    /// example macOS Accessibility trust). Rune checks trust without prompting.
-    PermissionRequired,
-    /// The current platform, display server, or browser does not support inhibiting system
-    /// shortcuts.
-    Unsupported,
-}
+pub use rune_core::system_prefs::ShortcutsInhibitStatus;
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 pub(crate) struct InterceptedKey {
-    pub(crate) physical: crate::PhysicalKeyCode,
+    pub(crate) physical: rune_el::shortcuts::PhysicalKeyCode,
     pub(crate) mods: crate::Mods,
     pub(crate) pressed: bool,
     pub(crate) repeat: bool,
@@ -93,7 +76,7 @@ enum PlatformGuard {
     Win32(win32::Win32Guard),
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     Wayland(wayland::WaylandGuard),
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     X11(x11::X11Guard),
 }
 
@@ -116,11 +99,6 @@ impl ShortcutsInhibit {
             guard: PlatformGuard::None,
             wake,
         }
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const fn status(&self) -> ShortcutsInhibitStatus {
-        self.state.status()
     }
 
     pub(crate) fn set_requested(
@@ -193,7 +171,7 @@ impl ShortcutsInhibit {
                     None
                 }
             },
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             PlatformGuard::X11(_) => None,
         };
         if drop_dead_guard {
@@ -295,12 +273,12 @@ fn acquire_platform(
             return wayland::WaylandGuard::acquire(window)
                 .map(|(guard, status)| (PlatformGuard::Wayland(guard), status));
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         {
             return x11::X11Guard::acquire(window)
                 .map(|(guard, status)| (PlatformGuard::X11(guard), status));
         }
-        #[cfg(not(x11))]
+        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         {
             let _ = window;
             return Err(AcquireError::Unsupported);

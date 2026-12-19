@@ -323,7 +323,7 @@ fn levels_pack_into_one_word() {
 }
 
 /// A late failure from an earlier attempt leaves the current attempt's session alone.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn a_stale_failure_leaves_the_current_session() {
     let rec = Recorder::to_file(std::env::temp_dir().join("rune-recorder-stale.m4a"));
@@ -342,7 +342,7 @@ fn a_stale_failure_leaves_the_current_session() {
 
 /// A second `stop` (or a `cancel`) while the device finishes its file changes nothing: the
 /// first `stop` gets the file. It used to mark the recorder `Failed("not recording")`.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn a_second_stop_while_the_device_finishes_changes_nothing() {
     let rec = Recorder::to_file(std::env::temp_dir().join("rune-recorder-second-stop.m4a"));
@@ -368,7 +368,7 @@ fn a_second_stop_while_the_device_finishes_changes_nothing() {
 /// Dropping the last handle on the recorder thread itself (the last handle went while it
 /// reported) disconnects its session at once instead of sending `Command::Stop` and waiting on
 /// itself.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn finishing_on_the_recorder_thread_doesnt_wait_on_itself() {
     let (session, commands) = macos::idle_session();
@@ -571,19 +571,14 @@ fn wav_files_parse_formats_and_reject_others() {
 
 /// The real backend's recorder object builds for both formats without preparing or starting
 /// it, so nothing is captured and no permission prompt appears.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
-#[allow(unsafe_code)]
 fn the_macos_recorder_builds_without_capturing() {
-    use objc2::msg_send;
-    use objc2::runtime::Bool;
     let dir = Scratch::new("macos");
     for (name, format) in [("a.m4a", RecordFormat::Aac), ("b.wav", RecordFormat::Wav)] {
         let opts = Options { format, sample_rate: 44_100, channels: 1, device_id: None, fake: None };
         let recorder = macos::make_recorder(&dir.join(name), &opts).unwrap_or_else(|e| panic!("{name}: {e}"));
-        // SAFETY: `recorder` is a live `AVAudioRecorder` returned by `make_recorder`; `isRecording` returns `BOOL`.
-        let recording: Bool = unsafe { msg_send![&*recorder, isRecording] };
-        assert!(!recording.as_bool());
+        assert!(!recorder.is_recording());
     }
     let opus_opts = Options { format: RecordFormat::OpusWebM, sample_rate: 44_100, channels: 1, device_id: None, fake: None };
     assert!(macos::make_recorder(&dir.join("c.webm"), &opus_opts).is_err());
@@ -665,4 +660,40 @@ fn interrupted_with_path_preserves_finalized_blob_url() {
     let saved = rec.stop().unwrap();
     assert_eq!(saved, Recording { path: blob, duration: 0.75 });
     assert_eq!(rec.recording(), Some(saved));
+}
+
+#[test]
+fn unplug_after_level_and_meter_guard_non_finite_and_zero_rate() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(FakeMicrophone::silence().unplug_after(bad).unplug, None, "bad={bad:?}");
+        assert_eq!(
+            FakeMicrophone::silence().unplug_after(1.5).unplug_after(bad).unplug,
+            Some(1.5),
+            "bad={bad:?}"
+        );
+    }
+    assert_eq!(FakeMicrophone::silence().unplug_after(-2.0).unplug, Some(0.0));
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let l = Level::new(bad, bad);
+        assert_eq!(l.peak_db(), meter::FLOOR_DB, "bad={bad:?}");
+        assert_eq!(l.rms_db(), meter::FLOOR_DB, "bad={bad:?}");
+        assert_eq!(l.meter(), 0.0, "bad={bad:?}");
+        assert_eq!(meter::to_meter(bad), 0.0, "bad={bad:?}");
+    }
+    assert_eq!(meter::to_meter(-60.0), 0.0);
+    assert_eq!(meter::to_meter(0.0), 1.0);
+
+    let mut m = Meter::default();
+    m.push_samples([1.0, -1.0].into_iter(), 0);
+    assert_eq!(m.level(), Level::SILENT);
+
+    m.push(0.5, 0.25, 0.01);
+    let before = m.level();
+    for bad_dt in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.01] {
+        m.push(1.0, 1.0, bad_dt);
+        assert_eq!(m.level(), before, "bad_dt={bad_dt:?}");
+    }
+    m.push_samples([1.0, 1.0].into_iter(), 0);
+    assert_eq!(m.level(), before);
 }

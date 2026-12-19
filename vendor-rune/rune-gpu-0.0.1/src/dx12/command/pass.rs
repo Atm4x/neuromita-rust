@@ -7,7 +7,7 @@
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 
-use windows_sys::Win32::Foundation::RECT;
+use rune_win32::Win32::Foundation::RECT;
 use crate::win_com::d3d12::*;
 use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
 
@@ -19,7 +19,161 @@ use crate::dx12::upload::{Dx12Buffer, Dx12Texture};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
-pub(crate) type ResolveEntry = (Dx12Texture, u32, Dx12Texture, u32, DXGI_FORMAT);
+pub(crate) struct ResolveEntry {
+    pub(crate) src: Dx12Texture,
+    pub(crate) src_mip: u32,
+    pub(crate) src_base_layer: u32,
+    pub(crate) dst: Dx12Texture,
+    pub(crate) dst_mip: u32,
+    pub(crate) dst_base_layer: u32,
+    pub(crate) layer_count: u32,
+    pub(crate) format: DXGI_FORMAT,
+}
+
+fn report_pass_error(hub: &crate::error_hub::ErrorHub, err: &Dx12Error) {
+    match err {
+        Dx12Error::OutOfMemory(msg) => hub.report_oom(msg.clone()),
+        Dx12Error::InvalidArgument(msg) => hub.report_validation(msg.clone()),
+        Dx12Error::DeviceLost(msg) => {
+            hub.mark_lost_now(types::DeviceLostReason::Unknown, msg.clone());
+        }
+        Dx12Error::MissingLibrary(_) | Dx12Error::HResult { .. } => {
+            hub.report_internal(err.to_string());
+        }
+    }
+}
+
+/// Clamps a scissor rectangle into D3D12's non-negative `i32` range without `u32` addition
+/// overflow or signed wrap-around.
+pub(crate) fn clamp_scissor_rect(x: u32, y: u32, w: u32, h: u32) -> RECT {
+    let max = i32::MAX as u32;
+    RECT {
+        left: x.min(max) as i32,
+        top: y.min(max) as i32,
+        right: x.saturating_add(w).min(max) as i32,
+        bottom: y.saturating_add(h).min(max) as i32,
+    }
+}
+
+fn validate_buffer_slice(
+    kind: &'static str,
+    gpu_va: u64,
+    buffer_size: u64,
+    offset: u64,
+    size: u64,
+) -> Result<(u64, u32), Dx12Error> {
+    if offset.checked_add(size).is_none_or(|end| end > buffer_size) {
+        return Err(Dx12Error::InvalidArgument(format!("{kind} buffer slice exceeds buffer size")));
+    }
+    let addr = gpu_va
+        .checked_add(offset)
+        .ok_or_else(|| Dx12Error::InvalidArgument(format!("{kind} buffer offset overflow")))?;
+    let size_u32 = u32::try_from(size)
+        .map_err(|_| Dx12Error::InvalidArgument(format!("{kind} buffer slice exceeds u32::MAX")))?;
+    Ok((addr, size_u32))
+}
+
+/// Validates a vertex buffer slice bounds, GPU VA addition, and `u32` view byte size.
+pub(crate) fn validate_vertex_slice(
+    gpu_va: u64,
+    buffer_size: u64,
+    offset: u64,
+    size: u64,
+) -> Result<(u64, u32), Dx12Error> {
+    validate_buffer_slice("vertex", gpu_va, buffer_size, offset, size)
+}
+
+/// Validates an index buffer slice alignment (`2` or `4` bytes), bounds, GPU VA addition, and
+/// `u32` view byte size.
+pub(crate) fn validate_index_slice(
+    gpu_va: u64,
+    buffer_size: u64,
+    format: types::IndexFormat,
+    offset: u64,
+    size: u64,
+) -> Result<(u64, u32), Dx12Error> {
+    let align = u64::from(format.byte_size());
+    if offset % align != 0 {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "index buffer offset must be {align}-byte aligned"
+        )));
+    }
+    validate_buffer_slice("index", gpu_va, buffer_size, offset, size)
+}
+
+/// Validates that a query set's count lies in `1..=QUERY_SET_MAX_QUERIES`.
+pub(crate) fn validate_query_set_count(count: u32) -> Result<(), Dx12Error> {
+    if count == 0 || count > types::QUERY_SET_MAX_QUERIES {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "query set count {count} must be in 1..={}",
+            types::QUERY_SET_MAX_QUERIES
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a timestamp write targets a `Timestamp` query set with `query_index < count`.
+pub(crate) fn validate_timestamp_write(
+    ty: types::QueryType,
+    count: u32,
+    query_index: u32,
+) -> Result<(), Dx12Error> {
+    if !matches!(ty, types::QueryType::Timestamp) {
+        return Err(Dx12Error::InvalidArgument(
+            "write_timestamp requires a Timestamp query set".into(),
+        ));
+    }
+    if query_index >= count {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "timestamp query index {query_index} out of range (count {count})"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates `resolve_query_set` range, destination usage/heap/alignment, and checked byte bounds,
+/// returning the number of queries to resolve (`range.end - range.start`).
+pub(crate) fn validate_query_resolve(
+    query_set_count: u32,
+    range: &Range<u32>,
+    dst_usage: types::BufferUsages,
+    dst_heap_type: D3D12_HEAP_TYPE,
+    dst_size: u64,
+    dst_offset: u64,
+) -> Result<u32, Dx12Error> {
+    if range.start > range.end || range.end > query_set_count {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "query resolve range {}..{} out of range (count {query_set_count})",
+            range.start, range.end
+        )));
+    }
+    if !dst_usage.contains(types::BufferUsages::QUERY_RESOLVE) {
+        return Err(Dx12Error::InvalidArgument(
+            "resolve_query_set destination buffer lacks QUERY_RESOLVE usage".into(),
+        ));
+    }
+    if dst_heap_type == D3D12_HEAP_TYPE_UPLOAD {
+        return Err(Dx12Error::InvalidArgument(
+            "resolve_query_set destination buffer cannot reside on an UPLOAD heap".into(),
+        ));
+    }
+    if dst_offset % types::QUERY_RESOLVE_BUFFER_ALIGNMENT != 0 {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "resolve_query_set destination offset {dst_offset} must be {}-byte aligned",
+            types::QUERY_RESOLVE_BUFFER_ALIGNMENT
+        )));
+    }
+    let count = range.end - range.start;
+    let bytes = u64::from(count)
+        .checked_mul(u64::from(types::QUERY_SIZE))
+        .ok_or_else(|| Dx12Error::InvalidArgument("query resolve byte length overflow".into()))?;
+    if dst_offset.checked_add(bytes).is_none_or(|end| end > dst_size) {
+        return Err(Dx12Error::InvalidArgument(
+            "resolve_query_set destination range exceeds buffer size".into(),
+        ));
+    }
+    Ok(count)
+}
 
 fn validate_indirect_range(buffer: &Dx12Buffer, offset: u64, stride: u32) -> Result<(), Dx12Error> {
     if offset % 4 != 0 {
@@ -70,7 +224,10 @@ impl RootCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink<'_>
         self.encoder.stats.commands += 1;
     }
 
-    fn prepare_bind_group(&mut self, group: &Dx12BindGroup) {
+    fn prepare_bind_group(&mut self, group: &Dx12BindGroup) -> Result<(), Dx12Error> {
+        for (tv, _) in group.views_to_bind.iter() {
+            self.encoder.record_view_use(tv)?;
+        }
         self.encoder.retained.bind_groups.push(group.clone());
         for (buf, state) in group.buffers_to_bind.iter() {
             self.encoder.queue_buffer_transition(buf, *state);
@@ -78,6 +235,7 @@ impl RootCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink<'_>
         for (tv, state) in group.views_to_bind.iter() {
             self.encoder.queue_texture_view(tv, *state);
         }
+        Ok(())
     }
 
     fn flush_barriers(&mut self) {
@@ -163,7 +321,10 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
         self.encoder.stats.commands += 1;
     }
 
-    fn prepare_bind_group(&mut self, group: &Dx12BindGroup) {
+    fn prepare_bind_group(&mut self, group: &Dx12BindGroup) -> Result<(), Dx12Error> {
+        for (tv, _) in group.views_to_bind.iter() {
+            self.encoder.record_view_use(tv)?;
+        }
         self.encoder.retained.bind_groups.push(group.clone());
         for (buf, state) in group.buffers_to_bind.iter() {
             self.encoder.queue_buffer_transition(buf, *state);
@@ -181,6 +342,7 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
                 self.uav_resources.push(tv.texture.resource.clone());
             }
         }
+        Ok(())
     }
 
     fn flush_barriers(&mut self) {
@@ -272,15 +434,20 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
-        self.encoder.graphics_state.set_immediates(offset, data);
+        if let Err(err) = self.encoder.graphics_state.try_set_immediates(offset, data) {
+            report_pass_error(&self.encoder.device.error_hub, &err);
+        }
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Dx12Buffer, offset: u64, size: u64) {
-        let Some(gpu_va) = buffer.gpu_va.checked_add(offset) else {
-            self.encoder.device.error_hub.report_validation("vertex buffer offset overflow");
-            return;
-        };
-        let size_u32 = size.min(u64::from(u32::MAX)) as u32;
+        let (gpu_va, size_u32) =
+            match validate_vertex_slice(buffer.gpu_va, buffer.size(), offset, size) {
+                Ok(v) => v,
+                Err(err) => {
+                    report_pass_error(&self.encoder.device.error_hub, &err);
+                    return;
+                }
+            };
         if let Err(err) = self.encoder.graphics_state.set_vertex_buffer(slot, gpu_va, size_u32) {
             self.encoder.device.error_hub.report_validation(err.to_string());
             return;
@@ -297,13 +464,21 @@ impl<'a> Dx12RenderPass<'a> {
         offset: u64,
         size: u64,
     ) {
+        let (gpu_va, size_u32) =
+            match validate_index_slice(buffer.gpu_va, buffer.size(), format, offset, size) {
+                Ok(v) => v,
+                Err(err) => {
+                    report_pass_error(&self.encoder.device.error_hub, &err);
+                    return;
+                }
+            };
         self.encoder
             .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
         self.encoder.flush_pending_barriers();
         self.encoder.retained.buffers.push(buffer.clone());
         let view = D3D12_INDEX_BUFFER_VIEW {
-            BufferLocation: buffer.gpu_va + offset,
-            SizeInBytes: size as u32,
+            BufferLocation: gpu_va,
+            SizeInBytes: size_u32,
             Format: match format {
                 types::IndexFormat::Uint16 => DXGI_FORMAT_R16_UINT,
                 types::IndexFormat::Uint32 => DXGI_FORMAT_R32_UINT,
@@ -328,12 +503,7 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        let r = RECT {
-            left: x as i32,
-            top: y as i32,
-            right: (x + w) as i32,
-            bottom: (y + h) as i32,
-        };
+        let r = clamp_scissor_rect(x, y, w, h);
         // SAFETY: setting scissor rect on open command list.
         unsafe { self.list().RSSetScissorRects(&[r]) };
     }
@@ -351,7 +521,7 @@ impl<'a> Dx12RenderPass<'a> {
 
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
         if let Err(err) = self.flush_before_draw([vertices.start, instances.start, 0]) {
-            self.encoder.device.error_hub.report_validation(err.to_string());
+            report_pass_error(&self.encoder.device.error_hub, &err);
             return;
         }
         // SAFETY: draw call on open command list after validated deferred state flush.
@@ -368,7 +538,7 @@ impl<'a> Dx12RenderPass<'a> {
 
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
         if let Err(err) = self.flush_before_draw([base_vertex as u32, instances.start, 0]) {
-            self.encoder.device.error_hub.report_validation(err.to_string());
+            report_pass_error(&self.encoder.device.error_hub, &err);
             return;
         }
         // SAFETY: indexed draw call on open command list after validated deferred state flush.
@@ -424,18 +594,33 @@ impl Drop for Dx12RenderPass<'_> {
             return;
         }
         let resolves = std::mem::take(&mut self.resolves);
-        for (src, src_mip, dst, dst_mip, fmt) in resolves {
-            let src_sub = src.calc_subresource(src_mip, 0);
-            let dst_sub = dst.calc_subresource(dst_mip, 0);
-            self.encoder
-                .queue_texture_subresource(&src, src_sub, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
-            self.encoder
-                .queue_texture_subresource(&dst, dst_sub, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        for entry in resolves {
+            let src_max = entry.src.array_layer_count.saturating_sub(entry.src_base_layer);
+            let dst_max = entry.dst.array_layer_count.saturating_sub(entry.dst_base_layer);
+            let count = entry.layer_count.min(src_max).min(dst_max);
+            for i in 0..count {
+                let src_sub = entry.src.calc_subresource(entry.src_mip, entry.src_base_layer + i);
+                let dst_sub = entry.dst.calc_subresource(entry.dst_mip, entry.dst_base_layer + i);
+                self.encoder
+                    .queue_texture_subresource(&entry.src, src_sub, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+                self.encoder
+                    .queue_texture_subresource(&entry.dst, dst_sub, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+            }
             self.encoder.flush_pending_barriers();
             if let Some(list) = self.encoder.list.as_ref() {
-                // SAFETY: resolving MSAA `src` into single-sample `dst` in resolve states.
-                unsafe {
-                    list.ResolveSubresource(&dst.resource, dst_sub, &src.resource, src_sub, fmt);
+                for i in 0..count {
+                    let src_sub = entry.src.calc_subresource(entry.src_mip, entry.src_base_layer + i);
+                    let dst_sub = entry.dst.calc_subresource(entry.dst_mip, entry.dst_base_layer + i);
+                    // SAFETY: resolving MSAA `src` slice into single-sample `dst` slice in resolve states.
+                    unsafe {
+                        list.ResolveSubresource(
+                            &entry.dst.resource,
+                            dst_sub,
+                            &entry.src.resource,
+                            src_sub,
+                            entry.format,
+                        );
+                    }
                 }
             }
         }
@@ -521,7 +706,9 @@ impl<'a> Dx12ComputePass<'a> {
     }
 
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
-        self.encoder.compute_state.set_immediates(offset, data);
+        if let Err(err) = self.encoder.compute_state.try_set_immediates(offset, data) {
+            report_pass_error(&self.encoder.device.error_hub, &err);
+        }
     }
 
     pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
@@ -531,7 +718,7 @@ impl<'a> Dx12ComputePass<'a> {
         }
         self.emit_inter_dispatch_uav_barriers();
         if let Err(err) = self.flush_before_dispatch([x, y, z]) {
-            self.encoder.device.error_hub.report_validation(err.to_string());
+            report_pass_error(&self.encoder.device.error_hub, &err);
             return;
         }
         // SAFETY: compute dispatch on open command list after validated deferred state flush.

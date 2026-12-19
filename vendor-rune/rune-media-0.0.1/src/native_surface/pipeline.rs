@@ -26,6 +26,8 @@ pub use external_texture::{
 };
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 pub(super) use imported::copy_slot_bytes;
+#[doc(hidden)]
+pub use imported::ImportedToken;
 pub use importer::{ImportResidency, ImportedSurface, SurfaceImporter};
 
 use super::*;

@@ -1,9 +1,16 @@
 //! Rounding to what an `Rgba16Float` texel keeps.
 
+/// Largest finite magnitude representable in IEEE-754 binary16 (`(2 - 2^-10) × 2^15`).
+pub(in super::super) const F16_MAX: f32 = 65504.0;
+
 /// What an `Rgba16Float` texel keeps of `v`, rounded toward zero (as measured on Intel and
-/// NVIDIA GPUs). Colours here stay far below half's largest value.
+/// NVIDIA GPUs). Finite magnitudes above [`F16_MAX`] saturate to `±F16_MAX`, matching F16C RTZ
+/// and [`f32_to_f16_bits_rtz`].
 #[inline]
 pub(in super::super) fn f16(v: f32) -> f32 {
+    if v.is_finite() && v.abs() > F16_MAX {
+        return F16_MAX.copysign(v);
+    }
     if v.abs() >= 6.103_515_6e-5 {
         // 10 of f32's 23 mantissa bits stay (truncated toward zero).
         return f32::from_bits(v.to_bits() & 0xffff_e000);
@@ -86,7 +93,7 @@ pub(in super::super) fn f16_bits_to_f32x4(h: [u16; 4]) -> [f32; 4] {
         // SAFETY: the CPU has F16C (checked).
         return unsafe { f16_bits_to_f32x4_f16c(h) };
     }
-    h.map(crate::render::f16_bits_to_f32)
+    h.map(rune_paint::f16_bits_to_f32)
 }
 
 /// `f16` on four values at once: F16C's conversion where the CPU has it.

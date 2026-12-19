@@ -13,7 +13,7 @@
 edition = "2024"
 name = "rune-preview"
 version = "0.0.1"
-build = false
+build = "build.rs"
 autolib = false
 autobins = false
 autoexamples = false
@@ -23,12 +23,15 @@ description = "Fixture-backed, static-first story preview bundle manifest, sanit
 readme = false
 license = "MIT"
 
+[features]
+hot = []
+
 [lib]
 name = "rune_preview"
 path = "src/lib.rs"
 
-[dependencies.serde_json]
-version = "1"
+[dependencies.rune-json]
+path = '..\rune-json'
 
 [target."cfg(unix)".dependencies.libc]
 version = "0.2.191"
@@ -68,3 +71,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

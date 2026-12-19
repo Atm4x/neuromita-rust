@@ -44,6 +44,8 @@ mod nowrap_tests;
 #[cfg(test)]
 mod piece_tests;
 #[cfg(test)]
+mod prop_wrap_evict_tests;
+#[cfg(test)]
 mod rebreak_transfer_tests;
 #[cfg(test)]
 mod rebreak_waiting_tests;
@@ -68,7 +70,9 @@ use keying::reuse_bounds;
 pub(crate) use keying::LineScan;
 pub use keying::{common_end, common_start};
 pub use lazy::AsciiLine;
-pub(crate) use lazy::Lazy;
+pub(crate) use lazy::{
+    AsciiFastBreak, FixedWrapCfg, Lazy, scan_printable_or_tab, scan_printable_or_tab_mask,
+};
 pub(crate) use types::Top2Width;
 pub use types::*;
 use types::{inside, move_line_columns, no_wrap_ranges_in, pills_in, span_boxes_in, spans_in};

@@ -1,15 +1,13 @@
 //! Offscreen deterministic frame loop, timeline resolution and `--chrome` traffic-light checks.
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-use std::sync::Arc;
-
-#[cfg(any(feature = "tooling", feature = "devtools", test))]
 use crate::time::Instant;
 
 use super::*;
 
 /// Bound on extra zero-dt layout-callback passes `--settle` runs at the capture frame.
-pub(in crate::tooling) const SETTLE_PASSES: usize = 3;
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+pub(in crate::tooling) use crate::app::headless_stepper::SETTLE_PASSES;
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/app.rs"]
@@ -41,130 +39,27 @@ mod overlay;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/plan.rs"]
 mod plan;
-#[path = "headless/rgba.rs"]
-mod rgba;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/run_pool.rs"]
 mod run_pool;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/shared.rs"]
 mod shared;
-#[cfg(not(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test)))))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/shutter.rs"]
 mod shutter;
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test))))]
+#[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
 mod shutter {
-    /// Maximum number of temporal subframes per captured frame for `--shutter` / [`Shutter`].
-    pub const MAX_SHUTTER_SAMPLES: u32 = 64;
-    /// Default film-style shutter angle in degrees (`180°`, half the frame interval).
-    pub const DEFAULT_SHUTTER_ANGLE: f64 = 180.0;
-
-    /// Temporal supersampling (motion blur) shutter configuration for headless capture and
-    /// [`super::HeadlessStepper`].
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    pub struct Shutter {
-        pub samples: u32,
-        pub angle: f64,
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn spec_shape_err(spec: &str) -> String {
-        format!("--shutter expects N or N:ANGLE (samples in 1..={MAX_SHUTTER_SAMPLES}, angle in (0, 360]): {spec}")
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn samples_parse_err(spec: &str) -> String {
-        format!("--shutter expects an integer sample count in 1..={MAX_SHUTTER_SAMPLES}, got {spec:?}")
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn angle_parse_err(spec: &str) -> String {
-        format!("--shutter angle must be a number in (0, 360] degrees, got {spec:?}")
-    }
-
-    impl Default for Shutter {
-        fn default() -> Self {
-            Self { samples: 1, angle: DEFAULT_SHUTTER_ANGLE }
-        }
-    }
-
-    impl Shutter {
-        #[inline]
-        pub const fn new(samples: u32, angle: f64) -> Self { Self { samples, angle } }
-        #[inline]
-        pub const fn samples(samples: u32) -> Self { Self { samples, angle: DEFAULT_SHUTTER_ANGLE } }
-        #[inline]
-        pub const fn is_active(self) -> bool { self.samples > 1 }
-        #[inline]
-        pub const fn exposure_fraction(self) -> f64 { self.angle / 360.0 }
-
-        pub fn validate(self) -> Result<(), String> {
-            if self.samples == 0 || self.samples > MAX_SHUTTER_SAMPLES {
-                return Err(format!("--shutter samples must be an integer in 1..={MAX_SHUTTER_SAMPLES}, got {}", self.samples));
-            }
-            if !self.angle.is_finite() || self.angle <= 0.0 || self.angle > 360.0 {
-                return Err(format!("--shutter angle must be finite in (0, 360] degrees, got {}", self.angle));
-            }
-            Ok(())
-        }
-
-        pub fn parse(spec: &str) -> Result<Self, String> {
-            let trimmed = spec.trim();
-            let (samples_str, angle_str) = match trimmed.split_once(':') {
-                Some((n, a)) => (n.trim(), Some(a.trim())),
-                None => (trimmed, None),
-            };
-            if samples_str.is_empty() { return Err(spec_shape_err(spec)); }
-            let samples = samples_str.parse::<u32>().map_err(|_| samples_parse_err(spec))?;
-            let angle = match angle_str {
-                None => DEFAULT_SHUTTER_ANGLE,
-                Some(a) if a.is_empty() || a.contains(':') => return Err(spec_shape_err(spec)),
-                Some(a) => a.parse::<f64>().map_err(|_| angle_parse_err(spec))?,
-            };
-            let shutter = Self { samples, angle };
-            shutter.validate()?;
-            Ok(shutter)
-        }
-    }
-}
-#[cfg(not(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test)))))]
-#[path = "headless/stepper.rs"]
-mod stepper;
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test))))]
-#[path = "headless/stepper"]
-mod stepper {
-    mod stub;
-    pub use stub::HeadlessStepper;
-
-    impl<S: 'static> crate::app::App<S> {
-        #[doc(hidden)]
-        #[inline]
-        pub fn headless_stepper(self, config: super::rgba::HeadlessStepperConfig) -> Result<HeadlessStepper<S>, String> {
-            HeadlessStepper::new(self, config)
-        }
-
-        #[doc(hidden)]
-        #[inline]
-        pub fn headless_stepper_with_gpu(
-            self,
-            gpu: std::sync::Arc<crate::render::Gpu>,
-            config: super::rgba::HeadlessStepperConfig,
-        ) -> Result<HeadlessStepper<S>, String> {
-            HeadlessStepper::with_gpu(self, gpu, config)
-        }
-    }
+    pub use crate::app::args::{DEFAULT_SHUTTER_ANGLE, MAX_SHUTTER_SAMPLES, Shutter};
 }
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/timeline.rs"]
 mod timeline;
-#[path = "headless/timings.rs"]
-mod timings;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/windows.rs"]
 mod windows;
+
+use crate::app::headless_stepper::{rgba, stepper, timings};
 
 pub use rgba::{HeadlessPixelFormat, HeadlessStepperConfig, LinearRgbaFrame, RgbaFrame};
 pub use shutter::{DEFAULT_SHUTTER_ANGLE, MAX_SHUTTER_SAMPLES, Shutter};
@@ -186,9 +81,10 @@ use frame::{HeadlessFrame, HeadlessLoop};
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 pub(crate) use timeline::Timeline;
 #[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(feature = "tooling", feature = "devtools", test)))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(unused_imports))]
 pub(crate) use overlay::headless_overlay_standalone;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-pub(crate) use windows::{HostedWindow, OpenedGuard};
+pub(crate) use windows::{AnyWindowSpecHeadlessExt, HostedWindow, OpenedGuard};
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 use windows::{WindowPool, await_key_in_pool, fire_in_pool};
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
@@ -197,9 +93,13 @@ use run_pool::run_headless_pool;
 #[cfg(test)]
 pub(crate) use crate::render::surface_alpha::straight_alpha;
 
+pub(crate) use crate::app::headless_stepper::HeadlessWake;
+
+// Keeps lean-build `crate::tooling::headless::*`, `HeadlessWake`, and `crate::desktop` stub
+// items marked used without touching `lib.rs`.
 #[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
-#[derive(Clone, Default)]
-pub(crate) struct HeadlessWake;
+const _: (crate::tooling::HeadlessWake, Option<&'static dyn crate::desktop::Member>) =
+    (crate::tooling::HeadlessWake, None);
 
 #[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
 #[allow(dead_code)]
@@ -290,55 +190,35 @@ pub(crate) fn headless_overlay_standalone(
 }
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-#[derive(Clone, Default)]
-pub(crate) struct HeadlessWake(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+impl crate::app::headless_stepper::HdrEncoder for hdr_encode::HdrEncodePass {
+    fn encode(
+        &self,
+        device: &rune_gpu::Device,
+        encoder: &mut rune_gpu::CommandEncoder,
+        source_view: &rune_gpu::TextureView,
+        target_view: &rune_gpu::TextureView,
+    ) {
+        hdr_encode::HdrEncodePass::encode(self, device, encoder, source_view, target_view);
+    }
+}
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-impl HeadlessWake {
-    pub(super) fn waker(&self) -> crate::runtime::Waker {
-        let inner = self.0.clone();
-        Arc::new(move || {
-            let (lock, cvar) = &*inner;
-            let Ok(mut notified) = lock.lock() else { return };
-            *notified = true;
-            drop(notified);
-            cvar.notify_one();
-        })
-    }
-
-    /// Waits up to `dur` for a wake notification, returning `true` when woken by a
-    /// notification (including one already pending) and `false` on timeout or a zero wait
-    /// with no pending notification.
-    pub(super) fn wait_timeout(&self, dur: std::time::Duration) -> bool {
-        let (lock, cvar) = &*self.0;
-        let Ok(mut notified) = lock.lock() else { return false };
-        if *notified {
-            *notified = false;
-            return true;
-        }
-        if dur.is_zero() {
-            return false;
-        }
-        let Ok((mut guard, _)) = cvar.wait_timeout(notified, dur) else { return false };
-        std::mem::replace(&mut *guard, false)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn wait_indefinitely(&self) {
-        let (lock, cvar) = &*self.0;
-        let Ok(mut notified) = lock.lock() else { return };
-        while !*notified {
-            let Ok(guard) = cvar.wait(notified) else { return };
-            notified = guard;
-        }
-        *notified = false;
-    }
+pub(super) fn make_hdr_encoder(
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    format: rune_gpu::TextureFormat,
+    encode: CaptureEncode,
+) -> Box<dyn crate::app::headless_stepper::HdrEncoder> {
+    Box::new(hdr_encode::HdrEncodePass::new(device, queue, format, encode))
 }
 
 /// Enters headless mode for `scope`, engaging process-level lazy handoff entry
 /// (`enter_if_not_yet()` + `ready_signal::run_starts`) strictly before any app factory or
 /// headless session runs so user code never touches storage before Linux `'G'`.
-#[cfg(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))]
+#[cfg(all(
+    any(not(target_arch = "wasm32"), feature = "tooling"),
+    any(feature = "tooling", all(debug_assertions, feature = "devtools"), test),
+))]
 pub(crate) fn enter_headless_scope(scope: RunScope) -> Option<HeadlessScopeGuard> {
     match scope {
         RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
@@ -389,6 +269,57 @@ fn wait_for_profiler() -> Instant {
         std::thread::sleep(wait);
     }
     crate::time::now()
+}
+
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")),
+    any(feature = "tooling", all(debug_assertions, feature = "devtools"), test),
+))]
+pub(super) fn run_headless_app(
+    main: crate::AnyWindowSpec,
+    windows: Vec<crate::AnyWindowSpec>,
+    accessory: bool,
+    multi: bool,
+    args: Args,
+    scope: RunScope,
+) -> Result<Option<&'static HeadlessRun>, StartError> {
+    struct DiscardPrewarmOnExit(bool);
+    impl Drop for DiscardPrewarmOnExit {
+        fn drop(&mut self) {
+            if self.0 {
+                crate::render::discard_prewarm();
+            }
+        }
+    }
+    let headless = enter_headless_scope(scope);
+    if !args.first_pixels {
+        crate::render::discard_prewarm();
+    }
+    let result = (|| -> Result<(), StartError> {
+        let _discard_unclaimed_prewarm = DiscardPrewarmOnExit(args.first_pixels);
+        let _opened = OpenedGuard::new();
+        if multi {
+            return try_headless_multi(main, windows, args, accessory);
+        }
+        let scale = args.scale.unwrap_or(2.0);
+        let script = try_read_script(&args).map_err(StartError::Headless)?;
+        let displays = try_desktop(&args, script.as_ref()).map_err(StartError::Headless)?.displays();
+        crate::window::displays::reset();
+        crate::window::displays::remember(&displays);
+        if args.list_windows {
+            if args.scene.is_some() {
+                list_windows_with_scene(vec![main], &args, scale)?;
+            } else {
+                println!("{}", main.key());
+            }
+            signal_process_headless_ready();
+            return Ok(());
+        }
+        main.headless(args, scale)
+    })();
+    result?;
+    signal_process_headless_ready();
+    Ok(headless.as_ref().and_then(HeadlessScopeGuard::report))
 }
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]

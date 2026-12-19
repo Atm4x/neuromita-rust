@@ -1,9 +1,9 @@
 use super::*;
 use rune_core::com::IUnknown;
 use rune_core::com::ole::IEnumFORMATETC;
-use windows_sys::Win32::Foundation::FALSE;
-use windows_sys::Win32::System::Com::DATADIR_GET;
-use windows_sys::Win32::System::Ole::ReleaseStgMedium;
+use rune_win32::Win32::Foundation::FALSE;
+use rune_win32::Win32::System::Com::DATADIR_GET;
+use rune_win32::Win32::System::Ole::ReleaseStgMedium;
 
 #[test]
 fn format_cache_reuses_entries_and_caps_at_256() {
@@ -76,7 +76,7 @@ fn drag_image_hotspot_sets_shdragimage_offset() {
     let shdi = drag_image(&img, &start, 1.0).expect("SHDRAGIMAGE");
     assert_eq!((shdi.ptOffset.x, shdi.ptOffset.y), (12, 18));
     // SAFETY: `shdi.hbmpDragImage` was created by `CreateDIBSection` above and is not handed to the shell.
-    unsafe { windows_sys::Win32::Graphics::Gdi::DeleteObject(shdi.hbmpDragImage); }
+    unsafe { rune_win32::Win32::Graphics::Gdi::DeleteObject(shdi.hbmpDragImage); }
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn query_continue_drag_records_escape_and_release_separately() {
 fn drop_source_com_identity_refcount_and_clsid_match_contract() {
     assert_eq!(
         CLSID_DRAG_DROP_HELPER,
-        Guid::from_sys(windows_sys::Win32::UI::Shell::CLSID_DragDropHelper),
+        Guid::from_sys(rune_win32::Win32::UI::Shell::CLSID_DragDropHelper),
     );
     let end = Arc::new(AtomicU8::new(SourceEnd::None as u8));
     let source = DropSourceCom::create(Arc::clone(&end));
@@ -194,11 +194,11 @@ unsafe fn read_data_object_format(data: &ComPtr<IDataObject>, fmt: u16) -> Vec<u
         assert_eq!(hr, HResult::S_OK, "GetData failed: {hr:?}");
         assert_eq!(stg.tymed, TYMED_HGLOBAL as u32);
         let h = stg.u.hGlobal;
-        let size = windows_sys::Win32::System::Memory::GlobalSize(h);
-        let ptr = windows_sys::Win32::System::Memory::GlobalLock(h);
+        let size = rune_win32::Win32::System::Memory::GlobalSize(h);
+        let ptr = rune_win32::Win32::System::Memory::GlobalLock(h);
         assert!(!ptr.is_null());
         let got = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
-        windows_sys::Win32::System::Memory::GlobalUnlock(h);
+        rune_win32::Win32::System::Memory::GlobalUnlock(h);
         ReleaseStgMedium(&mut stg);
         got
     }
@@ -247,10 +247,10 @@ fn populate_data_object_maps_html_rtf_and_plain_to_native_formats() {
         let custom_fmt = custom_format("application/x-rune-custom-drag").expect("custom format");
         assert!(formats.contains(&custom_fmt), "missing custom format in {formats:?}");
 
-        let raw_html_mime = windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
+        let raw_html_mime = rune_win32::Win32::System::DataExchange::RegisterClipboardFormatW(
             wide("text/html; charset=utf-8").as_ptr(),
         ) as u16;
-        let raw_rtf_mime = windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
+        let raw_rtf_mime = rune_win32::Win32::System::DataExchange::RegisterClipboardFormatW(
             wide("text/rtf").as_ptr(),
         ) as u16;
         assert!(!formats.contains(&raw_html_mime), "must not expose raw text/html MIME format");
@@ -399,4 +399,157 @@ fn populate_data_object_writes_native_url_formats_and_text_fallback() {
         assert!(!formats_file.contains(&url_w_format()));
         assert!(!formats_file.contains(&url_a_format()));
     }
+}
+
+fn decode_hdrop(raw: &[u8]) -> Vec<String> {
+    assert!(raw.len() >= 22, "CF_HDROP buffer too short: {}", raw.len());
+    assert_eq!(&raw[0..4], &20u32.to_le_bytes());
+    assert_eq!(&raw[16..20], &1u32.to_le_bytes());
+    let units: Vec<u16> =
+        raw[20..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let mut paths = Vec::new();
+    let mut idx = 0;
+    while idx < units.len() {
+        let end = units[idx..].iter().position(|&u| u == 0).expect("NUL-terminated CF_HDROP path");
+        if end == 0 {
+            idx += 1;
+            break;
+        }
+        paths.push(String::from_utf16_lossy(&units[idx..idx + end]));
+        idx += end + 1;
+    }
+    assert!(units[idx..].iter().all(|&u| u == 0), "trailing non-zero bytes after double-NUL");
+    paths
+}
+
+#[test]
+fn cf_hdrop_rejects_interior_nul_injection_and_skips_empty_paths() {
+    let only_invalid = DragItem::new()
+        .file("")
+        .file("\0")
+        .file("C:\\Windows\\notepad.exe\0C:\\evil\\payload.exe");
+    assert!(drop_files(&only_invalid).is_none());
+
+    let mixed = DragItem::new()
+        .file("")
+        .file("C:\\Windows\\notepad.exe\0C:\\evil\\payload.exe")
+        .file("C:/nonexistent-rune-test-a/first.txt")
+        .file(r"D:\nonexistent-rune-test-b\second.txt");
+    let expected = vec![
+        r"C:\nonexistent-rune-test-a\first.txt".to_owned(),
+        r"D:\nonexistent-rune-test-b\second.txt".to_owned(),
+    ];
+
+    let h = drop_files(&mixed).expect("valid CF_HDROP");
+    // SAFETY: `h` is a newly allocated owned `HGLOBAL` returned by `drop_files`.
+    let raw_drop = unsafe {
+        let size = rune_win32::Win32::System::Memory::GlobalSize(h);
+        let ptr = rune_win32::Win32::System::Memory::GlobalLock(h);
+        assert!(!ptr.is_null());
+        let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
+        rune_win32::Win32::System::Memory::GlobalUnlock(h);
+        rune_win32::Win32::Foundation::GlobalFree(h);
+        bytes
+    };
+    assert_eq!(decode_hdrop(&raw_drop), expected);
+
+    // SAFETY: in-process COM/OLE data object test (no window, no DoDragDrop, no clipboard).
+    unsafe {
+        let _ole = OleGuard::init().expect("OleInitialize");
+
+        let data_empty = populate_data_object(&only_invalid).expect("IDataObject");
+        let empty_fmts = enumerated_formats(&data_empty);
+        assert!(!empty_fmts.contains(&CF_HDROP));
+        assert!(!empty_fmts.contains(&CF_UNICODETEXT));
+
+        let data_mixed = populate_data_object(&mixed).expect("IDataObject");
+        assert_eq!(decode_hdrop(&read_data_object_format(&data_mixed, CF_HDROP)), expected);
+        assert_eq!(
+            crate::clipboard::windows::decode_utf16_nul(&read_data_object_format(
+                &data_mixed,
+                CF_UNICODETEXT,
+            ))
+            .as_deref(),
+            Some(r"C:\nonexistent-rune-test-a\first.txt"),
+        );
+
+        let invalid_with_url = DragItem::new()
+            .file("")
+            .file("C:\\a.txt\0C:\\evil.exe")
+            .url("https://example.com/fallback");
+        let data_url = populate_data_object(&invalid_with_url).expect("IDataObject");
+        assert_eq!(
+            crate::clipboard::windows::decode_url_w(&read_data_object_format(
+                &data_url,
+                url_w_format(),
+            ))
+            .as_deref(),
+            Some("https://example.com/fallback"),
+        );
+        assert_eq!(
+            crate::clipboard::windows::decode_utf16_nul(&read_data_object_format(
+                &data_url,
+                CF_UNICODETEXT,
+            ))
+            .as_deref(),
+            Some("https://example.com/fallback"),
+        );
+    }
+}
+
+#[test]
+fn drag_image_dib_layout_validates_dimensions_scale_and_hotspot() {
+    let bounds = [0.0, 0.0, 100.0, 40.0];
+    let press = (50.0, 60.0);
+    let centered = DragImage::png(Vec::new());
+
+    // Zero, out-of-range i32, overflowing, and > 64 MiB dimensions are rejected.
+    for (w, h) in [
+        (0, 16),
+        (16, 0),
+        (i32::MAX as u32 + 1, 1),
+        (1, i32::MAX as u32 + 1),
+        (u32::MAX, u32::MAX),
+        (65_536, 65_536),
+        (4_096, 4_097),
+    ] {
+        assert_eq!(drag_image_dib_layout(w, h, &centered, bounds, press, 1.0), None);
+    }
+
+    // Exact 64 MiB cap (4096 x 4096 x 4) succeeds with top-down negative height.
+    assert_eq!(
+        drag_image_dib_layout(4_096, 4_096, &centered, bounds, press, 1.0),
+        Some((4_096, 4_096, -4_096, MAX_DRAG_IMAGE_DIB_BYTES, (2_048, 2_048))),
+    );
+
+    // Non-finite or non-positive scales fall back to 1.0.
+    for bad_scale in [0.0, -0.0, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            drag_image_dib_layout(48, 32, &centered, bounds, press, bad_scale),
+            Some((48, 32, -32, 48 * 32 * 4, (24, 16))),
+        );
+    }
+
+    // Extreme subnormal scale producing an infinite frame falls back to a finite 0 offset.
+    assert_eq!(
+        drag_image_dib_layout(100, 100, &centered, bounds, press, f32::MIN_POSITIVE),
+        Some((100, 100, -100, 100 * 100 * 4, (0, 0))),
+    );
+
+    // Hotspots clamp to 0..=w and 0..=h, and non-finite press/size coordinates fall back to 0.
+    let out_of_bounds = DragImage::png(Vec::new()).size(48.0, 32.0).hotspot(-10.0, 200.0);
+    assert_eq!(
+        drag_image_dib_layout(48, 32, &out_of_bounds, bounds, press, 1.0),
+        Some((48, 32, -32, 48 * 32 * 4, (0, 32))),
+    );
+    let non_finite_size =
+        DragImage::png(Vec::new()).size(f32::NAN, f32::INFINITY).hotspot(10.0, 10.0);
+    assert_eq!(
+        drag_image_dib_layout(48, 32, &non_finite_size, bounds, press, 1.0),
+        Some((48, 32, -32, 48 * 32 * 4, (0, 0))),
+    );
+    assert_eq!(
+        drag_image_dib_layout(48, 32, &centered, bounds, (f32::NAN, f32::INFINITY), 1.0),
+        Some((48, 32, -32, 48 * 32 * 4, (0, 0))),
+    );
 }

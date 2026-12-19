@@ -36,11 +36,11 @@ path = "src/lib.rs"
 name = "no_allocator"
 path = "tests/no_allocator.rs"
 
-[dependencies.libc]
-version = "0.2.191"
+[dev-dependencies.rune-json]
+path = '..\rune-json'
 
-[dev-dependencies.serde_json]
-version = "1"
+[target."cfg(unix)".dependencies.libc]
+version = "0.2.191"
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -77,3 +77,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

@@ -1,6 +1,7 @@
 //! Fail-closed prefix signature and whole-frame owned-pass pyramid reuse for [`BackdropBlur`].
 
 use super::*;
+use crate::hash_bits;
 
 /// Canonicalizes `LoadOp::Clear` color channels (`-0.0 -> 0u64`, rejecting non-finite values),
 /// returning `None` for `LoadOp::Load` (`draw_over`).
@@ -32,14 +33,14 @@ fn record_visible_in_root(inst: &Instance, viewport: [u32; 2]) -> bool {
 
 #[inline]
 fn mix_u64(h1: &mut u64, h2: &mut u64, v: u64) {
-    damaged::mix_words(h1, h2, &[v as u32, (v >> 32) as u32]);
+    hash_bits::mix_words(h1, h2, &[v as u32, (v >> 32) as u32]);
 }
 
 #[inline]
 fn mix_opt_cache(h1: &mut u64, h2: &mut u64, cache: Option<(u64, u64)>) {
     match cache {
         Some((node, sig)) => {
-            damaged::mix_words(
+            hash_bits::mix_words(
                 h1,
                 h2,
                 &[
@@ -51,16 +52,16 @@ fn mix_opt_cache(h1: &mut u64, h2: &mut u64, cache: Option<(u64, u64)>) {
                 ],
             );
         }
-        None => damaged::mix_words(h1, h2, &[0]),
+        None => hash_bits::mix_words(h1, h2, &[0]),
     }
 }
 
-impl Renderer {
+impl BackdropBlurPrefixFxExt for crate::Renderer {
     /// Computes the fail-closed prefix signature covering everything rendered into the root pass
     /// up to and including the final `KIND_BACKDROP_BLUR` record of a single root-pass batch, or
     /// `None` when multi-batch, layer-hosted, custom-effect, async-pending, or unconfirmed state
     /// requires fresh pyramid encoding.
-    pub(crate) fn compute_backdrop_prefix_sig(
+    fn compute_backdrop_prefix_sig(
         &self,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -101,7 +102,7 @@ impl Renderer {
         }
 
         let prefix = &instances[..=last_at];
-        let (mut h1, mut h2) = damaged::hash_instances(prefix);
+        let (mut h1, mut h2) = hash_bits::hash_instances(prefix);
         let mut has_glyph = false;
         for (idx, inst) in prefix.iter().enumerate() {
             match inst.kind() {
@@ -114,7 +115,7 @@ impl Renderer {
                     let page_u64 = page as u64;
                     let content_ver = self.layers.page_bindings.image_content_version(page);
                     let bind_ver = self.layers.page_bindings.image_bind_version(page);
-                    damaged::mix_words(
+                    hash_bits::mix_words(
                         &mut h1,
                         &mut h2,
                         &[
@@ -137,7 +138,7 @@ impl Renderer {
         }
         let atlas_gen = if has_glyph {
             let bindings = self.layers.bindings;
-            damaged::mix_words(
+            hash_bits::mix_words(
                 &mut h1,
                 &mut h2,
                 &[
@@ -170,47 +171,47 @@ impl Renderer {
                 }
                 match lt {
                     LayerTransform::Rotate { angle, pivot } => {
-                        damaged::mix_words(
+                        hash_bits::mix_words(
                             &mut h1,
                             &mut h2,
                             &[
                                 0x5452_4e31,
-                                damaged::f32_bits(angle),
-                                damaged::f32_bits(pivot[0]),
-                                damaged::f32_bits(pivot[1]),
+                                hash_bits::f32_bits(angle),
+                                hash_bits::f32_bits(pivot[0]),
+                                hash_bits::f32_bits(pivot[1]),
                             ],
                         );
                     }
                     LayerTransform::Affine(m) => {
-                        damaged::mix_words(
+                        hash_bits::mix_words(
                             &mut h1,
                             &mut h2,
                             &[
                                 0x5452_4e32,
-                                damaged::f32_bits(m[0]),
-                                damaged::f32_bits(m[1]),
-                                damaged::f32_bits(m[2]),
-                                damaged::f32_bits(m[3]),
-                                damaged::f32_bits(m[4]),
-                                damaged::f32_bits(m[5]),
+                                hash_bits::f32_bits(m[0]),
+                                hash_bits::f32_bits(m[1]),
+                                hash_bits::f32_bits(m[2]),
+                                hash_bits::f32_bits(m[3]),
+                                hash_bits::f32_bits(m[4]),
+                                hash_bits::f32_bits(m[5]),
                             ],
                         );
                     }
                     LayerTransform::Perspective(h) => {
-                        damaged::mix_words(
+                        hash_bits::mix_words(
                             &mut h1,
                             &mut h2,
                             &[
                                 0x5452_4e33,
-                                damaged::f32_bits(h[0]),
-                                damaged::f32_bits(h[1]),
-                                damaged::f32_bits(h[2]),
-                                damaged::f32_bits(h[3]),
-                                damaged::f32_bits(h[4]),
-                                damaged::f32_bits(h[5]),
-                                damaged::f32_bits(h[6]),
-                                damaged::f32_bits(h[7]),
-                                damaged::f32_bits(h[8]),
+                                hash_bits::f32_bits(h[0]),
+                                hash_bits::f32_bits(h[1]),
+                                hash_bits::f32_bits(h[2]),
+                                hash_bits::f32_bits(h[3]),
+                                hash_bits::f32_bits(h[4]),
+                                hash_bits::f32_bits(h[5]),
+                                hash_bits::f32_bits(h[6]),
+                                hash_bits::f32_bits(h[7]),
+                                hash_bits::f32_bits(h[8]),
                             ],
                         );
                     }
@@ -224,8 +225,8 @@ impl Renderer {
                     if !draw.layer_clip.iter().all(|v| v.is_finite()) {
                         return None;
                     }
-                    let lc = damaged::f32x4_bits(draw.layer_clip);
-                    damaged::mix_words(
+                    let lc = hash_bits::f32x4_bits(draw.layer_clip);
+                    hash_bits::mix_words(
                         &mut h1,
                         &mut h2,
                         &[
@@ -250,7 +251,7 @@ impl Renderer {
                         if !hole.iter().all(|v| v.is_finite()) {
                             return None;
                         }
-                        damaged::mix_words(&mut h1, &mut h2, &damaged::f32x4_bits(*hole));
+                        hash_bits::mix_words(&mut h1, &mut h2, &hash_bits::f32x4_bits(*hole));
                     }
                     if draw.leaf_is_image {
                         let page = draw.image_page as usize;
@@ -292,12 +293,12 @@ impl Renderer {
                     mix_u64(&mut h1, &mut h2, t.identity);
                     mix_opt_cache(&mut h1, &mut h2, t.cache);
                     mix_opt_cache(&mut h1, &mut h2, cache);
-                    damaged::mix_words(
+                    hash_bits::mix_words(
                         &mut h1,
                         &mut h2,
                         &[
-                            damaged::f32_bits(t.content_size[0]),
-                            damaged::f32_bits(t.content_size[1]),
+                            hash_bits::f32_bits(t.content_size[0]),
+                            hash_bits::f32_bits(t.content_size[1]),
                         ],
                     );
                     4
@@ -310,7 +311,7 @@ impl Renderer {
                     if al.tiles.is_empty() {
                         return None;
                     }
-                    damaged::mix_words(&mut h1, &mut h2, &[0x5449_4c45, al.tiles.len() as u32]);
+                    hash_bits::mix_words(&mut h1, &mut h2, &[0x5449_4c45, al.tiles.len() as u32]);
                     for tile in &al.tiles {
                         if tile.needs_render
                             || !tile.target.encode_sync.is_confirmed()
@@ -320,8 +321,8 @@ impl Renderer {
                         {
                             return None;
                         }
-                        let tr = damaged::f32x4_bits(tile.rect);
-                        damaged::mix_words(
+                        let tr = hash_bits::f32x4_bits(tile.rect);
+                        hash_bits::mix_words(
                             &mut h1,
                             &mut h2,
                             &[
@@ -329,8 +330,8 @@ impl Renderer {
                                 tr[1],
                                 tr[2],
                                 tr[3],
-                                damaged::f32_bits(tile.target.content_size[0]),
-                                damaged::f32_bits(tile.target.content_size[1]),
+                                hash_bits::f32_bits(tile.target.content_size[0]),
+                                hash_bits::f32_bits(tile.target.content_size[1]),
                             ],
                         );
                         mix_u64(&mut h1, &mut h2, tile.target.identity);
@@ -352,21 +353,21 @@ impl Renderer {
                     if page.skip_blur && !page.encode_sync.is_confirmed() {
                         return None;
                     }
-                    damaged::mix_words(&mut h1, &mut h2, &[0x4241_544c, page_idx as u32, slot as u32]);
+                    hash_bits::mix_words(&mut h1, &mut h2, &[0x4241_544c, page_idx as u32, slot as u32]);
                     7
                 }
             };
             let is_sfb = matches!(disp, layers::Disposition::ScrollFadeBlur { .. });
             let (ef1, ef2) = self.layers.layer_effect_sig(index, l, is_sfb)?;
-            let clip_bits = damaged::f32x4_bits(l.clip);
-            let hole_bits = damaged::f32x4_bits(l.hole);
-            let rect_bits = damaged::f32x4_bits(disp.rect());
+            let clip_bits = hash_bits::f32x4_bits(l.clip);
+            let hole_bits = hash_bits::f32x4_bits(l.hole);
+            let rect_bits = hash_bits::f32x4_bits(disp.rect());
             let flags = u32::from(l.blend == Blend::PlusLighter)
                 | (u32::from(l.blend_mode.as_u8()) << 1)
                 | (u32::from(l.isolated) << 9)
                 | (u32::from(l.hw_bilinear) << 10)
                 | (u32::from(l.free) << 11);
-            damaged::mix_words(
+            hash_bits::mix_words(
                 &mut h1,
                 &mut h2,
                 &[
@@ -376,8 +377,8 @@ impl Renderer {
                     l.begin,
                     l.end,
                     flags,
-                    damaged::f32_bits(l.opacity),
-                    damaged::f32_bits(l.blur),
+                    hash_bits::f32_bits(l.opacity),
+                    hash_bits::f32_bits(l.blur),
                     rect_bits[0],
                     rect_bits[1],
                     rect_bits[2],
@@ -409,12 +410,12 @@ impl Renderer {
                 let before = s.before_instance(i);
                 if (before as usize) <= last_at {
                     prefix_surfaces = prefix_surfaces.saturating_add(1);
-                    damaged::mix_words(&mut h1, &mut h2, &[0x5355_5246, before]);
+                    hash_bits::mix_words(&mut h1, &mut h2, &[0x5355_5246, before]);
                 }
             }
             if prefix_surfaces > 0 {
                 let surface_gen = self.surface_content_gen;
-                damaged::mix_words(
+                hash_bits::mix_words(
                     &mut h1,
                     &mut h2,
                     &[0x5347_454e, prefix_surfaces, surface_gen as u32, (surface_gen >> 32) as u32],
@@ -435,8 +436,8 @@ impl Renderer {
             srgb_blend: self.srgb_blend,
             byte_source,
             fade_stops: [
-                damaged::f32_bits(self.fade_stops[0]),
-                damaged::f32_bits(self.fade_stops[1]),
+                hash_bits::f32_bits(self.fade_stops[0]),
+                hash_bits::f32_bits(self.fade_stops[1]),
             ],
             uber_key: self.uber_key,
             atlas_gen,
@@ -448,7 +449,7 @@ impl Renderer {
     /// Returns canonicalized `LoadOp::Clear` color bits iff this root pass draws the complete
     /// frame `0..self.count` into an unscaled 1-mip, 1-sample 2D target matching the viewport.
     #[inline]
-    pub(crate) fn root_pass_clear_bits(
+    fn root_pass_clear_bits(
         &self,
         view: &rune_gpu::TextureView,
         load: &rune_gpu::LoadOp<rune_gpu::Color>,
@@ -477,7 +478,7 @@ impl Renderer {
     /// Returns `Some(epoch)` when an unsplit whole-frame `ActivePass::Owned` root pass may
     /// composite every visible `KIND_BACKDROP_BLUR` record directly from the confirmed resident
     /// pyramid without splitting the render pass or running blur downsample/upsample passes.
-    pub(crate) fn whole_pass_cached_blur_epoch(
+    fn whole_pass_cached_blur_epoch(
         &self,
         view: &rune_gpu::TextureView,
         format: rune_gpu::TextureFormat,
@@ -541,11 +542,19 @@ impl Renderer {
     /// frames allocate a fresh pyramid while `encoder` remains unsubmitted, preventing out-of-order
     /// submission overwrites.
     #[inline]
-    pub(crate) fn record_backdrop_blur_read(&self, encoder: &mut rune_gpu::CommandEncoder) {
+    fn record_backdrop_blur_read(&self, encoder: &mut rune_gpu::CommandEncoder) {
         if let Some(pyr) = self.backdrop_blur.as_ref().and_then(|b| b.pyramid.as_ref()) {
             self.layers
                 .encode_tracker
                 .record_reader(encoder, std::sync::Arc::clone(&pyr.encode_sync));
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait BackdropBlurPrefixFxExt {
+    fn compute_backdrop_prefix_sig(&self, p0: &[Instance], p1: (u32, u32), p2: bool) -> Option<BackdropPrefixSig>;
+    fn root_pass_clear_bits(&self, p0: &rune_gpu::TextureView, p1: &rune_gpu::LoadOp<rune_gpu::Color>, p2: &std::ops::Range<u32>, p3: bool) -> Option<[u64; 4]>;
+    fn whole_pass_cached_blur_epoch(&self, p0: &rune_gpu::TextureView, p1: rune_gpu::TextureFormat, p2: &rune_gpu::LoadOp<rune_gpu::Color>, p3: &std::ops::Range<u32>, p4: bool) -> Option<u64>;
+    fn record_backdrop_blur_read(&self, p0: &mut rune_gpu::CommandEncoder);
 }

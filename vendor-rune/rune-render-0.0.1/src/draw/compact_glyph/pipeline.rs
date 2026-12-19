@@ -57,10 +57,17 @@ pub(super) fn try_get_cached_pipeline(
     uber_key: UberKey,
     format: rune_gpu::TextureFormat,
 ) -> Option<rune_gpu::RenderPipeline> {
-    (format != rune_gpu::TextureFormat::Rgba8Snorm)
-        .then(|| cache::for_device(device))
-        .flatten()
-        .and_then(|c| c.get_compact_glyph_pipeline(uber_key, format))
+    #[cfg(not(any(feature = "uber-shaders", test)))]
+    {
+        try_get_cached_unfaded_pipeline(device, uber_key, format)
+    }
+    #[cfg(any(feature = "uber-shaders", test))]
+    {
+        (format != rune_gpu::TextureFormat::Rgba8Snorm)
+            .then(|| cache::for_device(device))
+            .flatten()
+            .and_then(|c| c.get_compact_glyph_pipeline(uber_key, format))
+    }
 }
 
 #[inline]
@@ -141,9 +148,29 @@ pub(super) fn build_or_fallback_shaders(
     try_dxbc: impl FnOnce() -> Option<(crate::dxbc::Shaders, rune_gpu::RenderPipeline)>,
     make: impl Fn(&crate::dxbc::Shaders) -> rune_gpu::RenderPipeline,
 ) -> Option<(rune_gpu::RenderPipeline, Option<(crate::dxbc::Shaders, bool)>)> {
+    build_or_fallback_shaders_inner::<false>(
+        device, label, wgsl, cached, cached_precompiled, is_cancelled, try_dxbc, make,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_or_fallback_shaders_inner<const FLAT: bool>(
+    device: &rune_gpu::Device,
+    label: &'static str,
+    wgsl: &str,
+    cached: Option<&crate::dxbc::Shaders>,
+    cached_precompiled: bool,
+    is_cancelled: &dyn Fn() -> bool,
+    try_dxbc: impl FnOnce() -> Option<(crate::dxbc::Shaders, rune_gpu::RenderPipeline)>,
+    make: impl Fn(&crate::dxbc::Shaders) -> rune_gpu::RenderPipeline,
+) -> Option<(rune_gpu::RenderPipeline, Option<(crate::dxbc::Shaders, bool)>)> {
     let compile_wgsl = || {
         shader_check::checked_sync(device, || {
-            let shaders = crate::dxbc::Shaders::from_wgsl(device, Some(label), wgsl);
+            let shaders = if FLAT {
+                crate::dxbc::Shaders::from_flat_wgsl(device, Some(label), wgsl)
+            } else {
+                crate::dxbc::Shaders::from_wgsl(device, Some(label), wgsl)
+            };
             let pipeline = make(&shaders);
             (shaders, pipeline)
         })
@@ -194,54 +221,68 @@ pub(super) fn get_or_build_pipeline_cancellable(
     publish_cache: bool,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Option<rune_gpu::RenderPipeline> {
-    if is_cancelled() {
-        return None;
-    }
-    let device_cache = (format != rune_gpu::TextureFormat::Rgba8Snorm)
-        .then(|| cache::for_device(device))
-        .flatten();
-    if let Some(pipeline) = device_cache
-        .as_ref()
-        .and_then(|c| c.get_compact_glyph_pipeline(uber_key, format))
+    #[cfg(not(any(feature = "uber-shaders", test)))]
     {
-        return Some(pipeline);
+        get_or_build_unfaded_pipeline_cancellable(
+            device,
+            uber_key,
+            base,
+            format,
+            publish_cache,
+            is_cancelled,
+        )
     }
-    let make = |shaders: &crate::dxbc::Shaders| {
-        build_pipeline(device, &base.pipeline_layout, shaders, format)
-    };
-    let (built, created) = build_or_fallback_shaders(
-        device,
-        "compact glyph",
-        uber_wgsl::glyph_compact(),
-        base.shaders.as_ref(),
-        base.shaders_precompiled,
-        is_cancelled,
-        || {
-            #[cfg(target_os = "windows")]
-            if matches!(uber_key, UberKey::Windfoil { precompiled: true }) {
-                return crate::dxbc::glyph_compact(device, uber_wgsl::glyph_compact(), &make);
-            }
-            None
-        },
-        &make,
-    )?;
-    if is_cancelled() {
-        return None;
-    }
-    if let Some((shaders, precompiled)) = created {
-        base.shaders = Some(shaders);
-        base.shaders_precompiled = precompiled;
-    }
-    if publish_cache {
-        if let Some(c) = &device_cache {
-            if base.shaders.is_some() {
-                c.put_compact_glyph_base(uber_key, base.clone());
-            }
-            c.put_compact_glyph_pipeline(uber_key, format, built.clone());
+    #[cfg(any(feature = "uber-shaders", test))]
+    {
+        if is_cancelled() {
+            return None;
         }
-        cache::flush_pipeline_cache_async(device);
+        let device_cache = (format != rune_gpu::TextureFormat::Rgba8Snorm)
+            .then(|| cache::for_device(device))
+            .flatten();
+        if let Some(pipeline) = device_cache
+            .as_ref()
+            .and_then(|c| c.get_compact_glyph_pipeline(uber_key, format))
+        {
+            return Some(pipeline);
+        }
+        let make = |shaders: &crate::dxbc::Shaders| {
+            build_pipeline(device, &base.pipeline_layout, shaders, format)
+        };
+        let (built, created) = build_or_fallback_shaders(
+            device,
+            "compact glyph",
+            uber_wgsl::glyph_compact(),
+            base.shaders.as_ref(),
+            base.shaders_precompiled,
+            is_cancelled,
+            || {
+                #[cfg(target_os = "windows")]
+                if matches!(uber_key, UberKey::Windfoil { precompiled: true }) {
+                    return crate::dxbc::glyph_compact(device, uber_wgsl::glyph_compact(), &make);
+                }
+                None
+            },
+            &make,
+        )?;
+        if is_cancelled() {
+            return None;
+        }
+        if let Some((shaders, precompiled)) = created {
+            base.shaders = Some(shaders);
+            base.shaders_precompiled = precompiled;
+        }
+        if publish_cache {
+            if let Some(c) = &device_cache {
+                if base.shaders.is_some() {
+                    c.put_compact_glyph_base(uber_key, base.clone());
+                }
+                c.put_compact_glyph_pipeline(uber_key, format, built.clone());
+            }
+            cache::flush_pipeline_cache_async(device);
+        }
+        Some(built)
     }
-    Some(built)
 }
 
 pub(super) fn get_or_build_unfaded_pipeline(
@@ -276,7 +317,7 @@ pub(super) fn get_or_build_unfaded_pipeline_cancellable(
     let make = |shaders: &crate::dxbc::Shaders| {
         build_unfaded_pipeline(device, &base.pipeline_layout, shaders, format)
     };
-    let (built, created) = build_or_fallback_shaders(
+    let (built, created) = build_or_fallback_shaders_inner::<true>(
         device,
         "compact glyph unfaded",
         uber_wgsl::glyph_compact_unfaded(),
@@ -284,7 +325,7 @@ pub(super) fn get_or_build_unfaded_pipeline_cancellable(
         base.unfaded_shaders_precompiled,
         is_cancelled,
         || {
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
             if matches!(uber_key, UberKey::Windfoil { precompiled: true }) {
                 return crate::dxbc::glyph_compact_unfaded(
                     device,
@@ -458,7 +499,7 @@ pub(crate) fn compile_unfaded_wgsl_now(
         immediate_size: 0,
     });
     shader_check::checked_sync(device, || {
-        let sh = crate::dxbc::Shaders::from_wgsl(
+        let sh = crate::dxbc::Shaders::from_flat_wgsl(
             device,
             Some("compact glyph unfaded"),
             uber_wgsl::glyph_compact_unfaded(),
@@ -712,6 +753,17 @@ impl CompactGlyphGpu {
                 next_extra_unfaded.push((fmt, u));
             }
         }
+        let next_lcd_gray = if !self.wide_skipped.is_empty() && self.plan.has_lcd_runs() {
+            let include_primary = !matches!(lcd_pipeline, CompactLcdPipeline::Built(_));
+            let Some(grays) =
+                Self::try_collect_cached_lcd_gray(device, uber_key, primary, extra, include_primary)
+            else {
+                return false;
+            };
+            grays
+        } else {
+            Vec::new()
+        };
         let base = get_or_build_base(device, uber_key, uber_bgl);
         self.style_bgl = base.style_bgl;
         self.style_bind_group = Self::style_bind(device, &self.style_bgl, &self.style_buffer);
@@ -722,7 +774,7 @@ impl CompactGlyphGpu {
         self.extra_unfaded_pipelines = next_extra_unfaded;
         self.lcd_pipeline = lcd_pipeline;
         self.lcd_unfaded_pipeline = lcd_unfaded;
-        self.lcd_gray_pipelines.clear();
+        self.lcd_gray_pipelines = next_lcd_gray;
         true
     }
 }

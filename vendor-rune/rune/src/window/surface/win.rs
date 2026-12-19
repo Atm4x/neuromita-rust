@@ -144,7 +144,7 @@ pub(in crate::window) use super::retries::{SURFACE_TRIES, SurfaceRetries, Surfac
 /// and `window` (`HWND`).
 pub(in crate::window) struct Win {
     /// The OS accessibility adapter, which goes before the window it answers for.
-    pub(in crate::window) a11y: Option<crate::a11y::Adapter>,
+    pub(in crate::window) a11y: Option<crate::a11y_host::Adapter>,
     #[cfg_attr(
         not(any(
             target_os = "macos",
@@ -430,9 +430,9 @@ impl Win {
             (size.width, size.height),
             max_dim,
         );
-        #[cfg(x11)]
+        #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
         if size.width > 0 && size.height > 0 && size.width <= max_dim && size.height <= max_dim {
-            self.native.x11_pending_resize.clear();
+            self.clear_pending_surface_resize();
         }
         if (self.config.width, self.config.height) == (width, height) {
             return false;
@@ -599,34 +599,54 @@ impl Win {
     /// Carries out a titlebar action (`Drag` or `DoubleClick`) on the window's live native
     /// target. Adopted macOS panels drag the `NSPanel` directly and ignore `DoubleClick` so
     /// neither `miniaturize:` nor `zoom:` (nor winit's borderless `setStyleMask:` / frame
-    /// fallback) can reach winit's hidden source `NSWindow`.
-    pub(in crate::window) fn titlebar_action(&self, action: crate::runtime::TitlebarAction) {
+    /// fallback) can reach winit's hidden source `NSWindow`. Returns `true` when the action was
+    /// dispatched (`drag_window()` returned `Ok(())`, a live macOS panel ran `drag_window()`, or
+    /// `DoubleClick` executed), or `false` when the OS rejected the grab or the action was
+    /// ignored.
+    pub(in crate::window) fn titlebar_action(&self, action: crate::runtime::TitlebarAction) -> bool {
         match crate::window::chrome::titlebar_target(action, self.is_panel()) {
             crate::window::chrome::TitlebarTarget::DragPanel => {
                 #[cfg(target_os = "macos")]
-                if let Some(panel) = &self.native.panel {
-                    panel.drag_window();
+                {
+                    if let Some(panel) = &self.native.panel {
+                        // `NSPanel::drag_window` reports whether the frame moved, not whether
+                        // AppKit's tracking loop ran and consumed mouse-up; treat a live panel
+                        // drag as started.
+                        let _ = panel.drag_window();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    false
                 }
             }
             crate::window::chrome::TitlebarTarget::DragWindow => {
-                self.window.drag_window().ok();
+                self.window.drag_window().is_ok()
             }
             crate::window::chrome::TitlebarTarget::DoubleClickWindow => {
                 crate::window::chrome::titlebar_double_click(&self.window);
+                true
             }
-            crate::window::chrome::TitlebarTarget::Ignore => {}
+            crate::window::chrome::TitlebarTarget::Ignore => false,
         }
     }
 
     /// Carries out a titlebar action while fencing `TitlebarAction::DoubleClick` in `rt`'s press
     /// machine so clicks whose native timestamps precede the end of a blocking toggle (macOS
-    /// `NSWindow::zoom:`) are dropped instead of replaying queued drags and zooms.
+    /// `NSWindow::zoom:`) are dropped instead of replaying queued drags and zooms. Returns
+    /// whether the action started or executed (`false` when the OS rejected `drag_window()` or
+    /// the action was ignored).
     pub(in crate::window) fn run_titlebar_action(
         &self,
         rt: &mut crate::runtime::RuntimeCore,
         action: crate::runtime::TitlebarAction,
-    ) {
-        rt.run_titlebar_action_with(action, |a| self.titlebar_action(a));
+    ) -> bool {
+        let mut started = false;
+        rt.run_titlebar_action_with(action, |a| started = self.titlebar_action(a));
+        started
     }
 
     /// Maximizes or restores this window. Adopted macOS panels ignore it.
@@ -714,7 +734,7 @@ impl Win {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.window.drag_resize_window(edge.into()).is_ok()
+            self.window.drag_resize_window(crate::windows::resize_direction(edge)).is_ok()
         }
         #[cfg(target_os = "macos")]
         {

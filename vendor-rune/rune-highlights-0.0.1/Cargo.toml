@@ -13,13 +13,13 @@
 edition = "2024"
 name = "rune-highlights"
 version = "0.0.1"
-build = "build.rs"
+build = false
 autolib = false
 autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Pierre's Highlights (the code highlighter OpenCode's desktop app draws with): translated from WebAssembly to Rust at build time on native targets and executed natively via browser WebAssembly on wasm32."
+description = "Pierre's Highlights (the code highlighter OpenCode's desktop app draws with): pre-translated offline from WebAssembly to Rust on native targets and executed natively via browser WebAssembly on wasm32."
 readme = false
 license = "MIT AND Apache-2.0"
 
@@ -27,19 +27,11 @@ license = "MIT AND Apache-2.0"
 name = "rune_highlights"
 path = "src/lib.rs"
 
-[dependencies]
-unicode-ident = "1"
-
 [dependencies.procwatch]
 path = '..\procwatch'
 
-[build-dependencies.wasmparser]
-version = "0.239"
-features = [
-    "std",
-    "simd",
-]
-default-features = false
+[dependencies.rune-unicode]
+path = '..\rune-unicode'
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"
@@ -50,9 +42,6 @@ default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
 version = "0.2"
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen-futures]
-version = "0.4"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
 version = "0.3"
@@ -98,3 +87,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

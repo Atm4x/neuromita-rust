@@ -8,8 +8,8 @@ use core::ptr;
 use core::slice;
 
 use rune_core::com::{ComPtr, ComResult, HResult, base_from_slot, ffi_guard_or};
-use windows_sys::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
-use windows_sys::core::{BOOL, BSTR, PCWSTR};
+use rune_win32::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
+use rune_win32::core::{BOOL, BSTR, PCWSTR};
 
 use crate::{Action, ActionData, ActionRequest, Role, common_filter as filter};
 
@@ -20,8 +20,8 @@ use super::table_scroll::{
     table_headers,
 };
 use super::util::{
-    QueuedEvent, StringBuffer, element_not_available, invalid_operation, not_implemented,
-    not_supported, safe_array_from_com_slice,
+    QueuedEvent, StringBuffer, element_not_available, element_not_enabled, invalid_operation,
+    not_implemented, not_supported, safe_array_from_com_slice,
 };
 use super::wrapper::{NodeWrapper, enqueue_property_change, long_value_unchanged};
 
@@ -117,6 +117,48 @@ impl PlatformNode {
                 UIA_WindowPatternId => wrapper.is_window_pattern_supported(),
                 _ => false,
             })
+        })
+    }
+
+    pub(super) fn set_value(&self, text: String) -> ComResult<()> {
+        self.do_complex_action(move |node, target_node, target_tree| {
+            if node.is_disabled() || node.is_read_only() {
+                return Err(element_not_enabled());
+            }
+            Ok(Some(ActionRequest {
+                action: Action::SetValue,
+                target_tree,
+                target_node,
+                data: Some(ActionData::Value(text.into())),
+            }))
+        })
+    }
+
+    pub(super) fn set_range_value(&self, value: f64) -> ComResult<()> {
+        if !value.is_finite() {
+            return Err(HResult::E_INVALIDARG);
+        }
+        self.do_complex_action(|node, target_node, target_tree| {
+            if node.is_disabled() || node.is_read_only() {
+                return Err(element_not_enabled());
+            }
+            let min = node.min_numeric_value().filter(|v| v.is_finite());
+            let max = node.max_numeric_value().filter(|v| v.is_finite());
+            let out_of_range = match (min, max) {
+                (Some(lo), Some(hi)) => lo <= hi && (value < lo || value > hi),
+                (Some(lo), None) => value < lo,
+                (None, Some(hi)) => value > hi,
+                (None, None) => false,
+            };
+            if out_of_range {
+                return Err(HResult::E_INVALIDARG);
+            }
+            Ok(Some(ActionRequest {
+                action: Action::SetValue,
+                target_tree,
+                target_node,
+                data: Some(ActionData::NumericValue(value)),
+            }))
         })
     }
 }
@@ -240,7 +282,7 @@ unsafe extern "system" fn value_set_value(this: *mut c_void, value: PCWSTR) -> H
             .map_err(|_| HResult::E_INVALIDARG)?;
         // SAFETY: `this` is non-null slot 5 of a live `PlatformNodeCom`.
         unsafe { node_at_slot::<5>(&this) }
-            .do_action(move || (Action::SetValue, Some(ActionData::Value(text.into()))))
+            .set_value(text)
     })
 }
 
@@ -280,7 +322,7 @@ unsafe extern "system" fn range_set_value(this: *mut c_void, value: f64) -> HRes
     ffi_guard_or(element_not_available(), || {
         // SAFETY: `this` is non-null slot 6 of a live `PlatformNodeCom`.
         unsafe { node_at_slot::<6>(&this) }
-            .do_action(|| (Action::SetValue, Some(ActionData::NumericValue(value))))
+            .set_range_value(value)
     })
 }
 prop_getter!(range_value, 6, UIA_RangeValuePatternId, numeric_value, f64);
@@ -512,15 +554,30 @@ unsafe extern "system" fn text_get_caret_range(
     is_active: *mut BOOL,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    let body = || {
+    if !is_active.is_null() {
+        // SAFETY: COM caller guarantees non-null `is_active` is aligned and writable for `BOOL`.
+        unsafe { is_active.write(0) };
+    }
+    if !ret_val.is_null() {
+        // SAFETY: COM caller guarantees non-null `ret_val` is aligned and writable for `*mut c_void`.
+        unsafe { ret_val.write(ptr::null_mut()) };
+    }
+    if ret_val.is_null() || is_active.is_null() || this.is_null() {
+        return HResult::E_POINTER;
+    }
+    ffi_guard_or(element_not_available(), || {
         // SAFETY: `this` is non-null slot 11 of a live `PlatformNodeCom`.
         let node = unsafe { node_at_slot::<11>(&this) };
-        // SAFETY: COM caller provides a valid aligned writable `is_active` out-pointer when non-null.
-        let range = unsafe { node.text_get_caret_range(is_active) }?;
-        Ok(range.into_raw())
-    };
-    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
+        let mut active: BOOL = 0;
+        // SAFETY: `active` is a valid aligned writable local `BOOL`.
+        let range = unsafe { node.text_get_caret_range(&mut active) }?;
+        // SAFETY: `is_active` and `ret_val` were checked non-null and are writable per COM ABI.
+        unsafe {
+            is_active.write(active);
+            ret_val.write(range.into_raw());
+        }
+        Ok(())
+    })
 }
 
 // Slot 12: IExpandCollapseProvider
@@ -556,24 +613,29 @@ unsafe extern "system" fn win_close(this: *mut c_void) -> HResult {
     if this.is_null() { HResult::E_POINTER } else { not_supported() }
 }
 unsafe extern "system" fn win_wait_for_input_idle(this: *mut c_void, _: i32, out: *mut BOOL) -> HResult {
-    if this.is_null() || out.is_null() { HResult::E_POINTER } else { not_supported() }
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, out, 0, || Err(not_supported())) }
 }
 unsafe extern "system" fn win_can_maximize(this: *mut c_void, out: *mut BOOL) -> HResult {
-    if this.is_null() || out.is_null() { HResult::E_POINTER } else { not_supported() }
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, out, 0, || Err(not_supported())) }
 }
 unsafe extern "system" fn win_can_minimize(this: *mut c_void, out: *mut BOOL) -> HResult {
-    if this.is_null() || out.is_null() { HResult::E_POINTER } else { not_supported() }
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, out, 0, || Err(not_supported())) }
 }
 prop_getter!(win_is_modal, 13, UIA_WindowPatternId, is_modal, bool);
 unsafe extern "system" fn win_visual_state(this: *mut c_void, out: *mut WindowVisualState) -> HResult {
-    if this.is_null() || out.is_null() { HResult::E_POINTER } else { not_supported() }
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, out, 0, || Err(not_supported())) }
 }
 unsafe extern "system" fn win_interaction_state(this: *mut c_void, out: *mut WindowInteractionState) -> HResult {
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, out, 0, || Ok(WindowInteractionState_ReadyForUserInteraction)) }
 }
 unsafe extern "system" fn win_is_topmost(this: *mut c_void, out: *mut BOOL) -> HResult {
-    if this.is_null() || out.is_null() { HResult::E_POINTER } else { not_supported() }
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, out, 0, || Err(not_supported())) }
 }
 
 // Slot 14: IGridItemProvider

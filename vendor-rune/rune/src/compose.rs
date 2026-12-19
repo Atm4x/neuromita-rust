@@ -181,29 +181,29 @@ pub trait Compositor<S: 'static>: 'static {
 /// `WindowApp`'s vtable in apps without a compositor.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct CompositorHooks<S: 'static> {
-    pub(crate) render: fn(&mut dyn Compositor<S>, &mut crate::runtime::HostRuntime<S>, crate::frame::compositor::CompositorArgs<'_>) -> bool,
-    pub(crate) render_cpu: fn(&mut dyn Compositor<S>, &mut crate::runtime::HostRuntime<S>, crate::frame::compositor::CpuCompositorArgs<'_>) -> crate::frame::compositor::CpuCompositorOutcome,
-    pub(crate) offscreen_wake: fn(&mut dyn Compositor<S>, &mut crate::runtime::HostRuntime<S>, Option<(&crate::render::Gpu, &mut Renderer)>) -> Option<OffscreenUpdate>,
-    pub(crate) offscreen_wake_finished: fn(&mut dyn Compositor<S>, &mut crate::runtime::HostRuntime<S>),
+    pub(crate) render: fn(&mut dyn Compositor<S>, &mut crate::app::shared_runtime::HostRuntime<S>, crate::frame::compositor::CompositorArgs<'_>) -> bool,
+    pub(crate) render_cpu: fn(&mut dyn Compositor<S>, &mut crate::app::shared_runtime::HostRuntime<S>, crate::frame::compositor::CpuCompositorArgs<'_>) -> crate::frame::compositor::CpuCompositorOutcome,
+    pub(crate) offscreen_wake: fn(&mut dyn Compositor<S>, &mut crate::app::shared_runtime::HostRuntime<S>, Option<(&crate::render::Gpu, &mut Renderer)>) -> Option<OffscreenUpdate>,
+    pub(crate) offscreen_wake_finished: fn(&mut dyn Compositor<S>, &mut crate::app::shared_runtime::HostRuntime<S>),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn compositor_render_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::runtime::HostRuntime<S>, args: crate::frame::compositor::CompositorArgs<'_>) -> bool {
+fn compositor_render_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::app::shared_runtime::HostRuntime<S>, args: crate::frame::compositor::CompositorArgs<'_>) -> bool {
     rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn compositor_render_cpu_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::runtime::HostRuntime<S>, args: crate::frame::compositor::CpuCompositorArgs<'_>) -> crate::frame::compositor::CpuCompositorOutcome {
+fn compositor_render_cpu_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::app::shared_runtime::HostRuntime<S>, args: crate::frame::compositor::CpuCompositorArgs<'_>) -> crate::frame::compositor::CpuCompositorOutcome {
     rt.with_runtime_mut(|rt| crate::frame::compositor::render_cpu(Some(comp), rt, args))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn compositor_offscreen_wake_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::runtime::HostRuntime<S>, gpu: Option<(&crate::render::Gpu, &mut Renderer)>) -> Option<OffscreenUpdate> {
+fn compositor_offscreen_wake_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::app::shared_runtime::HostRuntime<S>, gpu: Option<(&crate::render::Gpu, &mut Renderer)>) -> Option<OffscreenUpdate> {
     rt.with_runtime_mut(|rt| comp.offscreen_wake(rt, gpu))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn compositor_offscreen_wake_finished_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::runtime::HostRuntime<S>) {
+fn compositor_offscreen_wake_finished_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::app::shared_runtime::HostRuntime<S>) {
     rt.with_runtime_mut(|rt| comp.offscreen_wake_finished(rt));
 }
 
@@ -237,59 +237,18 @@ pub struct OffscreenUpdate {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-std::thread_local! {
-    static OFFSCREEN_DIALOGS_SUPPRESSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static OFFSCREEN_REFUSAL_KEYS_SUPPRESSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct OffscreenGuard(&'static std::thread::LocalKey<std::cell::Cell<usize>>);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl OffscreenGuard {
-    fn enter(key: &'static std::thread::LocalKey<std::cell::Cell<usize>>) -> Self {
-        key.with(|depth| depth.set(depth.get() + 1));
-        Self(key)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for OffscreenGuard {
-    fn drop(&mut self) {
-        self.0.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-}
+pub(crate) use rune_core::offscreen_latch::{OffscreenGuard, suppress_offscreen_refusal_keys};
+pub(crate) use rune_core::offscreen_latch::{
+    offscreen_dialogs_suppressed, offscreen_refusal_keys_suppressed,
+};
 
 /// Suppresses native dialogs, print sheets, and external link/path launches on the current thread
 /// while an offscreen automation turn runs. Re-entrant and panic-safe.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn suppress_offscreen_dialogs() -> OffscreenGuard {
-    OffscreenGuard::enter(&OFFSCREEN_DIALOGS_SUPPRESSED)
+    crate::ensure_el_hooks();
+    rune_core::offscreen_latch::suppress_offscreen_dialogs()
 }
-
-/// Whether the current thread is inside an offscreen turn that must not activate native UI.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn offscreen_dialogs_suppressed() -> bool {
-    OFFSCREEN_DIALOGS_SUPPRESSED.with(|depth| depth.get() > 0)
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) const fn offscreen_dialogs_suppressed() -> bool { false }
-
-/// Drops synthetic `Tx::send_key` requests latched while running an offscreen refusal callback
-/// (including any nested `Tx::element_at` or `App::on_panic` hook). Re-entrant and panic-safe.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn suppress_offscreen_refusal_keys() -> OffscreenGuard {
-    OffscreenGuard::enter(&OFFSCREEN_REFUSAL_KEYS_SUPPRESSED)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn offscreen_refusal_keys_suppressed() -> bool {
-    OFFSCREEN_REFUSAL_KEYS_SUPPRESSED.with(|depth| depth.get() > 0)
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) const fn offscreen_refusal_keys_suppressed() -> bool { false }
 
 /// One frame handed to a compositor.
 pub struct Frame<'a, S: 'static> {
@@ -680,13 +639,21 @@ pub(crate) fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<Effe
     effect_slots_in(instances).find(|slot| slot.mark == mark)
 }
 
-impl<S: 'static> Runtime<S> {
-    #[inline] pub fn effect_slots(&self) -> impl Iterator<Item = EffectSlot<'_>> { effect_slots_in(&self.instances) }
-    #[inline] pub fn effect_slot(&self, mark: u32) -> Option<EffectSlot<'_>> { find_effect_slot(&self.instances, mark) }
-}
-
 pub fn is_glyph(i: &Instance) -> bool {
     i.kind() == Some(Kind::Glyph)
+}
+
+impl<S: 'static> Frame<'_, S> {
+    /// Current Extended Dynamic Range (EDR) headroom of the display hosting this window, for
+    /// tone-mapping wide-color content inside [`Compositor::render`](crate::Compositor::render).
+    ///
+    /// Matches [`Runtime::edr_headroom`](crate::Runtime::edr_headroom) and defaults to
+    /// [`EdrHeadroom::SDR`](crate::EdrHeadroom::SDR) (`1.0`) when unavailable or in headless runs
+    /// until overridden with [`Runtime::set_edr_headroom`](crate::Runtime::set_edr_headroom).
+    #[inline(always)]
+    pub fn edr_headroom(&self) -> crate::EdrHeadroom {
+        self.rt.edr_headroom()
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

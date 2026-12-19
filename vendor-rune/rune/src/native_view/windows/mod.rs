@@ -49,8 +49,8 @@ mod host {
     use std::ptr;
     use std::rc::{Rc, Weak};
 
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::Foundation::HWND;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GW_CHILD, GW_HWNDNEXT, GetWindow,
         HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
         SWP_SHOWWINDOW, SetWindowPos,
@@ -61,7 +61,7 @@ mod host {
 
     use super::super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
     use super::super::{
-        NativeViewDraw, NativeViewId, NativeViewInner, NativeViewPlacement, dedup_last_indices,
+        NativeViewDraw, NativeViewId, NativeViewInner, NativeViewPlacement, dedup_last_indices, upgrade_inner,
     };
     use super::dcomp::UnderVisualHost;
     use super::focus::{FocusHook, ParentHook, WinDispatch};
@@ -191,7 +191,7 @@ mod host {
             dedup_last_indices(draws).into_iter().any(|idx| {
                 let d = &draws[idx];
                 d.placement == NativeViewPlacement::Above
-                    && d.upgrade_inner().is_some_and(|inner| {
+                    && upgrade_inner(d).is_some_and(|inner| {
                         inner.backend.is_backed() && !inner.backend.is_in_parent(parent)
                     })
             })
@@ -283,7 +283,7 @@ mod host {
 
             for idx in winners {
                 let draw = &draws[idx];
-                let Some(inner) = draw.upgrade_inner() else {
+                let Some(inner) = upgrade_inner(draw) else {
                     continue;
                 };
                 if !inner.backend.is_backed() {
@@ -307,7 +307,7 @@ mod host {
                     } else {
                         self.tracked.push(Tracked {
                             id: draw.view_id,
-                            weak: draw.weak.clone(),
+                            weak: Rc::downgrade(&inner),
                             applied: Some(state.clone()),
                         });
                         None

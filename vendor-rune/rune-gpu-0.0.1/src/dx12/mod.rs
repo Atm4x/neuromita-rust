@@ -4,7 +4,7 @@
 //! - System32-only DLL loading (`d3d12.dll`, `dxgi.dll`, lazy `dcomp.dll`, lazy `d3dcompiler_47.dll`)
 //! - Zero-device DXGI adapter enumeration (no sleeping dGPU / WARP wake during enumeration)
 //! - Persistently mapped committed `UPLOAD` / `READBACK` buffers and 4 MiB upload slabs
-//! - Legacy-Intel-safe 4 MiB TLSF placed `DEFAULT` heaps (`CREATE_NOT_ZEROED`)
+//! - Legacy-Intel-safe 4 MiB TLSF placed `DEFAULT` heaps
 //! - Exact D3D12 Root Signature ABI matching Rune's precompiled `.dxbc` shaders
 //! - Explicit state machines for swapchain, DirectComposition, command encoding, allocator
 //!   trimming, and buffer readback mapping
@@ -80,7 +80,8 @@ use crate::win_com::dxgi::*;
 pub enum Dx12Error {
     /// Required Windows system DLL or export could not be loaded from System32.
     MissingLibrary(&'static str),
-    /// The GPU device was lost or removed (`DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET`).
+    /// The GPU device was lost or removed (`DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_HUNG` /
+    /// `DEVICE_RESET` / `DRIVER_INTERNAL_ERROR`).
     DeviceLost(String),
     /// GPU or host memory allocation failed (`E_OUTOFMEMORY`).
     OutOfMemory(String),
@@ -90,13 +91,21 @@ pub enum Dx12Error {
     HResult { context: &'static str, message: String },
 }
 
+/// Returns whether `code` is a DXGI device-loss HRESULT (`DXGI_ERROR_DEVICE_REMOVED`,
+/// `DXGI_ERROR_DEVICE_HUNG`, `DXGI_ERROR_DEVICE_RESET`, or `DXGI_ERROR_DRIVER_INTERNAL_ERROR`).
+#[inline]
+#[must_use]
+pub const fn is_dxgi_device_lost_hresult(code: u32) -> bool {
+    matches!(code, 0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020)
+}
+
 impl Dx12Error {
     #[cold]
     #[inline(never)]
     pub fn from_win(context: &'static str, err: &HResult) -> Self {
         let code = err.0 as u32;
         let msg = hr_message(*err);
-        if code == 0x887A_0005 || code == 0x887A_0007 {
+        if is_dxgi_device_lost_hresult(code) {
             Self::DeviceLost(format!("{context}: {msg}"))
         } else if code == 0x8007_000E {
             Self::OutOfMemory(format!("{context}: {msg}"))
@@ -342,6 +351,25 @@ pub fn map_address_mode(mode: types::AddressMode) -> D3D12_TEXTURE_ADDRESS_MODE 
     }
 }
 
+/// Returns the effective clamped D3D12 `MaxAnisotropy` (`1..=16`), enabling anisotropic filtering
+/// only when `anisotropy > 1` and minification, magnification, and mipmap filters are all linear.
+pub(crate) fn effective_anisotropy(
+    min: types::FilterMode,
+    mag: types::FilterMode,
+    mip: types::MipmapFilterMode,
+    anisotropy: u16,
+) -> u32 {
+    if anisotropy > 1
+        && min == types::FilterMode::Linear
+        && mag == types::FilterMode::Linear
+        && mip == types::MipmapFilterMode::Linear
+    {
+        u32::from(anisotropy).clamp(1, 16)
+    } else {
+        1
+    }
+}
+
 pub fn map_filter(
     min: types::FilterMode,
     mag: types::FilterMode,
@@ -354,7 +382,7 @@ pub fn map_filter(
     } else {
         D3D12_FILTER_REDUCTION_TYPE_STANDARD.0
     };
-    if anisotropy > 1 {
+    if effective_anisotropy(min, mag, mip, anisotropy) > 1 {
         let base = if compare {
             D3D12_FILTER_COMPARISON_ANISOTROPIC.0
         } else {

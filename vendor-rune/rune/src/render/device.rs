@@ -62,9 +62,6 @@ pub struct Gpu {
     /// Monotonic policy epoch active when this device was created (`crate::gpu::selector::policy_epoch`).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) policy_epoch: u64,
-    /// Monotonic frame counter for periodic non-blocking encoder polling (`EncoderPoll::Periodic`).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) encoder_poll_counter: std::sync::atomic::AtomicU32,
 }
 
 /// Latched process-wide once a Linux direct-driver Vulkan instance fails to serve a device or
@@ -196,9 +193,19 @@ impl Gpu {
         rune_gpu::Dx12SwapchainKind::DxgiFromVisual.with_env()
     }
 
-    /// Active DX12 shader compiler: full-path `dxcompiler.dll` beside the executable, else FXC.
+    /// Active DX12 shader compiler: full-path `dxcompiler.dll` beside the executable on Windows,
+    /// else FXC (returned directly outside Windows without calling `dx12_compiler::pick`).
     #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
-    pub(crate) fn dx12_compiler() -> rune_gpu::Dx12Compiler { crate::gpu::dx12_compiler::pick() }
+    pub(crate) fn dx12_compiler() -> rune_gpu::Dx12Compiler {
+        #[cfg(target_os = "windows")]
+        {
+            crate::gpu::dx12_compiler::pick()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            rune_gpu::Dx12Compiler::Fxc
+        }
+    }
 
     /// Whether this process has fallen back from direct Linux Vulkan driver loading to an
     /// unlimited instance with all installed drivers.
@@ -422,11 +429,11 @@ impl Gpu {
     /// by default so healthy Vulkan hosts never load `libEGL` (with lazy GL fallback or explicit
     /// `RUNE_GPU_BACKEND=gl`), and active backends elsewhere.
     pub(crate) fn wgpu_instance() -> rune_gpu::Instance {
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test))))]
         {
             wgpu_metal_fallback_disabled()
         }
-        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        #[cfg(not(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test)))))]
         {
             #[cfg(target_os = "windows")]
             let instance = {
@@ -514,12 +521,12 @@ impl Gpu {
 
     /// One instance per (backends, display-handle, direct-vs-unlimited scope) for the process.
     fn wgpu_instance_on(backends: rune_gpu::Backends, unlimited_vulkan: bool) -> rune_gpu::Instance {
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test))))]
         {
             let _ = (backends, unlimited_vulkan);
             wgpu_metal_fallback_disabled()
         }
-        #[cfg(all(not(target_arch = "wasm32"), not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))))]
+        #[cfg(all(not(target_arch = "wasm32"), not(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test))))))]
         {
             policy::cached_wgpu_instance(backends, unlimited_vulkan, || Self::new_wgpu_instance(backends, unlimited_vulkan))
         }
@@ -544,7 +551,7 @@ impl Gpu {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
+    #[cfg_attr(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test))), allow(dead_code))]
     fn new_wgpu_instance(backends: rune_gpu::Backends, unlimited_vulkan: bool) -> (rune_gpu::Instance, bool) {
         #[cfg(target_os = "linux")]
         {
@@ -575,12 +582,12 @@ impl Gpu {
             );
             (instance, false)
         }
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test))))]
         {
             let _ = (backends, unlimited_vulkan);
             wgpu_metal_fallback_disabled()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows", all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test))))))]
         {
             (rune_gpu::Instance::new(Self::instance_descriptor(backends, false)), false)
         }
@@ -688,8 +695,8 @@ impl GpuMetaCache {
     }
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 thread_local! {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     static GPU_META_CACHE: std::cell::RefCell<GpuMetaCache> =
         const { std::cell::RefCell::new(GpuMetaCache::new()) };
 }

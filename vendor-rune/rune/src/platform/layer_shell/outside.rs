@@ -13,13 +13,13 @@ mod lifecycle;
 
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
-use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_shm::{self};
-use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
-use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
+use rune_wayland::protocol::wl_buffer::WlBuffer;
+use rune_wayland::protocol::wl_shm::{self};
+use rune_wayland::protocol::wl_shm_pool::WlShmPool;
+use rune_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_wayland::wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, ZwlrLayerSurfaceV1,
 };
 

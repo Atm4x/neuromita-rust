@@ -97,8 +97,8 @@ pub(super) fn install_quit(hosts: &[Option<Box<dyn AnyHost>>], proxy: &EventLoop
 /// registration order.
 pub(super) fn power_hosts<H: ?Sized>(
     hosts: &mut [Option<Box<H>>],
-    event: crate::PowerEvent,
-    mut deliver: impl FnMut(&mut H, crate::PowerEvent),
+    event: crate::app::shell_hooks::PowerEvent,
+    mut deliver: impl FnMut(&mut H, crate::app::shell_hooks::PowerEvent),
     mut is_finished: impl FnMut(&H) -> bool,
 ) {
     for host in hosts.iter_mut().flatten() {
@@ -328,7 +328,7 @@ impl Windows {
 
     /// Delivers a system sleep, wake, or screen-lock transition to every live host's
     /// `App::on_power` hook.
-    pub(super) fn power(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) {
+    pub(super) fn power(&mut self, event_loop: &ActiveEventLoop, event: crate::app::shell_hooks::PowerEvent) {
         power_hosts(
             &mut self.hosts,
             event,
@@ -393,7 +393,7 @@ impl Windows {
             self.quit_cleanup.is_active() || flash_quit_pending,
         ) {
             #[cfg(target_os = "linux")]
-            crate::open_url::instance::reopen_done();
+            crate::window::shell_hooks::instance_reopen_done();
             return;
         }
         let candidates = |hosts: &[Option<Box<dyn AnyHost>>]| -> Vec<_> {
@@ -411,7 +411,7 @@ impl Windows {
                 if handled && !event_loop.exiting() {
                     for host in self.hosts.iter_mut().flatten() { host.apply_pending(event_loop); }
                 }
-                crate::open_url::instance::reopen_done();
+                crate::window::shell_hooks::instance_reopen_done();
             }
             return;
         }
@@ -429,7 +429,7 @@ impl Windows {
             // Linux: a launch that came with an activation token brings a window that already
             // shows forward with it, as the activation that comes with a reopen does on macOS.
             #[cfg(target_os = "linux")]
-            if crate::open_url::instance::token_waiting()
+            if crate::window::shell_hooks::instance_token_waiting()
                 && let Some(Some(host)) = windows.iter().position(|w| w.reopenable && w.visible).and_then(|i| self.hosts.get_mut(i))
             {
                 host.reopen(event_loop);
@@ -438,9 +438,9 @@ impl Windows {
         // Windows: a launch while the app runs brings its front window forward, restored, as
         // AppKit's activation does on macOS; the launch let this process take the foreground.
         #[cfg(target_os = "windows")]
-        crate::open_url::instance::raise_front();
+        crate::window::shell_hooks::instance_raise_front();
         #[cfg(target_os = "linux")]
-        crate::open_url::instance::reopen_done();
+        crate::window::shell_hooks::instance_reopen_done();
     }
 }
 

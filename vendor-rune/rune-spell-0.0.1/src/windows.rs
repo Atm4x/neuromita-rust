@@ -9,14 +9,14 @@ use std::mem::size_of;
 use std::ptr;
 
 use rune_core::com::{ComInterface, ComPtr, Guid, HResult, IUnknownVtbl, co_create};
-use windows_sys::Win32::Globalization::{
+use rune_win32::Win32::Globalization::{
     CORRECTIVE_ACTION, CORRECTIVE_ACTION_GET_SUGGESTIONS, CORRECTIVE_ACTION_REPLACE,
     GetLocaleInfoEx, GetUserPreferredUILanguages, LOCALE_SENGLISHDISPLAYNAME, MUI_LANGUAGE_NAME,
 };
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows_sys::core::{BOOL, PCWSTR, PWSTR};
+use rune_win32::core::{BOOL, PCWSTR, PWSTR};
 
 const CLSID_SPELL_CHECKER_FACTORY: Guid = Guid::from_u128(0x7ab36653_1796_484b_bdfa_e74f1db7c1dc);
 
@@ -274,17 +274,30 @@ pub(super) fn sort_in<T>(items: &mut [(String, T)], locale: &str) -> bool {
         return false;
     }
     let collator = Collator { at: collator, icu };
+    if items.len() < 2 {
+        return true;
+    }
     let mut a_buf = Vec::new();
     let mut b_buf = Vec::new();
-    items.sort_by(|(a, _), (b, _)| {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| {
         a_buf.clear();
-        a_buf.extend(a.encode_utf16());
+        a_buf.extend(items[a].0.encode_utf16());
         b_buf.clear();
-        b_buf.extend(b.encode_utf16());
+        b_buf.extend(items[b].0.encode_utf16());
         // SAFETY: the collator is live, and the strings outlive the call.
-        unsafe { (icu.collate)(collator.at, a_buf.as_ptr(), a_buf.len() as i32, b_buf.as_ptr(), b_buf.len() as i32) }
-            .cmp(&0)
+        let ord = unsafe {
+            (icu.collate)(
+                collator.at,
+                a_buf.as_ptr(),
+                a_buf.len() as i32,
+                b_buf.as_ptr(),
+                b_buf.len() as i32,
+            )
+        };
+        ord < 0 || (ord == 0 && a < b)
     });
+    super::sort::apply_permutation(items, &mut order);
     true
 }
 
@@ -323,7 +336,7 @@ unsafe impl Send for Icu {}
 unsafe impl Sync for Icu {}
 
 fn icu() -> Option<&'static Icu> {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use rune_win32::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     static ICU: std::sync::OnceLock<Option<Icu>> = std::sync::OnceLock::new();
     ICU.get_or_init(|| {
         let dll: Vec<u16> = "icu.dll".encode_utf16().chain([0]).collect();
@@ -352,9 +365,9 @@ fn icu() -> Option<&'static Icu> {
 ///
 /// # Safety
 /// `F` must be a function pointer type with the export's exact signature.
-unsafe fn export<F: Copy>(module: windows_sys::Win32::Foundation::HMODULE, name: &std::ffi::CStr) -> Option<F> {
+unsafe fn export<F: Copy>(module: rune_win32::Win32::Foundation::HMODULE, name: &std::ffi::CStr) -> Option<F> {
     // SAFETY: the module is loaded; the name is NUL-terminated.
-    let found = unsafe { windows_sys::Win32::System::LibraryLoader::GetProcAddress(module, name.as_ptr().cast()) }?;
+    let found = unsafe { rune_win32::Win32::System::LibraryLoader::GetProcAddress(module, name.as_ptr().cast()) }?;
     // SAFETY: per this function's contract, both are function pointers of the same size.
     Some(unsafe { std::mem::transmute_copy::<unsafe extern "system" fn() -> isize, F>(&found) })
 }

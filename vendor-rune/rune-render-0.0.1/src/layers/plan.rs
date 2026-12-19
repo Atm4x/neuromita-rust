@@ -138,7 +138,7 @@ impl Held {
     fn new(size: [u32; 2], bpp: u64) -> Self {
         Self {
             size,
-            bytes: u64::from(size[0]) * u64::from(size[1]) * bpp,
+            bytes: u64::from(size[0]).saturating_mul(u64::from(size[1])).saturating_mul(bpp),
             cache: None,
             last_used: 0,
             content: [0.0; 2],
@@ -176,11 +176,7 @@ pub enum Move {
     Drop(Kept),
 }
 
-/// Whether a layer's clip can be applied as a hardware scissor without isolating into an
-/// offscreen target: unclipped, or an integer-aligned square rectangle with no fade.
-pub fn is_scissor_clip(clip: [f32; 4], fade: [u32; 4]) -> bool {
-    clip == NO_CLIP || (fade == [0; 4] && clip.iter().all(|v| (v - v.round()).abs() < 1e-3))
-}
+pub use rune_paint::is_scissor_clip;
 
 /// Marks each surface draw in `draws` that sits inside a `Kind::Layer` scope in `instances`
 /// requiring an isolated target (matching [`Planner::decide`]): rotation (`El::rotate` /
@@ -192,8 +188,8 @@ pub fn is_scissor_clip(clip: [f32; 4], fade: [u32; 4]) -> bool {
 /// of waiting one frame for `SurfaceRenderer::drew_isolated`.
 #[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub fn isolated_surfaces(
-    draws: &[rune_media::native_surface::SurfaceDraw],
+pub fn isolated_surfaces<S>(
+    draws: &[rune_image::place::SurfaceDraw<S>],
     instances: &[Instance],
 ) -> Vec<bool> {
     let mut out = vec![false; draws.len()];
@@ -205,7 +201,7 @@ pub fn isolated_surfaces(
         .enumerate()
         .map(|(i, d)| (d.before_instance, i))
         .collect();
-    order.sort_unstable_by_key(|&(before, _)| before);
+    rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.0 < b.0);
 
     // Pre-scan only when at least one `Kind::Layer` carries a non-normal `BlendMode`: mark each
     // direct parent `Kind::Layer` whose visible child has `!blend_mode.is_normal()` so it isolates
@@ -220,7 +216,7 @@ pub fn isolated_surfaces(
                 match inst.kind() {
                     Some(Kind::Layer) => {
                         let parent_hidden = open.last().is_some_and(|&(_, h)| h);
-                        let hidden = parent_hidden || inst.fill[3].clamp(0.0, 1.0) == 0.0;
+                        let hidden = parent_hidden || super::policy::sanitize_layer_opacity(inst.fill[3]) == 0.0;
                         if !hidden
                             && !inst.layer_blend_mode().is_normal()
                             && let Some(&(parent_idx, _)) = open.last()
@@ -254,7 +250,7 @@ pub fn isolated_surfaces(
         match inst.kind() {
             Some(Kind::Layer) => {
                 let parent_additive = stack.last().is_some_and(|&(_, add)| add);
-                let opacity = inst.fill[3].clamp(0.0, 1.0);
+                let opacity = super::policy::sanitize_layer_opacity(inst.fill[3]);
                 let additive = inst.layer_blend() == Blend::PlusLighter;
                 let has_blend_mode = !inst.layer_blend_mode().is_normal();
                 let explicit_isolated = inst.layer_isolated()
@@ -338,11 +334,20 @@ pub(super) const BUCKET: u32 = 64;
 
 /// A target's texture size for `bounds`: whole 64-pixel buckets, beside the size it was asked for.
 pub fn bucket_of(bounds: [f32; 4]) -> ([u32; 2], u32, u32) {
-    let (width, height) = (bounds[2] as u32, bounds[3] as u32);
+    let dim = |v: f32| {
+        if v.is_nan() || v <= 0.0 {
+            0
+        } else if v >= u32::MAX as f32 {
+            u32::MAX
+        } else {
+            v as u32
+        }
+    };
+    let (width, height) = (dim(bounds[2]), dim(bounds[3]));
     (
         [
-            width.div_ceil(BUCKET) * BUCKET,
-            height.div_ceil(BUCKET) * BUCKET,
+            width.div_ceil(BUCKET).saturating_mul(BUCKET),
+            height.div_ceil(BUCKET).saturating_mul(BUCKET),
         ],
         width,
         height,

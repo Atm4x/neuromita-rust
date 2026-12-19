@@ -97,7 +97,7 @@ pub(in crate::window) struct CpuOpen {
 
 type HandoverRejected = (
     Arc<Window>,
-    Option<crate::a11y::Adapter>,
+    Option<crate::a11y_host::Adapter>,
     Option<crate::platform::wayland::transient::TransientGuard>,
 );
 
@@ -112,7 +112,7 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         window: Arc<Window>,
-        a11y: Option<crate::a11y::Adapter>,
+        a11y: Option<crate::a11y_host::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
         open: CpuOpen,
     ) -> Result<(), HandoverRejected> {
@@ -128,7 +128,7 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         window: Arc<Window>,
-        a11y: Option<crate::a11y::Adapter>,
+        a11y: Option<crate::a11y_host::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
         open: CpuOpen,
     ) -> Result<(), HandoverRejected> {
@@ -140,7 +140,7 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         window: Arc<Window>,
-        a11y: Option<crate::a11y::Adapter>,
+        a11y: Option<crate::a11y_host::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
         open: CpuOpen,
         job: GpuJob,
@@ -177,7 +177,7 @@ impl Host {
             true,
         );
         let native_views = {
-            let mut nv = crate::native_view::linux::NativeViews::default();
+            let mut nv = crate::window::shell_hooks::LinuxNativeViews::default();
             nv.set_owned_display(event_loop.owned_display_handle());
             let handle = self.native_handle.clone();
             nv.set_wake(std::rc::Rc::new(move || handle.send(crate::window::WakeEvent::App)));
@@ -359,7 +359,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let size = (l.config.width, l.config.height);
         let visible = host.life.shown() && !l.minimized();
         {
-            let (nv_draws, nv_scale) = crate::native_view::present_draws(host.app.rt());
+            let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(host.app.rt());
             l.native.native_views.sync(&l.window, nv_draws, nv_scale);
         }
         let Some(cpu) = l.native.mode.cpu() else { return false };
@@ -373,10 +373,12 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let put = Put::from_plan(upload, owed);
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
         // winit asks the compositor for the next frame's time with what is committed now.
-        if owed || !plan.is_empty() { l.window.pre_present_notify(); }
+        let armed = owed || !plan.is_empty();
+        if armed { l.window.pre_present_notify(); }
         let sent = cpu.frames.present(put);
+        if armed && !sent { l.window.cancel_present_notify(); l.window.request_redraw(); }
         state.presented = sent && visible;
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if !host.wayland && sent {
             crate::platform::x11::resize_sync::ack_after_present(&l.window);
         }
@@ -384,9 +386,9 @@ impl CpuFrameBackend for LinuxCpuFrame {
     }
 
     fn on_presented_win(&mut self, win: &mut Win, _state: &CpuFrameState) {
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         win.reveal_x11_pending();
-        #[cfg(not(x11))]
+        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         let _ = win;
     }
 

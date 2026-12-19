@@ -4,6 +4,7 @@
 //! Kept platform-independent so pause/resume continuity, de-click smoothing, seek/flush eviction,
 //! device-reopen recovery, and drift estimation compile and test on every target.
 
+use crate::audio::scrub::sanitize_sample;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -24,6 +25,11 @@ pub(super) const SMOOTH: f64 = 0.1;
 pub(super) const SETTLE: Duration = Duration::from_secs(1);
 /// The device clock's wait is trusted only this far past the buffer estimate.
 pub(super) const POSITION_SLACK: f64 = 0.5;
+/// Default upper bound (seconds) returned by [`heard_wait`] so `Duration::try_from_secs_f64` and
+/// `Instant::checked_add` always succeed even for tiny sample rates.
+pub(super) const MAX_HEARD_WAIT_SECS: f64 = 3_600.0;
+/// Hard ceiling (seconds) applied when reported device latency exceeds [`MAX_HEARD_WAIT_SECS`].
+pub(super) const MAX_LATENCY_WAIT_SECS: f64 = 86_400.0;
 /// Raised-cosine de-click ramp duration (~8 ms: 384 frames at 48 kHz).
 pub(super) const RAMP_DURATION: Duration = Duration::from_millis(8);
 
@@ -232,7 +238,7 @@ impl Playout {
             let gain = self.ramp.current();
             let total = frames * ch;
             for (o, &s) in dst[..total].iter_mut().zip(&src[..total]) {
-                *o = s * gain;
+                *o = sanitize_sample(s) * gain;
             }
             let last_base = (frames - 1) * ch;
             self.last_frame.copy_from_slice(&dst[last_base..last_base + ch]);
@@ -247,11 +253,14 @@ impl Playout {
                 let w = raised_cosine(self.xfade_pos, self.xfade_len);
                 let inv = 1.0 - w;
                 for c in 0..ch {
-                    dst[base + c] = self.xfade_from[c] * inv + (src[base + c] * gain) * w;
+                    dst[base + c] = sanitize_sample(
+                        sanitize_sample(self.xfade_from[c]) * inv
+                            + (sanitize_sample(src[base + c]) * gain) * w,
+                    );
                 }
             } else {
                 for c in 0..ch {
-                    dst[base + c] = src[base + c] * gain;
+                    dst[base + c] = sanitize_sample(src[base + c]) * gain;
                 }
             }
         }
@@ -290,17 +299,23 @@ impl Feed {
     pub(super) fn push_pcm(
         &mut self,
         pts: f64,
-        samples: Vec<f32>,
+        mut samples: Vec<f32>,
         channels: usize,
         rate: f64,
         skip_before: f64,
     ) -> Option<f64> {
-        if channels == 0 || !rate.is_finite() || rate <= 0.0 {
+        if channels == 0 || !rate.is_finite() || rate <= 0.0 || !pts.is_finite() {
             return None;
         }
         let end = pts + (samples.len() / channels) as f64 / rate;
-        if end <= skip_before {
+        if !end.is_finite()
+            || skip_before == f64::INFINITY
+            || (skip_before.is_finite() && end <= skip_before)
+        {
             return None;
+        }
+        for s in &mut samples {
+            *s = sanitize_sample(*s);
         }
         self.samples += samples.len();
         self.chunks.push_back(Chunk { pts, samples });
@@ -340,11 +355,14 @@ impl Feed {
         if channels == 0 || !rate.is_finite() || rate <= 0.0 {
             return 0;
         }
-        let Some(cursor) = self.cursor else {
+        let Some(cursor) = self.cursor.filter(|c| c.is_finite()) else {
             return self.samples;
         };
         let mut total = 0usize;
         for c in &self.chunks {
+            if !c.pts.is_finite() {
+                continue;
+            }
             let frames = c.samples.len() / channels;
             if frames == 0 {
                 continue;
@@ -385,6 +403,11 @@ impl Feed {
     ) -> Option<f64> {
         if channels == 0 || !rate.is_finite() || rate <= 0.0 {
             out.fill(0.0);
+            return None;
+        }
+        if !want.is_finite() {
+            let aligned = (out.len() / channels) * channels;
+            playout.write_silence(&mut out[..aligned]);
             return None;
         }
         let (mut cursor, drift) = match self.cursor {
@@ -438,7 +461,9 @@ impl Feed {
             written += n;
             cursor += n as f64 / rate;
         }
-        self.cursor = Some(cursor);
+        if cursor.is_finite() {
+            self.cursor = Some(cursor);
+        }
 
         // Only evict chunks safely behind what has actually been heard so pause/resume and
         // mid-clip output-device switches can re-queue exact unheard samples without skipping.
@@ -468,7 +493,7 @@ impl Drift {
     /// Returns `Some(nudge)` once the smoothed offset passes `NUDGE`, updating `bias` while
     /// `since_start` is within `SETTLE`.
     pub(super) fn observe(&mut self, off: Option<f64>, since_start: Option<Duration>) -> Option<f64> {
-        let Some(off) = off else {
+        let Some(off) = off.filter(|v| v.is_finite()) else {
             self.avg = 0.0;
             return None;
         };
@@ -476,7 +501,8 @@ impl Drift {
         if self.avg.abs() > NUDGE {
             let nudge = self.avg;
             if since_start.is_some_and(|d| d < SETTLE) {
-                self.bias = (self.bias - nudge).clamp(-POSITION_SLACK, POSITION_SLACK);
+                let bias = if self.bias.is_finite() { self.bias } else { 0.0 };
+                self.bias = (bias - nudge).clamp(-POSITION_SLACK, POSITION_SLACK);
             }
             self.avg = 0.0;
             return Some(nudge);
@@ -488,7 +514,8 @@ impl Drift {
 /// Seconds until the next sample written to the device buffer is heard. Running, computes
 /// `written / rate - position / frequency - age` from `IAudioClock::GetPosition`
 /// (`qpc_100ns` is in 100 ns units) and QPC; falls back to `(latency + padding / rate + bias).max(0)`
-/// when stopped, unavailable, or outside `[0, buffered + POSITION_SLACK]`.
+/// when stopped, unavailable, or outside `[0, buffered + POSITION_SLACK]`, clamped to a safe
+/// finite ceiling so `Duration::try_from_secs_f64` always succeeds.
 pub(super) fn heard_wait(
     latency: Duration,
     padding: u32,
@@ -498,7 +525,13 @@ pub(super) fn heard_wait(
     reading: Option<(u64, u64, u64)>,
     qpc: Option<(i64, i64)>,
 ) -> f64 {
-    let buffered = (latency.as_secs_f64() + f64::from(padding) / rate + bias).max(0.0);
+    let max_wait = MAX_HEARD_WAIT_SECS.max(latency.as_secs_f64().min(MAX_LATENCY_WAIT_SECS));
+    if !rate.is_finite() || rate <= 0.0 {
+        return latency.as_secs_f64().clamp(0.0, max_wait);
+    }
+    let bias = if bias.is_finite() { bias } else { 0.0 };
+    let buffered = latency.as_secs_f64() + f64::from(padding) / rate + bias;
+    let buffered = if buffered.is_finite() && buffered > 0.0 { buffered.min(max_wait) } else { 0.0 };
     let (Some((position, frequency, qpc_100ns)), Some((qpc_now, qpc_freq))) = (reading, qpc) else {
         return buffered;
     };
@@ -509,7 +542,7 @@ pub(super) fn heard_wait(
     let now_100ns = (i128::from(qpc_now) * 10_000_000) / i128::from(qpc_freq);
     let age = (now_100ns - i128::from(qpc_100ns)) as f64 / 1e7;
     let wait = written as f64 / rate - played - age;
-    if (0.0..=buffered + POSITION_SLACK).contains(&wait) { wait } else { buffered }
+    if (0.0..=buffered + POSITION_SLACK).contains(&wait) { wait.min(max_wait) } else { buffered }
 }
 
 #[cfg(test)]

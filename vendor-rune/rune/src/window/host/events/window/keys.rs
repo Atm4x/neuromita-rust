@@ -54,6 +54,17 @@ pub(in crate::window) fn window_key_fallback(
     )
 }
 
+/// Cancels any active unfocused pointer interaction when a repeat `WindowEvent::Focused(false)`
+/// bypasses `RuntimeCore::window_focus(false)`, returning `true` if a pointer interaction was active.
+pub(in crate::window) fn clear_unfocused_blur_pointer(rt: &mut crate::runtime::RuntimeCore) -> bool {
+    if rt.has_active_pointer_interaction() || rt.any_button_down() {
+        rt.cancel_pointer();
+        true
+    } else {
+        false
+    }
+}
+
 impl Host {
     /// Whether a native `WindowEvent::Focused` transition should be delivered to
     /// `App::on_focus` and `El::on_window_focus`: focus gains always deliver, while blurs
@@ -93,7 +104,7 @@ impl Host {
         if self.launcher() && self.win.as_ref().is_some_and(|w| !w.first_frame.notified()) { return false; }
         if stale { return false; }
         #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-        if let Some(w) = &self.win { crate::file_dialog::window_focus(&w.window, focused && self.life.shown()); }
+        if let Some(w) = &self.win { crate::overlay::runtime_hooks::shell_presenters::file_dialog_window_focus(&w.window, focused && self.life.shown()); }
         #[cfg(target_os = "macos")]
         {
             if focused {
@@ -123,10 +134,16 @@ impl Host {
             if focused { self.sync_windows_menu_theme(); }
             self.shell(event_loop);
         } else {
-            // Clear unfocused held keys/IME without firing `App::on_focus(false)` or
+            // Clear unfocused held pointers, keys, and IME without firing `App::on_focus(false)` or
             // `El::on_window_focus(false)`, while still returning `true` so `on_focus(false)`
             // runs internal host blur cleanup (modifiers, IME, pointer lock, cursor).
+            if clear_unfocused_blur_pointer(self.app.rt_mut()) {
+                self.control_click = false;
+            }
             self.app.keys_lost();
+            if let Some(l) = self.win.as_mut() {
+                l.apply_cursor_core(self.app.rt(), false);
+            }
         }
         if self.release_gpu_minimized.is_some() && !self.life.finished() && self.win.is_some() {
             if focused && !self.is_minimized_now() {
@@ -188,7 +205,7 @@ impl Host {
                 .with_xkb_meta(false);
             rt.set_key_modifier_state(next_ext);
             // `window_focus` wrote the composition into its field: the input method drops its copy.
-            crate::runtime::hooks::ime_blur_cleanup(&l.window);
+            host_events::ime_blur_cleanup(&l.window);
             l.window.set_ime_allowed(false);
             self.ime.clear();
             // A minimized or occluded window skips redraw.
@@ -214,7 +231,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         if (matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape))
             || matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)))
-            && crate::drag_out::consume_macos_escape(
+            && crate::overlay::runtime_hooks::shell_presenters::drag_out_consume_macos_escape(
                 event.state == ElementState::Pressed,
                 event.repeat,
             )
@@ -228,7 +245,7 @@ impl Host {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         #[cfg(target_os = "windows")]
-        if crate::runtime::hooks::ime_take_layout_changed(&l.window) && !self.ime_waits {
+        if host_events::ime_take_layout_changed(&l.window) && !self.ime_waits {
             host_events::sync_ime(&l.window, app.rt_mut(), &mut self.ime, l.window.has_focus());
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -244,11 +261,11 @@ impl Host {
         );
         if pressed { crate::marks::input_arrived(true); }
         let key_commands = if pressed {
-            crate::runtime::hooks::ime_take_key_commands(&l.window)
+            host_events::ime_take_key_commands(&l.window)
         } else {
             Vec::new()
         };
-        if pressed && let Some(text) = crate::runtime::hooks::ime_take_direct_commit(&l.window) {
+        if pressed && let Some(text) = host_events::ime_take_direct_commit(&l.window) {
             let has_on_ime = app.has_on_ime();
             let mut redraw = host_events::ime(app.rt_mut(), has_on_ime, &l.window, &mut self.ime, winit::event::Ime::Commit(text)).redraw;
             // Multi-action `DefaultKeyBinding.dict` macros (such as `("insertText:", "()", "moveBackward:")`)
@@ -310,7 +327,7 @@ impl Host {
         #[cfg(not(target_os = "macos"))]
         let macos_lookup: Option<crate::runtime::Unhandled> = None;
         let unhandled = win_menu_accel
-            .or_else(|| crate::native_menu::hooks::take_unhandled(logical.as_ref()))
+            .or_else(|| crate::overlay::runtime_hooks::shell_presenters::native_menu_take_unhandled(logical.as_ref()))
             .or_else(|| window_key_fallback(logical.as_ref(), &l.window))
             .or(macos_lookup);
         let pre_mapped_logical = (pressed && !suppress).then_some(logical);

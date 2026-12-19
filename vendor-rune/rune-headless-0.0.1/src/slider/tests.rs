@@ -1,16 +1,21 @@
+use std::cell::Cell;
+
 use rune::a11y::{Action, ActionData};
-use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, el, row};
+use rune::{Cx, Direction, DragHandler, El, Env, Key, KeyEvent, Mods, Phase, Runtime, col, el, row};
 
-use super::{RangeHandle, RangeSlider, RangeSliderSpec, Slider, SliderSpec, normalize_range};
+use super::{
+    DragGeometry, RangeHandle, RangeSlider, RangeSliderSpec, Slider, SliderSpec, normalize_range,
+    pointer_frac, step_slider_drag,
+};
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -92,7 +97,7 @@ fn headless_slider_aria_keyboard_and_a11y_actions() {
     assert_eq!(node["role"], "slider");
     assert_eq!(node["name"], "Volume");
     assert_eq!(node["value"], "25%");
-    assert_eq!(node["range"], serde_json::json!([25.0, 0.0, 100.0, 5.0]));
+    assert_eq!(node["range"], rune::rune_json::json!([25.0, 0.0, 100.0, 5.0]));
 
     rt.update(|_, tx| tx.focus("vol", true));
     rt.frame(0.0);
@@ -222,7 +227,7 @@ fn headless_slider_drag_cancel_rtl_and_disabled() {
     rt.frame(0.0);
     let node = find_a11y(&rt.accessibility_json(), "s").unwrap().clone();
     assert_eq!(node["value"], "Mixed");
-    assert_eq!(node["range"], serde_json::json!([null, 0.0, 100.0, 5.0]));
+    assert_eq!(node["range"], rune::rune_json::json!([null, 0.0, 100.0, 5.0]));
 
     // Disabled strips handlers and marks disabled.
     rt.update(|s, _| {
@@ -304,11 +309,11 @@ fn range_slider_spec_and_headless_runtime_behaviour() {
     let lo = find_a11y(&tree, "clip-low").expect("low slider");
     assert_eq!(lo["role"], "slider");
     assert_eq!(lo["name"], "Minimum");
-    assert_eq!(lo["range"], serde_json::json!([20.0, 0.0, 70.0, 10.0]));
+    assert_eq!(lo["range"], rune::rune_json::json!([20.0, 0.0, 70.0, 10.0]));
     let hi = find_a11y(&tree, "clip-high").expect("high slider");
     assert_eq!(hi["role"], "slider");
     assert_eq!(hi["name"], "Maximum");
-    assert_eq!(hi["range"], serde_json::json!([80.0, 30.0, 100.0, 10.0]));
+    assert_eq!(hi["range"], rune::rune_json::json!([80.0, 30.0, 100.0, 10.0]));
 
     // Keyboard stepping honors min_gap.
     rt.update(|_, tx| tx.focus("clip-low", true));
@@ -350,5 +355,132 @@ fn range_slider_spec_and_headless_runtime_behaviour() {
     rt.pointer_down(lr[0] + 20.0, y);
     rt.pointer_up(lr[0] + 20.0, y);
     rt.frame(1.0 / 60.0);
+    assert!(rt.state.events.is_empty());
+}
+
+#[test]
+fn slider_and_range_sanitize_non_finite_bounds_and_drag_inputs() {
+    assert_eq!(pointer_frac(f32::NAN, 16.0, 100.0), 0.0);
+    assert_eq!(pointer_frac(f32::INFINITY, 16.0, 100.0), 0.0);
+    assert_eq!(pointer_frac(50.0, f32::NAN, 100.0), 0.0);
+    assert_eq!(pointer_frac(50.0, 16.0, f32::INFINITY), 0.0);
+    assert_eq!(pointer_frac(50.0, 16.0, f32::NAN), 0.0);
+    assert_eq!(pointer_frac(50.0, 16.0, 0.0), 0.0);
+    assert_eq!(pointer_frac(58.0, 16.0, 100.0), 0.5);
+
+    let mut s = SliderSpec::new(50.0, 0.0..=100.0, 5.0, 0.0, 16.0, false, false);
+    s.min = 80.0;
+    s.max = 20.0;
+    assert_eq!(s.snap(50.0), 80.0);
+    assert_eq!(s.step_by(50.0, 1), 80.0);
+    assert_eq!(s.limit(false), 80.0);
+    assert_eq!(s.limit(true), 80.0);
+    s.min = f32::NAN;
+    s.max = 100.0;
+    assert_eq!(s.snap(f64::NAN), 0.0);
+    assert_eq!(s.value_from_frac(f32::NAN), 0.0);
+    assert_eq!(s.limit(true), 1.0);
+
+    let mut rs = RangeSliderSpec::new(20.0, 80.0, 0.0..=100.0, 5.0, 10.0, 16.0, 200.0);
+    rs.min = 90.0;
+    rs.max = 10.0;
+    assert_eq!(rs.bounds(RangeHandle::Low, 20.0, 80.0), (90.0, 90.0));
+    assert_eq!(rs.snap_in(50.0, 10.0, 90.0), 90.0);
+    assert_eq!(rs.step_by(RangeHandle::Low, 20.0, 80.0, 1), 90.0);
+    assert_eq!(rs.limit_for(RangeHandle::Low, 20.0, 80.0, false), 90.0);
+    rs.min = f32::NAN;
+    rs.max = f32::INFINITY;
+    rs.gap = f64::NAN;
+    assert_eq!(rs.bounds(RangeHandle::Low, f32::NAN, f32::NAN), (0.0, 1.0));
+    assert_eq!(rs.snap_in(f64::NAN, f64::NAN, f64::NAN), 0.0);
+    assert_eq!(rs.value_from_frac(f32::NAN, 0.0, 1.0), 0.0);
+    assert_eq!(rs.step_by(RangeHandle::Low, f32::NAN, f32::NAN, 1), 0.0);
+    rs.explicit_step = None;
+    rs.kbd_step = 0.5;
+    assert_eq!(rs.step_by(RangeHandle::Low, f32::NAN, f32::NAN, 1), 0.5);
+
+    struct Probe {
+        live: f32,
+        events: Vec<(f32, bool)>,
+        sentinel_seen: bool,
+        ran: bool,
+    }
+
+    fn view(_: &Probe, _: &mut Cx<Probe>) -> El {
+        el().size(200.0, 20.0).on_drag_handler(DragHandler::from_erased(|mut s, d, tx| {
+            if d.phase != Phase::Down {
+                return;
+            }
+            let spec = SliderSpec::new(25.0, 0.0..=100.0, 0.0, 0.0, 16.0, false, false);
+            let live = Cell::new(25.0_f32);
+            let make_geom = |cur_lx: f32, mixed: bool| DragGeometry {
+                knob: 16.0,
+                travel: 100.0,
+                start_lx: 0.0,
+                cur_lx,
+                knobless: true,
+                mixed,
+                fallback_value: 25.0,
+            };
+            let to_val = |lx: f32| spec.value_from_frac(pointer_frac(lx, 16.0, 100.0));
+            let mut d_probe = *d;
+            d_probe.phase = Phase::Down;
+            step_slider_drag(
+                make_geom(f32::NAN, true),
+                &live,
+                s.reborrow(),
+                &mut d_probe,
+                tx,
+                |v| spec.frac(v),
+                to_val,
+                |st, v, done, _| st.downcast::<Probe>().events.push((v, done)),
+                None,
+            );
+            let sentinel = d_probe.data.is_nan();
+            d_probe.phase = Phase::Move;
+            step_slider_drag(
+                make_geom(f32::INFINITY, false),
+                &live,
+                s.reborrow(),
+                &mut d_probe,
+                tx,
+                |v| spec.frac(v),
+                to_val,
+                |st, v, done, _| st.downcast::<Probe>().events.push((v, done)),
+                None,
+            );
+            d_probe.phase = Phase::Up;
+            step_slider_drag(
+                make_geom(f32::NEG_INFINITY, false),
+                &live,
+                s.reborrow(),
+                &mut d_probe,
+                tx,
+                |v| spec.frac(v),
+                to_val,
+                |st, v, done, _| st.downcast::<Probe>().events.push((v, done)),
+                None,
+            );
+            let p = s.downcast::<Probe>();
+            p.live = live.get();
+            p.sentinel_seen = sentinel;
+            p.ran = true;
+        }))
+    }
+
+    let mut rt = Runtime::new(
+        Probe { live: 0.0, events: vec![], sentinel_seen: false, ran: false },
+        view,
+        (200.0, 20.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.pointer_down(10.0, 10.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(10.0, 10.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.ran);
+    assert!(rt.state.sentinel_seen);
+    assert_eq!(rt.state.live, 25.0);
     assert!(rt.state.events.is_empty());
 }

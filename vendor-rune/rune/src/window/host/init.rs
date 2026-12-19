@@ -13,10 +13,11 @@ use crate::frame::clock::FrameClock;
 use crate::frame::surface_stats::SurfaceMeter;
 use crate::render::Gpu;
 use crate::runtime::{Env, Waker};
-use crate::tooling::{Args, Chrome, runtime_for_configured};
+use crate::app::{Args, Chrome, runtime_for_configured};
 use crate::window::DriverBridge;
 use crate::window::file_drop::FileDrop;
 use crate::window::handle::WindowHandle;
+use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
 use crate::window::state::{Life, ReopenState, Rest};
 use crate::window::{WakeEvent, WakeGate};
 use crate::windows::{WindowOptions, WindowSpec};
@@ -46,13 +47,13 @@ impl HostWaker {
         extract_startup_token: bool,
     ) -> (Self, WindowHandle, usize, Rc<RefCell<Weak<Gpu>>>, bool) {
         #[cfg(feature = "media")]
-        crate::runtime::hooks::enable_video_playback();
+        crate::render::runtime_hooks::enable_video_playback();
         cx.overlays.append(overlays);
         let native_handle = handle.unwrap_or_else(|| WindowHandle::new(key));
         let crate::window::Start { proxy, slot, gpu: gpu_pool, wayland, .. } = cx;
         // Before the menu guard, so custom items in Edit or Window join these menus.
         #[cfg(target_os = "macos")]
-        crate::native_menu::hooks::install_standard_menus(standard_menus);
+        crate::overlay::runtime_hooks::shell_presenters::native_menu_install_standard_menus(standard_menus);
         #[cfg(not(target_os = "macos"))]
         let _ = standard_menus;
         native_handle.bind(proxy.clone(), slot, extract_startup_token);
@@ -135,14 +136,14 @@ pub(super) struct HostInit {
     pub(super) transient: crate::window::spec::TransientSpec,
     pub(super) open_inactive: bool,
     pub(super) open_as: crate::windows::OpenAs,
-    pub(super) shortcuts: crate::shortcuts::Guard,
-    pub(super) menus: crate::native_menu::MenuGuard,
+    pub(super) shortcuts: ShortcutsGuard,
+    pub(super) menus: crate::overlay::runtime_hooks::shell_presenters::MenuGuard,
     pub(super) slot: usize,
     pub(super) initial_gpu: Option<Arc<Gpu>>,
     pub(super) gpu_pool: Rc<RefCell<Weak<Gpu>>>,
     pub(super) wayland: bool,
     pub(super) keeps_loop: bool,
-    pub(super) incoming: crate::open_url::incoming::Listeners,
+    pub(super) incoming: IncomingListeners,
 }
 
 impl Host {
@@ -152,7 +153,7 @@ impl Host {
         args: Args,
         cx: crate::window::Start<'_>,
         keeps_loop: bool,
-        incoming: crate::open_url::incoming::Listeners,
+        incoming: IncomingListeners,
     ) -> Self {
         let WindowSpec { mut app, mut options, key, on_created } = window_spec;
         if let Some(after) = options.apply_pending_extra(
@@ -253,7 +254,7 @@ impl Host {
         let (initial_gpu, comp) = (app.gpu.take().map(Arc::new), app.compositor.take());
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
-        let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&app);
+        let shared_defaults = crate::app::shared_runtime::SharedWindowDefaults::from_app(&app);
         let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let shared_state = app.shared_state.take();
         let overlay_defaults = crate::overlay::OverlayDefaults::from_spec(
@@ -318,27 +319,27 @@ impl Host {
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), true)
-                .unwrap_or_else(|e| crate::tooling::die(&e));
+                .unwrap_or_else(|e| crate::app::die(&e));
         }
-        if args.playground.is_some() && let Some(stage) = args.stage.take() && let Some(window) = crate::playground::window_size_for_stage(&rt, stage) {
+        if args.playground.is_some() && let Some(stage) = args.stage.take() && let Some(window) = rt.hooks.playground.as_deref().map(|live| live.driver().window_size_for_stage(stage)) {
             args.size = Some(window);
             rt.set_viewport(window, 1.0);
         }
         if let Some(seed) = layout_seed.clone() { rt.core_mut().offer_layout_seed(seed); }
         shared.core.connect(prepared.waker.clone());
-        let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
-        let mut menus = crate::native_menu::hooks::attach(&shared, false);
+        let shortcuts = ShortcutsGuard::attach(&shared, prepared.waker.clone(), false, wayland);
+        let mut menus = crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false);
         menus.sync_app_menu_title(rt.core_mut());
         let shared_core = shared.core.clone();
         let geometry = SpecGeometry { title: spec.title, size: spec.size, min_size: spec.min_size };
         let mut rt = match shared_state {
-            Some(ss) => crate::runtime::HostRuntime::from_owned_with_shared(
+            Some(ss) => crate::app::shared_runtime::HostRuntime::from_owned_with_shared(
                 rt,
                 ss,
                 prepared.waker.clone(),
                 shared_defaults.clone(),
             ),
-            None => crate::runtime::HostRuntime::Owned(rt),
+            None => crate::app::shared_runtime::HostRuntime::Owned(rt),
         };
         // Host::in_turn owns turn_scope on native windows; taking it off rt avoids nested entry
         // while keeping the inherited copy installed on SharedState.
@@ -556,7 +557,7 @@ impl Host {
                 Some(key) => native_handle.key() == key,
                 None => window_script::claim_first(),
             };
-            let script = replays.then(|| crate::tooling::read_window_script(&args).map(|events| window_script::WindowScript::new(events, crate::time::now()))).flatten();
+            let script = replays.then(|| window_script::open(&args, crate::time::now())).flatten();
             if replays { println!("rune-script-window {}", native_handle.key()); }
             script
         };
@@ -574,7 +575,7 @@ impl Host {
             if interactive {
                 rt.enable_async_system_fallbacks();
             }
-            rt.set_os_drag(crate::drag_out::supported(wayland));
+            rt.set_os_drag(rune_transfer::drag_out::supported(wayland));
             rt.transparent = options.transparent;
             rt.track_marks = has_comp;
             rt.wall_start = Some(crate::time::now());
@@ -592,23 +593,22 @@ impl Host {
         let mut terminal_loss = crate::render::loss_latch::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
         terminal_loss.connect_wake(gpu_loss::publish_and_wake(shared.clone(), waker.clone()));
         let recover_wake = gpu_loss::RecoverLossWake::new(&shared);
-        let mut clipboard = crate::clipboard::Client::default();
-        clipboard.connect(waker.clone());
+        let clipboard = crate::overlay::runtime_hooks::shell_presenters::ClipboardSlot::new(waker.clone());
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(waker.clone());
-        let popup = crate::popup_menu::Presenter::new(waker.clone());
+        let popup = crate::overlay::runtime_hooks::shell_presenters::PopupMenuSlot::new(waker.clone());
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_active = inspect_socket || args.inspect_socket.is_some();
         #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         let inspect_active = false;
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_background_lock =
-            inspect_active && args.inspect_background && crate::tooling::dev_tooling_enabled();
-        let virtual_file_dialogs = crate::file_dialog::Presenter::virtual_dialogs_for(
-            crate::tooling::dev_tooling_enabled(),
+            inspect_active && args.inspect_background && super::tooling_hooks::dev_tooling_enabled();
+        let virtual_file_dialogs = crate::overlay::runtime_hooks::shell_presenters::virtual_file_dialogs_for(
+            super::tooling_hooks::dev_tooling_enabled(),
             inspect_active,
         );
-        let file_dialog = crate::file_dialog::Presenter::new(waker.clone())
+        let file_dialog = crate::overlay::runtime_hooks::shell_presenters::FileDialogSlot::new(waker.clone())
             .with_virtual_dialogs(virtual_file_dialogs);
         shared.set_native_window(Some(Arc::downgrade(&native_handle.native)));
         native_handle.native.click_through.store(options.click_through, std::sync::atomic::Ordering::Release);
@@ -760,10 +760,7 @@ impl Host {
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             window_script,
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-            inspect: crate::tooling::inspect_socket::HostInspectState {
-                background_lock: inspect_background_lock,
-                ..Default::default()
-            },
+            inspect: super::inspect_state::HostInspectState::new(inspect_background_lock),
             meter,
             idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),
             shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit::new(inhibit_shortcuts, Arc::new(move || { shortcuts_proxy.send_event(WakeEvent::App(slot)).ok(); })),

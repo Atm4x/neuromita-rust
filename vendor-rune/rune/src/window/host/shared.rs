@@ -6,10 +6,11 @@ use std::sync::Arc;
 use super::app::TypedWindowApp;
 use super::{Host, HostInit, HostWaker, SpecGeometry};
 use crate::SharedWindowSpec;
-use crate::app::Shared;
-use crate::runtime::{Env, HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
-use crate::tooling::Args;
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::app::{Args, Shared};
+use crate::runtime::{Env, SharedState};
 use crate::window::WindowHandle;
+use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
 
 pub(super) struct SharedFrameConfig<S: 'static> {
     pub(super) vsync: bool,
@@ -99,7 +100,7 @@ impl Host {
         args: Args,
         cx: crate::window::Start<'_>,
     ) -> Self {
-        let defaults = shared_state.defaults();
+        let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
         let mut empty_overlays = Vec::new();
         let dynamic = cx.dynamic;
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
@@ -115,8 +116,8 @@ impl Host {
         let shared: Arc<Shared<S>> = Arc::default();
         shared.core.connect(prepared.waker.clone());
         let shared_core = shared.core.clone();
-        let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
-        let menus = crate::native_menu::hooks::attach(&shared, false);
+        let shortcuts = ShortcutsGuard::attach(&shared, prepared.waker.clone(), false, wayland);
+        let menus = crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false);
 
         let SharedFrameConfig {
             vsync,
@@ -325,7 +326,7 @@ impl Host {
                 gpu_pool,
                 wayland,
                 keeps_loop: false,
-                incoming: crate::open_url::incoming::Listeners::default(),
+                incoming: IncomingListeners::default(),
             },
         )
     }

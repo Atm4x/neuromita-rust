@@ -1,6 +1,5 @@
 pub(crate) mod canvas_input;
 pub(crate) mod chord;
-mod chord_label;
 pub(crate) mod cursor;
 pub(crate) mod dead_key;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -17,7 +16,7 @@ pub(crate) mod keymap;
 pub(crate) mod media_keys;
 pub(crate) mod physical_input;
 pub(crate) mod pointer_input;
-#[cfg(any(test, target_os = "macos", target_os = "windows", x11))]
+#[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 pub(crate) mod pointer_observer;
 pub(crate) mod press_activation;
 #[cfg(not(target_arch = "wasm32"))]

@@ -5,20 +5,59 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rune_core::fx::FxHashMap;
-use rune_render::backdrop_blur::LayerStep;
-use rune_render::effect_backdrop::{EffectBackdropInput, plan_effect_backdrop_batches, slot_scissor};
+use rune_paint::{EffectBackdropInput, Kind, slot_scissor};
+#[cfg(any(feature = "layer-effects", test))]
+use rune_paint::{LayerStep, plan_effect_backdrop_batches};
 
 use super::super::effect::{EffectMember, rect_tiles};
 use super::super::{Scene, backdrop, raster};
 use super::{Layer, Show, TOP, covers_any_full_tile, non_scope_bounds, region_tiles};
-use crate::render::Kind;
 
 /// Minimum total visible non-scope instances across all runs before `pixel_bounds` fans out
 /// across pool workers.
 const PARALLEL_BIN_MIN: usize = 1024;
 /// Target non-scope instances per parallel work batch.
 const BIN_CHUNK: usize = 256;
+
+/// Strictly ascending `(instance_index, plan_index)` scope table replacing `FxHashMap<u32, u32>`
+/// on `Bins`, queried via `binary_search_by_key` while keeping the `.get(&u32)` lookup contract.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(in crate::render::cpu_boot) struct ScopeMarks(pub(super) Vec<(u32, u32)>);
+
+impl ScopeMarks {
+    #[inline]
+    pub(in crate::render::cpu_boot) fn get(&self, idx: &u32) -> Option<&u32> {
+        self.0.binary_search_by_key(idx, |&(k, _)| k).ok().map(|i| &self.0[i].1)
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
+    pub(in crate::render::cpu_boot) fn as_slice(&self) -> &[(u32, u32)] {
+        &self.0
+    }
+}
+
+/// Reusable scratch buffers for `plan_barriers`, pooled inside [`super::BinsScratch`].
+#[derive(Default)]
+pub(super) struct BarrierScratch {
+    candidates: Vec<(EffectMember, bool)>,
+    coalesce_map: Vec<usize>,
+    inputs: Vec<EffectBackdropInput>,
+    consumed: Vec<bool>,
+}
+
+impl BarrierScratch {
+    pub(super) fn clear(&mut self) {
+        self.candidates.clear();
+        self.coalesce_map.clear();
+        self.inputs.clear();
+        self.consumed.clear();
+    }
+}
 
 /// One phase barrier in `raster::run_with_cache`: either a top-level `Kind::BackdropBlur` or a
 /// (single or coalesced) batch of top-level `Kind::Effect` slots.
@@ -90,15 +129,16 @@ pub(super) fn effect_slot_bounds(
     };
     let (_, root_inst) = scene.root_instance(local_idx);
     let draw = scene.effect_backdrop_at(local_idx);
-    match slot_scissor(root_inst, draw, scene.origin, [size.0, size.1], outer, None) {
+    match slot_scissor(root_inst, draw.as_ref(), scene.origin, [size.0, size.1], outer, None) {
         Some(([sx, sy, sw, sh], _)) => [sx as i32, sy as i32, (sx + sw) as i32, (sy + sh) as i32],
         None => [0; 4],
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 fn layer_step_at(
     layers: &[Layer],
-    scope: &FxHashMap<u32, u32>,
+    scope: &ScopeMarks,
     begin: u32,
 ) -> Option<LayerStep> {
     let &p = scope.get(&begin)?;
@@ -252,7 +292,7 @@ pub(super) fn compute_bounds(
     rows: u32,
     wide: Option<&dyn raster::Exec>,
     layers: &[Layer],
-    scope: &FxHashMap<u32, u32>,
+    scope: &ScopeMarks,
     bounds: &mut [[i32; 4]],
     within: &mut [u32],
     quiet: &mut [bool],
@@ -260,6 +300,7 @@ pub(super) fn compute_bounds(
     effect_members: &mut Vec<EffectMember>,
     barriers: &mut Vec<Barrier>,
     full_tile: &mut Vec<u32>,
+    barrier_scratch: &mut BarrierScratch,
 ) {
     let (w, h) = size;
     let (wi, hi) = (w as i32, h as i32);
@@ -425,7 +466,12 @@ pub(super) fn compute_bounds(
         effect_members,
         barriers,
         saw_effect_slot,
+        barrier_scratch,
     );
+}
+
+fn barrier_at_lt(a: &Barrier, b: &Barrier) -> bool {
+    a.at() < b.at()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -436,13 +482,14 @@ fn plan_barriers(
     cols: u32,
     rows: u32,
     layers: &[Layer],
-    scope: &FxHashMap<u32, u32>,
+    scope: &ScopeMarks,
     bounds: &[[i32; 4]],
     blurs: &[(u32, backdrop::Record)],
     quiet: &mut [bool],
     effect_members: &mut Vec<EffectMember>,
     barriers: &mut Vec<Barrier>,
     saw_effect_slot: bool,
+    barrier_scratch: &mut BarrierScratch,
 ) {
     effect_members.clear();
     barriers.clear();
@@ -452,15 +499,19 @@ fn plan_barriers(
     if !scene.cpu_effects {
         return;
     }
+    // `layers` is sorted by strictly ascending `begin`, so tracking the furthest `end` of prior
+    // turned or CPU-effect `Show::Render` scopes checks strict enclosure in O(1) per layer.
     let mut added_effect_layers = false;
+    let mut max_isolated_end = 0u32;
     for (p, l) in layers.iter().enumerate() {
-        if !l.cpu_effect || l.show != Show::Render {
+        if l.show != Show::Render {
             continue;
         }
-        if layers
-            .iter()
-            .any(|o| (o.turn.is_some() || o.cpu_effect) && o.show == Show::Render && o.begin < l.begin && l.end < o.end)
-        {
+        let enclosed = l.end < max_isolated_end;
+        if (l.turn.is_some() || l.cpu_effect) && l.end > max_isolated_end {
+            max_isolated_end = l.end;
+        }
+        if !l.cpu_effect || enclosed {
             continue;
         }
         let b = bounds[l.end as usize];
@@ -476,12 +527,13 @@ fn plan_barriers(
     }
     if !saw_effect_slot {
         if added_effect_layers {
-            barriers.sort_unstable_by_key(Barrier::at);
+            rune_core::sort::small_sort_unstable_by(barriers, barrier_at_lt);
         }
         return;
     }
     let (w, h) = size;
-    let mut candidates: Vec<(EffectMember, bool)> = Vec::new();
+    let candidates = &mut barrier_scratch.candidates;
+    candidates.clear();
     for r in runs {
         if r.within_val != TOP {
             continue;
@@ -498,7 +550,7 @@ fn plan_barriers(
             let (_, root_inst) = scene.root_instance(local_idx);
             let draw = scene.effect_backdrop_at(local_idx);
             let Some((scissor, copy_px)) =
-                slot_scissor(root_inst, draw, scene.origin, [w, h], outer, None)
+                slot_scissor(root_inst, draw.as_ref(), scene.origin, [w, h], outer, None)
             else {
                 continue;
             };
@@ -530,12 +582,14 @@ fn plan_barriers(
     }
     if candidates.is_empty() {
         if added_effect_layers {
-            barriers.sort_unstable_by_key(Barrier::at);
+            rune_core::sort::small_sort_unstable_by(barriers, barrier_at_lt);
         }
         return;
     }
-    let mut coalesce_map: Vec<usize> = Vec::new();
-    let mut inputs: Vec<EffectBackdropInput> = Vec::new();
+    let coalesce_map = &mut barrier_scratch.coalesce_map;
+    coalesce_map.clear();
+    let inputs = &mut barrier_scratch.inputs;
+    inputs.clear();
     for (idx, &(m, coalesce)) in candidates.iter().enumerate() {
         if !coalesce {
             continue;
@@ -554,11 +608,24 @@ fn plan_barriers(
             coalesce: true,
         });
     }
-    let mut consumed = vec![false; candidates.len()];
+    let consumed = &mut barrier_scratch.consumed;
+    consumed.clear();
+    consumed.resize(candidates.len(), false);
     if inputs.len() >= 2 {
-        let groups = plan_effect_backdrop_batches(&inputs, scene.instances, &[], |begin| {
+        #[cfg(any(feature = "layer-effects", test))]
+        let groups = plan_effect_backdrop_batches(inputs.as_slice(), scene.instances, &[], |begin| {
             layer_step_at(layers, scope, begin)
         });
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let groups: Vec<Vec<usize>> = {
+            // Match `rune_render::effect_backdrop`'s singleton fallback when `layer-effects` is off.
+            let _ = scope;
+            let mut order: Vec<usize> = (0..inputs.len()).collect();
+            rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| {
+                (inputs[a].at, a) < (inputs[b].at, b)
+            });
+            order.into_iter().map(|i| vec![i]).collect()
+        };
         for group in groups {
             if group.is_empty() {
                 continue;
@@ -587,5 +654,5 @@ fn plan_barriers(
             members: start..effect_members.len(),
         });
     }
-    barriers.sort_unstable_by_key(Barrier::at);
+    rune_core::sort::small_sort_unstable_by(barriers, barrier_at_lt);
 }

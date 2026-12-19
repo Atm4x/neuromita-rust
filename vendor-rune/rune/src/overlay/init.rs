@@ -50,7 +50,7 @@ impl OverlayCore {
         rt.host.native_overlay = true;
         rt.set_subtree_capture_hosted(true);
         rt.host.nonactivating_overlay = !options.keys.takes_keys();
-        rt.set_os_drag(crate::drag_out::supported_overlay());
+        rt.set_os_drag(rune_transfer::drag_out::supported_overlay());
         rt.set_pointer_lock_supported(false);
         rt.host.surface_stats = Some(meter.shared());
         OverlayCore {
@@ -86,9 +86,9 @@ impl OverlayCore {
             panel: None,
             #[cfg(target_os = "windows")]
             native: None,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             x11: None,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             x11_drag_window: None,
             files: Default::default(),
             #[cfg(all(
@@ -180,6 +180,8 @@ impl OverlayCore {
             test_layer_can_present: None,
             #[cfg(test)]
             test_window_backing: false,
+            #[cfg(test)]
+            test_window_drag_fail: false,
             #[cfg(test)]
             test_window_drags: 0,
             #[cfg(test)]

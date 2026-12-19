@@ -25,19 +25,7 @@ mod win;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use linux_display::LinuxDisplayState;
 
-/// Default text-size scale factor when no OS preference or preset is active.
-pub(crate) const DEFAULT: f32 = 1.0;
-/// Lower bound for a sanitized text-size scale factor (covers Chrome's minimum font size and iOS XS).
-pub(crate) const MIN: f32 = 0.25;
-/// Upper bound for a sanitized text-size scale factor (covers iOS Accessibility XXXL 53/17 ≈ 3.12
-/// and Chrome's 72 px maximum 4.5).
-pub(crate) const MAX: f32 = 5.0;
-
-/// Sanitizes a positive finite scale factor into `MIN..=MAX`, rejecting zero, negative, NaN or
-/// infinite values.
-pub(crate) fn sanitize(scale: f32) -> Option<f32> {
-    (scale.is_finite() && scale > 0.0).then(|| scale.clamp(MIN, MAX))
-}
+pub(crate) use rune_core::runtime_pods::text_scale::{DEFAULT, MAX, MIN, sanitize};
 
 /// Converts a double-precision scale factor (Linux portal/GSettings, WinRT `TextScaleFactor`)
 /// into a sanitized `f32`.
@@ -209,9 +197,9 @@ static LINUX_DISPLAY: LinuxDisplayState = LinuxDisplayState::new();
 
 #[cfg(target_os = "linux")]
 fn read_x11_xft_dpi() -> Option<f64> {
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     { crate::platform::x11::query::xft_dpi(None) }
-    #[cfg(not(x11))]
+    #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
     { None }
 }
 
@@ -314,7 +302,7 @@ fn platform_cached() -> f32 { DEFAULT }
 // ── Windows ───────────────────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
-pub(crate) fn attach_windows_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
+pub(crate) fn attach_windows_ui_settings(settings: &crate::platform::win32::win_com::ui_settings::UISettings) {
     win::attach_ui_settings(settings);
 }
 
@@ -403,7 +391,7 @@ unsafe fn gnome_text_scaling_factor() -> Option<f32> {
             c"text-scaling-factor",
             |gio, settings, key| {
                 let get = gio
-                    .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> f64>(b"g_settings_get_double\0")
+                    .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> f64>(c"g_settings_get_double")
                     .ok()?;
                 from_f64(get(settings, key))
             },

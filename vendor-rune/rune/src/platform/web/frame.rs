@@ -476,9 +476,9 @@ impl FrameHost for WebFrameHost<'_> {
                 if !gpu_failed && let Some(prepared_gpu) = gpu {
                     let window = self.window;
                     let submitted = if flipping {
-                        gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify())
+                        gpu::submit_gpu_frame(side, &self.r.in_canvas, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify())
                     } else {
-                        gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || {})
+                        gpu::submit_gpu_frame(side, &self.r.in_canvas, prepared_gpu, &self.r.frame_capture, || {})
                     };
                     gpu_failed = side.gpu.error_gen() != *baseline_error_gen;
                     if !gpu_failed && submitted.present_ok {
@@ -531,7 +531,7 @@ impl FrameHost for WebFrameHost<'_> {
             }
             (Draw::Gpu(side), PreparedWeb::Gpu(prepared_gpu)) => {
                 let window = self.window;
-                let submitted = gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
+                let submitted = gpu::submit_gpu_frame(side, &self.r.in_canvas, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
                 if submitted.present_ok {
                     if side.backend == rune_gpu::Backend::BrowserWebGpu {
                         self.gpu_presented_gen = Some(side.surface_generation());
@@ -544,9 +544,16 @@ impl FrameHost for WebFrameHost<'_> {
                     }
                     if rt.has_pending_subtree_captures() {
                         let proxy = self.proxy.clone();
-                        let resolved_now = rt.submit_gpu_subtree_captures(
-                            &mut side.subtree_readbacks, &side.gpu, &mut side.renderer, move || { proxy.send_event(Wake::App).ok(); },
-                        );
+                        let resolved_now =
+                            crate::render::runtime_hooks::submit_gpu_subtree_captures(
+                                rt,
+                                &mut side.subtree_readbacks,
+                                &side.gpu,
+                                &mut side.renderer,
+                                move || {
+                                    proxy.send_event(Wake::App).ok();
+                                },
+                            );
                         if resolved_now || (web_math::needs_device_poll(side.backend) && !side.subtree_readbacks.is_empty()) {
                             self.r.frame_touch.mark_full();
                         }
@@ -657,8 +664,10 @@ impl FrameHost for WebFrameHost<'_> {
         if self.drawn {
             if !pure_reclaim {
                 self.r.frame_cap.note_presented(now, submitted);
-                rest_redraw |= self.r.step_rest(crate::window::RestEvent::Woke { now });
-                rest_redraw |= self.r.step_rest(crate::window::RestEvent::Drew { now, low: false });
+                let present_now = crate::time::now().max(submitted).max(now);
+                for event in crate::window::rest::after_draw_events(present_now, false) {
+                    rest_redraw |= self.r.step_rest(event);
+                }
             }
             self.r.finish_in_canvas_present();
             let rt = self.r.app.rt_mut();

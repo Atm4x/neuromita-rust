@@ -362,8 +362,7 @@ pub(crate) const OCCLUDED_MAX: Duration = Duration::from_secs(2);
 /// An unpaced surface's retry after a drawable timeout: about one frame.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const TIMEOUT_RETRY: Duration = Duration::from_millis(16);
-/// Motion's frame interval when no display link paces a surface.
-pub(crate) const TIMER_FRAME: Duration = Duration::from_micros(16_667);
+pub(crate) use rune_core::runtime_pods::pacing::TIMER_FRAME;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Missed {
@@ -535,7 +534,7 @@ fn acquire_checked_inner(
     // without touching wgpu-core's texture ID table, so a pre-check superlayer walk is redundant.
     let native_metal = crate::gpu::native(&gpu.queue);
     #[cfg(test)]
-    let force_precheck = objc2::MainThreadMarker::new().is_none();
+    let force_precheck = !rune_objc::foundation::NSThread::is_main_thread();
     #[cfg(not(test))]
     let force_precheck = false;
     let occluded = check_occlusion && (!native_metal || force_precheck) && crate::platform::macos::surface_occluded(surface);

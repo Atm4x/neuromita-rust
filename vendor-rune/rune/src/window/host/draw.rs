@@ -42,7 +42,7 @@ pub(super) mod settle;
 pub(in crate::window) mod settle_pace;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(in crate::window) use quiet::loop_step;
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 pub(in crate::window) use frame::macos_live_resize_transaction;
 use quiet::QuietTick;
 use missed::{LostPresent, apply_lost_present_core};
@@ -88,7 +88,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         guard.host.revoke_metal_pose_lease();
         #[cfg(target_os = "macos")]
-        objc2::rc::autoreleasepool(|_| guard.host.draw_inner(resizing, from_display_tick));
+        rune_objc::autoreleasepool(|| guard.host.draw_inner(resizing, from_display_tick));
         #[cfg(not(target_os = "macos"))]
         guard.host.draw_inner(resizing, from_display_tick);
     }
@@ -242,15 +242,16 @@ struct WindowFrame<'a> {
 
 impl WindowFrame<'_> {
     /// Checks minimized / zero-size state and reconfigures a stale swap chain (including
-    /// coalesced X11 resizes staged in `Host::on_resized`) right before acquiring the drawable.
-    /// On X11, reconciles the runtime viewport with the live swap-chain extent whenever geometry
-    /// advanced past or reverted from a staged resize so presented content remains 1:1 unscaled.
+    /// coalesced X11 and Windows resizes staged in `Host::on_resized`) right before acquiring the
+    /// drawable. On X11 and Windows, reconciles the runtime viewport with the live swap-chain
+    /// extent whenever geometry advanced past or reverted from a staged resize so presented
+    /// content remains 1:1 unscaled.
     fn prepare_surface_for_acquire(&mut self) -> Result<(), Missed> {
         let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
             return Err(Missed::Unconfigured);
         };
         let inner = l.window.inner_size();
-        #[cfg(x11)]
+        #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
         let mut sync_viewport = false;
         match prepare_window_acquire(
             l.minimized(),
@@ -277,19 +278,22 @@ impl WindowFrame<'_> {
                         ));
                     return Err(Missed::Unconfigured);
                 }
-                #[cfg(x11)]
+                #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
                 {
-                    sync_viewport = !self.host.wayland;
+                    sync_viewport = cfg!(target_os = "windows") || !self.host.wayland;
                 }
             }
             AcquirePrep::Ready => {
-                #[cfg(x11)]
-                if !self.host.wayland && l.surface_ok && l.take_pending_surface_resize().is_some() {
+                #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
+                if (cfg!(target_os = "windows") || !self.host.wayland)
+                    && l.surface_ok
+                    && l.take_pending_surface_resize().is_some()
+                {
                     sync_viewport = true;
                 }
             }
         }
-        #[cfg(x11)]
+        #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
         if sync_viewport {
             let scale = l.window.scale_factor() as f32;
             let viewport = (
@@ -582,3 +586,6 @@ mod display_hz_tests;
 #[cfg(test)]
 #[path = "draw/skip_tests.rs"]
 mod skip_tests;
+#[cfg(test)]
+#[path = "draw/live_resize_tick_tests.rs"]
+mod live_resize_tick_tests;

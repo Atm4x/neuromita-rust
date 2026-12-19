@@ -8,6 +8,8 @@
 //! event to the loop; `App::on_reopen` hooks and the default (`target`) run from it, like any
 //! other wake, never inside the AppKit callback.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One window as reopening sees it.
@@ -58,9 +60,10 @@ pub(crate) fn appkit_handles(sent: bool, appkit_sees_visible: bool) -> bool { !s
 pub(crate) use mac::{accessory, front, install, unhide};
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod mac {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use rune_objc::foundation::NSThread;
 
     /// Calls `reopen` on the main thread each time the app is reopened; it returns whether the
     /// event reached Rune's loop. Wired natively through `RuneApplicationDelegate`.
@@ -77,24 +80,29 @@ mod mac {
 
     /// The app has no Dock icon now (`App::accessory`, `AppHandle::set_dock_icon(false)`).
     pub(crate) fn accessory() -> bool {
-        let Some(mtm) = MainThreadMarker::new() else { return false };
-        NSApplication::sharedApplication(mtm).activationPolicy() != NSApplicationActivationPolicy::Regular
+        if !NSThread::is_main_thread() { return false; }
+        // SAFETY: verified main thread above.
+        unsafe { NSApplication::shared_application() }.activation_policy()
+            != NSApplicationActivationPolicy::Regular
     }
 
     /// Unhides the app if it is hidden (⌘H, Hide Others), which also activates it.
     pub(crate) fn unhide() {
-        let Some(mtm) = MainThreadMarker::new() else { return };
-        let app = NSApplication::sharedApplication(mtm);
-        if app.isHidden() { app.unhide(None); }
+        if !NSThread::is_main_thread() { return; }
+        // SAFETY: verified main thread above.
+        let app = unsafe { NSApplication::shared_application() };
+        if app.is_hidden() { app.unhide(None); }
     }
 
     /// Activates the app with `window` key and in front. Unlike winit's `focus_window`, this
     /// also works while the window is still deminiaturizing.
     pub(crate) fn front(window: &winit::window::Window) {
-        let Some(mtm) = MainThreadMarker::new() else { return };
-        #[allow(deprecated)]
-        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
-        if let Some(window) = crate::platform::macos::ns_window(window) { window.makeKeyAndOrderFront(None); }
+        if !NSThread::is_main_thread() { return; }
+        // SAFETY: verified main thread above.
+        unsafe { NSApplication::shared_application() }.activate_ignoring_other_apps(true);
+        if let Some(window) = crate::platform::macos::ns_window(window) {
+            window.make_key_and_order_front(None);
+        }
     }
 }
 

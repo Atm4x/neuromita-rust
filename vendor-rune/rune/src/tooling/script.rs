@@ -34,7 +34,7 @@ pub(crate) fn try_parse_script_bounded(
     max_events: Option<usize>,
     allow_file_io: bool,
 ) -> Result<Vec<Ev>, String> {
-    let Value::Array(items) = list else {
+    let Some(items) = list.into_array() else {
         return Err("script must be an array of events or {\"events\": [...]}".into());
     };
     if let Some(limit) = max_events
@@ -59,7 +59,7 @@ pub(crate) fn try_parse_script_bounded(
                 .ok_or_else(|| "a script event's \"window\" must be a non-empty window key string".to_owned())?;
             out.push(Ev { t, kind: Kind::SelectWindow(key.to_owned()), pos: Pos::Rel(0.0, 0.0) });
             let is_switch_only = e.as_object().is_some_and(|obj| {
-                obj.keys().all(|k| k == "t" || k == "window" || (k == "type" && obj[k] == "window"))
+                obj.iter().all(|(k, _)| k == "t" || k == "window" || (k == "type" && e["type"] == "window"))
             });
             if is_switch_only {
                 continue;
@@ -168,7 +168,7 @@ pub(crate) fn try_parse_script_bounded(
         }
         if e.get("prefer").is_some() || e.get("text_scale").is_some() {
             if let Some(obj) = e.as_object() {
-                for key in obj.keys() {
+                for (key, _) in obj {
                     if !matches!(key.as_str(), "t" | "window" | "prefer" | "text_scale") {
                         return Err(format!("unknown key {key:?} in preference script event"));
                     }
@@ -252,7 +252,7 @@ pub(crate) fn try_parse_script_bounded(
         }
         if !e["paste"].is_null() {
             eased_input::check_event_budget(out.len(), 1, max_events)?;
-            let paste = if e["paste"].is_string() { serde_json::json!({ "text": e["paste"] }) } else { e["paste"].clone() };
+            let paste = if e["paste"].is_string() { json!({ "text": &e["paste"] }) } else { e["paste"].clone() };
             out.push(Ev { t, kind: Kind::Paste(paste_content(&paste, allow_file_io)?), pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
@@ -546,7 +546,16 @@ pub(crate) fn try_parse_script_bounded(
         }
     }
     eased_input::check_event_budget(out.len(), 0, max_events)?;
-    out.sort_by(|a, b| a.t.total_cmp(&b.t));
+    // IEEE-754 total-order key matching `f64::total_cmp` (same mapping as `f32_sort_key`).
+    rune_core::sort::sort_by_u64_key_stable(&mut out, |ev| {
+        let bits = ev.t.to_bits();
+        let mask = if bits & (1u64 << 63) != 0 {
+            u64::MAX
+        } else {
+            1u64 << 63
+        };
+        bits ^ mask
+    });
     Ok(out)
 }
 

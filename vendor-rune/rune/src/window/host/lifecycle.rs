@@ -81,7 +81,7 @@ pub(in crate::window) enum CloseDecision {
 /// starting a quit or hiding the window. Flushes clipboard updates produced by the hook.
 pub(in crate::window) fn quit_request_core(
     app: &mut dyn WindowApp,
-    clipboard: &mut crate::clipboard::Client,
+    clipboard: &mut dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient,
     finished: bool,
     exiting: bool,
     reason: crate::QuitReason,
@@ -102,7 +102,7 @@ pub(in crate::window) fn quit_request_core(
 /// itself for a fast-exiting last window.
 pub(in crate::window) fn close_request_core(
     app: &mut dyn WindowApp,
-    clipboard: &mut crate::clipboard::Client,
+    clipboard: &mut dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient,
     closes: bool,
     exiting: bool,
     ends_app: &mut bool,
@@ -243,7 +243,7 @@ impl Host {
 
     pub(in crate::window) fn set_size_limits(&mut self, limits: crate::window::spec::WindowSizeLimits) {
         let prev = self.options.size_limits(self.geometry.min_size);
-        limits.apply_to_options(&mut self.options);
+        crate::window::spec::limits::apply_to_options(limits, &mut self.options);
         let next = self.options.size_limits(self.geometry.min_size);
         let Some(w) = &mut self.win else { return };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -289,11 +289,11 @@ impl Host {
         } else if let Some(r) = ratio {
             w.native.aspect_ratio = crate::platform::win32::AspectRatio::install(&w.window, r);
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if !self.wayland {
             crate::platform::x11::aspect_ratio::set_aspect_ratio(&w.window, ratio);
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", x11)))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))))]
         let _ = w;
     }
 
@@ -462,11 +462,12 @@ impl Host {
             #[cfg(target_os = "windows")] { crate::platform::win32::apply_window_styles(&w.window, &self.windows_window); self.reapply_win32_opacity(); }
             self.placement_watch.mark_dirty();
         }
-        if let Some(menu) = self.app.rt_mut().take_window_menu() && native_dialogs && let Some(w) = self.shown_win() {
+        if let Some(menu) = self.app.rt_mut().take_window_menu() && native_dialogs && self.life.shown() && let Some(w) = &mut self.win {
             let rt = self.app.rt();
             let at = (menu == crate::runtime::WindowMenu::Pointer)
                 .then(|| rt.pointer().map(|(x, y)| (x * rt.zoom(), y * rt.zoom()))).flatten();
             chrome::window_menu(&w.window, menu, at);
+            super::events::finish_os_grab(&mut *self.app, w);
         }
         // A new `Cx::set_titlebar` or `Cx::titlebar_height` resizes the caption buttons and the band
         // the frame hit-tests, and moves the traffic lights.
@@ -527,7 +528,7 @@ impl Host {
                 let window = shown.map(|w| &w.window);
                 if self.app.popup_open(&mut self.popup, window, paints) && let Some(w) = shown { w.request_redraw(); }
                 if !self.file_dialog.virtual_dialogs() && self.file_dialog.open_core(self.app.rt_mut(), window.map(|w| &**w)) && let Some(w) = shown { w.request_redraw(); }
-                if crate::share::show_in_window(self.app.rt_mut(), window.map(|w| &**w), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
+                if crate::overlay::runtime_hooks::shell_presenters::share_show_in_window(self.app.rt_mut(), window.map(|w| &**w), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
                 #[cfg(target_os = "macos")]
                 if let Some(req) = self.app.rt_mut().host.take_look_up_requests().pop() && let Some(w) = shown { crate::platform::macos::lookup::show_definition_deferred(&w.window, req); }
                 if crate::runtime::hooks::user_presence_registered() && self.app.rt_mut().refuse_user_presence() && let Some(w) = shown { w.request_redraw(); }

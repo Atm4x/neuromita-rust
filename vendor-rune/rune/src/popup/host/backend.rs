@@ -110,6 +110,9 @@ pub(crate) enum BackendEvent {
     PointerLeave {
         id: PopupId,
     },
+    PointerCancel {
+        id: PopupId,
+    },
     PointerButton {
         id: PopupId,
         seat: u32,
@@ -126,16 +129,16 @@ pub(crate) enum BackendEvent {
         wheel: WheelInput,
     },
     OutsidePointerPress,
-    #[cfg_attr(not(any(test, target_os = "windows", x11)), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentMoved,
-    #[cfg_attr(not(any(test, target_os = "windows", x11)), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentMinimized,
     #[cfg_attr(
-        not(any(test, target_os = "windows", target_os = "macos", x11)),
+        not(any(test, target_os = "windows", target_os = "macos", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))),
         allow(dead_code)
     )]
     ParentDeactivated,
-    #[cfg_attr(not(any(test, target_os = "windows", x11)), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentClosed,
     KeyboardFocus {
         id: PopupId,
@@ -202,10 +205,13 @@ pub(crate) struct BackendOpenRequest<'a> {
     pub grab_required: bool,
     pub passive: bool,
     #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", x11)),
+        not(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))),
         allow(dead_code)
     )]
     pub dismiss_on_escape: bool,
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub native_shadow: bool,
+    pub shadow_insets: f32,
 }
 
 /// Host-side platform abstraction for native anchored popup surfaces.
@@ -270,16 +276,27 @@ pub(crate) trait PopupBackend {
     fn is_frame_pending(&self, _id: PopupId) -> bool {
         false
     }
+    /// True when the native surface backing `id` supports per-pixel alpha transparency
+    /// (macOS `NSPanel`, Wayland `wl_surface`, Win32 DirectComposition, X11 32-bit ARGB visual),
+    /// or `false` when running on an opaque WSI fallback.
+    fn supports_transparency(&self, _id: PopupId) -> bool {
+        false
+    }
+    /// Effective symmetric logical shadow bleed (in points) applied to `id`'s backing surface
+    /// (`0.0` when `shadow_insets == 0.0` or when an opaque WSI fallback clamped insets to zero).
+    fn effective_shadow_insets(&self, _id: PopupId) -> f32 {
+        0.0
+    }
     fn destroy(&mut self, id: PopupId);
     fn drain_events(&mut self) -> Vec<BackendEvent>;
     fn shutdown(&mut self);
 }
 
 #[cfg(target_os = "macos")]
-pub(super) type MacBackend = crate::platform::macos::popup::MacPopupBackend;
+pub(super) type MacBackend = crate::popup::macos::MacPopupBackend;
 
 #[cfg(target_os = "windows")]
-pub(super) type Win32Backend = crate::platform::win32::popup::Win32PopupBackend;
+pub(super) type Win32Backend = crate::popup::win32::Win32PopupBackend;
 
 #[cfg(not(any(
     target_os = "windows",
@@ -359,9 +376,9 @@ impl PopupBackend for UnsupportedBackend {
 pub(super) enum HostBackend {
     #[cfg(target_os = "macos")]
     Mac(MacBackend),
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     Unix(super::unix::UnixDesktopBackend),
-    #[cfg(wayland_only)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
     Wayland(WaylandBackend),
     #[cfg(target_os = "windows")]
     Win32(Win32Backend),
@@ -379,9 +396,9 @@ impl HostBackend {
         match self {
             #[cfg(target_os = "macos")]
             Self::Mac(b) => b,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Self::Unix(b) => b,
-            #[cfg(wayland_only)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
             Self::Wayland(b) => b,
             #[cfg(target_os = "windows")]
             Self::Win32(b) => b,
@@ -399,9 +416,9 @@ impl HostBackend {
         match self {
             #[cfg(target_os = "macos")]
             Self::Mac(b) => b,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Self::Unix(b) => b,
-            #[cfg(wayland_only)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
             Self::Wayland(b) => b,
             #[cfg(target_os = "windows")]
             Self::Win32(b) => b,

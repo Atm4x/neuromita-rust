@@ -30,17 +30,17 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient};
-use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
-use windows_sys::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient};
+use rune_win32::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
+use rune_win32::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage};
+use rune_win32::Win32::UI::WindowsAndMessaging::*;
 use winit::platform::windows::{Win32ChromeHook, Win32Next, WindowExtWindows};
 
 use crate::runtime::{DragHit, DragHitKind, drag_hit_at};
 use crate::titlebar::{Caption, CaptionButton, CaptionState};
 
-mod menu;
+pub(crate) mod menu;
 mod procedure;
 
 pub(crate) use menu::{has_window_menu, window_menu};
@@ -525,19 +525,28 @@ fn adjust_track_height(before: i32, after: i32, standard: RECT) -> i32 {
 
 /// What the window's frame adds around its client area while it is restored, at `dpi`, each
 /// edge as a positive width: a custom frame keeps the standard frame's sides and bottom and
-/// leaves a 0 top inset so Windows 10 DWM does not paint a native title bar.
-pub(super) fn restored_borders(hwnd: HWND, dpi: u32) -> RECT {
-    let b = borders(hwnd, dpi);
-    if !installed(hwnd) || !framed(hwnd) { return b; }
+/// leaves a 0 top inset so Windows 10 DWM does not paint a native title bar, while undecorated
+/// windows strip `WS_CAPTION | WS_SIZEBOX` (matching `rune-window`'s `WindowFlags::adjust_rect`)
+/// so retained shell-behavior styles are never counted as native borders.
+pub(super) fn restored_borders(hwnd: HWND, dpi: u32, has_decorations: bool) -> RECT {
+    let b = borders_with_decorations(hwnd, dpi, has_decorations);
+    if !has_decorations || !installed(hwnd) || !framed(hwnd) { return b; }
     custom_borders(b)
 }
 
 /// What a standard frame adds around the client area at `dpi`, each edge as a positive width,
 /// including the attached Win32 menu bar height (`bMenu = TRUE`) when the window has one.
 fn borders(hwnd: HWND, dpi: u32) -> RECT {
+    borders_with_decorations(hwnd, dpi, true)
+}
+
+fn borders_with_decorations(hwnd: HWND, dpi: u32, has_decorations: bool) -> RECT {
     // SAFETY: reads a live window's styles and menu attachment state.
     unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let mut style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if !has_decorations {
+            style &= !(WS_CAPTION | WS_SIZEBOX);
+        }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let has_menu = (style & WS_CHILD) == 0 && !GetMenu(hwnd).is_null();
         borders_for_styles(style, ex, has_menu, dpi)

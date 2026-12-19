@@ -4,9 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 #[cfg(debug_assertions)]
-use objc2_foundation::NSString;
-use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLDrawable};
-use objc2::runtime::ProtocolObject;
+use rune_objc::NSString;
+use rune_objc::metal::MTLDrawable;
 
 use crate::lazy_init::{Effect, Event};
 use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, copy_range, is_full_mip, replace_texture, zero_shared_subresource};
@@ -49,7 +48,7 @@ impl MetalQueue {
         let staging = Arc::new(staging);
         self.0.upload("write_buffer", |blit| {
             // SAFETY: both ranges are in bounds, checked by `check_write_buffer` above.
-            unsafe { blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&staging.raw, 0, &target.raw, offset as usize, data.len()) }
+            unsafe { blit.copy_from_buffer_to_buffer(&staging.raw, 0, &target.raw, offset as usize, data.len()) }
         }, [staging.clone() as _, target.clone() as _], None);
     }
 
@@ -156,7 +155,7 @@ impl MetalQueue {
 
     pub(super) fn present_direct(&self, output: &MetalOutput) {
         let Some(drawable) = &output.drawable else { return };
-        let mtl_drawable = ProtocolObject::<dyn MTLDrawable>::from_ref(&**drawable);
+        let mtl_drawable: &MTLDrawable = drawable;
         let wait_cb = {
             let mut st = self.0.lock();
             let Held { cb, value, keep, has_external_wait } = match st.held.take() {
@@ -169,13 +168,13 @@ impl MetalQueue {
                         return;
                     };
                     #[cfg(debug_assertions)]
-                    cb.setLabel(Some(&NSString::from_str("rune metal present")));
+                    cb.set_label(Some(&NSString::from_str("rune metal present")));
                     st.last += 1;
                     Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false }
                 }
             };
             if !output.transaction {
-                cb.presentDrawable(mtl_drawable);
+                cb.present_drawable(mtl_drawable);
             }
             let wait_cb = output.transaction.then(|| cb.clone());
             self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: Some(drawable.clone()), has_external_wait });
@@ -187,40 +186,66 @@ impl MetalQueue {
             wait_cb
         };
         if let Some(cb) = wait_cb {
-            cb.waitUntilScheduled();
+            cb.wait_until_scheduled();
             mtl_drawable.present();
         }
     }
 
-    pub(super) fn submit_direct(&self, cb: MetalCommandBuffer) -> u64 {
-        let last = {
-            let mut st = self.0.lock();
+    /// Commits `cb` and any queued clears/uploads without retiring or dispatching pending
+    /// callbacks, so a multi-command-buffer batch commits completely before any callback runs.
+    pub(crate) fn submit_direct_no_drain(
+        &self,
+        cb: MetalCommandBuffer,
+    ) -> crate::types::SubmissionIndex {
+        let mut st = self.0.lock();
+        self.0.flush_held(&mut st);
+        self.0.commit_clears(&mut st);
+        self.0.commit_uploads(&mut st);
+        if let Some(mut recorded) = cb.take() {
             self.0.flush_held(&mut st);
-            self.0.commit_clears(&mut st);
-            self.0.commit_uploads(&mut st);
-            if let Some(mut recorded) = cb.take() {
-                self.0.flush_held(&mut st);
-                let drawable = recorded.drawable;
-                let has_external_wait = recorded.has_external_wait;
-                if recorded.has_pending_cpu_zeroes() {
-                    self.0.prepare_pending_cpu_zeroes(&mut st, recorded.drain_pending_cpu_zeroes());
-                }
-                recorded.commit_pending_inits();
-                recorded.commit_pending_discards();
-                let (raw_cb, mut keep) = recorded.close();
+            let drawable = recorded.drawable;
+            let has_external_wait = recorded.has_external_wait;
+            if recorded.has_pending_cpu_zeroes() {
+                self.0.prepare_pending_cpu_zeroes(&mut st, recorded.drain_pending_cpu_zeroes());
+            }
+            recorded.commit_pending_inits();
+            recorded.commit_pending_discards();
+            for (prior_cb, prior_wait) in recorded.prior_cbs.drain(..) {
                 st.last += 1;
                 let value = st.last;
-                keep.stamp_submit_with_pool(value, Some(&self.0.pool));
-                if drawable {
-                    st.held = Some(Held { cb: raw_cb, value, keep, has_external_wait });
-                } else {
-                    self.0.commit_pending(&mut st, Pending { value, cb: raw_cb, keep, drawable: None, has_external_wait });
-                }
+                self.0.commit_pending(
+                    &mut st,
+                    Pending {
+                        value,
+                        cb: prior_cb,
+                        keep: Keep::default(),
+                        drawable: None,
+                        has_external_wait: prior_wait,
+                    },
+                );
             }
-            st.last
-        };
+            let (raw_cb, mut keep) = recorded.close();
+            st.last += 1;
+            let value = st.last;
+            keep.stamp_submit_with_pool(value, Some(&self.0.pool));
+            if drawable {
+                st.held = Some(Held { cb: raw_cb, value, keep, has_external_wait });
+            } else {
+                self.0.commit_pending(&mut st, Pending { value, cb: raw_cb, keep, drawable: None, has_external_wait });
+            }
+        }
+        crate::types::SubmissionIndex::new(st.last)
+    }
+
+    /// Retires completed command buffers, dispatches pending callbacks, and trims idle spares.
+    pub(crate) fn drain_callbacks(&self) {
         self.0.retire();
         self.0.trim_spares(false);
-        last
+    }
+
+    pub(super) fn submit_direct(&self, cb: MetalCommandBuffer) -> u64 {
+        let last = self.submit_direct_no_drain(cb);
+        self.drain_callbacks();
+        last.index
     }
 }

@@ -68,7 +68,7 @@ impl<S: 'static> App<S> {
         let playground = self.playground.take();
         let (chrome, titlebar, borderless) = (self.chrome, self.titlebar, self.window_options.borderless);
         let on_ready = if run_on_ready { self.on_ready.take() } else { None };
-        let mut lifecycle = crate::runtime::HeadlessLifecycle {
+        let mut lifecycle = crate::app::shared_runtime::HeadlessLifecycle {
             on_close_request: self.on_close_request,
             on_quit_request: self.on_quit_request,
             on_close: self.on_close,
@@ -81,13 +81,13 @@ impl<S: 'static> App<S> {
             quit_reason: None,
             quit_cleanup: Default::default(),
         };
-        let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&self);
+        let shared_defaults = crate::app::shared_runtime::SharedWindowDefaults::from_app(&self);
         let primary_key = self.primary_window_key().to_owned();
         let startup_shared: Vec<_> = std::mem::take(&mut self.windows)
             .into_iter()
             .filter_map(|w| w.into_shared_spec::<S>().ok())
             .collect();
-        crate::credentials::note_headless_runtime();
+        super::headless_run::note_headless_runtime();
         let (spec, state, shared, mut runtime) = self.into_parts(None);
         runtime.respect_user_font_smoothing = false;
         let woken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -102,7 +102,7 @@ impl<S: 'static> App<S> {
             std::sync::Arc::new(move || core.wake_app())
         };
         lifecycle.cleanup_wake = Some(std::sync::Arc::clone(&setup_waker));
-        let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, env, setup_waker, Some(runtime));
+        let mut rt = super::runtime_for_configured(&spec, state, size, env, setup_waker, Some(runtime));
         rt.core_mut().host.foreground_lease.arm();
         // Keep Live updates on their own `live_pending()` lane (matching desktop hosts) so they do
         // not trip `AppHandle::wake`'s `woken` flag.
@@ -110,12 +110,64 @@ impl<S: 'static> App<S> {
         rt.set_window_key(Some(&primary_key));
         shared.menus.sync_app_menu_title(rt.core_mut());
         #[cfg(any(feature = "devtools", test))]
-        if let Some(playground) = playground.filter(crate::Playground::is_enabled) {
-            rt.attach_playground(crate::playground::Live::new(playground, &spec, false));
+        if let Some(playground) = playground.filter(super::tooling_hooks::ErasedPlayground::is_enabled) {
+            playground.attach_headless(&mut rt, &spec);
         }
         rt.headless_chrome(chrome, titlebar, borderless);
-        rt.attach_headless_lifecycle(lifecycle);
-        rt.attach_headless_shared_windows(shared, woken, shared_defaults, env, startup_shared);
+        rt.attach_headless_lifecycle(Box::new(lifecycle));
+        let shared_windows = crate::app::shared_runtime::HeadlessSharedState::new_host(
+            &rt,
+            shared,
+            woken,
+            shared_defaults,
+            env,
+            startup_shared,
+        );
+        rt.attach_headless_shared_windows(Box::new(shared_windows));
         *rt
+    }
+}
+
+use std::sync::Arc;
+
+use crate::render::Gpu;
+use super::headless_stepper::{HeadlessStepper, HeadlessStepperConfig};
+
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+impl<S: 'static> App<S> {
+    /// Builds a pull-based deterministic [`HeadlessStepper`] for this app, creating a headless
+    /// GPU device (or adopting [`App::with_gpu`] when provided).
+    #[inline]
+    pub fn headless_stepper(self, config: HeadlessStepperConfig) -> Result<HeadlessStepper<S>, String> {
+        HeadlessStepper::new(self, config)
+    }
+
+    /// Builds a pull-based deterministic [`HeadlessStepper`] sharing an existing [`Arc<Gpu>`].
+    #[inline]
+    pub fn headless_stepper_with_gpu(
+        self,
+        gpu: Arc<Gpu>,
+        config: HeadlessStepperConfig,
+    ) -> Result<HeadlessStepper<S>, String> {
+        HeadlessStepper::with_gpu(self, gpu, config)
+    }
+}
+
+#[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+impl<S: 'static> App<S> {
+    #[doc(hidden)]
+    #[inline]
+    pub fn headless_stepper(self, config: HeadlessStepperConfig) -> Result<HeadlessStepper<S>, String> {
+        HeadlessStepper::new(self, config)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn headless_stepper_with_gpu(
+        self,
+        gpu: Arc<Gpu>,
+        config: HeadlessStepperConfig,
+    ) -> Result<HeadlessStepper<S>, String> {
+        HeadlessStepper::with_gpu(self, gpu, config)
     }
 }

@@ -8,20 +8,20 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{HANDLE, HMODULE, HWND, NTSTATUS, RECT};
-use windows_sys::Win32::Graphics::Gdi::HMONITOR;
-use windows_sys::Win32::System::LibraryLoader::{
+use rune_win32::Win32::Foundation::{HANDLE, HMODULE, HWND, NTSTATUS, RECT};
+use rune_win32::Win32::Graphics::Gdi::HMONITOR;
+use rune_win32::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
-use windows_sys::Win32::UI::HiDpi::{
+use rune_win32::Win32::System::SystemInformation::OSVERSIONINFOW;
+use rune_win32::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, MONITOR_DPI_TYPE, PROCESS_DPI_AWARENESS,
 };
-use windows_sys::Win32::UI::Input::Pointer::{POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::Input::Pointer::{POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     SYSTEM_METRICS_INDEX, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
-use windows_sys::core::{BOOL, HRESULT};
+use rune_win32::core::{BOOL, HRESULT};
 
 /// Undocumented `SetWindowCompositionAttribute` payload for dark-mode title bar tinting.
 #[repr(C)]
@@ -38,7 +38,7 @@ pub(crate) const WCA_USEDARKMODECOLORS: u32 = 26;
 pub(crate) type RtlGetVersionFn = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> NTSTATUS;
 pub(crate) type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
-pub(crate) type ShouldAppsUseDarkModeFn = unsafe extern "system" fn() -> bool;
+pub(crate) type ShouldAppsUseDarkModeFn = unsafe extern "system" fn() -> u8;
 pub(crate) type SetProcessDpiAwarenessContextFn =
     unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> BOOL;
 pub(crate) type SetProcessDpiAwarenessFn =
@@ -192,7 +192,17 @@ pub(crate) fn should_apps_use_dark_mode_fn() -> Option<ShouldAppsUseDarkModeFn> 
     *PROC.get_or_init(|| {
         const UXTHEME_SHOULD_APPS_USE_DARK_MODE_ORDINAL: u16 = 132;
         let ptr = proc_by_ordinal(uxtheme(), UXTHEME_SHOULD_APPS_USE_DARK_MODE_ORDINAL)?;
-        // SAFETY: ordinal 132 in `uxtheme.dll` (Win10 >= 17763) is `bool __stdcall ()`.
+        // SAFETY: ordinal 132 in `uxtheme.dll` (Win10 >= 17763) takes no arguments and returns a
+        // raw byte in `AL` whose bit 0 encodes dark mode while bits 1..=7 may be unmasked.
+        // Returning `u8` instead of `bool` avoids Rust `bool` validity UB when any upper bit is
+        // set; callers must inspect `(raw & 1) != 0`.
         Some(unsafe { std::mem::transmute::<*const c_void, ShouldAppsUseDarkModeFn>(ptr) })
     })
+}
+
+/// Returns whether this process is running under Wine or Proton (`ntdll.dll` exports
+/// `wine_get_version`).
+pub(crate) fn is_wine() -> bool {
+    static IS_WINE: OnceLock<bool> = OnceLock::new();
+    *IS_WINE.get_or_init(|| proc_by_name(ntdll(), b"wine_get_version\0").is_some())
 }

@@ -11,10 +11,10 @@ use crate::native_surface::ByteFrame;
 use crate::win_com::mf::*;
 use crate::win_com::{ComUnknown, DxWrapper, Guid, HResult, PropVariant, hr_message, wide_nul};
 use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-use windows_sys::Win32::System::Variant::VT_UI8;
-use windows_sys::core::PCWSTR;
+use rune_win32::Win32::Foundation::HMODULE;
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
+use rune_win32::Win32::System::Variant::VT_UI8;
+use rune_win32::core::PCWSTR;
 
 mod error;
 mod format;
@@ -464,6 +464,7 @@ unsafe fn sound(lib: &Library, reader: &IMFSourceReader, index: u32) -> Result<S
         let current = reader.GetCurrentMediaType(index).map_err(mf_message)?;
         let channels = current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2).clamp(1, 8) as u16;
         let rate = current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(48_000);
+        super::machine::validate_mf_audio_rate(rate)?;
         Ok(Sound { channels, rate })
     }
 }
@@ -474,9 +475,7 @@ pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
     unsafe {
         let size = t.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|_| "video track has no size".to_string())?;
         let coded = ((size >> 32) as u32, size as u32);
-        if coded.0 < 2 || coded.1 < 2 {
-            return Err("video track has no size".into());
-        }
+        super::machine::validate_mf_coded_size(coded)?;
         let mut area = MFVideoArea::default();
         let bytes = std::slice::from_raw_parts_mut((&raw mut area).cast::<u8>(), size_of::<MFVideoArea>());
         let crop = match t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes, None) {
@@ -493,8 +492,7 @@ pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
             t.GetUINT32(&MF_MT_YUV_MATRIX).ok().map(|m| m as i32),
             crop.3,
         );
-        let par = t.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok().map(|p| ((p >> 32) as f64, (p as u32) as f64)).filter(|(n, d)| *n > 0.0 && *d > 0.0);
-        let width = par.map_or(crop.2 as f64, |(n, d)| crop.2 as f64 * n / d).round() as u32;
+        let width = super::machine::par_display_width(crop.2, t.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok());
         let orient = rotation(t.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0));
         let natural = orient.upright([width, crop.3]);
         let rate = t.GetUINT64(&MF_MT_FRAME_RATE).ok().map(|r| ((r >> 32) as f64, (r as u32) as f64)).filter(|(n, d)| *n > 0.0 && *d > 0.0);
@@ -510,7 +508,7 @@ pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
     }
 }
 
-/// The clip's length in seconds, 0 when it doesn't say (a live stream).
+/// The clip's length in seconds, 0 when unknown (a live stream) or out of range.
 pub(super) unsafe fn duration(reader: &IMFSourceReader) -> f64 {
     // SAFETY: a presentation attribute read; `PropVariant` clears itself via `PropVariantClear`.
     unsafe {
@@ -518,9 +516,11 @@ pub(super) unsafe fn duration(reader: &IMFSourceReader) -> f64 {
             return 0.0;
         };
         if v.vt() == VT_UI8 {
-            v.as_raw().Anonymous.Anonymous.Anonymous.uhVal as f64 / TICKS
+            super::machine::normalize_mf_duration_ticks(v.as_raw().Anonymous.Anonymous.Anonymous.uhVal)
         } else {
-            v.as_i64().map_or(0.0, |n| n.max(0) as f64 / TICKS)
+            v.as_i64()
+                .and_then(|n| u64::try_from(n).ok())
+                .map_or(0.0, super::machine::normalize_mf_duration_ticks)
         }
     }
 }
@@ -531,7 +531,7 @@ pub(super) fn seek(reader: &mut Reader, seconds: f64) -> Result<(), String> {
         reader.rebuild()?;
     }
     let raw = reader.reader.as_ref().ok_or("no active source reader")?;
-    let at = PropVariant::from_i64((seconds.max(0.0) * TICKS) as i64);
+    let at = PropVariant::from_i64(super::machine::seconds_to_mf_ticks(seconds));
     // SAFETY: `raw` is live and `at` is a valid `VT_I8` `PropVariant` cleared on drop.
     unsafe { raw.SetCurrentPosition(&Guid::default(), &at) }
         .map_err(|e| format!("seek: {}", hr_message(e)))
@@ -555,44 +555,78 @@ pub(super) fn read(reader: &mut Reader, stream: u32) -> Result<Read, String> {
     Ok(Read { stream: index, flags: flags as i32, time: time as f64 / TICKS, sample })
 }
 
+/// RAII guard that releases an active `IMF2DBuffer2` or `IMFMediaBuffer` lock on drop or unwind.
+///
+/// Callers must construct a variant only immediately after a matching `Lock2DSize` or `Lock`
+/// succeeded on the referenced buffer, and must not unlock it via any other path while held.
+pub(super) enum MfBufferLockGuard<'a> {
+    TwoD(&'a IMF2DBuffer2),
+    OneD(&'a IMFMediaBuffer),
+}
+
+impl Drop for MfBufferLockGuard<'_> {
+    fn drop(&mut self) {
+        match self {
+            Self::TwoD(buf) => {
+                // SAFETY: `TwoD` is constructed only while `buf` holds a live `Lock2DSize` lock.
+                unsafe { buf.Unlock2D() }.ok();
+            }
+            Self::OneD(buf) => {
+                // SAFETY: `OneD` is constructed only while `buf` holds a live `Lock` lock.
+                unsafe { buf.Unlock() }.ok();
+            }
+        }
+    }
+}
+
 /// A system-memory NV12 sample as packed planes of `picture.crop`'s size.
 pub(super) fn nv12_bytes(sample: &IMFSample, picture: &Picture) -> Result<ByteFrame, String> {
-    // SAFETY: the buffer is locked for the copy, bounds-checked against `avail`, and unlocked after.
+    // SAFETY: the buffer is locked for the copy, bounds-checked against `avail`, and unlocked
+    // unconditionally by `MfBufferLockGuard` on return or unwind.
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer().map_err(mf_message)?;
         let (mut base, mut start, mut pitch, mut len) = (std::ptr::null_mut(), std::ptr::null_mut(), 0i32, 0u32);
         let two_d = buffer.cast::<IMF2DBuffer2>().ok();
-        let locked = two_d.as_ref().is_some_and(|b| {
-            b.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut base, &mut pitch, &mut start, &mut len).is_ok()
-        });
-        if !locked {
-            buffer.Lock(&mut base, None, Some(&mut len)).map_err(mf_message)?;
-            pitch = i32::try_from(picture.coded.0).unwrap_or(0);
-        }
-        let avail = if locked && !start.is_null() {
+        let lock = match two_d.as_ref() {
+            Some(b) if b.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut base, &mut pitch, &mut start, &mut len).is_ok() => {
+                MfBufferLockGuard::TwoD(b)
+            }
+            _ => {
+                buffer.Lock(&mut base, None, Some(&mut len)).map_err(mf_message)?;
+                pitch = i32::try_from(picture.coded.0).unwrap_or(0);
+                MfBufferLockGuard::OneD(&buffer)
+            }
+        };
+        let avail = if matches!(lock, MfBufferLockGuard::TwoD(_)) && !start.is_null() {
             (base as usize).checked_sub(start as usize).and_then(|off| (len as usize).checked_sub(off))
         } else {
             Some(len as usize)
         };
-        let res = match avail.filter(|_| !base.is_null()).and_then(|a| super::machine::nv12_luma_rows(pitch, a, picture.coded.1, picture.crop)) {
-            Some(rows) => {
-                let (pitch, (x, y, w, h)) = (pitch as usize, (picture.crop.0 as usize, picture.crop.1 as usize, picture.crop.2 as usize, picture.crop.3 as usize));
-                let (mut luma, mut chroma) = (Vec::with_capacity(w * h), Vec::with_capacity(w * h / 2));
-                for row in y..y + h {
-                    luma.extend_from_slice(std::slice::from_raw_parts(base.add(row * pitch + x), w));
-                }
-                let uv = base.add(rows * pitch);
-                for row in y / 2..(y + h) / 2 {
-                    chroma.extend_from_slice(std::slice::from_raw_parts(uv.add(row * pitch + x), w));
-                }
-                Ok(ByteFrame { width: w as u32, height: h as u32, format: picture.format, color: picture.color, planes: [luma, chroma] })
-            }
-            None => Err("decoded NV12 buffer is smaller than picture".into()),
+        let Some(rows) = avail
+            .filter(|_| !base.is_null())
+            .and_then(|a| super::machine::nv12_luma_rows(pitch, a, picture.coded.1, picture.crop))
+        else {
+            return Err("decoded NV12 buffer is smaller than picture".into());
         };
-        match &two_d {
-            Some(b) if locked => { b.Unlock2D().ok(); }
-            _ => { buffer.Unlock().ok(); }
+        let (pitch, (x, y, w, h)) = (
+            pitch as usize,
+            (picture.crop.0 as usize, picture.crop.1 as usize, picture.crop.2 as usize, picture.crop.3 as usize),
+        );
+        let alloc_err = || "decoded NV12 frame allocation failed".to_string();
+        let luma_len = w.checked_mul(h).ok_or_else(alloc_err)?;
+        let chroma_len = luma_len / 2;
+        let mut luma = Vec::new();
+        luma.try_reserve_exact(luma_len).map_err(|_| alloc_err())?;
+        let mut chroma = Vec::new();
+        chroma.try_reserve_exact(chroma_len).map_err(|_| alloc_err())?;
+        for row in y..y + h {
+            luma.extend_from_slice(std::slice::from_raw_parts(base.add(row * pitch + x), w));
         }
-        res
+        let uv = base.add(rows * pitch);
+        for row in y / 2..(y + h) / 2 {
+            chroma.extend_from_slice(std::slice::from_raw_parts(uv.add(row * pitch + x), w));
+        }
+        drop(lock);
+        Ok(ByteFrame { width: w as u32, height: h as u32, format: picture.format, color: picture.color, planes: [luma, chroma] })
     }
 }

@@ -18,7 +18,7 @@ use std::{
     thread::JoinHandle,
 };
 use winit::platform::scancode::PhysicalKeyExtScancode;
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, ErrorKind, Event, ReplyError, XcbConn,
     xinput::{Device, EventMask, KeyEventFlags, XIEventMask},
     xproto::*,
@@ -266,7 +266,8 @@ impl Backend for Native {
         let mut base = 0;
         for (bit, x) in [(CTRL, 4), (ALT, 8), (SHIFT, 1), (SUPER, 64)] { if shortcut.mods & bit != 0 { base |= x; } }
         let mut variants = vec![base, base | 2, base | numlock, base | numlock | 2];
-        variants.sort_unstable(); variants.dedup();
+        rune_core::sort::small_sort_unstable_by(&mut variants, |a, b| a < b);
+        variants.dedup();
         let mut grabbed = Vec::new();
         for screen in &setup.roots {
             for &mods in &variants {

@@ -171,8 +171,8 @@ impl WebEffectWarmContext {
     /// Populates `DevicePipelineCache` with Gaussian layer-blur pipelines (`PrewarmEffects::LAYER_BLUR`),
     /// skipping if an earlier frame already cached them.
     pub fn prewarm_layer_blur(&self, device: &rune_gpu::Device) {
-        layers::register_layer_effects();
-        if let Some(h) = layers::hooks::get() {
+        layers::register_layer_shader_effects();
+        if let Some(h) = layers::hooks::shader_effects() {
             (h.prewarm_layer_blur_for_cache)(self, device);
         }
     }
@@ -184,8 +184,8 @@ impl WebEffectWarmContext {
     /// Populates `DevicePipelineCache` with `BlurAtlasPipelines` keyed by `(layer_format, format)`,
     /// dropping shader modules before caching and skipping if an earlier frame already cached them.
     pub fn prewarm_blur_atlas(&self, device: &rune_gpu::Device) {
-        layers::register_layer_effects();
-        if let Some(h) = layers::hooks::get() {
+        layers::register_layer_shader_effects();
+        if let Some(h) = layers::hooks::shader_effects() {
             (h.prewarm_blur_atlas_for_cache)(self, device);
         }
     }
@@ -199,7 +199,11 @@ impl WebEffectWarmContext {
         {
             return;
         }
-        let mut ba = layers::blur_atlas::BlurAtlasPipelines::new(device, &self.bind_layout);
+        let mut ba = layers::blur_atlas::BlurAtlasPipelines::new_with_key(
+            device,
+            &self.bind_layout,
+            self.uber_key,
+        );
         ba.ensure_blur(device, self.layer_format);
         ba.ensure_for_format(device, self.format);
         if self.layer_format != self.format {
@@ -287,12 +291,11 @@ impl WebEffectWarmContext {
     }
 }
 
-impl Renderer {
+impl EffectWarmWebFxExt for crate::Renderer {
     /// Extracts a lightweight [`WebEffectWarmContext`] from this renderer so detached post-handover
     /// WebGPU effect warming can populate `DevicePipelineCache` without constructing a second
     /// `Renderer`.
-    #[doc(hidden)]
-    pub fn web_effect_warm_context(&self) -> WebEffectWarmContext {
+    fn web_effect_warm_context(&self) -> WebEffectWarmContext {
         WebEffectWarmContext {
             format: self.format,
             layer_format: self.layer_format(),
@@ -305,10 +308,15 @@ impl Renderer {
     }
 
     /// Returns the optional effect pipelines to warm asynchronously on browser WebGPU.
-    #[doc(hidden)]
-    pub fn web_async_prewarm_effects(&self) -> PrewarmEffects {
+    fn web_async_prewarm_effects(&self) -> PrewarmEffects {
         resolve_web_prewarm_effects(self.effect_warm.wanted, false)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait EffectWarmWebFxExt {
+    fn web_effect_warm_context(&self) -> WebEffectWarmContext;
+    fn web_async_prewarm_effects(&self) -> PrewarmEffects;
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
