@@ -5,128 +5,14 @@ use std::num::NonZeroU8;
 
 use crate::*;
 
-/// Default monospace tab stop interval in space columns (`4`), matching CSS `tab-size: 4`.
-pub const DEFAULT_MONO_TAB_COLUMNS: NonZeroU8 = NonZeroU8::new(4).unwrap();
+pub use rune_text_types::spec::DEFAULT_MONO_TAB_COLUMNS;
+pub(crate) use rune_text_types::spec::text_dir_of;
 
-/// Borrowed read-only layout inputs for laying out a text element or paragraph stack.
 #[doc(hidden)]
-#[derive(Clone, Copy)]
-pub struct TextInput<'a> {
-    pub content: &'a str,
-    pub spans: &'a [Span],
-    pub blocks: &'a [Block],
-    pub code_block: CodeBlockLayout,
-    pub pills: &'a [PillChip],
-    pub span_boxes: &'a [SpanBoxRun],
-    pub inline_boxes: &'a [InlineBoxRun],
-    pub line_widgets: &'a [LineWidgetRun],
-    pub no_wrap_ranges: &'a [(u32, u32)],
-    pub span_styles: &'a [SpanStyle],
-    pub element_features: &'a [([u8; 4], u16)],
-    pub mono_tab_columns: NonZeroU8,
-    pub line_height_mode: LineHeightMode,
-    pub text_indent: f32,
-    pub hanging_indent: HangingIndent,
-    pub line_layouts: &'a [LineLayout],
-    pub style: TextStyle,
-    pub shape_key: Option<u64>,
-    pub wrap_anywhere: bool,
-    pub pretty: bool,
-    /// Break and space justified lines total-fit (see `justify`), when the text is aligned
-    /// [`Alignment::Justify`] and can be.
-    pub total_fit: bool,
-    pub redacted: bool,
-    pub by_line: bool,
-    pub by_paragraph: bool,
-    pub dir: TextDir,
-}
+pub type TextInput<'a> = rune_text_types::TextInput<'a, rune_image::pixels::Pixels>;
 
-pub(crate) fn text_dir_of(base: parley::BaseDirection) -> TextDir {
-    match base { parley::BaseDirection::Ltr => TextDir::Fixed(Flow::Ltr), parley::BaseDirection::Rtl => TextDir::Fixed(Flow::Rtl), parley::BaseDirection::Auto => TextDir::Auto }
-}
-
-fn keep_cache(cache: bool) -> Keep { if cache { Keep::Cached } else { Keep::Secret } }
-
-impl<'a> TextInput<'a> {
-    pub(crate) fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
-        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS, line_height_mode: LineHeightMode::Relative, text_indent: 0.0, hanging_indent: HangingIndent::None, line_layouts: &[], style, shape_key: None, wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn cut(
-        spec: &TextInput<'a>,
-        content: &'a str,
-        spans: &'a [Span],
-        pills: &'a [PillChip],
-        span_boxes: &'a [SpanBoxRun],
-        inline_boxes: &'a [InlineBoxRun],
-        no_wrap_ranges: &'a [(u32, u32)],
-        span_styles: &'a [SpanStyle],
-    ) -> Self {
-        Self { content, spans, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles, shape_key: None, pretty: false, dir: if spec.is_byte_order() { TextDir::ByteOrder } else { text_dir_of(spec.base()) }, ..*spec }
-    }
-}
-
-impl TextInput<'_> {
-    /// The flow a by-paragraph text's paragraphs with no strong character start from: the
-    /// element's, left to right when nothing sets one.
-    pub(crate) fn plaintext_flow(&self) -> Flow {
-        match self.dir {
-            TextDir::Plaintext(flow) => flow.unwrap_or_default(),
-            _ => Flow::Ltr,
-        }
-    }
-
-    /// Whether UAX #9 bidi reordering is bypassed so every run lays out in strict logical
-    /// left-to-right byte order.
-    #[inline]
-    pub(crate) fn is_byte_order(&self) -> bool {
-        self.dir == TextDir::ByteOrder
-    }
-
-    /// The paragraph direction it lays out in as one layout.
-    pub(crate) fn base(&self) -> parley::BaseDirection {
-        match self.dir {
-            TextDir::Fixed(flow) => flow.base(),
-            TextDir::ByteOrder => parley::BaseDirection::Ltr,
-            TextDir::Auto => parley::BaseDirection::Auto,
-            TextDir::Plaintext(flow) => match Direction::of(self.content) {
-                Some(Direction::Rtl) => parley::BaseDirection::Rtl,
-                Some(_) => parley::BaseDirection::Ltr,
-                None => flow.unwrap_or_default().base(),
-            },
-        }
-    }
-
-    /// The direction every paragraph of a by-paragraph layout takes, or None when each takes
-    /// its own (`El::dir_by_paragraph`).
-    pub(crate) fn paragraphs_flow(&self) -> Option<Flow> {
-        match self.dir {
-            TextDir::Fixed(flow) => Some(flow),
-            TextDir::ByteOrder => Some(Flow::Ltr),
-            TextDir::Auto => Some(if Direction::of(self.content) == Some(Direction::Rtl) { Flow::Rtl } else { Flow::Ltr }),
-            TextDir::Plaintext(_) => None,
-        }
-    }
-
-    /// [`shape_key`] of this text in its direction.
-    #[allow(dead_code)]
-    pub(crate) fn fresh_shape_key(&self, scale: f32) -> u64 {
-        self.fresh_shape_key_with_proof(SpanProof::UNCERTIFIED, scale)
-    }
-
-    /// Like [`Self::fresh_shape_key`], honoring a proven [`SpanProof`] for `self.spans`.
-    pub(crate) fn fresh_shape_key_with_proof(&self, proof: SpanProof, scale: f32) -> u64 {
-        let key = super::hash::shape_key_with_proof(self.content, self.spans, proof, self.style, scale, self.wrap_anywhere, self.pills);
-        let key = crate::mix_span_boxes(key, self.span_boxes);
-        let key = crate::mix_inline_boxes(key, self.inline_boxes);
-        let key = crate::mix_line_widgets(key, self.line_widgets);
-        let key = crate::mix_no_wrap_ranges(key, self.no_wrap_ranges);
-        let key = crate::mix_span_styles(key, self.span_styles);
-        let key = crate::mix_element_features(key, self.element_features);
-        let key = crate::mix_mono_tab_columns(key, self.mono_tab_columns);
-        let key = crate::mix_line_height_mode(key, self.line_height_mode);
-        crate::byte_ordered(crate::directed(key, self.base()), self.is_byte_order())
-    }
+fn keep_cache(cache: bool) -> Keep {
+    if cache { Keep::Cached } else { Keep::Secret }
 }
 
 /// How [`TextSystem::layout_rich_with`] lays out a paragraph. The default is
@@ -135,10 +21,11 @@ impl TextInput<'_> {
 pub struct RichLayoutOptions {
     align: Alignment,
     wrap_anywhere: bool,
-    direction: parley::BaseDirection,
+    direction: crate::BaseDirection,
     byte_order: bool,
     mono_tab_columns: NonZeroU8,
     line_height_mode: LineHeightMode,
+    language: Option<Language>,
 }
 
 impl Default for RichLayoutOptions {
@@ -146,10 +33,11 @@ impl Default for RichLayoutOptions {
         RichLayoutOptions {
             align: Alignment::Start,
             wrap_anywhere: false,
-            direction: parley::BaseDirection::Auto,
+            direction: crate::BaseDirection::Auto,
             byte_order: false,
             mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
             line_height_mode: LineHeightMode::Relative,
+            language: None,
         }
     }
 }
@@ -179,9 +67,9 @@ impl RichLayoutOptions {
     /// character's. Left to right by default.
     pub fn direction(mut self, direction: crate::Direction) -> Self {
         self.direction = match direction {
-            crate::Direction::Ltr => parley::BaseDirection::Ltr,
-            crate::Direction::Rtl => parley::BaseDirection::Rtl,
-            crate::Direction::Auto => parley::BaseDirection::Auto,
+            crate::Direction::Ltr => crate::BaseDirection::Ltr,
+            crate::Direction::Rtl => crate::BaseDirection::Rtl,
+            crate::Direction::Auto => crate::BaseDirection::Auto,
         };
         self
     }
@@ -189,7 +77,7 @@ impl RichLayoutOptions {
     /// [`Self::direction`] of a resolved flow.
     #[doc(hidden)]
     pub fn flow(mut self, flow: Option<crate::Flow>) -> Self {
-        self.direction = flow.map_or(parley::BaseDirection::Auto, crate::Flow::base);
+        self.direction = flow.map_or(crate::BaseDirection::Auto, crate::Flow::base);
         self
     }
 
@@ -218,26 +106,53 @@ impl RichLayoutOptions {
     }
 
     #[inline]
-    pub(crate) const fn line_height_mode_value(self) -> LineHeightMode {
-        self.line_height_mode
+    pub(crate) const fn line_height_mode_value(self) -> LineHeightMode { self.line_height_mode }
+
+    /// Overrides the content language (BCP 47 tag, e.g. `"ja"`, `"zh-Hant"`, `"fr"`).
+    /// Empty or whitespace-only tags clear it; malformed tags are ignored.
+    pub fn language(mut self, tag: impl AsRef<str>) -> Self {
+        let t = tag.as_ref().trim();
+        if t.is_empty() { self.language = None; } else if let Ok(l) = Language::parse(t) { self.language = Some(l); }
+        self
     }
+
+    #[doc(hidden)]
+    pub const fn with_language(mut self, language: Option<Language>) -> Self { self.language = language; self }
+
+    #[inline]
+    pub(crate) const fn language_value(self) -> Option<Language> { self.language }
 
     fn text_dir(self) -> TextDir {
-        if self.byte_order { TextDir::ByteOrder } else { text_dir_of(self.direction) }
+        if self.byte_order {
+            TextDir::ByteOrder
+        } else {
+            text_dir_of(self.direction)
+        }
     }
 
     #[inline]
-    pub(crate) fn alignment(self) -> Alignment { self.align }
+    pub(crate) fn alignment(self) -> Alignment {
+        self.align
+    }
     #[inline]
-    pub(crate) fn is_wrap_anywhere(self) -> bool { self.wrap_anywhere }
+    pub(crate) fn is_wrap_anywhere(self) -> bool {
+        self.wrap_anywhere
+    }
     #[inline]
-    pub(crate) fn mono_tab_columns_value(self) -> NonZeroU8 { self.mono_tab_columns }
+    pub(crate) fn mono_tab_columns_value(self) -> NonZeroU8 {
+        self.mono_tab_columns
+    }
     #[inline]
-    pub(crate) fn text_dir_value(self) -> TextDir { self.text_dir() }
+    pub(crate) fn text_dir_value(self) -> TextDir {
+        self.text_dir()
+    }
 }
+
+use super::cache::PlainHitL0;
 
 impl TextSystem {
     /// A layout in device pixels, wrapped at `max_width` device px when given.
+    #[inline]
     pub fn layout_rich(
         &mut self,
         text: &str,
@@ -245,8 +160,76 @@ impl TextSystem {
         style: TextStyle,
         scale: f32,
         max_width: Option<f32>,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::plain(text, spans, style), scale, max_width, Alignment::Start, Keep::Cached)
+    ) -> Rc<BrokenParagraph> {
+        if spans.is_empty() {
+            self.follow_global_epochs();
+            let (raw_sk, shape_key, key) = if text.len() <= 64 {
+                if let Some(hit) = self.last_plain_hit.as_deref()
+                    && hit.matches(text, style, scale, max_width, self.font_state.family_features_hash)
+                {
+                    (hit.raw_sk, hit.shape_key, hit.layout_key)
+                } else {
+                    let (raw_sk, shape_key, key) = super::hash::plain_layout_keys(
+                        text,
+                        style,
+                        scale,
+                        max_width,
+                        self.font_state.family_features_hash,
+                    );
+                    if let Some(slot) = self.last_plain_hit.as_deref_mut() {
+                        slot.update(
+                            text,
+                            style,
+                            scale,
+                            max_width,
+                            self.font_state.family_features_hash,
+                            raw_sk,
+                            shape_key,
+                            key,
+                        );
+                    } else {
+                        self.last_plain_hit = Some(Box::new(PlainHitL0::from_keys(
+                            text,
+                            style,
+                            scale,
+                            max_width,
+                            self.font_state.family_features_hash,
+                            raw_sk,
+                            shape_key,
+                            key,
+                        )));
+                    }
+                    (raw_sk, shape_key, key)
+                }
+            } else {
+                super::hash::plain_layout_keys(
+                    text,
+                    style,
+                    scale,
+                    max_width,
+                    self.font_state.family_features_hash,
+                )
+            };
+            if let Some(l) = self.layouts.get_hit_rc(key, self.generation) {
+                self.layouts.remove_culled_shape(shape_key);
+                if self.shape_index.evict_debt() > 0 {
+                    self.shape_index.entry(shape_key).or_insert(key);
+                }
+                return l;
+            }
+            let input = TextInput {
+                shape_key: Some(raw_sk),
+                ..TextInput::plain(text, spans, style)
+            };
+            return self.layout_input(&input, scale, max_width, Alignment::Start, Keep::Cached);
+        }
+        self.layout_input(
+            &TextInput::plain(text, spans, style),
+            scale,
+            max_width,
+            Alignment::Start,
+            Keep::Cached,
+        )
     }
 
     /// [`layout_rich`](Self::layout_rich) with each line aligned within `max_width`, so wrapped
@@ -259,8 +242,14 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::plain(text, spans, style), scale, max_width, align, Keep::Cached)
+    ) -> Rc<BrokenParagraph> {
+        self.layout_input(
+            &TextInput::plain(text, spans, style),
+            scale,
+            max_width,
+            align,
+            Keep::Cached,
+        )
     }
 
     /// [`layout_rich`](Self::layout_rich) with [`RichLayoutOptions`]: line alignment, and
@@ -273,7 +262,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         options: RichLayoutOptions,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_inline_with(text, spans, &[], style, scale, max_width, options)
     }
 
@@ -289,7 +278,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         options: RichLayoutOptions,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput {
                 span_styles,
@@ -297,6 +286,7 @@ impl TextSystem {
                 line_height_mode: options.line_height_mode,
                 wrap_anywhere: options.wrap_anywhere,
                 dir: options.text_dir(),
+                language: options.language,
                 ..TextInput::plain(text, spans, style)
             },
             scale,
@@ -307,13 +297,19 @@ impl TextSystem {
     }
 
     /// CSS min-content and max-content widths of `text` (with `spans`) in `style` at scale 1.0,
-    /// shaped once into an uncached `Keep::Owned` layout and broken at `Some(0.0)` and `None` so
-    /// zero throwaway layouts enter `self.layouts`.
-    pub(crate) fn content_widths(&mut self, text: &str, spans: &[Span], style: TextStyle) -> (f32, f32) {
+    /// reusing the measured pair without inserting throwaway widths into the display cache.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn content_widths(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        style: TextStyle,
+    ) -> (f32, f32) {
         self.content_widths_with(text, spans, style, RichLayoutOptions::default())
     }
 
     /// Like [`Self::content_widths`], applying [`RichLayoutOptions`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn content_widths_with(
         &mut self,
         text: &str,
@@ -333,16 +329,39 @@ impl TextSystem {
         style: TextStyle,
         options: RichLayoutOptions,
     ) -> (f32, f32) {
-        if self.has_measurer() && spans.is_empty() && span_styles.is_empty() {
-            let wrap = if options.wrap_anywhere { PlainWrap::Anywhere } else { PlainWrap::Word };
+        if self.has_measurer()
+            && spans.is_empty()
+            && span_styles.is_empty()
+            && options.language.is_none()
+            && options.text_dir() != TextDir::Fixed(Flow::Rtl)
+        {
+            let wrap = if options.wrap_anywhere {
+                PlainWrap::Anywhere
+            } else {
+                PlainWrap::Word
+            };
             if let (Some(min_m), Some(max_m)) = (
                 self.try_measure_custom(
-                    text, style, TextWidth::MinContent, wrap, options.align,
-                    options.line_height_mode, true, options.mono_tab_columns, 1.0,
+                    text,
+                    style,
+                    TextWidth::MinContent,
+                    wrap,
+                    options.align,
+                    options.line_height_mode,
+                    true,
+                    options.mono_tab_columns,
+                    1.0,
                 ),
                 self.try_measure_custom(
-                    text, style, TextWidth::MaxContent, wrap, options.align,
-                    options.line_height_mode, true, options.mono_tab_columns, 1.0,
+                    text,
+                    style,
+                    TextWidth::MaxContent,
+                    wrap,
+                    options.align,
+                    options.line_height_mode,
+                    true,
+                    options.mono_tab_columns,
+                    1.0,
                 ),
             ) {
                 return (min_m.width(), max_m.width());
@@ -354,16 +373,46 @@ impl TextSystem {
             line_height_mode: options.line_height_mode,
             wrap_anywhere: options.wrap_anywhere,
             dir: options.text_dir(),
+            language: options.language,
             ..TextInput::plain(text, spans, style)
         };
-        let mut l = self.layout_input(&input, 1.0, Some(0.0), options.align, Keep::Owned);
-        let min = l.width();
-        let layout = Rc::make_mut(&mut l);
-        layout.break_all_lines(None);
-        layout.align(options.align, parley::AlignmentOptions::default());
-        let max = layout.width();
-        self.layout_ids.forget(&l);
-        (min, max)
+        // Match the display cache's font invalidation before consulting the
+        // intrinsic cache. A fallback registered during shaping can clear it.
+        self.sync_external_fonts();
+        self.follow_lazy_pua_registration();
+        self.follow_on_demand();
+        let shape = super::hash::mix_family_features_hash(
+            input.fresh_shape_key(1.0),
+            self.font_state.family_features_hash,
+        );
+        let key =
+            super::hash::break_key(shape, None, options.align, None, 0.0, HangingIndent::None);
+        if let Some(widths) = self.layouts.intrinsic_widths(key) {
+            return widths;
+        }
+        let mut l = self.layout_input_mode(
+            &input,
+            1.0,
+            Some(0.0),
+            options.align,
+            Keep::Owned,
+            false,
+            false,
+            true,
+        );
+        let layout = Rc::get_mut(&mut l).expect("owned probe has no other references");
+        let min = layout.width();
+        let shaped = std::sync::Arc::clone(&layout.shaped);
+        let params = crate::engine::BreakParams {
+            max_width: None,
+            alignment: options.align,
+            alignment_options: crate::AlignmentOptions::default(),
+            ..crate::engine::BreakParams::default()
+        };
+        self.engine_scratch.rebreak_into(layout, shaped, &params);
+        let widths = (min, layout.width());
+        self.layouts.remember_intrinsic(key, widths, l, text.len());
+        widths
     }
 
     /// [`layout_rich_with`](Self::layout_rich_with) reserving in-flow [`InlineBoxRun`] slots.
@@ -377,8 +426,22 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         options: RichLayoutOptions,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput { inline_boxes, mono_tab_columns: options.mono_tab_columns, line_height_mode: options.line_height_mode, wrap_anywhere: options.wrap_anywhere, dir: options.text_dir(), ..TextInput::plain(text, spans, style) }, scale, max_width, options.align, Keep::Cached)
+    ) -> Rc<BrokenParagraph> {
+        self.layout_input(
+            &TextInput {
+                inline_boxes,
+                mono_tab_columns: options.mono_tab_columns,
+                line_height_mode: options.line_height_mode,
+                wrap_anywhere: options.wrap_anywhere,
+                dir: options.text_dir(),
+                language: options.language,
+                ..TextInput::plain(text, spans, style)
+            },
+            scale,
+            max_width,
+            options.align,
+            Keep::Cached,
+        )
     }
 
     /// [`layout_aligned`](Self::layout_aligned) with per-paragraph [`Block`](crate::Block)
@@ -396,8 +459,18 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput { blocks, pills, ..TextInput::plain(text, spans, style) }, scale, max_width, align, Keep::Cached)
+    ) -> Rc<BrokenParagraph> {
+        self.layout_input(
+            &TextInput {
+                blocks,
+                pills,
+                ..TextInput::plain(text, spans, style)
+            },
+            scale,
+            max_width,
+            align,
+            Keep::Cached,
+        )
     }
 
     /// [`layout_blocks`](Self::layout_blocks) with overflow-wrap, and out of the shared cache
@@ -416,8 +489,19 @@ impl TextSystem {
         align: Alignment,
         wrap_anywhere: bool,
         cache: bool,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput { blocks, pills, wrap_anywhere, ..TextInput::plain(text, spans, style) }, scale, max_width, align, keep_cache(cache))
+    ) -> Rc<BrokenParagraph> {
+        self.layout_input(
+            &TextInput {
+                blocks,
+                pills,
+                wrap_anywhere,
+                ..TextInput::plain(text, spans, style)
+            },
+            scale,
+            max_width,
+            align,
+            keep_cache(cache),
+        )
     }
 
     /// Secure display runs must not enter the shared layout cache or leave character
@@ -430,7 +514,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(spec, scale, max_width, align, keep_cache(!spec.redacted))
     }
 
@@ -443,8 +527,17 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput { shape_key: None, ..*spec }, scale, max_width, align, Keep::Owned)
+    ) -> Rc<BrokenParagraph> {
+        self.layout_input(
+            &TextInput {
+                shape_key: None,
+                ..*spec
+            },
+            scale,
+            max_width,
+            align,
+            Keep::Owned,
+        )
     }
 
     /// Shapes an ephemeral terminal grid row owned by `GridRow::laid`: skips shared `layouts`,
@@ -457,199 +550,59 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
-    ) -> Rc<Layout<Ink>> {
-        let keep = if spec.redacted { Keep::Secret } else { Keep::Owned };
-        let no_wrap = max_width.is_none() && !cfg!(all(target_arch = "wasm32", target_os = "unknown"));
-        self.layout_input_mode(&TextInput { shape_key: None, ..*spec }, scale, max_width, align, keep, no_wrap, false, false)
-    }
-
-    /// [`Self::layout_blocks_inner`] of a cut of `spec`'s content, in its direction.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn layout_cut(
-        &mut self,
-        spec: &TextInput<'_>,
-        text: &str,
-        spans: &[Span],
-        scale: f32,
-        max_width: Option<f32>,
-        align: Alignment,
-        cache: bool,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::cut(spec, text, spans, &[], &[], &[], &[], &[]), scale, max_width, align, keep_cache(cache))
-    }
-
-    /// [`Self::layout_cut`] carrying kept [`InlineBoxRun`]s across truncation or line clamping.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn layout_cut_inline(
-        &mut self,
-        spec: &TextInput<'_>,
-        text: &str,
-        spans: &[Span],
-        inline_boxes: &[InlineBoxRun],
-        scale: f32,
-        max_width: Option<f32>,
-        align: Alignment,
-        cache: bool,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::cut(spec, text, spans, &[], &[], inline_boxes, &[], &[]), scale, max_width, align, keep_cache(cache))
-    }
-
-    /// Live text, reusing the shaping context without inserting into the shared layout cache,
-    /// carrying kept [`InlineBoxRun`]s across truncation or line clamping.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn layout_cut_live_inline(
-        &mut self,
-        spec: &TextInput<'_>,
-        text: &str,
-        spans: &[Span],
-        inline_boxes: &[InlineBoxRun],
-        scale: f32,
-        max_width: Option<f32>,
-        align: Alignment,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::cut(spec, text, spans, &[], &[], inline_boxes, &[], &[]), scale, max_width, align, Keep::Owned)
-    }
-
-    /// [`Self::layout_cut`] carrying kept [`PillChip`]s, [`SpanBoxRun`]s, [`InlineBoxRun`]s
-    /// and no-wrap ranges across truncation or line clamping.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn layout_cut_rich(
-        &mut self,
-        spec: &TextInput<'_>,
-        text: &str,
-        spans: &[Span],
-        pills: &[PillChip],
-        span_boxes: &[SpanBoxRun],
-        inline_boxes: &[InlineBoxRun],
-        no_wrap_ranges: &[(u32, u32)],
-        span_styles: &[SpanStyle],
-        scale: f32,
-        max_width: Option<f32>,
-        align: Alignment,
-        cache: bool,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::cut(spec, text, spans, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles), scale, max_width, align, keep_cache(cache))
-    }
-
-    /// Live text, reusing the shaping context without inserting into the shared layout cache,
-    /// carrying kept [`PillChip`]s, [`SpanBoxRun`]s, [`InlineBoxRun`]s and no-wrap ranges across
-    /// truncation or line clamping.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn layout_cut_live_rich(
-        &mut self,
-        spec: &TextInput<'_>,
-        text: &str,
-        spans: &[Span],
-        pills: &[PillChip],
-        span_boxes: &[SpanBoxRun],
-        inline_boxes: &[InlineBoxRun],
-        no_wrap_ranges: &[(u32, u32)],
-        span_styles: &[SpanStyle],
-        scale: f32,
-        max_width: Option<f32>,
-        align: Alignment,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::cut(spec, text, spans, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles), scale, max_width, align, Keep::Owned)
+    ) -> Rc<BrokenParagraph> {
+        let no_wrap =
+            max_width.is_none() && !cfg!(all(target_arch = "wasm32", target_os = "unknown"));
+        let unkeyed = TextInput {
+            shape_key: None,
+            ..*spec
+        };
+        if spec.redacted {
+            return self.layout_input_mode(
+                &unkeyed,
+                scale,
+                max_width,
+                align,
+                Keep::Secret,
+                no_wrap,
+                false,
+                false,
+            );
+        }
+        self.follow_global_epochs();
+        let (has_indented_blocks, fit, pretty) = Self::layout_mode_flags(&unkeyed, max_width, align);
+        let (_, key) = self.compute_layout_keys(
+            &unkeyed,
+            scale,
+            max_width,
+            align,
+            has_indented_blocks,
+            fit,
+            pretty,
+        );
+        if let Some(l) = self.grid_layouts.get(key) {
+            return l;
+        }
+        let l = self.layout_input_mode(
+            &unkeyed,
+            scale,
+            max_width,
+            align,
+            Keep::Owned,
+            no_wrap,
+            false,
+            false,
+        );
+        let min_cost = self.layouts.take_owned_cap(&l);
+        self.grid_layouts.insert(key, spec.content.len(), min_cost, l.clone());
+        l
     }
 }
 
-/// Tab stops in monospace text: a tab shapes as a space and widens to the next
-/// `tab_columns`-column stop (default 4). Returns the UTF-8 byte index of each tab in monospace
-/// text (mono spans, or all of it in a mono style) paired with the columns it fills to reach the
-/// next stop. Columns count from the start of the line or of the monospace run, whichever is
-/// later.
-pub(crate) fn mono_tab_stops(
-    text: &str,
-    spans: &[Span],
-    mono_style: bool,
-    tab_columns: NonZeroU8,
-) -> Vec<(usize, u32)> {
-    let stop = u32::from(tab_columns.get());
-    let mut regions: Vec<(usize, usize)> = if mono_style {
-        vec![(0, text.len())]
-    } else {
-        let mut r: Vec<_> = spans.iter().filter(|s| s.mono && s.start < s.end).map(|s| (s.start as usize, (s.end as usize).min(text.len()))).collect();
-        r.sort_unstable();
-        r
-    };
-    regions.dedup_by(|next, prev| {
-        let joined = next.0 <= prev.1;
-        if joined {
-            prev.1 = prev.1.max(next.1);
-        }
-        joined
-    });
-    let mut out = Vec::new();
-    for (start, end) in regions {
-        let Some(run) = text.get(start..end) else { continue };
-        let mut column = 0u32;
-        for (i, ch) in run.char_indices() {
-            match ch {
-                '\n' => column = 0,
-                '\t' => {
-                    let fill = stop - column % stop;
-                    out.push((start + i, fill));
-                    column += fill;
-                }
-                _ => column += 1,
-            }
-        }
-    }
-    out
-}
-
-impl TextSystem {
-    pub(crate) fn mono_tab_widening(
-        &mut self,
-        tabs: &[(usize, u32)],
-        spans: &[Span],
-        style: TextStyle,
-        scale: f32,
-    ) -> Vec<(std::ops::Range<usize>, f32)> {
-        let mono_style = matches!(style.family, Family::Mono | Family::SystemMono);
-        let default_family = if mono_style { style.family } else { Family::Mono };
-        let sizes = super::span_map::SpanMap::new(spans.iter().filter_map(|s| s.size.map(|v| (s.start as usize..s.end as usize, v))));
-        let weights = super::span_map::SpanMap::new(spans.iter().filter_map(|s| s.weight.map(|v| (s.start as usize..s.end as usize, v))));
-        let italics = super::span_map::SpanMap::new(spans.iter().filter_map(|s| s.italic.then_some((s.start as usize..s.end as usize, ()))));
-        let mut last_probe: Option<((u32, u32, bool), f32)> = None;
-        let mut widen: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
-        for &(at, columns) in tabs {
-            if columns <= 1 {
-                continue;
-            }
-            let sz = sizes.get(at).unwrap_or(style.size);
-            let wt = weights.get(at).unwrap_or(style.weight);
-            let it = style.italic || italics.get(at).is_some();
-            let probe_key = (sz.to_bits(), wt.to_bits(), it);
-            let col_pt = match last_probe {
-                Some((k, v)) if k == probe_key => v,
-                _ => {
-                    let probe = TextStyle { family: default_family, size: sz, weight: wt, italic: it, ..style };
-                    let shaped = self.shaped;
-                    let l = self.layout_rich(" ", &[], probe, scale, None);
-                    self.shaped = shaped;
-                    let adv = parley::Cluster::from_byte_index(&l, 0).map_or(0.0, |c| c.advance() / scale);
-                    last_probe = Some((probe_key, adv));
-                    adv
-                }
-            };
-            if col_pt <= 0.0 {
-                continue;
-            }
-            let add = (columns - 1) as f32 * col_pt;
-            match widen.last_mut() {
-                Some((r, last_add)) if r.end == at && (*last_add - add).abs() < 1e-4 => r.end = at + 1,
-                _ => widen.push((at..at + 1, add)),
-            }
-        }
-        widen
-    }
-}
+mod cut;
+mod tabs;
+pub(super) use tabs::replace_tabs_with_spaces;
+pub(crate) use tabs::{mono_tab_stops, mono_tab_stops_with_styles};
 
 #[cfg(test)]
 #[path = "rich_tests.rs"]

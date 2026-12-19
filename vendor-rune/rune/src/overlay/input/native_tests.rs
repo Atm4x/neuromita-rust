@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use super::window_hit_regions;
 use crate::overlay::{Overlay, OverlayOptions, OverlaySpec, Presence};
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 use crate::{Cx, El, OverlayInput};
 
 #[derive(Clone, Copy, Default)]
@@ -252,7 +252,7 @@ fn zoomed_window_hit_regions_round_outward_for_wayland_and_x11_surfaces() {
         ],
     );
 
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     {
         let x11_1x: Vec<(i16, i16, u16, u16)> = z125
             .iter()
@@ -296,8 +296,12 @@ impl<T: 'static> crate::overlay::OverlayApp for TestOverlayApp<'_, T> {
     fn close_after_hidden(&mut self) {}
     fn take_after_presented(&mut self) -> bool { false }
     fn close_after_presented(&mut self) -> bool { false }
+    fn take_after_committed(&mut self) -> Vec<u64> { Vec::new() }
+    fn close_after_committed(&mut self) -> Vec<u64> { Vec::new() }
+    fn deliver_after_committed(&mut self, _id: u64, _outcome: crate::CommittedOutcome) -> bool { false }
+    fn cancel_all_after_committed(&mut self) -> bool { false }
     fn has_compositor(&self) -> bool { false }
-    fn compositor_features(&self) -> wgpu::Features { wgpu::Features::empty() }
+    fn compositor_features(&self) -> rune_gpu::Features { rune_gpu::Features::empty() }
     fn compositor_animating(&self) -> bool { false }
     fn render_compositor(&mut self, _args: crate::overlay::frame::OverlayRenderArgs<'_>) -> bool { false }
     fn release_compositor_gpu(&mut self) {}
@@ -305,7 +309,7 @@ impl<T: 'static> crate::overlay::OverlayApp for TestOverlayApp<'_, T> {
     fn apply_scene(&mut self, name: &str) -> Result<(), String> { Err(format!("no scene {name:?}; scenes: ")) }
     fn has_updates(&self) -> bool { false }
     fn has_pending_callbacks(&self) -> bool { false }
-    fn compositor_summary(&mut self, _device: &wgpu::Device) -> Option<String> { None }
+    fn compositor_summary(&mut self, _device: &rune_gpu::Device) -> Option<String> { None }
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler { crate::motion_gate::Sampler::new(&mut *self.0, hz) }
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) { gate.before(&mut *self.0); }
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) { gate.frame(&mut *self.0, awake); }
@@ -677,4 +681,115 @@ fn macos_pointer_state_stays_in_window_points_and_delivers_view_points_at_zoom_0
         .expect("expected cancelled drag Up");
     assert!(lost.1, "lost release must be cancelled");
     assert_point_near(Some((lost.2, lost.3)), (150.0, 70.0), "macos before_position view point");
+}
+
+#[test]
+fn overlay_whole_window_modal_preserves_native_input_regions_while_normal_overlays_stay_per_widget() {
+    #[derive(Clone, Copy, Default)]
+    struct ModalOverlayState {
+        zoom: f32,
+        open: bool,
+    }
+
+    fn modal_panel_view(s: &ModalOverlayState, cx: &mut Cx<ModalOverlayState>) -> El {
+        cx.zoom(s.zoom);
+        crate::col()
+            .key("panel")
+            .w_full()
+            .h_full()
+            .hit()
+            .children(s.open.then(|| {
+                crate::el()
+                    .key("dlg")
+                    .w(100.0)
+                    .h(50.0)
+                    .fill(crate::Color::BLACK)
+                    .transition(crate::Transition::none())
+                    .on_press(|_: &mut ModalOverlayState| {})
+                    .modal(true, |s: &mut ModalOverlayState| s.open = false)
+            }))
+    }
+
+    for zoom in [1.0_f32, 1.25] {
+        let initial = ModalOverlayState { zoom, open: false };
+        let app = AppSpec::new("modal-regions", (400.0, 300.0), ModalOverlayState::default, modal_panel_view);
+        let spec = OverlaySpec::new("modal-regions", app.size, modal_panel_view)
+            .options(OverlayOptions { input: OverlayInput::Regions, ..Default::default() });
+        let (mut overlay, _) = Overlay::new(spec, initial, &app);
+        overlay.presence = Presence::Shown { occluded: false };
+        overlay.rt.set_viewport(app.size, 1.0);
+        overlay.rt.frame(0.0);
+
+        assert_rects_eq(
+            &window_hit_regions(overlay.rt.core()),
+            &[[0.0, 0.0, 400.0, 300.0]],
+            "full-window panel before modal",
+        );
+
+        overlay.rt.update(|s, tx| {
+            s.open = true;
+            tx.instant();
+        });
+        overlay.rt.frame(0.0);
+
+        let while_open = window_hit_regions(overlay.rt.core());
+        assert_rects_eq(
+            &while_open,
+            &[[0.0, 0.0, 400.0, 300.0]],
+            "full-window native input region stays intact while whole-window modal is open",
+        );
+
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            let wayland: Vec<[i32; 4]> = while_open
+                .iter()
+                .filter_map(crate::platform::layer_shell::wayland_input_rect)
+                .collect();
+            assert_eq!(wayland, vec![[0, 0, 400, 300]]);
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+            {
+                let x11: Vec<(i16, i16, u16, u16)> = while_open
+                    .iter()
+                    .filter_map(|r| crate::platform::x11::overlay::x11_input_rect(r, 1.0))
+                    .map(|r| (r.x, r.y, r.width, r.height))
+                    .collect();
+                assert_eq!(x11, vec![(0, 0, 400, 300)]);
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use crate::platform::win32::layered::{LayeredHitResult, layered_hit_test};
+            assert_eq!(
+                layered_hit_test(255, false, false, OverlayInput::Regions, &while_open, (50.0, 25.0)),
+                LayeredHitResult::Client,
+                "Windows layered hit test accepts modal hits",
+            );
+            assert_eq!(
+                layered_hit_test(255, false, false, OverlayInput::Regions, &while_open, (250.0, 150.0)),
+                LayeredHitResult::Client,
+                "Windows layered hit test accepts click-outside hits",
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let pointer = crate::platform::macos::PointerState::new(OverlayInput::Regions, false);
+            assert!(pointer.set_regions(&while_open, true, crate::time::now()));
+            assert!(pointer.hit(50.0, 25.0), "macOS PointerState accepts modal hits");
+            assert!(pointer.hit(250.0, 150.0), "macOS PointerState accepts click-outside hits");
+        }
+    }
+
+    // Normal click-through overlays without modals still emit exact per-widget `.hit()` rects.
+    let per_widget = make_overlay(1.0, true, 1.0);
+    assert_rects_eq(
+        &window_hit_regions(per_widget.rt.core()),
+        &[
+            [0.0, 0.0, 100.0, 20.0],
+            [10.0, 4.0, 30.0, 14.0],
+            [220.0, 8.0, 244.0, 24.0],
+        ],
+        "normal click-through overlay computes exact per-widget rects",
+    );
 }

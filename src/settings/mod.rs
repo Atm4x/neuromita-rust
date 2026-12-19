@@ -3,9 +3,6 @@ mod mcp;
 mod migration;
 mod model;
 pub use mcp::McpSettings;
-mod preset_activation;
-mod python_presets;
-mod python_schemas;
 mod speech;
 pub(crate) mod storage;
 mod transfer;
@@ -16,23 +13,11 @@ pub use worker_inference::{
     WorkerInferenceSettings, WorkerVoiceConversionEdit, silero_speakers,
 };
 
-pub use crate::generation::PresetId;
+pub use crate::generation_contract::PresetId;
 pub(crate) use instance_lease::SettingsInstanceLease;
 pub(crate) use migration::SettingsStartupMigration;
 pub use migration::{PythonSettingsMigration, PythonSettingsPreview, RustSettingsMigration};
 pub use model::*;
-pub use preset_activation::{
-    PresetActivation, PresetActivationError, PresetRecovery, PresetStorageLease,
-    PythonSettingsImportReview,
-};
-pub use python_presets::{
-    PythonPresetPreferencesReview, PythonPresetStage, PythonPresetStageError,
-    PythonPresetStagePreview,
-};
-pub use python_schemas::{
-    PythonSchemaAuditError, PythonSchemaDirectoryReview, PythonSchemaFileKind,
-    PythonSchemaFileReview,
-};
 pub use speech::*;
 pub(crate) use storage::LeasedJsonSettingsRepository;
 pub use storage::*;
@@ -74,9 +59,16 @@ pub enum SettingsError {
     Storage(String),
 }
 
+impl From<crate::voice::VolumeError> for SettingsError {
+    fn from(error: crate::voice::VolumeError) -> Self {
+        Self::Validation(error.to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersistenceState {
     Pending,
+    /// Repository acknowledged publication, not hardware power-loss certification.
     Saved(u64),
     Failed { revision: u64, error: SettingsError },
 }
@@ -106,9 +98,12 @@ pub struct SettingsConfig {
 }
 
 struct State {
+    initial_revision: u64,
+    sections: model::SectionVersions,
     snapshot: Arc<SettingsSnapshot>,
     closed: bool,
     save_generation: u64,
+    asr_policy_epoch: u64,
 }
 pub(crate) struct SettingsOwner {
     state: Mutex<State>,
@@ -119,6 +114,11 @@ pub(crate) struct SettingsOwner {
 impl SettingsOwner {
     pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<SettingsSnapshot>> {
         self.updates.subscribe()
+    }
+
+    pub(crate) fn asr_policy(&self) -> (AsrPreferences, u64) {
+        let state = self.state.lock().expect("settings mutex poisoned");
+        (state.snapshot.values.speech.asr.clone(), state.asr_policy_epoch)
     }
 
     pub(crate) fn snapshot<T: SettingsSection>(&self) -> Result<SectionSnapshot<T>, SettingsError> {
@@ -145,7 +145,7 @@ impl SettingsOwner {
 
     pub(crate) fn export(&self) -> Result<SettingsTransfer, SettingsError> {
         let snapshot = self.snapshot_all()?;
-        Ok(SettingsTransfer::new(StoredSettings {
+        Ok(SettingsTransfer::portable(StoredSettings {
             revision: snapshot.revision,
             settings: snapshot.values.clone(),
         })?)
@@ -157,7 +157,10 @@ impl SettingsOwner {
         transfer: SettingsTransfer,
     ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
         self.change(Some(expected_revision), move |settings| {
-            *settings = transfer.into_stored().settings;
+            // Profile transfer does not grant listener privileges on this machine.
+            let mut imported = transfer.into_stored().settings;
+            imported.retain_local(settings);
+            *settings = imported;
         })
     }
     pub(crate) fn replace<T: SettingsSection>(
@@ -165,8 +168,9 @@ impl SettingsOwner {
         expected_revision: u64,
         value: T,
     ) -> Result<SectionSnapshot<T>, SettingsError> {
-        let snapshot = self.change(Some(expected_revision), move |settings| {
-            value.replace(settings)
+        let snapshot = self.try_change_owned(Some(expected_revision), Some(std::any::TypeId::of::<T>()), false, move |settings| {
+            value.replace(settings);
+            Ok(())
         })?;
         Ok(SectionSnapshot {
             revision: snapshot.revision,
@@ -193,10 +197,11 @@ impl SettingsOwner {
         expected: u64,
         edit: impl FnOnce(&mut T),
     ) -> Result<(), SettingsError> {
-        self.change(Some(expected), move |settings| {
+        self.try_change_owned(Some(expected), Some(std::any::TypeId::of::<T>()), false, move |settings| {
             let mut value = T::read(settings);
             edit(&mut value);
             value.replace(settings);
+            Ok(())
         })?;
         Ok(())
     }
@@ -242,6 +247,7 @@ impl SettingsOwner {
                 .map_err(|_| SettingsError::Stopped)?;
         }
     }
+
 }
 
 impl SettingsOwner {
@@ -306,7 +312,7 @@ impl SettingsOwner {
 
     pub(crate) fn commit_speech_selection(
         &self,
-        service: crate::ai_runtime::AiService,
+        service: crate::ai_contract::AiService,
         expected: Option<SpeechModelReference>,
         model: Option<SpeechModelReference>,
         suggestion: Option<(String, WorkerExecutionPreference)>,
@@ -374,7 +380,7 @@ impl SettingsOwner {
         expected: Option<NativeKnowledgeSelection>,
         next: Option<NativeKnowledgeSelection>,
     ) -> Result<(), SettingsError> {
-        self.try_change_owned(None, true, |values| {
+        self.try_change_owned(None, None, true, |values| {
             if values.native_knowledge.0 != expected {
                 return Err(SettingsError::Validation(
                     "Knowledge selection changed; refresh and retry".into(),
@@ -391,12 +397,13 @@ impl SettingsOwner {
         expected: Option<u64>,
         change: impl FnOnce(&mut AppSettings) -> Result<(), SettingsError>,
     ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
-        self.try_change_owned(expected, false, change)
+        self.try_change_owned(expected, None, false, change)
     }
 
     fn try_change_owned(
         &self,
         expected: Option<u64>,
+        scope: Option<std::any::TypeId>,
         knowledge_owner: bool,
         change: impl FnOnce(&mut AppSettings) -> Result<(), SettingsError>,
     ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
@@ -404,8 +411,12 @@ impl SettingsOwner {
         if state.closed {
             return Err(SettingsError::Stopped);
         }
+        let last_change = match scope {
+            None => state.snapshot.revision,
+            Some(key) => state.sections.last(key, state.initial_revision),
+        };
         if let Some(expected) = expected
-            && expected != state.snapshot.revision
+            && (expected > state.snapshot.revision || expected < last_change)
         {
             return Err(SettingsError::Conflict {
                 expected,
@@ -429,6 +440,11 @@ impl SettingsOwner {
             .revision
             .checked_add(1)
             .ok_or_else(|| SettingsError::Validation("revision exhausted".into()))?;
+        let asr_policy_epoch = state.asr_policy_epoch
+            .checked_add(u64::from(values.speech.asr != state.snapshot.values.speech.asr))
+            .ok_or_else(|| SettingsError::Validation("ASR policy epoch exhausted".into()))?;
+        let generation = state.save_generation.checked_add(1)
+            .ok_or_else(|| SettingsError::Validation("save generation exhausted".into()))?;
         let snapshot = Arc::new(SettingsSnapshot {
             closed: false,
             revision,
@@ -436,10 +452,10 @@ impl SettingsOwner {
             persisted_revision: state.snapshot.persisted_revision,
             persistence: PersistenceState::Pending,
         });
-        state.save_generation = state
-            .save_generation
-            .checked_add(1)
-            .ok_or_else(|| SettingsError::Validation("save generation exhausted".into()))?;
+        let before = Arc::clone(&state.snapshot);
+        state.sections.record(&before.values, &snapshot.values, revision);
+        state.save_generation = generation;
+        state.asr_policy_epoch = asr_policy_epoch;
         state.snapshot = Arc::clone(&snapshot);
         self.updates.send_replace(Arc::clone(&snapshot));
         self.save.notify_one();
@@ -458,6 +474,7 @@ impl SettingsOwner {
 pub struct SettingsLifecycle {
     owner: Arc<SettingsOwner>,
     repository: Arc<dyn SettingsRepository>,
+    persist_lock: tokio::sync::Mutex<()>,
 }
 
 impl SettingsLifecycle {
@@ -490,14 +507,18 @@ impl SettingsLifecycle {
         Ok(Self {
             owner: Arc::new(SettingsOwner {
                 state: Mutex::new(State {
+                    initial_revision: stored.revision,
+                    sections: Default::default(),
                     snapshot,
                     closed: false,
                     save_generation: 0,
+                    asr_policy_epoch: 0,
                 }),
                 updates,
                 save: Notify::new(),
             }),
             repository: config.repository,
+            persist_lock: Default::default(),
         })
     }
     pub(crate) fn owner(&self) -> Arc<SettingsOwner> {
@@ -505,29 +526,31 @@ impl SettingsLifecycle {
     }
 
     async fn persist(&self) -> Result<(), SettingsError> {
+        let _persist = self.persist_lock.lock().await;
         let (snapshot, generation) = {
             let state = self.owner.state.lock().expect("settings mutex poisoned");
+            if state.snapshot.persistence == PersistenceState::Saved(state.snapshot.revision) {
+                return Ok(());
+            }
             (Arc::clone(&state.snapshot), state.save_generation)
         };
-        if snapshot.persisted_revision == Some(snapshot.revision) {
-            return Ok(());
-        }
         let stored = StoredSettings {
             revision: snapshot.revision,
             settings: snapshot.values.clone(),
         };
         let repository = Arc::clone(&self.repository);
-        let result = tokio::task::spawn_blocking(move || repository.save(&stored))
+        let result = tokio::task::spawn_blocking(move || repository.save_report(&stored))
             .await
             .map_err(|error| SettingsError::Storage(error.to_string()))
             .and_then(|result| result);
         let mut state = self.owner.state.lock().expect("settings mutex poisoned");
         if result.is_err() && state.save_generation != generation {
-            return result;
+            return result.map(|_| ());
         }
         let mut next = (*state.snapshot).clone();
         match &result {
-            Ok(()) => {
+            Ok(report) => {
+                if let crate::portable::PublicationDurability::PublishedDurabilityUnconfirmed(reason) = report { tracing::warn!(%reason, "settings publication durability unconfirmed"); }
                 next.persisted_revision = Some(snapshot.revision);
                 next.persistence = if next.revision == snapshot.revision {
                     PersistenceState::Saved(snapshot.revision)
@@ -544,7 +567,7 @@ impl SettingsLifecycle {
         }
         state.snapshot = Arc::new(next);
         self.owner.updates.send_replace(Arc::clone(&state.snapshot));
-        result
+        result.map(|_| ())
     }
 }
 
@@ -569,6 +592,53 @@ mod tests {
     use tokio::sync::oneshot;
 
     #[tokio::test]
+    async fn section_conflicts_reject_aba_but_allow_unrelated_changes() {
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        }).await.unwrap();
+        let owner = lifecycle.owner();
+        let original = owner.snapshot::<InterfaceSettings>().unwrap();
+        owner.edit::<VoiceSettings>(|voice| voice.volume = Volume::new(31).unwrap()).unwrap();
+        let mut draft = original.value.clone();
+        draft.font_size += 1;
+        let edited = owner.replace(original.revision, draft.clone()).unwrap();
+        owner.replace(edited.revision, original.value).unwrap();
+        assert!(matches!(owner.replace(original.revision, draft), Err(SettingsError::Conflict { .. })));
+        assert_eq!(owner.snapshot::<VoiceSettings>().unwrap().value.volume.get(), 31);
+    }
+
+    #[tokio::test]
+    async fn live_profile_import_preserves_local_mcp_policy() {
+        let mut local = AppSettings::initial_profile();
+        local.capture.camera.device_id = Some("private-camera".into());
+        local.speech.asr.device_id = "private-microphone".into();
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(local.clone()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        }).await.unwrap();
+        let mut incoming = local.clone();
+        let export = String::from_utf8(lifecycle.owner().export().unwrap().encode().unwrap()).unwrap();
+        assert!(!export.contains("private-camera") && !export.contains("private-microphone"));
+        incoming.capture.camera.device_id = Some("foreign".into());
+        incoming.speech.asr.device_id = "foreign".into();
+        incoming.mcp = McpSettings {
+            endpoint: "http://127.0.0.1:8767/other".into(),
+            allow_content: true,
+            ..incoming.mcp
+        };
+        incoming.interface.language = Language::English;
+        let transfer = SettingsTransfer::new(StoredSettings { revision: 99, settings: incoming }).unwrap();
+        let snapshot = lifecycle.owner().import(0, transfer).unwrap();
+        assert_eq!(snapshot.values.mcp, local.mcp);
+        assert_eq!(snapshot.values.capture.camera.device_id, local.capture.camera.device_id);
+        assert_eq!(snapshot.values.speech.asr.device_id, local.speech.asr.device_id);
+        assert_eq!(snapshot.values.interface.language, Language::English);
+        lifecycle.persist().await.unwrap();
+        assert_eq!(lifecycle.repository.load().unwrap().settings.mcp, local.mcp);
+    }
+
+    #[tokio::test]
     async fn worker_configuration_commits_all_fields_once_or_none() {
         let repository = Arc::new(MemorySettingsRepository::new());
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
@@ -576,7 +646,7 @@ mod tests {
         }).await.unwrap();
         let owner = lifecycle.owner();
         let revision = owner.snapshot_all().unwrap().revision;
-        let preference = WorkerExecutionPreference { backend: crate::ai_runtime::native_model::NativeBackend::Wgpu, gpu: None };
+        let preference = WorkerExecutionPreference { backend: crate::ai_contract::NativeBackend::Wgpu, gpu: None };
         let edits = vec![WorkerInferenceEdit::Parameter(InferenceParameter::Steps, 20), WorkerInferenceEdit::Parameter(InferenceParameter::Seed, 123)];
         let tts = SpeechModelReference::rust("f5_tts_ru", "f5-tts");
         let rvc = InstalledWorkerReference { model_id: "rvc_v2".into(), package_id: "rvc-v2".into() };
@@ -621,7 +691,7 @@ mod tests {
             package_id: "rvc-v2".into(),
         };
         let preference = WorkerExecutionPreference {
-            backend: crate::ai_runtime::native_model::NativeBackend::Cpu,
+            backend: crate::ai_contract::NativeBackend::Cpu,
             gpu: None,
         };
         lifecycle
@@ -721,6 +791,11 @@ mod tests {
             }
             *self.saved.lock().unwrap() = Some(snapshot.clone());
             Ok(())
+        }
+
+        fn save_report(&self, snapshot: &StoredSettings) -> Result<crate::portable::PublicationDurability, SettingsError> {
+            self.save(snapshot)?;
+            Ok(crate::portable::PublicationDurability::Durable)
         }
     }
 

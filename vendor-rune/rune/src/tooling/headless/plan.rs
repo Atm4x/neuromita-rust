@@ -23,12 +23,9 @@ use parse::{
 use super::HeadlessWake;
 use super::app::HeadlessRenderArgs;
 use super::capture::clamped_dims_px;
-use super::frame::{SETTLE_PASSES, SettleReadyOutcome, SettleSummary};
+use super::frame::{SETTLE_PASSES, SettleReadyOutcome, SettleSummary, settle};
 use super::windows::HostedWindow;
 use super::{paint_traffic_lights, report_traffic_light_overlaps};
-
-/// Poll interval while `--settle` waits on `App::settle_ready`.
-const SETTLE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Identity key for continuing an already-open stage across consecutive monotone `at` shots.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,14 +45,14 @@ struct StageKey {
 struct GpuSurface {
     wp: u32,
     hp: u32,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     target: Offscreen,
     readback: crate::tooling::record::Readback<()>,
     alpha: Option<crate::render::surface_alpha::AlphaSurface>,
 }
 
 impl GpuSurface {
-    fn new(device: &wgpu::Device, wp: u32, hp: u32, format: wgpu::TextureFormat, transparent: bool) -> Self {
+    fn new(device: &rune_gpu::Device, wp: u32, hp: u32, format: rune_gpu::TextureFormat, transparent: bool) -> Self {
         let target = Offscreen::with_format(device, wp, hp, format);
         let readback = crate::tooling::record::Readback::new(device, &target, 1);
         let alpha = transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(device, format, (wp, hp)));
@@ -83,12 +80,42 @@ pub(super) fn run<S: 'static>(
     args: Args,
     scale: f32,
 ) -> Result<(), StartError> {
+    let has_playground = app.playground.as_ref().is_some_and(crate::app::tooling_hooks::ErasedPlayground::is_enabled)
+        && app.attach_playground.is_some();
+    let spec_size = app.spec.size;
+    run_with_window(has_playground, spec_size, args, scale, |init_args, default_scale, default_dark, wake| {
+        HostedWindow::from_app(key, app, options, handle, secondary, init_args, true, true, default_scale, default_dark, wake)
+    })
+}
+
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
+#[cfg_attr(
+    not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
+    allow(dead_code)
+)]
+pub(super) fn run_erased(
+    source: Box<dyn crate::window::tooling_hooks::HostedWindowSource>,
+    args: Args,
+    scale: f32,
+) -> Result<(), StartError> {
+    let has_playground = source.has_playground();
+    let spec_size = source.spec_size();
+    run_with_window(has_playground, spec_size, args, scale, |init_args, default_scale, default_dark, wake| {
+        HostedWindow::from_erased_source(source, init_args, true, true, default_scale, default_dark, wake)
+    })
+}
+
+fn run_with_window(
+    has_playground: bool,
+    spec_size: (f32, f32),
+    args: Args,
+    scale: f32,
+    build: impl FnOnce(&Args, f32, bool, HeadlessWake) -> Result<HostedWindow, StartError>,
+) -> Result<(), StartError> {
     let plan_path = args.plan.clone().ok_or_else(|| StartError::Headless("missing --plan path".into()))?;
     let raw_text = read_plan_source(&plan_path).map_err(StartError::Headless)?;
     let raw_shots = parse_plan_json(&raw_text).map_err(StartError::Headless)?;
 
-    let has_playground = app.playground.as_ref().is_some_and(crate::Playground::is_enabled)
-        && app.attach_playground.is_some();
     if !has_playground {
         return Err(StartError::Headless("--plan requires an enabled App::playground".into()));
     }
@@ -96,7 +123,7 @@ pub(super) fn run<S: 'static>(
     let wall = crate::time::now();
     crate::tooling::interaction::gate::headless();
 
-    let default_size = args.size.unwrap_or(app.spec.size);
+    let default_size = args.size.unwrap_or(spec_size);
     let default_scale = args.scale.unwrap_or(scale);
     let default_dark = args.theme.as_deref() != Some("light");
 
@@ -108,9 +135,7 @@ pub(super) fn run<S: 'static>(
     init_args.stage = None;
 
     let wake = HeadlessWake::default();
-    let mut win = HostedWindow::from_app(
-        key, app, options, handle, secondary, &init_args, true, true, default_scale, default_dark, wake.clone(),
-    )?;
+    let mut win = build(&init_args, default_scale, default_dark, wake.clone())?;
 
     let base = BaselineDefaults {
         size: default_size,
@@ -175,7 +200,7 @@ pub(super) fn run<S: 'static>(
                 prev.frame + 1
             } else {
                 apply_shot_host_state(&mut win, shot, size, base.time_scale)
-                    .map_err(|e| StartError::Headless(format!("shot #{}: {e}", shot.index)))?;
+                    .map_err(|e| shot_start_err(shot.index, &e))?;
                 0
             };
 
@@ -187,31 +212,52 @@ pub(super) fn run<S: 'static>(
                 win.menus.drain();
                 win.app.drain_updates(&mut win.menus);
                 win.app.frame(step);
-                if k == shot.target_frame && shot.settle {
-                    settle_shot_frame(&mut win, &wake, k, shot.at, &mut settle_summary);
+                let is_capture = k == shot.target_frame;
+                let settle_frame = is_capture && shot.settle;
+                if settle_frame {
+                    settle_shot_frame(&mut win, &wake, k, shot.at, has_comp, &mut settle_summary);
                 }
                 win.app.open_popup_headless();
                 total_frames_stepped += 1;
 
-                let is_capture = k == shot.target_frame;
                 if is_capture || has_comp || win.app.rt().has_pending_frame_captures() {
-                    sync_srgb_blend(&gpu.device, &mut renderer, win.app.rt_mut(), &mut target_format, &mut surface);
-                    if surface.as_ref().is_some_and(|s| s.wp != wp || s.hp != hp || s.format != target_format) {
-                        surface = None;
-                    }
-                    let surf = surface.get_or_insert_with(|| GpuSurface::new(&gpu.device, wp, hp, target_format, transparent));
                     let update_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+                    let prerendered = if settle_frame && has_comp {
+                        Some(render_settled_plan_compositor(
+                            &mut win,
+                            &gpu,
+                            &mut renderer,
+                            &mut target_format,
+                            &mut surface,
+                            &mut in_flight,
+                            &wake,
+                            k,
+                            shot.at,
+                            step,
+                            update_ms,
+                            (wp, hp),
+                            transparent,
+                            &mut settle_summary,
+                        ))
+                    } else {
+                        sync_srgb_blend(&gpu.device, &mut renderer, win.app.rt_mut(), &mut target_format, &mut surface);
+                        if surface.as_ref().is_some_and(|s| s.wp != wp || s.hp != hp || s.format != target_format) {
+                            surface = None;
+                        }
+                        None
+                    };
+                    let surf = surface.get_or_insert_with(|| GpuSurface::new(&gpu.device, wp, hp, target_format, transparent));
                     let px = render_and_maybe_readback(
-                        &mut win, &gpu, &mut renderer, surf, &mut in_flight, has_comp, step, update_ms, shot.scale, is_capture,
+                        &mut win, &gpu, &mut renderer, surf, &mut in_flight, has_comp, step, update_ms, shot.scale, is_capture, prerendered,
                     )
-                    .map_err(|e| StartError::Headless(format!("shot #{}: {e}", shot.index)))?;
+                    .map_err(|e| shot_start_err(shot.index, &e))?;
                     if is_capture {
                         final_px = px;
                     }
                 }
             }
 
-            let mut px = final_px.ok_or_else(|| StartError::Headless(format!("shot #{}: missing readback frame", shot.index)))?;
+            let mut px = final_px.ok_or_else(|| shot_start_err(shot.index, &"missing readback frame"))?;
             if args.chrome_overlay
                 && let Some(lights) = win.app.rt().headless_chrome_current().traffic_light_rects_in(size.0, crate::labels::rtl())
             {
@@ -222,11 +268,11 @@ pub(super) fn run<S: 'static>(
         }
 
         let Some(frame) = cached.as_ref() else {
-            return Err(StartError::Headless(format!("shot #{}: missing cached frame", shot.index)));
+            return Err(shot_start_err(shot.index, &"missing cached frame"));
         };
 
         let rect = resolve_crop_rect(win.app.rt(), shot, (frame.wp, frame.hp))
-            .map_err(|e| StartError::Headless(format!("shot #{}: {e}", shot.index)))?;
+            .map_err(|e| shot_start_err(shot.index, &e))?;
         let out_path = normalize_out_path(&shot.out);
         match rect {
             Some(r) => {
@@ -243,7 +289,7 @@ pub(super) fn run<S: 'static>(
 
     win.app.rt_mut().interaction_flush();
     writer.finish().map_err(StartError::Headless)?;
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
 
     if let Some(last) = shots.last() {
         let last_size = resolve_shot_size(&mut win, last.sizing, base).unwrap_or(default_size);
@@ -267,7 +313,7 @@ pub(super) fn run<S: 'static>(
 
 fn init_gpu_and_renderer(
     win: &mut HostedWindow,
-    target_format: wgpu::TextureFormat,
+    target_format: rune_gpu::TextureFormat,
 ) -> Result<(Arc<Gpu>, Renderer), StartError> {
     let features = win.app.compositor_features();
     match win.initial_gpu.take() {
@@ -282,12 +328,11 @@ fn init_gpu_and_renderer(
             Ok((gpu, renderer))
         }
         None => {
-            let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
+            Gpu::for_headless_setup(features, |gpu| {
                 Renderer::try_new_classified(&gpu.device, target_format)
                     .map_err(crate::render::SurfaceSetupError::from_shader)
             })
-            .map_err(|e| StartError::Headless(e.message))?;
-            Ok((Arc::new(gpu), renderer))
+            .map_err(|e| StartError::Headless(e.message))
         }
     }
 }
@@ -311,9 +356,24 @@ fn report_summary(
     for req in win.app.rt_mut().host.take_path_requests() {
         eprintln!("rune: {} {} (headless: not opened)", req.action.verb(), req.path.display());
     }
+    for req in win.app.rt_mut().host.take_open_with_requests() {
+        let paths: Vec<_> = req.paths.iter().map(|p| p.display().to_string()).collect();
+        eprintln!(
+            "rune: open_paths_with {} [{}] (headless: not opened)",
+            req.application.display(),
+            paths.join(", "),
+        );
+    }
     let elapsed = wall.elapsed().as_secs_f64();
     let plural = if shot_count == 1 { "" } else { "s" };
     eprintln!("rune: wrote {shot_count} plan shot{plural} in {elapsed:.2} s wall");
+}
+
+/// `shot #{index}: {e}` as a headless start error, outlined so the per-shot loop stays small.
+#[cold]
+#[inline(never)]
+fn shot_start_err(index: usize, e: &dyn std::fmt::Display) -> StartError {
+    StartError::Headless(format!("shot #{index}: {e}"))
 }
 
 fn validate_stories(win: &mut HostedWindow, shots: &[ResolvedShot]) -> Result<(), String> {
@@ -378,60 +438,137 @@ fn settle_shot_frame(
     wake: &HeadlessWake,
     k: usize,
     real_t: f64,
+    has_comp: bool,
     summary: &mut SettleSummary,
 ) {
     win.app.settle_layout_passes(SETTLE_PASSES);
-    let Some(timeout) = win.app.settle_ready_timeout() else { return };
-    let start = crate::time::now();
-    if win.app.is_settle_ready() {
-        summary.record(SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 0.0 });
+    if has_comp {
         return;
     }
+    let Some(timeout) = win.app.settle_ready_timeout() else { return };
+    let mut animating = false;
+    summary.record(settle::wait_settle_ready_app(
+        win.app.as_mut(),
+        &win.shortcuts,
+        &mut win.menus,
+        wake,
+        k,
+        real_t,
+        timeout,
+        &mut animating,
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_settled_plan_compositor(
+    win: &mut HostedWindow,
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    target_format: &mut rune_gpu::TextureFormat,
+    surface: &mut Option<GpuSurface>,
+    in_flight: &mut crate::tooling::record::InFlight,
+    wake: &HeadlessWake,
+    k: usize,
+    real_t: f64,
+    step: f64,
+    update_ms: f64,
+    dims: (u32, u32),
+    transparent: bool,
+    summary: &mut SettleSummary,
+) -> rune_gpu::CommandEncoder {
+    let encode_pass = |win: &mut HostedWindow,
+                       renderer: &mut Renderer,
+                       target_format: &mut rune_gpu::TextureFormat,
+                       surface: &mut Option<GpuSurface>,
+                       dt: f64,
+                       pass_update_ms: f64|
+     -> rune_gpu::CommandEncoder {
+        sync_srgb_blend(&gpu.device, renderer, win.app.rt_mut(), target_format, surface);
+        if surface.as_ref().is_some_and(|s| s.wp != dims.0 || s.hp != dims.1 || s.format != *target_format) {
+            *surface = None;
+        }
+        let surf = surface.get_or_insert_with(|| GpuSurface::new(&gpu.device, dims.0, dims.1, *target_format, transparent));
+        prepare_gpu_resources(renderer, gpu, win.app.rt_mut(), dims, false);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let view = surf.alpha.as_ref().map_or(&surf.target.view, |a| &a.view);
+        let _comp_animating = win.app.render_compositor(HeadlessRenderArgs {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut encoder,
+            target: view,
+            format: surf.format,
+            size: dims,
+            dt,
+            update_ms: pass_update_ms,
+            ui: renderer,
+        });
+        encoder
+    };
+    let ready_timeout = win.app.settle_ready_timeout();
+    let has_timeout = ready_timeout.is_some();
+    let ready_before_pass = win.app.is_settle_ready();
+    let mut encoder = encode_pass(win, renderer, target_format, surface, step, update_ms);
+    let (settled, mut ready_now, mut local_work) =
+        settle::compositor_pass_settled(win.app.as_mut(), ready_before_pass);
+    if settled {
+        if has_timeout {
+            summary.record(SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 0.0 });
+        }
+        return encoder;
+    }
+    let start = crate::time::now();
+    let timeout = ready_timeout.unwrap_or(settle::DEFAULT_COMPOSITOR_SETTLE_TIMEOUT);
     let deadline = start.checked_add(timeout);
+    let mut extra_passes = 0usize;
+    let mut animating = false;
     loop {
-        let remaining = deadline.map(|d| d.saturating_duration_since(crate::time::now()));
-        match remaining {
-            Some(r) if r.is_zero() => {}
-            Some(r) => { wake.wait_timeout(r.min(SETTLE_POLL_STEP)); }
-            None => { wake.wait_timeout(SETTLE_POLL_STEP); }
-        }
-        win.shortcuts.drain();
-        win.menus.drain();
-        win.app.drain_updates(&mut win.menus);
-        let ready_before = win.app.is_settle_ready();
-        win.app.frame(0.0);
-        win.app.settle_layout_passes(SETTLE_PASSES);
-        if ready_before || win.app.is_settle_ready() {
-            if !ready_before {
-                win.shortcuts.drain();
-                win.menus.drain();
-                win.app.drain_updates(&mut win.menus);
-                win.app.frame(0.0);
-                win.app.settle_layout_passes(SETTLE_PASSES);
+        let timed_out = deadline.is_some_and(|d| crate::time::now() >= d);
+        let cap_hit = (ready_now || deadline.is_none()) && extra_passes >= settle::MAX_COMPOSITOR_SETTLE_PASSES;
+        if timed_out || cap_hit {
+            if let Some(outcome) =
+                settle::finish_compositor_settle_stop(has_timeout, ready_now, k, real_t, start)
+            {
+                summary.record(outcome);
             }
-            summary.record(SettleReadyOutcome {
-                ready: true,
-                timed_out: false,
-                wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-            });
-            return;
+            return encoder;
         }
-        if deadline.is_some_and(|d| crate::time::now() >= d) {
-            let wait_ms = start.elapsed().as_secs_f64() * 1000.0;
-            eprintln!(
-                "rune: --settle timed out on frame {k} (t={real_t:.3}s) after {wait_ms:.1} ms waiting for settle_ready (capture may be incomplete)"
-            );
-            summary.record(SettleReadyOutcome { ready: false, timed_out: true, wait_ms });
-            return;
+        extra_passes += 1;
+        let submission = renderer.submit(&gpu.queue, encoder);
+        in_flight.push(submission);
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
+        in_flight.clear();
+        if !local_work && !ready_now {
+            settle::wait_for_settle_wake(wake, deadline);
         }
+        let ready_before = settle::pump_compositor_runtime(
+            win.app.as_mut(),
+            &win.shortcuts,
+            &mut win.menus,
+            &mut animating,
+        );
+        win.app.open_popup_headless();
+        encoder = encode_pass(win, renderer, target_format, surface, 0.0, 0.0);
+        let status = settle::compositor_pass_settled(win.app.as_mut(), ready_before);
+        if status.0 {
+            if has_timeout {
+                summary.record(SettleReadyOutcome {
+                    ready: true,
+                    timed_out: false,
+                    wait_ms: start.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+            return encoder;
+        }
+        ready_now = status.1;
+        local_work = status.2;
     }
 }
 
 fn sync_srgb_blend(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     renderer: &mut Renderer,
     rt: &mut crate::runtime::RuntimeCore,
-    target_format: &mut wgpu::TextureFormat,
+    target_format: &mut rune_gpu::TextureFormat,
     surface: &mut Option<GpuSurface>,
 ) {
     let rt_srgb = rt.srgb_blend();
@@ -455,28 +592,35 @@ fn render_and_maybe_readback(
     update_ms: f64,
     scale: f32,
     read_pixels: bool,
+    prerendered: Option<rune_gpu::CommandEncoder>,
 ) -> Result<Option<Vec<u8>>, String> {
     let (wp, hp) = (surf.wp, surf.hp);
-    prepare_gpu_resources(renderer, gpu, win.app.rt_mut(), (wp, hp), false);
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
     let view = surf.alpha.as_ref().map_or(&surf.target.view, |a| &a.view);
-    if has_comp {
-        let _comp_animating = win.app.render_compositor(HeadlessRenderArgs {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            encoder: &mut encoder,
-            target: view,
-            format: surf.format,
-            size: (wp, hp),
-            dt: step,
-            update_ms,
-            ui: renderer,
-        });
-    } else {
-        let rt = win.app.rt_mut();
-        let clear = rt.clear_color();
-        draw_ui(renderer, gpu, &mut encoder, view, rt, (wp, hp), clear);
-    }
+    let mut encoder = match prerendered {
+        Some(encoder) => encoder,
+        None => {
+            prepare_gpu_resources(renderer, gpu, win.app.rt_mut(), (wp, hp), false);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            if has_comp {
+                let _comp_animating = win.app.render_compositor(HeadlessRenderArgs {
+                    device: &gpu.device,
+                    queue: &gpu.queue,
+                    encoder: &mut encoder,
+                    target: view,
+                    format: surf.format,
+                    size: (wp, hp),
+                    dt: step,
+                    update_ms,
+                    ui: renderer,
+                });
+            } else {
+                let rt = win.app.rt_mut();
+                let clear = rt.clear_color_for([wp as f32, hp as f32]);
+                draw_ui(renderer, gpu, &mut encoder, view, rt, (wp, hp), clear);
+            }
+            encoder
+        }
+    };
     let captures = win.app.rt_mut().take_frame_captures();
     let pending_capture = if !captures.is_empty() {
         let src_texture = surf.alpha.as_ref().map_or(surf.target.texture(), |a| a.texture());

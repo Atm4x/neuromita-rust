@@ -1,450 +1,54 @@
 //! Background compilation worker for custom per-element WGSL fragment shaders (`El::shader`).
 //!
 //! On native targets, [`CompileWorker`] compiles uncached custom shader pipelines off the UI
-//! thread on a single lazily spawned worker thread (`rune-element-shader`), deduplicating rapid
+//! thread on a single lazily spawned worker thread (`rune-element-shader`) that exits after
+//! [`DEFAULT_IDLE_TIMEOUT`] with an empty queue and respawns on demand, deduplicating rapid
 //! frame requests and prewarm registrations by `(content_hash, format)`. Visible-frame (`Demand`)
 //! compiles jump ahead of speculative `Prewarm` entries and notify the window's `frame_wake` once
 //! compilation settles so the shaded element appears on the very next frame.
 //!
 //! [`CompileWorker`] is declared ahead of GPU handles on `Renderer` and `WarmRenderer` so its
-//! `Drop` cancels queued shaders and joins the worker before GPU resources or the process tear
-//! down — preventing detached threads from touching Metal/Vulkan/DX12 drivers during shutdown.
+//! `Drop` detaches shared device-cache watchers, cancels queued shaders, and joins the worker
+//! before GPU resources or the process tear down — preventing detached threads from touching
+//! Metal/Vulkan/DX12 drivers during shutdown.
 
+use std::sync::{Arc, Weak};
+
+use super::super::pipelines::cache::{CacheHandle, WeakCache};
 use super::ShaderSpec;
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::VecDeque;
+mod pool;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{
-    Arc, Condvar, Mutex,
-    atomic::{AtomicBool, Ordering},
+mod queue;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use pool::{DEFAULT_IDLE_TIMEOUT, WorkerCore};
+#[cfg(not(target_arch = "wasm32"))]
+pub use queue::{
+    CompletedJob, EnqueueStatus, InFlight, Priority, QueueState, Queued, Shared, WaitOutcome,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use std::thread::JoinHandle;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::super::pipelines::cache::{ElementShaderPipelineKey, WeakCache};
-#[cfg(not(target_arch = "wasm32"))]
-use super::MAX_SHADER_PIPELINES;
-
-/// Scheduling priority for a background element-shader compile job.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Priority {
-    /// Required by a currently visible frame; jumps ahead of `Prewarm` jobs and wakes the window.
-    Demand,
-    /// Speculative idle background warming; runs after `Demand` jobs and never wakes an idle
-    /// window on completion.
-    Prewarm,
-}
-
-/// Immediate outcome of submitting a compile request to [`CompileWorker`].
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnqueueStatus {
-    /// Result is already sitting in the completed queue; poll immediately.
-    Ready,
-    /// Queued or already compiling on the worker thread (deduplicated).
-    Pending,
-    /// Worker thread could not be spawned (or worker was shut down); caller falls back to sync.
-    SpawnFailed,
-}
-
-/// Outcome of waiting synchronously for a tracked compile key (headless/snapshot/readback).
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WaitOutcome {
-    /// The worker finished compiling `key`; result is in the completed queue ready to drain.
-    Settled,
-    /// `key` was still queued (not yet started by the worker) and was removed so the caller can
-    /// compile it immediately on the current thread without waiting behind unrelated jobs.
-    CompileLocally,
-    /// `key` was not tracked by the worker; caller compiles synchronously.
-    NotTracked,
-}
-
-/// Finished compilation delivered from the worker back to the renderer's `element_shader::Cache`.
-#[cfg(not(target_arch = "wasm32"))]
-pub struct CompletedJob<P = wgpu::RenderPipeline> {
-    pub key: ElementShaderPipelineKey,
-    pub outcome: Result<P, String>,
-}
+use std::sync::atomic::Ordering;
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+use std::sync::{Mutex, atomic::AtomicBool};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub struct Queued<J> {
-    pub key: ElementShaderPipelineKey,
-    pub priority: Priority,
-    pub wake: Option<Arc<rune_core::live::Wake>>,
-    pub payload: J,
-}
+use super::super::pipelines::cache::ElementShaderPipelineKey;
 
+/// Sentinel error returned when the worker observes a previously cached device failure so
+/// `Cache::poll_worker` marks the entry `Broken` without emitting a duplicate diagnostic.
 #[cfg(not(target_arch = "wasm32"))]
-pub struct InFlight {
-    pub key: ElementShaderPipelineKey,
-    pub wake: Option<Arc<rune_core::live::Wake>>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub struct QueueState<J, P> {
-    pub pending: VecDeque<Queued<J>>,
-    pub in_flight: Option<InFlight>,
-    pub completed: Vec<CompletedJob<P>>,
-    pub shutdown: bool,
-    pub worker_exited: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<J, P> Default for QueueState<J, P> {
-    fn default() -> Self {
-        Self {
-            pending: VecDeque::new(),
-            in_flight: None,
-            completed: Vec::new(),
-            shutdown: false,
-            worker_exited: false,
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub struct Shared<J, P> {
-    pub state: Mutex<QueueState<J, P>>,
-    pub work_cv: Condvar,
-    pub done_cv: Condvar,
-    pub cancel: Arc<AtomicBool>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<J, P> Default for Shared<J, P> {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(QueueState::default()),
-            work_cv: Condvar::new(),
-            done_cv: Condvar::new(),
-            cancel: Arc::new(AtomicBool::new(false)),
-        }
-    }
-}
-
-/// Ensures `worker_exited` is marked and any in-flight job is settled even if the compile closure
-/// unwinds, so synchronous waiters never deadlock and callers transition to `Broken`.
-#[cfg(not(target_arch = "wasm32"))]
-struct WorkerExitGuard<J, P> {
-    pub shared: Arc<Shared<J, P>>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<J, P> Drop for WorkerExitGuard<J, P> {
-    fn drop(&mut self) {
-        let wake = {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.worker_exited = true;
-            let wake = if let Some(active) = state.in_flight.take() {
-                if !state.shutdown {
-                    state.completed.push(CompletedJob {
-                        key: active.key,
-                        outcome: Err("element shader compile worker exited unexpectedly".into()),
-                    });
-                }
-                active.wake
-            } else {
-                None
-            };
-            self.shared.done_cv.notify_all();
-            wake
-        };
-        if let Some(wake) = wake {
-            wake.notify();
-        }
-    }
-}
-
-/// Generic single-worker deduplicating queue core (parameterized so unit tests exercise every
-/// concurrency, cancellation, priority-promotion, and panic path without requiring a GPU).
-#[cfg(not(target_arch = "wasm32"))]
-pub struct WorkerCore<J: Send + 'static, P: Send + 'static> {
-    pub shared: Arc<Shared<J, P>>,
-    pub thread: Option<JoinHandle<()>>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<J: Send + 'static, P: Send + 'static> Default for WorkerCore<J, P> {
-    fn default() -> Self {
-        Self { shared: Arc::new(Shared::default()), thread: None }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<J: Send + 'static, P: Send + 'static> Drop for WorkerCore<J, P> {
-    fn drop(&mut self) {
-        self.shutdown_and_join();
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
-    pub fn enqueue<F>(
-        &mut self,
-        key: ElementShaderPipelineKey,
-        priority: Priority,
-        wake: Option<Arc<rune_core::live::Wake>>,
-        payload: J,
-        compile: F,
-    ) -> EnqueueStatus
-    where
-        F: Fn(ElementShaderPipelineKey, &J, &AtomicBool) -> Result<P, String> + Send + 'static,
-    {
-        let need_spawn = {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.shutdown || self.shared.cancel.load(Ordering::Acquire) {
-                drop(state);
-                drop(payload);
-                return EnqueueStatus::SpawnFailed;
-            }
-            if state.completed.iter().any(|c| c.key == key) {
-                drop(state);
-                drop(payload);
-                return EnqueueStatus::Ready;
-            }
-            if let Some(active) = state.in_flight.as_mut()
-                && active.key == key
-            {
-                if wake.is_some() {
-                    active.wake = wake;
-                }
-                drop(state);
-                drop(payload);
-                return EnqueueStatus::Pending;
-            }
-            if let Some(idx) = state.pending.iter().position(|j| j.key == key) {
-                if priority == Priority::Demand && state.pending[idx].priority == Priority::Prewarm {
-                    let mut existing = state.pending.remove(idx).expect("checked index");
-                    existing.priority = Priority::Demand;
-                    if wake.is_some() {
-                        existing.wake = wake;
-                    }
-                    let insert_at = state
-                        .pending
-                        .iter()
-                        .position(|j| j.priority == Priority::Prewarm)
-                        .unwrap_or(state.pending.len());
-                    state.pending.insert(insert_at, existing);
-                } else if wake.is_some() {
-                    state.pending[idx].wake = wake;
-                }
-                drop(state);
-                drop(payload);
-                return EnqueueStatus::Pending;
-            }
-            let queued = Queued { key, priority, wake, payload };
-            match priority {
-                Priority::Demand => {
-                    let insert_at = state
-                        .pending
-                        .iter()
-                        .position(|j| j.priority == Priority::Prewarm)
-                        .unwrap_or(state.pending.len());
-                    state.pending.insert(insert_at, queued);
-                }
-                Priority::Prewarm => state.pending.push_back(queued),
-            }
-            let need_spawn = self.thread.is_none() || state.worker_exited;
-            if !need_spawn {
-                self.shared.work_cv.notify_one();
-            }
-            need_spawn
-        };
-        if !need_spawn {
-            return EnqueueStatus::Pending;
-        }
-        if let Some(old) = self.thread.take() {
-            old.join().ok();
-        }
-        {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.worker_exited = false;
-        }
-        let shared = Arc::clone(&self.shared);
-        match std::thread::Builder::new()
-            .name("rune-element-shader".into())
-            .spawn(move || run_worker_loop(shared, compile))
-        {
-            Ok(handle) => {
-                self.thread = Some(handle);
-                self.shared.work_cv.notify_one();
-                EnqueueStatus::Pending
-            }
-            Err(_) => {
-                let removed = {
-                    let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.pending.iter().position(|j| j.key == key).and_then(|i| state.pending.remove(i))
-                };
-                drop(removed);
-                EnqueueStatus::SpawnFailed
-            }
-        }
-    }
-
-    pub fn wait_for(&mut self, key: ElementShaderPipelineKey) -> WaitOutcome {
-        let mut removed_pending: Option<Queued<J>> = None;
-        let outcome = {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.completed.iter().any(|c| c.key == key) {
-                WaitOutcome::Settled
-            } else if let Some(idx) = state.pending.iter().position(|j| j.key == key) {
-                removed_pending = state.pending.remove(idx);
-                WaitOutcome::CompileLocally
-            } else {
-                while state.in_flight.as_ref().is_some_and(|f| f.key == key)
-                    && !state.worker_exited
-                    && !state.shutdown
-                {
-                    state = self.shared.done_cv.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
-                if state.completed.iter().any(|c| c.key == key) {
-                    WaitOutcome::Settled
-                } else {
-                    WaitOutcome::NotTracked
-                }
-            }
-        };
-        drop(removed_pending);
-        outcome
-    }
-
-    pub fn drain_completed(&mut self) -> Vec<CompletedJob<P>> {
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.completed.is_empty() {
-            return Vec::new();
-        }
-        std::mem::take(&mut state.completed)
-    }
-
-    pub fn cancel_pending(&mut self) {
-        let dropped = {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            (std::mem::take(&mut state.pending), std::mem::take(&mut state.completed))
-        };
-        drop(dropped);
-    }
-
-    pub fn cancel_prewarm_only(&mut self) {
-        let removed: Vec<Queued<J>> = {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut kept = VecDeque::with_capacity(state.pending.len());
-            let mut dropped = Vec::new();
-            while let Some(job) = state.pending.pop_front() {
-                if job.priority == Priority::Prewarm {
-                    dropped.push(job);
-                } else {
-                    kept.push_back(job);
-                }
-            }
-            state.pending = kept;
-            dropped
-        };
-        drop(removed);
-    }
-
-    pub fn shutdown_and_join(&mut self) {
-        self.shared.cancel.store(true, Ordering::Release);
-        let dropped = {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.shutdown = true;
-            let pending = std::mem::take(&mut state.pending);
-            let completed = std::mem::take(&mut state.completed);
-            self.shared.work_cv.notify_all();
-            self.shared.done_cv.notify_all();
-            (pending, completed)
-        };
-        drop(dropped);
-        if let Some(handle) = self.thread.take() {
-            handle.join().ok();
-        }
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn wait_all(&mut self) {
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        while (!state.pending.is_empty() || state.in_flight.is_some())
-            && !state.worker_exited
-            && !state.shutdown
-        {
-            state = self.shared.done_cv.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn has_live_thread(&self) -> bool {
-        self.thread.as_ref().is_some_and(|h| !h.is_finished())
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn run_worker_loop<J, P, F>(shared: Arc<Shared<J, P>>, compile: F)
-where
-    J: Send + 'static,
-    P: Send + 'static,
-    F: Fn(ElementShaderPipelineKey, &J, &AtomicBool) -> Result<P, String> + Send + 'static,
-{
-    let _guard = WorkerExitGuard { shared: Arc::clone(&shared) };
-    loop {
-        let job = {
-            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if state.shutdown || shared.cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Some(job) = state.pending.pop_front() {
-                    state.in_flight = Some(InFlight { key: job.key, wake: job.wake.clone() });
-                    break job;
-                }
-                state = shared.work_cv.wait(state).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-
-        if shared.cancel.load(Ordering::Acquire) {
-            {
-                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.in_flight = None;
-                shared.done_cv.notify_all();
-            }
-            drop(job);
-            return;
-        }
-
-        #[cfg(target_vendor = "apple")]
-        let outcome = objc2::rc::autoreleasepool(|_| compile(job.key, &job.payload, &shared.cancel));
-        #[cfg(not(target_vendor = "apple"))]
-        let outcome = compile(job.key, &job.payload, &shared.cancel);
-
-        let cancelled = shared.cancel.load(Ordering::Acquire);
-        let (wake, discarded) = {
-            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let active = state.in_flight.take();
-            if cancelled || state.shutdown {
-                shared.done_cv.notify_all();
-                (None, Some(outcome))
-            } else {
-                state.completed.push(CompletedJob { key: job.key, outcome });
-                shared.done_cv.notify_all();
-                (active.and_then(|a| a.wake), None)
-            }
-        };
-        drop(discarded);
-        drop(job);
-        if let Some(wake) = wake {
-            wake.notify();
-        }
-    }
-}
+pub(super) const CACHED_DEVICE_FAILURE: &str = "\0rune-cached-element-shader-failure";
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct CompileJob {
-    pub device: wgpu::Device,
-    pub pipeline_layout: wgpu::PipelineLayout,
+    pub device: rune_gpu::Device,
+    pub pipeline_layout: rune_gpu::PipelineLayout,
     pub spec: ShaderSpec,
     pub device_cache: Option<WeakCache>,
+    pub observer_id: Option<u64>,
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
@@ -453,15 +57,125 @@ pub type CompileStartHook = Arc<dyn Fn(ElementShaderPipelineKey, &AtomicBool) + 
 /// Renderer-owned background compiler and prewarm registry for custom `El::shader` pipelines.
 ///
 /// Ordered immediately after `pinned_building` on `Renderer` and `WarmRenderer` so [`Drop`]
-/// cancels queued compiles and joins the worker before GPU handles tear down.
+/// detaches shared watchers, cancels queued compiles, and joins the worker before GPU handles tear
+/// down.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct CompileWorker {
-    pub core: WorkerCore<CompileJob, wgpu::RenderPipeline>,
+    pub core: WorkerCore<CompileJob, rune_gpu::RenderPipeline>,
     pub prewarm_specs: Vec<ShaderSpec>,
-    pub prewarm_dispatched_format: Option<wgpu::TextureFormat>,
+    pub prewarm_dispatched_format: Option<rune_gpu::TextureFormat>,
+    pub watched_hashes: Vec<u64>,
+    pub watched_device_cache: Option<WeakCache>,
+    pub watched_wake: Option<Weak<rune_core::live::Wake>>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub on_compile_start: Arc<Mutex<Option<CompileStartHook>>>,
+}
+
+/// Web worker state: browser WebGPU uses `CompileState::Checking` with `popErrorScope()` promises
+/// and WebGL2 compiles synchronously without background OS threads, while still tracking prewarm
+/// specs and shared per-device watchers across sibling WebGPU canvases.
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+pub struct CompileWorker {
+    pub prewarm_specs: Vec<ShaderSpec>,
+    pub prewarm_dispatched_format: Option<rune_gpu::TextureFormat>,
+    pub watched_device_cache: Option<WeakCache>,
+    pub watched_wake: Option<Weak<rune_core::live::Wake>>,
+}
+
+impl Drop for CompileWorker {
+    fn drop(&mut self) {
+        if self.watched_device_cache.is_some() || self.watched_wake.is_some() {
+            if let Some(h) = super::hooks::get() {
+                (h.detach_shared_watchers)(self);
+            }
+        }
+    }
+}
+
+impl CompileWorker {
+    /// Synchronizes `wake`'s watched shader hashes for `format` on `device`'s shared
+    /// [`DevicePipelineCache`](super::super::pipelines::cache::DevicePipelineCache), detaching any
+    /// previous cache or wake registration first so unsubscribed readers and torn-down renderers
+    /// stop waking on completion.
+    pub fn sync_shared_watchers(
+        &mut self,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+        watched: &[u64],
+        wake: Option<&Arc<rune_core::live::Wake>>,
+    ) {
+        let next_cache = super::super::pipelines::cache::for_device(device);
+        let prev_cache = self.watched_device_cache.as_ref().and_then(WeakCache::upgrade);
+        let prev_wake = self.watched_wake.as_ref().and_then(Weak::upgrade);
+        let same_cache = match (&prev_cache, &next_cache) {
+            (Some(a), Some(b)) => CacheHandle::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let same_wake = match (&prev_wake, wake) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if (!same_cache || !same_wake)
+            && let (Some(old_cache), Some(old_wake)) = (prev_cache, prev_wake)
+        {
+            old_cache.detach_element_shader_wake(&old_wake);
+        }
+        match (next_cache, wake) {
+            (Some(cache), Some(wake)) => {
+                if watched.is_empty() {
+                    cache.detach_element_shader_wake(wake);
+                    self.watched_device_cache = None;
+                    self.watched_wake = None;
+                } else {
+                    cache.sync_element_shader_watchers(format, watched, wake);
+                    self.watched_device_cache = Some(CacheHandle::downgrade(&cache));
+                    self.watched_wake = Some(Arc::downgrade(wake));
+                }
+            }
+            _ => {
+                self.watched_device_cache = None;
+                self.watched_wake = None;
+            }
+        }
+    }
+
+    /// Detaches any watcher registration held by this worker on its shared per-device cache.
+    #[inline]
+    pub fn detach_shared_watchers(&mut self) {
+        if self.watched_device_cache.is_none() && self.watched_wake.is_none() {
+            return;
+        }
+        if let Some(h) = super::hooks::get() {
+            (h.detach_shared_watchers)(self);
+        } else {
+            self.watched_device_cache = None;
+            self.watched_wake = None;
+        }
+    }
+
+    pub(crate) fn detach_shared_watchers_impl(&mut self) {
+        let cache = self.watched_device_cache.take().and_then(|w| w.upgrade());
+        let wake = self.watched_wake.take().and_then(|w| w.upgrade());
+        if let (Some(cache), Some(wake)) = (cache, wake) {
+            cache.detach_element_shader_wake(&wake);
+        }
+    }
+
+    pub fn prewarm_specs(&self) -> &[ShaderSpec] {
+        &self.prewarm_specs
+    }
+
+    pub fn take_prewarm_batch_for(&mut self, format: rune_gpu::TextureFormat) -> Vec<ShaderSpec> {
+        if self.prewarm_specs.is_empty() || self.prewarm_dispatched_format == Some(format) {
+            return Vec::new();
+        }
+        self.prewarm_dispatched_format = Some(format);
+        self.prewarm_specs.clone()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -469,8 +183,8 @@ impl CompileWorker {
     pub fn enqueue_demand(
         &mut self,
         key: ElementShaderPipelineKey,
-        device: &wgpu::Device,
-        pipeline_layout: &wgpu::PipelineLayout,
+        device: &rune_gpu::Device,
+        pipeline_layout: &rune_gpu::PipelineLayout,
         spec: &ShaderSpec,
         device_cache: Option<WeakCache>,
         wake: &Arc<rune_core::live::Wake>,
@@ -489,12 +203,36 @@ impl CompileWorker {
     pub fn enqueue_prewarm(
         &mut self,
         key: ElementShaderPipelineKey,
-        device: &wgpu::Device,
-        pipeline_layout: &wgpu::PipelineLayout,
+        device: &rune_gpu::Device,
+        pipeline_layout: &rune_gpu::PipelineLayout,
         spec: &ShaderSpec,
         device_cache: Option<WeakCache>,
+        wake: Option<&Arc<rune_core::live::Wake>>,
     ) -> EnqueueStatus {
-        self.enqueue_with(key, Priority::Prewarm, None, device, pipeline_layout, spec, device_cache)
+        let wake = wake.filter(|_| self.is_watched(key.content_hash)).cloned();
+        self.enqueue_with(key, Priority::Prewarm, wake, device, pipeline_layout, spec, device_cache)
+    }
+
+    pub fn set_watched_hashes(&mut self, hashes: &[u64]) {
+        if self.watched_hashes.as_slice() == hashes {
+            return;
+        }
+        self.watched_hashes.clear();
+        self.watched_hashes.extend_from_slice(hashes);
+        self.core.detach_unwatched_prewarm_wakes(hashes);
+    }
+
+    #[inline]
+    pub fn is_watched(&self, hash: u64) -> bool {
+        self.watched_hashes.contains(&hash)
+    }
+
+    pub fn attach_wake(
+        &self,
+        key: ElementShaderPipelineKey,
+        wake: &Arc<rune_core::live::Wake>,
+    ) -> bool {
+        self.core.attach_wake(key, wake)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -503,8 +241,8 @@ impl CompileWorker {
         key: ElementShaderPipelineKey,
         priority: Priority,
         wake: Option<Arc<rune_core::live::Wake>>,
-        device: &wgpu::Device,
-        pipeline_layout: &wgpu::PipelineLayout,
+        device: &rune_gpu::Device,
+        pipeline_layout: &rune_gpu::PipelineLayout,
         spec: &ShaderSpec,
         device_cache: Option<WeakCache>,
     ) -> EnqueueStatus {
@@ -513,36 +251,43 @@ impl CompileWorker {
             pipeline_layout: pipeline_layout.clone(),
             spec: spec.clone(),
             device_cache,
+            observer_id: crate::build_obs::current_observer_id(),
         };
+        super::hooks::register_element_shader_render();
         #[cfg(any(test, feature = "test-hooks"))]
         let on_start = Arc::clone(&self.on_compile_start);
         self.core.enqueue(key, priority, wake, payload, move |job_key, job, cancel| {
             #[cfg(any(test, feature = "test-hooks"))]
-            if let Some(hook) = on_start.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let hook = on_start.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(hook) = hook {
                 hook(job_key, cancel);
             }
             if cancel.load(Ordering::Acquire) {
                 return Err("cancelled".into());
             }
-            if let Some(cached) = job
-                .device_cache
-                .as_ref()
-                .and_then(WeakCache::upgrade)
-                .and_then(|c| c.get_element_shader_pipeline(job_key))
-            {
-                return Ok(cached);
+            if let Some(cache) = job.device_cache.as_ref().and_then(WeakCache::upgrade) {
+                if let Some(cached) = cache.get_element_shader_pipeline(job_key) {
+                    return Ok(cached);
+                }
+                if cache.is_element_shader_failed(job_key) {
+                    return Err(CACHED_DEVICE_FAILURE.into());
+                }
             }
+            let _warm_obs = crate::build_obs::enter_warm_thread_for(job.observer_id);
             let built = super::compile_pipeline_checked(
                 &job.device,
                 &job.pipeline_layout,
                 job_key.format,
                 &job.spec,
             );
-            if let Ok(ref pipeline) = built
-                && !cancel.load(Ordering::Acquire)
+            if !cancel.load(Ordering::Acquire)
                 && let Some(cache) = job.device_cache.as_ref().and_then(WeakCache::upgrade)
             {
-                cache.put_element_shader_pipeline(job_key, pipeline.clone());
+                match &built {
+                    Ok(pipeline) => cache.put_element_shader_pipeline(job_key, pipeline.clone()),
+                    Err(_) => cache.put_element_shader_failed(job_key),
+                }
             }
             built
         })
@@ -552,27 +297,37 @@ impl CompileWorker {
         self.core.wait_for(key)
     }
 
-    pub fn drain_completed(&mut self) -> Vec<CompletedJob<wgpu::RenderPipeline>> {
+    pub fn wait_for_taking_wake(
+        &mut self,
+        key: ElementShaderPipelineKey,
+    ) -> (WaitOutcome, Option<Arc<rune_core::live::Wake>>) {
+        self.core.wait_for_taking_wake(key)
+    }
+
+    pub fn drain_completed(&mut self) -> Vec<CompletedJob<rune_gpu::RenderPipeline>> {
         self.core.drain_completed()
     }
 
     /// Drops queued jobs and stale completed entries without blocking the UI thread (for example
-    /// after `invalidate_layer_format` switches `layer_format()`), and allows registered prewarm
-    /// shaders to re-warm for the new format.
+    /// after `invalidate_layer_format` switches `layer_format()`), detaches shared watchers for
+    /// the old format, and allows registered prewarm shaders to re-warm for the new format.
+    #[inline]
     pub fn cancel_pending(&mut self) {
+        if let Some(h) = super::hooks::get() {
+            (h.cancel_worker_pending)(self);
+        }
+    }
+
+    pub(crate) fn cancel_pending_impl(&mut self) {
+        self.detach_shared_watchers_impl();
         self.core.cancel_pending();
         self.prewarm_dispatched_format = None;
     }
 
     pub fn set_prewarm_specs(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
-        let mut deduped = Vec::new();
-        for spec in specs {
-            if deduped.len() >= MAX_SHADER_PIPELINES {
-                break;
-            }
-            if !deduped.iter().any(|s: &ShaderSpec| s.content_hash() == spec.content_hash()) {
-                deduped.push(spec);
-            }
+        let deduped = super::dedup_prewarm_specs(specs);
+        if !deduped.is_empty() {
+            super::hooks::register_element_shader_render();
         }
         if self.prewarm_specs == deduped {
             return;
@@ -580,18 +335,6 @@ impl CompileWorker {
         self.prewarm_specs = deduped;
         self.prewarm_dispatched_format = None;
         self.core.cancel_prewarm_only();
-    }
-
-    pub fn prewarm_specs(&self) -> &[ShaderSpec] {
-        &self.prewarm_specs
-    }
-
-    pub fn take_prewarm_batch_for(&mut self, format: wgpu::TextureFormat) -> Vec<ShaderSpec> {
-        if self.prewarm_specs.is_empty() || self.prewarm_dispatched_format == Some(format) {
-            return Vec::new();
-        }
-        self.prewarm_dispatched_format = Some(format);
-        self.prewarm_specs.clone()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -608,37 +351,36 @@ impl CompileWorker {
     pub fn has_live_thread(&self) -> bool {
         self.core.has_live_thread()
     }
-}
 
-/// Web stub: browser WebGPU uses `CompileState::Checking` with `popErrorScope()` promises and
-/// WebGL2 compiles synchronously without background OS threads.
-#[cfg(target_arch = "wasm32")]
-#[derive(Default)]
-pub struct CompileWorker {
-    pub prewarm_specs: Vec<ShaderSpec>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_idle_timeout(&mut self, idle_timeout: std::time::Duration) {
+        self.core.idle_timeout = idle_timeout;
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 impl CompileWorker {
-    pub fn cancel_pending(&mut self) {}
-
-    pub fn set_prewarm_specs(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
-        self.prewarm_specs.clear();
-        for spec in specs {
-            if self.prewarm_specs.len() >= super::MAX_SHADER_PIPELINES {
-                break;
-            }
-            if !self
-                .prewarm_specs
-                .iter()
-                .any(|s: &ShaderSpec| s.content_hash() == spec.content_hash())
-            {
-                self.prewarm_specs.push(spec);
-            }
+    #[inline]
+    pub fn cancel_pending(&mut self) {
+        if let Some(h) = super::hooks::get() {
+            (h.cancel_worker_pending)(self);
         }
     }
 
-    pub fn prewarm_specs(&self) -> &[ShaderSpec] {
-        &self.prewarm_specs
+    pub(crate) fn cancel_pending_impl(&mut self) {
+        self.detach_shared_watchers_impl();
+        self.prewarm_dispatched_format = None;
+    }
+
+    pub fn set_prewarm_specs(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
+        let deduped = super::dedup_prewarm_specs(specs);
+        if !deduped.is_empty() {
+            super::hooks::register_element_shader_render();
+        }
+        if self.prewarm_specs == deduped {
+            return;
+        }
+        self.prewarm_specs = deduped;
+        self.prewarm_dispatched_format = None;
     }
 }

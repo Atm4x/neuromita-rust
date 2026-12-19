@@ -4,6 +4,7 @@
 use winit::event_loop::ActiveEventLoop;
 
 use super::Host;
+use crate::window::driver_bridge::DriverBridge;
 use crate::window::state::{Rest, RestEvent};
 use crate::window::surface::Redraw;
 
@@ -120,7 +121,16 @@ impl Host {
         #[cfg(target_os = "macos")]
         { w.native.prime.stop(); }
         w.window.set_minimized(true);
+        #[cfg(target_os = "macos")]
+        {
+            self.sync_metal_surface_host_occluded(true);
+            self.revoke_metal_pose_lease();
+        }
+        self.on_shortcuts_inhibit_minimized(true);
         self.placement_watch.mark_dirty();
+        if self.release_gpu_minimized.is_some() && self.is_minimized_now() {
+            self.note_window_minimized(crate::time::now());
+        }
     }
 
     /// `Tx::set_title`: shows a title set since the window last showed one, hidden or covered
@@ -167,6 +177,115 @@ impl Host {
     pub(in crate::window) fn apply_tx_keep_awake(&mut self) {
         if let Some(keep_awake) = self.app.rt_mut().host.window_keep_awake.take() {
             self.set_keep_awake(keep_awake);
+        }
+    }
+
+    fn sync_shortcuts_inhibit_runtime_status(&mut self, status: crate::ShortcutsInhibitStatus) {
+        if self.app.rt_mut().sync_shortcuts_inhibit_status(status)
+            && let Some(w) = self.win.as_ref().filter(|_| self.life.shown())
+        {
+            w.request_redraw();
+        }
+    }
+
+    /// `WindowHandle::set_inhibit_shortcuts` and `Tx::set_inhibit_shortcuts`.
+    pub(in crate::window) fn set_inhibit_shortcuts(&mut self, inhibit: bool) {
+        self.native_handle.set_inhibit_shortcuts_state(inhibit);
+        self.app.rt_mut().set_inhibit_shortcuts(inhibit);
+        let shown = self.life.shown() && !self.life.finished() && !self.gpu_loss_failed();
+        let window = self.win.as_ref().filter(|_| shown).map(|w| &*w.window);
+        let status = self.shortcuts_inhibit.set_requested(inhibit, window, self.wayland);
+        self.sync_shortcuts_inhibit_runtime_status(status);
+    }
+
+    pub(in crate::window) fn apply_tx_inhibit_shortcuts(&mut self) {
+        if let Some(inhibit) = self.app.rt_mut().host.window_inhibit_shortcuts.take() {
+            self.set_inhibit_shortcuts(inhibit);
+        }
+    }
+
+    pub(in crate::window) fn sync_shortcuts_inhibit_visibility(&mut self) {
+        let shown = self.life.shown() && !self.life.finished() && !self.gpu_loss_failed();
+        let minimized = self.win.as_ref().is_some_and(|w| w.minimized());
+        let focused = shown && !minimized && self.win.as_ref().is_some_and(|w| w.window.has_focus());
+        let window = self.win.as_ref().filter(|_| shown).map(|w| &*w.window);
+        let _ = self.shortcuts_inhibit.set_minimized(minimized, window, self.wayland);
+        let _ = self.shortcuts_inhibit.set_visible(shown, window, self.wayland);
+        let status = self.shortcuts_inhibit.set_focused(focused, window, self.wayland);
+        self.sync_shortcuts_inhibit_runtime_status(status);
+    }
+
+    pub(in crate::window) fn on_shortcuts_inhibit_focus(&mut self, focused: bool) {
+        let shown = self.life.shown() && !self.life.finished() && !self.gpu_loss_failed();
+        let minimized = !focused && self.win.as_ref().is_some_and(|w| w.minimized());
+        let window = self.win.as_ref().filter(|_| shown && !minimized).map(|w| &*w.window);
+        if focused && shown {
+            // Restoration on macOS can emit `Focused(true)` without a `Resized` event; clear
+            // any prior minimized latch before re-acquiring on focus.
+            let _ = self.shortcuts_inhibit.set_minimized(false, window, self.wayland);
+        }
+        let status = self.shortcuts_inhibit.set_focused(focused && shown && !minimized, window, self.wayland);
+        self.sync_shortcuts_inhibit_runtime_status(status);
+    }
+
+    pub(in crate::window) fn on_shortcuts_inhibit_minimized(&mut self, minimized: bool) {
+        let shown = self.life.shown() && !self.life.finished() && !self.gpu_loss_failed();
+        let window = self.win.as_ref().filter(|_| shown).map(|w| &*w.window);
+        let status = self.shortcuts_inhibit.set_minimized(minimized, window, self.wayland);
+        self.sync_shortcuts_inhibit_runtime_status(status);
+    }
+
+    pub(in crate::window) fn release_shortcuts_inhibit(&mut self) {
+        let status = self.shortcuts_inhibit.close();
+        self.sync_shortcuts_inhibit_runtime_status(status);
+    }
+
+    pub(in crate::window) fn poll_shortcuts_inhibit(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        let (status, keys) = self.shortcuts_inhibit.poll();
+        self.sync_shortcuts_inhibit_runtime_status(status);
+        if keys.is_empty() || self.poll_gpu_loss() {
+            return;
+        }
+        self.note_input_now();
+        let mut redraw = false;
+        for key in keys {
+            let logical = key.logical.map(|k| crate::KeyEvent { key: k, mods: key.mods });
+            redraw |= self.app.physical_with_modifier(
+                crate::PhysicalInput::Key {
+                    key: key.physical,
+                    mods: key.mods,
+                    pressed: key.pressed,
+                    repeat: key.repeat,
+                    text: None,
+                    consumed_mods: crate::Mods::NONE,
+                },
+                logical,
+                key.logical_modifier,
+            );
+        }
+        if crate::window::should_redraw_after_polled_keys(redraw, event_loop, |el| self.dispatch_immediate_keyboard(el)) {
+            self.reset_frame_hold();
+            if let Some(l) = &self.win {
+                l.request_redraw();
+            }
+        }
+    }
+
+    /// `WindowHandle::set_system_chrome`: updates runtime and handle state as a desktop no-op.
+    pub(in crate::window) fn set_system_chrome(&mut self, chrome: crate::SystemChrome) {
+        self.native_handle.set_system_chrome_state(chrome);
+        if self.app.rt_mut().set_system_chrome(chrome)
+            && let Some(w) = self.win.as_ref().filter(|_| self.life.shown())
+        {
+            w.request_redraw();
+        }
+        _ = self.app.rt_mut().host.system_chrome.take_change();
+    }
+
+    /// `Tx::set_system_chrome`: drains pending mobile system chrome changes and syncs `WindowHandle`.
+    pub(in crate::window) fn apply_tx_system_chrome(&mut self) {
+        if let Some(chrome) = self.app.rt_mut().host.system_chrome.take_change().copied() {
+            self.native_handle.set_system_chrome_state(chrome);
         }
     }
 
@@ -229,6 +348,50 @@ impl Host {
         let before = self.rest;
         self.rest_step(event);
         self.flush_rest_if_ran(event_loop, before)
+    }
+
+    /// Handles a desktop OS network reachability update inside the window's turn scope.
+    pub(in crate::window) fn network_status_changed_in_turn(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        if !self.app.set_network_status(status) {
+            return;
+        }
+        self.drain(event_loop, false);
+        self.publish();
+    }
+
+    /// Handles a desktop OS memory-pressure warning inside the window's turn scope: trims Rune's
+    /// own caches (dropping images too when unseen), invokes `App::on_rest` and
+    /// `App::on_memory_warning` in order, trims renderer pools / heap, and flushes any `Tx` side
+    /// effects queued by those hooks.
+    pub(in crate::window) fn memory_warning_in_turn(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        let all = !self.life.shown()
+            || !self.life.uncovered()
+            || self.shown_win().is_none_or(|w| w.minimized());
+        self.give_back_with_warning(all, true);
+        self.flush_rest_side_effects(event_loop);
+    }
+
+    /// Delivers a desktop OS wall-clock, time-zone, or sleep/wake notification inside this host's
+    /// turn scope, re-evaluating wall-clock deadlines and draining any resulting state changes.
+    pub(in crate::window) fn clock_change_in_turn(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        kind: crate::ClockChangeKind,
+    ) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        self.app.with_driver(&mut |core, driver| {
+            core.notify_clock_change_with_driver(driver, kind);
+        });
+        self.drain(event_loop, false);
+        self.publish();
     }
 
     /// Windows: runs [`Self::look`] and flushes `Tx` side effects if covering the window invoked

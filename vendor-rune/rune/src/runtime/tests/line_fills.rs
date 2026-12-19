@@ -67,8 +67,8 @@ fn line_fills_paint_full_width_bg_and_left_bar_under_glyphs() {
     assert!(rt.state.edit.is_plain());
     assert_eq!(rt.state.edit.history_len(), (0, 0));
     let a11y_filled = rt.accessibility_tree();
-    let val = |t: &accesskit::TreeUpdate| {
-        t.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::MultilineTextInput || n.role() == accesskit::Role::TextInput)
+    let val = |t: &rune_a11y::TreeUpdate| {
+        t.nodes.iter().find(|(_, n)| n.role() == rune_a11y::Role::MultilineTextInput || n.role() == rune_a11y::Role::TextInput)
             .and_then(|(_, n)| n.value().map(str::to_owned))
     };
     assert_eq!(val(&a11y_filled), val(&a11y_plain));
@@ -206,7 +206,7 @@ fn line_fill_outset_clamping_equality_hash_and_el_sizes() {
         h.finish()
     };
 
-    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 
     let base = LineFill::new(2, 10).bg(CODE_BG).left_bar(2.0, QUOTE_BAR).radius(4.0);

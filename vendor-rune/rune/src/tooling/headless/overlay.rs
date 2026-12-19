@@ -14,7 +14,7 @@ use super::HeadlessWake;
 use super::app::{HeadlessApp, HeadlessRenderArgs};
 use super::windows::{HostedWindow, OpenedGuard, WindowChanges};
 
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 struct OverlayHeadlessApp {
     overlay: HeadlessOverlay,
 }
@@ -40,6 +40,7 @@ impl HeadlessApp for OverlayHeadlessApp {
     fn run_open_url(&mut self, _url: &str) {}
     fn run_open_files(&mut self, _paths: &[std::path::PathBuf]) {}
     fn run_service(&mut self, _message: &str, _input: &crate::ServiceInput) {}
+    fn run_share(&mut self, _content: &crate::SharedContent) {}
     fn drain_updates(&mut self, _menus: &mut crate::native_menu::MenuGuard) {}
     fn has_updates(&self) -> bool { self.overlay.pending() }
     fn has_pending_shared_windows(&self) -> bool { false }
@@ -47,21 +48,24 @@ impl HeadlessApp for OverlayHeadlessApp {
     fn settle_ready_timeout(&self) -> Option<std::time::Duration> { None }
     fn is_settle_ready(&mut self) -> bool { true }
     fn has_compositor(&self) -> bool { self.overlay.has_compositor() }
-    fn compositor_features(&self) -> wgpu::Features { self.overlay.compositor_features() }
+    fn compositor_features(&self) -> rune_gpu::Features { self.overlay.compositor_features() }
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool {
         self.overlay.render_compositor(args)
     }
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
         self.overlay.compositor_summary(device)
     }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
-        self.overlay.new_gate(hz)
+        crate::motion_gate::HeadlessOverlayGateExt::new_gate(&mut self.overlay, hz)
     }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
-        self.overlay.gate_before(gate);
+        crate::motion_gate::HeadlessOverlayGateExt::gate_before(&mut self.overlay, gate);
     }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
-        self.overlay.gate_frame(gate, awake);
+        crate::motion_gate::HeadlessOverlayGateExt::gate_frame(&mut self.overlay, gate, awake);
     }
     fn overlay_mut(&mut self) -> Option<&mut HeadlessOverlay> { Some(&mut self.overlay) }
     fn overlay_ref(&self) -> Option<&HeadlessOverlay> { Some(&self.overlay) }
@@ -72,7 +76,7 @@ impl HostedWindow {
     /// (`--window <overlay>`), the overlay starts shown unless its handle queued a hide, and
     /// `--size` sets the virtual display against which its placement resolves.
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(crate) fn from_overlay(
         host: OverlayHost,
         args: &Args,
@@ -132,6 +136,7 @@ impl HostedWindow {
             shortcuts,
             menus,
             transparent: true,
+            cpu_first: crate::CpuFirst::Auto,
             resize_anchor: crate::ResizeAnchor::TopLeft,
             app_options,
             keep_running: true,
@@ -155,6 +160,7 @@ impl HostedWindow {
             last_down: (0.0, 0.0),
             drag_target: None,
             quit_hook_ran: false,
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             inspect: Default::default(),
         })
     }
@@ -194,8 +200,11 @@ impl HostedWindow {
             self.app.open_popup_headless();
         } else {
             self.app.cancel_popups();
+            self.app
+                .rt_mut()
+                .refuse_file_dialog_unsupported("cannot open a file dialog while the overlay is hidden");
         }
-        Some(WindowChanges { front, keys, quit: false, place: None })
+        Some(WindowChanges { front, keys, ..WindowChanges::default() })
     }
 
     pub(super) fn z_rank(&self) -> u8 {
@@ -217,9 +226,17 @@ impl HostedWindow {
     }
 }
 
+/// `StartError::Headless("<path>: <io error>")`, outlined off the standalone entrypoint.
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
+fn io_error(path: &std::path::Path, e: &std::io::Error) -> StartError {
+    StartError::Headless(format!("{}: {e}", path.display()))
+}
+
 /// Standalone headless entrypoint for a single selected overlay (used for `--list-scenes`,
 /// `--list-stories`, or single-overlay direct invocation).
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) fn headless_overlay_standalone(
     host: OverlayHost,
     args: Args,
@@ -231,10 +248,10 @@ pub(crate) fn headless_overlay_standalone(
         if let Some(path) = path {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)
-                    .map_err(|e| StartError::Headless(format!("{}: {e}", parent.display())))?;
+                    .map_err(|e| io_error(parent, &e))?;
             }
             std::fs::write(path, text)
-                .map_err(|e| StartError::Headless(format!("{}: {e}", path.display())))?;
+                .map_err(|e| io_error(path, &e))?;
         } else {
             println!("{text}");
         }

@@ -6,19 +6,14 @@
 
 use super::{SharedTexture, format};
 use crate::native_surface::fence::WinFence;
-use ::windows::Win32::Foundation::GENERIC_ALL;
-use ::windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_FENCE_FLAG_SHARED,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Device5, ID3D11DeviceContext,
-    ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
+use rune_gpu::win_com::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_FENCE_FLAG_SHARED, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, DXGI_FORMAT, DXGI_SAMPLE_DESC, DxWrapper, HResult,
+    ID3D11Device, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
+    ID3D11Texture2D, ID3D12Device, ID3D12Resource, IDXGIResource1,
 };
-use ::windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Device, ID3D12Resource,
-};
-use ::windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-use ::windows::Win32::Graphics::Dxgi::IDXGIResource1;
-use ::windows::core::Interface;
+use rune_win32::Win32::Foundation::GENERIC_ALL;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Weak};
 
@@ -71,16 +66,16 @@ impl SharedTexture {
         }
         let dxgi: IDXGIResource1 = texture
             .cast()
-            .map_err(|e| format!("query IDXGIResource1 on D3D11 texture: {e}"))?;
+            .map_err(|e| win_err_cold("query IDXGIResource1 on D3D11 texture", &e))?;
         // SAFETY: `dxgi` is a live `IDXGIResource1` created with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`;
         // `CreateSharedHandle` returns a uniquely owned NT kernel handle on success.
-        let raw_handle = unsafe { dxgi.CreateSharedHandle(None, GENERIC_ALL.0, None) }
-            .map_err(|e| format!("create shared NT handle from D3D11 texture: {e}"))?;
-        if !format::is_valid_win_handle_raw(raw_handle.0) {
+        let raw_handle = unsafe { dxgi.CreateSharedHandle(None, GENERIC_ALL, None) }
+            .map_err(|e| win_err_cold("create shared NT handle from D3D11 texture", &e))?;
+        if !format::is_valid_win_handle_raw(raw_handle) {
             return Err("create shared NT handle from D3D11 texture: invalid handle".into());
         }
         // SAFETY: `raw_handle` is a uniquely owned valid Win32 kernel handle from `CreateSharedHandle`.
-        let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle.0) };
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle) };
         Ok(Self::from_shared_nt_handle(
             Arc::new(owned),
             [desc.Width, desc.Height],
@@ -127,17 +122,17 @@ impl SharedTexture {
         let mut dev: Option<ID3D12Device> = None;
         // SAFETY: `resource` is a live `ID3D12Resource` and `dev` is a valid out-pointer.
         unsafe { resource.GetDevice(&mut dev) }
-            .map_err(|e| format!("query ID3D12Device from resource: {e}"))?;
+            .map_err(|e| win_err_cold("query ID3D12Device from resource", &e))?;
         let dev = dev.ok_or_else(|| "query ID3D12Device from resource: null device".to_string())?;
         // SAFETY: `dev` owns `resource`; `CreateSharedHandle` succeeds for resources in a
         // `D3D12_HEAP_FLAG_SHARED` heap and returns a uniquely owned NT kernel handle.
-        let raw_handle = unsafe { dev.CreateSharedHandle(resource, None, GENERIC_ALL.0, None) }
-            .map_err(|e| format!("create shared NT handle from D3D12 resource: {e}"))?;
-        if !format::is_valid_win_handle_raw(raw_handle.0) {
+        let raw_handle = unsafe { dev.CreateSharedHandle(resource, None, GENERIC_ALL, None) }
+            .map_err(|e| win_err_cold("create shared NT handle from D3D12 resource", &e))?;
+        if !format::is_valid_win_handle_raw(raw_handle) {
             return Err("create shared NT handle from D3D12 resource: invalid handle".into());
         }
         // SAFETY: `raw_handle` is a uniquely owned valid Win32 kernel handle from `CreateSharedHandle`.
-        let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle.0) };
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle) };
         Ok(Self::from_shared_nt_handle(
             Arc::new(owned),
             [width, desc.Height],
@@ -194,17 +189,17 @@ impl D3d11FrameBridge {
         let mut fence: Option<ID3D11Fence> = None;
         // SAFETY: `device5` is a live `ID3D11Device5` COM object and `fence` is a valid out-pointer.
         unsafe { device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence) }
-            .map_err(|e| format!("create D3D11 shared fence: {e}"))?;
+            .map_err(|e| win_err_cold("create D3D11 shared fence", &e))?;
         let fence = fence.ok_or_else(|| "create D3D11 shared fence: null object".to_string())?;
         // SAFETY: `fence` was created with `D3D11_FENCE_FLAG_SHARED`; `CreateSharedHandle` returns
         // a uniquely owned NT kernel handle on success.
-        let raw_handle = unsafe { fence.CreateSharedHandle(None, GENERIC_ALL.0, None) }
-            .map_err(|e| format!("share D3D11 fence: {e}"))?;
-        if !format::is_valid_win_handle_raw(raw_handle.0) {
+        let raw_handle = unsafe { fence.CreateSharedHandle(None, GENERIC_ALL, None) }
+            .map_err(|e| win_err_cold("share D3D11 fence", &e))?;
+        if !format::is_valid_win_handle_raw(raw_handle) {
             return Err("share D3D11 fence: invalid NT handle".into());
         }
         // SAFETY: `raw_handle` is a uniquely owned valid Win32 kernel handle from `CreateSharedHandle`.
-        let fence_handle = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw_handle.0) });
+        let fence_handle = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw_handle) });
         Ok(Self {
             device: device.clone(),
             fence,
@@ -274,7 +269,7 @@ impl D3d11FrameBridge {
     ) -> Result<SharedTexture, String> {
         // SAFETY: `source` is a live `ID3D11Texture2D` COM object.
         let src_dev = unsafe { source.GetDevice() }
-            .map_err(|e| format!("query D3D11 source texture device: {e}"))?;
+            .map_err(|e| win_err_cold("query D3D11 source texture device", &e))?;
         if src_dev.as_raw() != self.device.as_raw() {
             return Err(
                 "D3D11 texture belongs to a different ID3D11Device than this D3d11FrameBridge"
@@ -283,7 +278,7 @@ impl D3d11FrameBridge {
         }
         // SAFETY: `context` is a live `ID3D11DeviceContext` COM object.
         let ctx_dev = unsafe { context.GetDevice() }
-            .map_err(|e| format!("query D3D11 context device: {e}"))?;
+            .map_err(|e| win_err_cold("query D3D11 context device", &e))?;
         if ctx_dev.as_raw() != self.device.as_raw() {
             return Err(
                 "D3D11 context belongs to a different ID3D11Device than this D3d11FrameBridge"
@@ -329,7 +324,7 @@ impl D3d11FrameBridge {
         // both the copy and signal so Rune's D3D12 queue can wait on `signal_value`.
         unsafe {
             ctx4.Signal(&self.fence, signal_value)
-                .map_err(|e| format!("signal D3D11 shared fence: {e}"))?;
+                .map_err(|e| win_err_cold("signal D3D11 shared fence", &e))?;
             ctx4.Flush();
         }
         let mut shared =
@@ -349,12 +344,11 @@ impl D3d11FrameBridge {
             self.slot_spec = Some(spec);
         }
         if let Some(i) = self.slots.iter().position(|s| s.in_use.strong_count() == 0) {
-            let mut slot = self.slots.remove(i);
+            self.slots[i..].rotate_left(1);
+            let slot = self.slots.last_mut().expect("position guarantees non-empty");
             let lease = Arc::new(());
             slot.in_use = Arc::downgrade(&lease);
-            let out = (slot.texture.clone(), slot.handle.clone(), Some(lease));
-            self.slots.push(slot);
-            return Ok(out);
+            return Ok((slot.texture.clone(), slot.handle.clone(), Some(lease)));
         }
         let (texture, handle) = create_shared_slot_texture(&self.device, size, dxgi_format)?;
         if self.slots.len() < BRIDGE_SLOTS {
@@ -371,6 +365,14 @@ impl D3d11FrameBridge {
             Ok((texture, handle, None))
         }
     }
+}
+
+/// `{what}: {err}` for a failed D3D11/D3D12/DXGI call, outlined off the per-frame
+/// [`D3d11FrameBridge::import_slice`] path.
+#[cold]
+#[inline(never)]
+fn win_err_cold(what: &str, err: &HResult) -> String {
+    format!("{what}: {err}")
 }
 
 fn create_shared_slot_texture(
@@ -393,20 +395,20 @@ fn create_shared_slot_texture(
     let mut texture: Option<ID3D11Texture2D> = None;
     // SAFETY: `device` is a live `ID3D11Device` and `desc`/`texture` are valid pointers.
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
-        .map_err(|e| format!("create D3D11 shared staging texture: {e}"))?;
+        .map_err(|e| win_err_cold("create D3D11 shared staging texture", &e))?;
     let texture =
         texture.ok_or_else(|| "create D3D11 shared staging texture: null object".to_string())?;
     let dxgi: IDXGIResource1 = texture
         .cast()
-        .map_err(|e| format!("query IDXGIResource1 on staging texture: {e}"))?;
+        .map_err(|e| win_err_cold("query IDXGIResource1 on staging texture", &e))?;
     // SAFETY: `texture` was created with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`; `CreateSharedHandle`
     // returns a uniquely owned NT kernel handle on success.
-    let raw_handle = unsafe { dxgi.CreateSharedHandle(None, GENERIC_ALL.0, None) }
-        .map_err(|e| format!("share D3D11 staging texture: {e}"))?;
-    if !format::is_valid_win_handle_raw(raw_handle.0) {
+    let raw_handle = unsafe { dxgi.CreateSharedHandle(None, GENERIC_ALL, None) }
+        .map_err(|e| win_err_cold("share D3D11 staging texture", &e))?;
+    if !format::is_valid_win_handle_raw(raw_handle) {
         return Err("share D3D11 staging texture: invalid NT handle".into());
     }
     // SAFETY: `raw_handle` is a uniquely owned valid Win32 kernel handle from `CreateSharedHandle`.
-    let handle = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw_handle.0) });
+    let handle = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw_handle) });
     Ok((texture, handle))
 }

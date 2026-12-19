@@ -364,7 +364,7 @@ pub(crate) fn resolve_cancel_button_index(buttons: &[MessageButton]) -> Option<u
 #[cfg(any(test, target_os = "windows", target_os = "linux"))]
 pub(crate) fn combined_body(message: &str, detail: Option<&str>) -> String {
     match (message.is_empty(), detail.filter(|d| !d.is_empty())) {
-        (false, Some(detail)) => format!("{message}\n\n{detail}"),
+        (false, Some(detail)) => [message, "\n\n", detail].concat(),
         (false, None) => message.to_owned(),
         (true, Some(detail)) => detail.to_owned(),
         (true, None) => String::new(),
@@ -374,8 +374,8 @@ pub(crate) fn combined_body(message: &str, detail: Option<&str>) -> String {
 fn headless() -> bool {
     cfg!(test)
         || crate::credentials::headless_runtime_noted()
-        || crate::tooling::headless_run().is_some()
-        || crate::is_headless()
+        || crate::app::headless_run().is_some()
+        || crate::app::is_headless()
 }
 
 #[cfg(target_os = "macos")]

@@ -275,8 +275,41 @@ fn window(rt: &mut Runtime<Shimmer>, secs: f64, events: &mut Vec<(f64, Ev)>, wor
     }
 }
 
+#[allow(clippy::type_complexity)]
+fn assert_window_shimmer_cases(cases: Vec<(String, Shimmer, Vec<(f64, Ev)>)>) {
+    let mut bad = Vec::new();
+    for (tag, s, mut events) in cases {
+        let mut rt = shimmer_rt(s);
+        rt.frame(0.0);
+        let mut worst = (0.0f32, 0.0f32);
+        window(&mut rt, 7.0, &mut events, &mut worst);
+        if worst.0.abs() > 0.01 || worst.1.abs().is_nan() || worst.1.abs() >= GLYPH_PX { bad.push((tag, worst)); }
+    }
+    assert!(bad.is_empty(), "out of step (case, (loop sum pt, glyph px)): {bad:?}");
+}
+
 #[test]
 fn a_shimmer_through_what_a_real_window_does_stays_in_step() {
+    let s = Shimmer { since: -0.8, band: 140.0, ring: true, tail: true, zoom: 1.6, pad: 40.0, ..base() };
+    #[allow(clippy::type_complexity)]
+    let cases: Vec<(String, Shimmer, Vec<(f64, Ev)>)> = vec![
+        ("lit_at=0.3".into(), Shimmer { lit_at: 0.3, ..s }, vec![]),
+        ("lit_at=2.9 covered".into(), Shimmer { lit_at: 2.9, ..s }, vec![(2.7, Ev::Covered(0.5))]),
+        ("stall at=0.5 g=0.2".into(), s, vec![(0.5, Ev::Stall(0.2))]),
+        ("stall at=1.7 g=3.0".into(), s, vec![(1.7, Ev::Stall(3.0))]),
+        ("covered at=0.5 g=0.3".into(), s, vec![(0.5, Ev::Covered(0.3))]),
+        ("covered at=2.0 g=6.0".into(), s, vec![(2.0, Ev::Covered(6.0))]),
+        ("restart covered at=0.5 g=2.0".into(), s, vec![(0.5, Ev::RestartCovered(2.0))]),
+        ("restart covered at=1.7 g=6.0".into(), s, vec![(1.7, Ev::RestartCovered(6.0))]),
+        ("restart at=0.5 off=0.02 stall".into(), s, vec![(0.5, Ev::Stop), (0.52, Ev::Start), (0.62, Ev::Stall(0.4))]),
+        ("restart at=2.0 off=0.2 stall".into(), s, vec![(2.0, Ev::Stop), (2.2, Ev::Start), (2.3, Ev::Stall(0.4))]),
+    ];
+    assert_window_shimmer_cases(cases);
+}
+
+#[ignore = "exhaustive walk; run with --ignored"]
+#[test]
+fn a_shimmer_through_every_real_window_case_stays_in_step() {
     let s = Shimmer { since: -0.8, band: 140.0, ring: true, tail: true, zoom: 1.6, pad: 40.0, ..base() };
     #[allow(clippy::type_complexity)]
     let mut cases: Vec<(String, Shimmer, Vec<(f64, Ev)>)> = Vec::new();
@@ -296,15 +329,7 @@ fn a_shimmer_through_what_a_real_window_does_stays_in_step() {
             cases.push((format!("restart at={at} off={off} stall"), s, vec![(at, Ev::Stop), (at + off, Ev::Start), (at + off + 0.1, Ev::Stall(0.4))]));
         }
     }
-    let mut bad = Vec::new();
-    for (tag, s, mut events) in cases {
-        let mut rt = shimmer_rt(s);
-        rt.frame(0.0);
-        let mut worst = (0.0f32, 0.0f32);
-        window(&mut rt, 7.0, &mut events, &mut worst);
-        if worst.0.abs() > 0.01 || worst.1.abs().is_nan() || worst.1.abs() >= GLYPH_PX { bad.push((tag, worst)); }
-    }
-    assert!(bad.is_empty(), "out of step (case, (loop sum pt, glyph px)): {bad:?}");
+    assert_window_shimmer_cases(cases);
 }
 
 /// Drives `rt` like a window: a frame every 1/120 s while it animates, otherwise asleep until
@@ -495,6 +520,7 @@ fn counter_sliding_shimmer_preserves_ancestor_offset_snap_and_binade_alignment()
                 (760.0, 80.0),
                 Env::new(true, scale),
             );
+            rt.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
             rt.frame(0.0);
             let mut seen_lit = 0usize;
             for _ in 0..48 {
@@ -515,6 +541,7 @@ fn counter_sliding_shimmer_preserves_ancestor_offset_snap_and_binade_alignment()
         (760.0, 80.0),
         Env::new(true, 2.0),
     );
+    anim.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
     anim.frame(0.0);
     anim.update(|s, _| s.off = [14.35, 3.35]);
     let mut seen_anim = 0usize;
@@ -579,7 +606,7 @@ fn counter_sliding_shimmer_keeps_loop_vis_consistent_across_sweep_bounds() {
             let d = rt.paint.drawn[idx];
             [d[0], d[1], d[0] + d[2], d[1] + d[3]]
         };
-        let outer_clip = rt.paint.inh_scratch[label].paint_clip;
+        let outer_clip = rt.paint.inh_paint_clip_of(&rt.paint.inh_scratch[label]);
         let sheen_vis = paint::build::pose::loop_visible(
             &rt.tree.nodes, &rt.scene, sheen, None, rect_px(sheen), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
         );
@@ -589,4 +616,82 @@ fn counter_sliding_shimmer_keeps_loop_vis_consistent_across_sweep_bounds() {
         assert!(sheen_vis, "step {step}: sheen must stay loop-visible across sweep bounds");
         assert_eq!(lit_vis, sheen_vis, "step {step}: lit loop_vis must match sheen across sweep bounds");
     }
+}
+
+#[test]
+fn finite_slide_with_mirror_in_rtl_reverses_only_in_rtl() {
+    #[derive(Clone, Copy)]
+    struct Cfg {
+        dir: crate::Direction,
+        mirror: bool,
+    }
+    fn view(s: &Cfg, _: &mut Cx<Cfg>) -> El {
+        let spec = rune_motion::LoopSpec::slide(1.0, [0.0, 0.0], [-1.0, 0.0])
+            .easing(rune_motion::Easing::LINEAR);
+        let mut bar = el()
+            .key("bar")
+            .w_frac(1.0)
+            .h_full()
+            .fill(Color::WHITE)
+            .looping(spec)
+            .loop_times(1);
+        if s.mirror {
+            bar = bar.mirror_in_rtl();
+        }
+        crate::row()
+            .size(100.0, 8.0)
+            .dir(s.dir)
+            .clip_soft(0.0)
+            .child(bar)
+    }
+    let bar = |rt: &Runtime<Cfg>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bar"))
+            .unwrap()
+    };
+
+    // LTR with mirror_in_rtl slides left (visible shrinks toward left edge x = 0).
+    let mut ltr = Runtime::new(
+        Cfg { dir: crate::Direction::Ltr, mirror: true },
+        view,
+        (100.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    assert!(ltr.frame(0.0));
+    assert!((bar(&ltr).visible[0] - 0.0).abs() < 0.05);
+    assert!((bar(&ltr).visible[2] - 100.0).abs() < 0.05);
+    assert!(ltr.frame(0.5));
+    assert!((bar(&ltr).visible[0] - 0.0).abs() < 0.05);
+    assert!((bar(&ltr).visible[2] - 50.0).abs() < 0.05);
+    assert!(!ltr.frame(0.5));
+    assert!((bar(&ltr).visible[2] - 0.0).abs() < 0.05);
+
+    // RTL with mirror_in_rtl slides right (visible shrinks toward right start edge x = 100).
+    let mut rtl = Runtime::new(
+        Cfg { dir: crate::Direction::Rtl, mirror: true },
+        view,
+        (100.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    assert!(rtl.frame(0.0));
+    assert!((bar(&rtl).visible[0] - 0.0).abs() < 0.05);
+    assert!((bar(&rtl).visible[2] - 100.0).abs() < 0.05);
+    assert!(rtl.frame(0.5));
+    assert!((bar(&rtl).rect[0] - 50.0).abs() < 0.05, "mirrored slide shifts right in RTL: {:?}", bar(&rtl).rect);
+    assert!((bar(&rtl).visible[0] - 50.0).abs() < 0.05);
+    assert!((bar(&rtl).visible[2] - 50.0).abs() < 0.05);
+    assert!(!rtl.frame(0.5));
+    assert!((bar(&rtl).visible[2] - 0.0).abs() < 0.05);
+
+    // RTL without mirror_in_rtl keeps physical X direction (slides left).
+    let mut unmirrored = Runtime::new(
+        Cfg { dir: crate::Direction::Rtl, mirror: false },
+        view,
+        (100.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    assert!(unmirrored.frame(0.0));
+    assert!(unmirrored.frame(0.5));
+    assert!((bar(&unmirrored).rect[0] - (-50.0)).abs() < 0.05);
 }

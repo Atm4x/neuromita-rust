@@ -3,7 +3,7 @@
 
 use super::scroll_fade_blur::{
     LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, ScrollFadeBlurEdge,
-    ScrollFadeBlurUniforms, composite_source, compute_strip_layout, pass1_source,
+    ScrollFadeBlurUniforms, StripLayout, composite_source, compute_strip_layout, pass1_source,
 };
 use crate::color::srgb_decode;
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
@@ -26,8 +26,9 @@ fn approx(a: f32, b: f32, eps: f32) -> bool {
 
 #[test]
 fn scroll_fade_blur_size_invariants_preserved() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain strictly 192 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 192, "Node must remain strictly 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<LayerSpec>(), 16, "LayerSpec must remain 16 bytes");
@@ -41,15 +42,11 @@ fn scroll_fade_blur_size_invariants_preserved() {
 #[test]
 fn scroll_fade_blur_wgsl_validates_with_naga() {
     for (label, wgsl) in [("pass1", pass1_source()), ("composite", composite_source())] {
-        let module = naga::front::wgsl::parse_str(&wgsl)
-            .unwrap_or_else(|e| panic!("scroll_fade_blur {label} WGSL parse failed:\n{}", e.emit_to_string(&wgsl)));
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("scroll_fade_blur {label} WGSL validation failed: {e:?}"));
+        rune_wgsl::parse_and_validate_with_caps(
+            &wgsl,
+            rune_wgsl::WgslCapabilities::empty(),
+        )
+        .unwrap_or_else(|e| panic!("scroll_fade_blur {label} WGSL validation failed: {e}"));
     }
 }
 
@@ -81,7 +78,7 @@ fn scroll_fade_blur_api_clamping_quadratic_curve_and_strip_partition() {
     assert!(approx(draw.eval_sigma(1, [50.0, 100.0]), 0.0, 1e-5), "d=0 past inner end");
 
     // Strip layout: disjoint integer partition with strip-sized capture bounds.
-    let layout = draw.strip_layout();
+    let layout = StripLayout::from_draw(&draw);
     assert_eq!(layout.active_count(), 1);
     let top = layout.strips[1].expect("top strip");
     assert_eq!(top.vis_rect, [10.0, 20.0, 210.0, 68.0]);
@@ -422,6 +419,7 @@ fn scroll_fade_blur_gpu_progressive_isolation_zero_alpha_zone_sticky_and_lifecyc
         Env::new(true, 1.0),
     );
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let target = Offscreen::new(&gpu.device, W, H);
 
     // 1. At scroll 0: ZERO targets, ZERO bytes, ZERO extra passes.
@@ -556,4 +554,309 @@ fn scroll_fade_blur_gpu_horizontal_scroll_x() {
     );
     // Interior (`x = 120 >= 48`) stays sharp.
     assert_eq!(pixel_at(&img_b, W, 120, 58), pixel_at(&img_p, W, 120, 58));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scroll_fade_blur_give_back_all_releases_strips_and_slabs() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    const W: u32 = 200;
+    const H: u32 = 300;
+    let view = |_: &(), _: &mut Cx<()>| {
+        col()
+            .key("vp")
+            .size(W as f32, H as f32)
+            .scroll(ScrollSpec::default())
+            .scroll_fade(ScrollFade::strength(48.0).blur(7.7).with_end(ScrollFade::strength(16.0)))
+            .children((0..25).map(|i| {
+                el().key(format!("row-{i}"))
+                    .size(W as f32, 32.0)
+                    .fill(srgb_color(0.8, 0.2, 0.2))
+            }))
+    };
+    let mut rt = Runtime::new((), view, (W as f32, H as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 120.0));
+    rt.frame(1.0 / 60.0);
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let core = rt.core_mut();
+    renderer.set_fade_stops(core.fade_stops());
+    renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
+    renderer.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (W, H));
+
+    assert!(renderer.layers.scroll_fade_blur.has_targets(), "scrolled blur edge allocates strip targets");
+    assert_eq!(renderer.layer_stats().targets, 1);
+    assert_ne!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+
+    // Visible idle rest (`all = false`) keeps active strip targets resident.
+    renderer.give_back(false, &mut core.text.atlas.resident_caches, &core.images);
+    assert!(renderer.layers.scroll_fade_blur.has_targets(), "visible idle rest keeps active strips");
+    assert!(renderer.residency().check_invariants());
+
+    // Hidden/minimized rest (`all = true`) releases strip targets and unpins LayerSlabs.
+    renderer.give_back(true, &mut core.text.atlas.resident_caches, &core.images);
+    assert!(!renderer.layers.scroll_fade_blur.has_targets(), "give_back(true) must release strip targets");
+    assert_eq!(renderer.layer_stats().targets, 0);
+    assert_eq!(renderer.layer_stats().bytes, 0);
+    assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_eq!(renderer.layers.slabs.capacity(), 0);
+    assert!(renderer.residency().check_invariants());
+
+    // Resuming after give_back(true) recreates strip targets and slabs cleanly.
+    renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
+    renderer.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (W, H));
+    assert!(renderer.layers.scroll_fade_blur.has_targets());
+    assert_eq!(renderer.layer_stats().targets, 1);
+    assert_ne!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+}
+
+#[test]
+fn scroll_fade_blur_gpu_child_drop_shadow_and_reach_only_halo_visible_in_strip() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    const W: u32 = 240;
+    const H: u32 = 240;
+
+    fn view(&shadow_alpha: &f32, _: &mut Cx<f32>) -> El {
+        let white = srgb_color(1.0, 1.0, 1.0);
+        let shadow = Color { r: 0.0, g: 0.0, b: 0.0, a: shadow_alpha };
+        // Direct-overlap card inside top strip + reach-only card below cap_rect casting shadow upward.
+        let canvas = el()
+            .size(W as f32, 600.0)
+            .child(
+                el().key("direct-card")
+                    .absolute(20.0, 108.0)
+                    .size(60.0, 32.0)
+                    .fill(white)
+                    .drop_shadow(28.0, 0.0, 4.0, shadow),
+            )
+            .child(
+                el().key("reach-card")
+                    .absolute(130.0, 180.0)
+                    .size(60.0, 30.0)
+                    .fill(white)
+                    .drop_shadow(0.0, -34.0, 4.0, shadow),
+            );
+        el().size(W as f32, H as f32).fill(white).child(
+            col()
+                .key("vp")
+                .size(W as f32, H as f32)
+                .scroll(ScrollSpec::default())
+                .scroll_fade(ScrollFade::strength(64.0).blur(4.0))
+                .child(canvas),
+        )
+    }
+
+    let mut rt = Runtime::new(1.0f32, view, (W as f32, H as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 100.0));
+    rt.frame(1.0 / 60.0);
+
+    let target = Offscreen::new(&gpu.device, W, H);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let img = target.read(&gpu.device);
+
+    let bg = pixel_at(&img, W, 10, 54);
+    let direct_shadow = pixel_at(&img, W, 94, 30);
+    let reach_shadow = pixel_at(&img, W, 160, 54);
+    assert!(
+        direct_shadow[1] + 25 < bg[1],
+        "direct child drop shadow must render into blurred strip: shadow={direct_shadow:?} bg={bg:?}",
+    );
+    assert!(
+        reach_shadow[1] + 25 < bg[1],
+        "reach-only child drop shadow must expand overlap bounds and render into blurred strip: shadow={reach_shadow:?} bg={bg:?}",
+    );
+
+    // Updating the child drop shadow must invalidate strip reuse rather than keeping a stale strip.
+    rt.update(|a, tx| {
+        tx.instant();
+        *a = 0.0;
+    });
+    rt.frame(2.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let img2 = target.read(&gpu.device);
+    let cleared_direct = pixel_at(&img2, W, 94, 30);
+    let cleared_reach = pixel_at(&img2, W, 160, 54);
+    assert!(
+        cleared_direct[1] > 235 && cleared_reach[1] > 235,
+        "clearing child drop shadow must refresh blurred strip: direct={cleared_direct:?} reach={cleared_reach:?}",
+    );
+}
+
+#[test]
+fn scroll_fade_blur_gpu_nested_scroll_fade_blur_stays_visible_with_inner_fade() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    const W: u32 = 240;
+    const H: u32 = 240;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let inner = col()
+            .key("inner")
+            .size(200.0, 140.0)
+            .scroll(ScrollSpec::default())
+            .scroll_fade(ScrollFade::strength(32.0).blur(6.0))
+            .children((0..15).map(|i| {
+                el().key(format!("in-{i}"))
+                    .size(200.0, 32.0)
+                    .fill(srgb_color(1.0, 0.0, 0.0))
+            }));
+        el().size(W as f32, H as f32).fill(srgb_color(0.0, 0.0, 0.0)).child(
+            col()
+                .key("outer")
+                .size(W as f32, H as f32)
+                .scroll(ScrollSpec::default())
+                .scroll_fade(ScrollFade::strength(48.0).blur(6.0))
+                .child(el().size(W as f32, 120.0))
+                .child(inner)
+                .child(el().size(W as f32, 400.0)),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (W as f32, H as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.scroll_to_instant("outer", 0.0, 96.0);
+        tx.scroll_to_instant("inner", 0.0, 64.0);
+    });
+    rt.frame(1.0 / 60.0);
+
+    let target = Offscreen::new(&gpu.device, W, H);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+
+    let sfb_count = renderer
+        .layers
+        .planner
+        .dispositions
+        .iter()
+        .filter(|d| matches!(d, super::plan::Disposition::ScrollFadeBlur { .. }))
+        .count();
+    assert_eq!(
+        sfb_count, 1,
+        "only outer scroll viewport may take Disposition::ScrollFadeBlur: {:?}",
+        renderer.layers.planner.dispositions,
+    );
+    assert!(
+        renderer
+            .layers
+            .planner
+            .dispositions
+            .iter()
+            .any(|d| matches!(d, super::plan::Disposition::Render { .. })),
+        "downgraded inner scroll_fade_blur must render offscreen to preserve its fade: {:?}",
+        renderer.layers.planner.dispositions,
+    );
+
+    let img = target.read(&gpu.device);
+    let inner_top = pixel_at(&img, W, 100, 26);
+    let inner_strip = pixel_at(&img, W, 100, 46);
+    let inner_body = pixel_at(&img, W, 100, 80);
+    assert!(inner_strip[0] > 70, "nested scroll_fade_blur content must remain visible inside outer strip: {inner_strip:?}");
+    assert!(
+        inner_top[0] + 40 < inner_strip[0],
+        "nested scroll_fade_blur must preserve its own top fade: top={inner_top:?} lower={inner_strip:?}",
+    );
+    assert!(inner_body[0] > 230, "nested body in sharp interior must stay bright red: {inner_body:?}");
+}
+
+#[test]
+fn scroll_fade_blur_gpu_child_custom_fade_stops_binds_on_frame_zero() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    const W: u32 = 200;
+    const H: u32 = 200;
+
+    let pack_stops = |[(t1, a1), (t2, a2), (t3, a3)]: [(f32, f32); 3]| -> [f32; 2] {
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 200.0).round() as u32;
+        let lo = q(t1) | (q(a1) << 8) | (q(t2) << 16);
+        let hi = q(a2) | (q(t3) << 8) | (q(a3) << 16);
+        [lo as f32, hi as f32]
+    };
+    let opaque_stops = pack_stops([(0.25, 0.95), (0.5, 0.98), (0.75, 1.0)]);
+    let zero_stops = pack_stops([(0.25, 0.0), (0.5, 0.0), (0.75, 0.0)]);
+
+    let sfb = LayerScrollFadeBlurDraw::new(
+        0,
+        [0.0, 0.0, W as f32, H as f32],
+        [
+            ScrollFadeBlurEdge::default(),
+            ScrollFadeBlurEdge { strip_width_px: 64.0, sigma_edge_px: 4.0 },
+            ScrollFadeBlurEdge::default(),
+            ScrollFadeBlurEdge::default(),
+        ],
+    )
+    .expect("active top strip");
+
+    let build_instances = |child_stops: [f32; 2]| -> Vec<Instance> {
+        let mut outer = Instance::begin_layer(
+            [0.0, 0.0, W as f32, H as f32],
+            [0.0, 0.0, W as f32, H as f32],
+            LayerSpec::default(),
+        );
+        outer.params[3] = LAYER_SCROLL_FADE_BLUR_PARAM;
+        outer.uv = pack_u64_f32(sfb.state_hash);
+
+        let child_clip = [20.0, 16.0, 180.0, 100.0];
+        let mut child_open = Instance::begin_layer(
+            [20.0, 16.0, 160.0, 84.0],
+            child_clip,
+            LayerSpec::default(),
+        )
+        .with_fade_stops(child_stops);
+        child_open.fade = crate::render::pack_fade(
+            [0.0, crate::render::STOP_FADE_BIAS + 40.0, 0.0, 0.0],
+            child_clip,
+            child_clip,
+        );
+        let child_rect = Instance {
+            rect: [20.0, 16.0, 160.0, 84.0],
+            fill: [0.0, 1.0, 0.0, 1.0],
+            params: [0.0, crate::render::KIND_RECT, 0.0, 1.0],
+            clip: crate::render::NO_CLIP,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        vec![outer, child_open, child_rect, Instance::end_layer(), Instance::end_layer()]
+    };
+
+    let target = Offscreen::new(&gpu.device, W, H);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::Atlas::new();
+
+    // Frame 0: frame-wide stops are opaque while child overrides with zero-alpha stops.
+    let instances0 = build_instances(zero_stops);
+    renderer.set_fade_stops(opaque_stops);
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&sfb));
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances0, (W, H));
+    let mut enc0 = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc0, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    target.copy(&mut enc0);
+    let _ = renderer.submit(&gpu.queue, enc0);
+    let img0 = target.read(&gpu.device);
+    let faded_px = pixel_at(&img0, W, 100, 32);
+    let solid_px = pixel_at(&img0, W, 100, 80);
+    assert!(
+        faded_px[1] <= 15,
+        "child with_fade_stops custom curve must bind on Frame 0 inside blurred strip: {faded_px:?}",
+    );
+    assert!(
+        solid_px[1] > 230,
+        "child body past its fade zone must stay solid green: {solid_px:?}",
+    );
+
+    // Frame 1: switching child's custom fade stops to opaque must update the blurred strip immediately.
+    let instances1 = build_instances(opaque_stops);
+    renderer.set_fade_stops(opaque_stops);
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&sfb));
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances1, (W, H));
+    let mut enc1 = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc1, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    target.copy(&mut enc1);
+    let _ = renderer.submit(&gpu.queue, enc1);
+    let img1 = target.read(&gpu.device);
+    let updated_px = pixel_at(&img1, W, 100, 32);
+    assert!(
+        updated_px[1] > 180,
+        "updating child custom fade_stops must refresh blurred strip: {updated_px:?}",
+    );
 }

@@ -9,14 +9,159 @@ use crate::{
     character::{CharacterError, CharacterId, CharacterState},
     generation::{PresetCatalog, PresetCatalogError, PresetCatalogSnapshot, PresetId},
     request::{CancelResult, RequestHandle, RequestId, TimelineFence},
-    settings::{PresetSelection, SettingsError, SettingsOwner, SettingsSnapshot, Volume},
+    settings::{SettingsError, SettingsOwner, SettingsSnapshot, Volume},
     timeline::{
-        ContextAnchor, SessionTimeline,
+        ContextAnchor, EventSet, SessionTimeline,
         domain::{MessageRole, ProjectedMessage},
         selection::TimelineSelection,
     },
     video_capture::{CameraDevice, CaptureError, CapturedJpeg, VideoCapture, VideoSource},
 };
+
+struct AttachmentReadJob {
+    thread: Option<std::thread::JoinHandle<()>>,
+    stop: CancellationToken,
+}
+
+impl Drop for AttachmentReadJob {
+    fn drop(&mut self) {
+        let Some(thread) = self.thread.take() else { return };
+        self.stop.cancel();
+        #[cfg(windows)]
+        {
+            // Keep ownership of the dedicated native handle through all cancellation requests.
+            // A short retry window catches a read that started just as the deadline fired.
+            fn cancel(thread: &std::thread::JoinHandle<()>) {
+                use std::os::windows::io::AsRawHandle;
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn CancelSynchronousIo(thread: std::os::windows::io::RawHandle) -> i32;
+                }
+                // SAFETY: the JoinHandle owns this real thread handle, and that
+                // thread is dedicated exclusively to this attachment operation.
+                unsafe { CancelSynchronousIo(thread.as_raw_handle()); }
+            }
+            if !thread.is_finished() {
+                cancel(&thread);
+                let _ = std::thread::Builder::new().name("attachment-cancel".into()).spawn(move || {
+                    for _ in 0..20 {
+                        if thread.is_finished() { break; }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        if !thread.is_finished() { cancel(&thread); }
+                    }
+                });
+            }
+        }
+        #[cfg(not(windows))]
+        drop(thread);
+    }
+}
+
+async fn run_attachment_preparation<T: Send + 'static>(
+    slot: Arc<tokio::sync::Semaphore>,
+    deadline: impl std::future::Future<Output = ()>,
+    prepare: impl FnOnce(&CancellationToken) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let permit = slot.try_acquire_owned()
+        .map_err(|_| "An attachment is already being prepared")?;
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    let stop = CancellationToken::new();
+    let operation_stop = stop.clone();
+    // A stuck filesystem driver cannot hold Tokio shutdown open. The owned
+    // slot still bounds this work until the operating-system thread settles.
+    let thread = std::thread::Builder::new().name("attachment-read".into()).spawn(move || {
+        let prepared = if operation_stop.is_cancelled() { return }
+            else { prepare(&operation_stop) };
+        drop(permit);
+        let _ = result_tx.send(prepared);
+    }).map_err(|error| format!("Attachment preparation task could not start: {error}"))?;
+    let mut job = AttachmentReadJob { thread: Some(thread), stop };
+    tokio::select! {
+        biased;
+        _ = deadline => Err("Attachment preparation timed out; no message was sent".into()),
+        result = result_rx => {
+            job.thread.take();
+            result.map_err(|_| "Attachment preparation task failed".to_owned())?
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn timed_out_attachment_ignores_late_preparation_and_keeps_slot_until_worker_stops() {
+    let slot = Arc::new(tokio::sync::Semaphore::new(1));
+    let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+    let (expire_tx, expire_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let task = tokio::spawn(run_attachment_preparation(slot.clone(), async {
+        expire_rx.await.unwrap();
+    }, move |_| {
+        start_tx.send(()).unwrap();
+        release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        Ok("late result")
+    }));
+    start_rx.await.unwrap();
+    expire_tx.send(()).unwrap();
+    assert_eq!(task.await.unwrap().unwrap_err(), "Attachment preparation timed out; no message was sent");
+    assert_eq!(run_attachment_preparation(slot.clone(), std::future::pending(), |_| Ok(())).await.unwrap_err(),
+        "An attachment is already being prepared");
+    release_tx.send(()).unwrap();
+    let slot_after_completion = tokio::time::timeout(std::time::Duration::from_secs(5), slot.acquire()).await.unwrap().unwrap();
+    drop(slot_after_completion);
+    assert_eq!(run_attachment_preparation(slot.clone(), std::future::pending(), |_| Ok("fresh result")).await.unwrap(),
+        "fresh result");
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_attachment_timeout_cancels_a_pending_synchronous_read() {
+    use std::io::Read;
+    let (mut read, _keep_writer_open) = std::io::pipe().unwrap();
+    let slot = Arc::new(tokio::sync::Semaphore::new(1));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (expire_tx, expire_rx) = tokio::sync::oneshot::channel();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(run_attachment_preparation(slot.clone(), async {
+        expire_rx.await.unwrap();
+    }, move |_| {
+        started_tx.send(()).unwrap();
+        let error = read.read(&mut [0]).unwrap_err();
+        let _ = result_tx.send(error.raw_os_error());
+        Ok(())
+    }));
+    started_rx.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    expire_tx.send(()).unwrap();
+    assert!(task.await.unwrap().unwrap_err().contains("timed out"));
+    let code = tokio::time::timeout(std::time::Duration::from_secs(2), result_rx).await.unwrap().unwrap();
+    assert_eq!(code, Some(995)); // ERROR_OPERATION_ABORTED
+    let _permit = tokio::time::timeout(std::time::Duration::from_secs(2), slot.acquire()).await.unwrap().unwrap();
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_attachment_shutdown_drop_cancels_blocked_read_and_releases_slot() {
+    use std::io::Read;
+    let (mut read, _keep_writer_open) = std::io::pipe().unwrap();
+    let slot = Arc::new(tokio::sync::Semaphore::new(1));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    // Dropping this pending future exercises the same shutdown arm that
+    // competes with attachment preparation in SpeechChatPresenter.
+    let task = tokio::spawn(run_attachment_preparation(slot.clone(), std::future::pending(), move |_| {
+        started_tx.send(()).unwrap();
+        let error = read.read(&mut [0]).unwrap_err();
+        let _ = result_tx.send(error.raw_os_error());
+        Ok(())
+    }));
+    started_rx.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let code = tokio::time::timeout(std::time::Duration::from_secs(2), result_rx).await.unwrap().unwrap();
+    assert_eq!(code, Some(995)); // ERROR_OPERATION_ABORTED
+    let _permit = tokio::time::timeout(std::time::Duration::from_secs(2), slot.acquire()).await.unwrap().unwrap();
+}
 
 #[derive(Debug, Error)]
 pub enum ConversationError {
@@ -140,53 +285,105 @@ pub struct GroupConversation {
     pub turn: Option<super::GroupTurn>,
 }
 
+/// Independent request and settings observations over an immutable Timeline projection.
+/// The launcher path shares all history payloads across ticks at one exact fence.
 pub struct ConversationSnapshot {
     pub group: Option<GroupConversation>,
     pub character: CharacterId,
     pub at: ContextAnchor,
     pub selection: TimelineSelection,
     pub state: CharacterState,
-    pub messages: Vec<ProjectedMessage>,
+    pub messages: Arc<crate::timeline::MessageHistory>,
     /// Message actions remain scoped to the selected character even in the launcher view.
-    pub actionable_messages: std::collections::HashSet<crate::identity::EventId>,
-    pub participants: super::ParticipantHistory,
+    pub actionable_messages: Arc<EventSet>,
+    pub participants: Arc<super::ParticipantHistory>,
     /// Committed effects of visible accepted replies, not the raw model output.
-    pub accepted_replies: std::collections::BTreeMap<crate::identity::EventId, crate::character::AcceptedReplyDetails>,
+    pub accepted_replies: Arc<super::AcceptedReplyHistory>,
     pub requests: Arc<ChatModel>,
     pub settings: Arc<SettingsSnapshot>,
-    pub preset: PresetId,
+    pub preset: Option<PresetId>,
     pub preset_name: Option<String>,
     pub model: Result<String, PresetCatalogError>,
+    pub preset_setup_required: bool,
 }
 
-#[derive(Clone)]
-struct LauncherHistory {
-    messages: Vec<ProjectedMessage>,
-    accepted_replies: std::collections::BTreeMap<crate::identity::EventId, crate::character::AcceptedReplyDetails>,
-    participants: super::ParticipantHistory,
+use super::launcher_history::{LauncherHistory, LauncherHistoryCache};
+
+/// One bounded, disposable projection, not another owner of Timeline state.
+/// State and actionability are derived from immutable facts at the captured fence.
+struct ScopedHistory {
+    fence: TimelineFence,
+    scope: super::ChatScope,
+    history: Arc<LauncherHistory>,
+    state: CharacterState,
+    actionable_messages: Arc<EventSet>,
+    last_group_input: Option<crate::identity::EventId>,
+}
+
+#[derive(Default)]
+struct ScopedHistoryCache {
+    projection: Option<Arc<ScopedHistory>>,
+    group: Option<GroupEligibility>,
+}
+
+/// The exact intersection of the roster's launcher messages and the current
+/// immutable visible sets of its observers. Input changes are set differences,
+/// not inferred from a head delta or from mutable character cache provenance.
+struct GroupEligibility {
+    roster: super::ChatRoster,
+    inputs: Vec<EventSet>,
+    eligible: EventSet,
+}
+
+impl GroupEligibility {
+    fn reconcile(cache: &mut Option<Self>, roster: super::ChatRoster, inputs: Vec<EventSet>) -> EventSet {
+        if let Some(prior) = cache.as_mut().filter(|prior| prior.roster == roster && prior.inputs.len() == inputs.len()) {
+            let mut changed = Vec::new();
+            for (old,new) in prior.inputs.iter().zip(&inputs) {
+                old.changed(new, |id| changed.push(id));
+            }
+            changed.sort_unstable();
+            changed.dedup();
+            for id in changed {
+                if inputs.iter().all(|set| set.contains(&id)) { prior.eligible.insert(id); }
+                else { prior.eligible.remove(&id); }
+            }
+            prior.inputs = inputs;
+            return prior.eligible.clone();
+        }
+        let eligible: EventSet = inputs.iter().min_by_key(|set|set.len()).expect("roster input")
+            .iter().copied().filter(|id| inputs.iter().all(|set|set.contains(id))).collect();
+        *cache = Some(Self { roster, inputs, eligible: eligible.clone() });
+        eligible
+    }
 }
 
 enum ImageProjection {
     Launcher(Arc<LauncherHistory>),
     Character(Vec<ProjectedMessage>),
 }
-impl AsRef<[ProjectedMessage]> for ImageProjection {
-    fn as_ref(&self) -> &[ProjectedMessage] {
-        match self { Self::Launcher(history) => &history.messages, Self::Character(messages) => messages }
+impl ImageProjection {
+    fn message(&self, event: crate::identity::EventId) -> Option<&ProjectedMessage> {
+        match self {
+            Self::Launcher(history) => history.messages.iter().find(|message| message.event_id == event).map(Arc::as_ref),
+            Self::Character(messages) => messages.iter().find(|message| message.event_id == event),
+        }
     }
 }
 
-pub(crate) enum AttachmentSource<'a> {
-    File(&'a std::path::Path),
-    Capture(&'a CapturePreview),
+pub(crate) enum AttachmentSource {
+    File(std::path::PathBuf),
+    Capture(CapturePreview),
 }
 
 pub(crate) struct PreparedAttachment {
     message: crate::timeline::conversation::ConversationMessage,
     fence: TimelineFence,
     visual: bool,
+    capture_kind: Option<crate::video_capture::CaptureKind>,
 }
 
+#[derive(Clone)]
 pub struct CapturePreview {
     character: CharacterId,
     fence: TimelineFence,
@@ -217,9 +414,12 @@ pub struct ConversationPresenter {
     settings: Arc<SettingsOwner>,
     presets: Arc<PresetCatalog>,
     volume: BoundProperty<Volume>,
+    knowledge: std::sync::Weak<crate::knowledge::runtime::KnowledgeRuntime>,
     assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
     video_capture: Option<VideoCapture>,
-    launcher_history: Arc<Mutex<Option<(ContextAnchor, Arc<LauncherHistory>)>>>,
+    launcher_history: Arc<Mutex<LauncherHistoryCache>>,
+    scoped_history: Arc<tokio::sync::Mutex<ScopedHistoryCache>>,
+    attachment_slot: Arc<tokio::sync::Semaphore>,
 }
 
 impl ConversationPresenter {
@@ -331,10 +531,9 @@ impl ConversationPresenter {
         timeline: Arc<Mutex<SessionTimeline>>,
         settings: Arc<SettingsOwner>,
         presets: Arc<PresetCatalog>,
+        volume: super::BoundProperty<Volume>,
+        knowledge: std::sync::Weak<crate::knowledge::runtime::KnowledgeRuntime>,
     ) -> Self {
-        let volume = super::SettingsPresenter::new(Arc::clone(&settings))
-            .voice
-            .volume;
         Self {
             chat,
             characters,
@@ -342,9 +541,12 @@ impl ConversationPresenter {
             settings,
             presets,
             volume,
+            knowledge,
             assets: None,
             video_capture: None,
-            launcher_history: Arc::new(Mutex::new(None)),
+            launcher_history: Arc::new(Mutex::new(LauncherHistoryCache::default())),
+            scoped_history: Arc::new(tokio::sync::Mutex::new(ScopedHistoryCache::default())),
+            attachment_slot: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -441,45 +643,72 @@ impl ConversationPresenter {
         text: String,
     ) -> Result<crate::identity::EventId, String> {
         let prepared = self.prepare_attachment(
-            super::ChatRoster::single(preview.character), text, AttachmentSource::Capture(preview), preview.fence,
+            super::ChatRoster::single(preview.character), text, AttachmentSource::Capture(preview.clone()), preview.fence,
         )?;
         self.commit_attachment(prepared).map(|(id, _)| id)
     }
 
     pub(crate) fn prepare_attachment(
-        &self, roster: super::ChatRoster, text: String, source: AttachmentSource<'_>, fence: TimelineFence,
+        &self, roster: super::ChatRoster, text: String, source: AttachmentSource, fence: TimelineFence,
+    ) -> Result<PreparedAttachment, String> {
+        self.prepare_attachment_cancellable(roster, text, source, fence, &CancellationToken::new())
+    }
+
+    fn prepare_attachment_cancellable(
+        &self, roster: super::ChatRoster, text: String, source: AttachmentSource, fence: TimelineFence,
+        stop: &CancellationToken,
     ) -> Result<PreparedAttachment, String> {
         use crate::timeline::{
             conversation::ConversationSpeaker, domain::TimelineMessagePart,
-            file_attachments::{compose_attachment_message, prepare_local_file},
+            file_attachments::{compose_attachment_message, prepare_local_file_cancellable},
         };
         if text.len() > 64 * 1024 {
             return Err("attachment text exceeds 64 KiB".into());
         }
         let assets = self.assets.as_ref().ok_or("Timeline asset owner is unavailable")?;
         self.check_attachment_fence(fence)?;
-        let (character, parts, provenance) = match source {
+        let (character, parts, provenance, capture_kind) = match source {
             AttachmentSource::File(path) => {
-                let (part, provenance) = prepare_local_file(assets, path).map_err(|error| error.to_string())?;
-                (roster.members().next().expect("nonempty roster"), vec![part], provenance)
+                let (part, provenance) = prepare_local_file_cancellable(assets, &path, stop).map_err(|error| error.to_string())?;
+                (roster.members().next().expect("nonempty roster"), vec![part], provenance, None)
             },
             AttachmentSource::Capture(preview) => {
                 self.check_capture_allowed(preview.kind())?;
                 if !roster.contains(preview.character) || preview.fence != fence {
                     return Err("Capture belongs to another audience or is stale".into());
                 }
-                use crate::vision::{self, ImageInput, Perspective, Trigger};
+                use crate::{timeline::visual_assets, vision::{ImageInput, Perspective, Trigger}};
                 let frames = preview.frames.iter().map(|frame| ImageInput { media_type: "image/jpeg", bytes: frame.bytes() }).collect::<Vec<_>>();
-                let prepared = vision::prepare(assets, preview.source, Perspective::Player, Trigger::ExplicitSend, &frames)
+                let prepared = visual_assets::prepare(assets, preview.source, Perspective::Player, Trigger::ExplicitSend, &frames)
                     .map_err(|error| error.to_string())?;
                 let parts = prepared.assets.into_iter().map(|asset| TimelineMessagePart::Image { asset }).collect();
-                (preview.character, parts, Some(prepared.provenance))
+                (preview.character, parts, Some(prepared.provenance), Some(preview.kind()))
             }
         };
         let visual = parts.iter().any(|part| matches!(part, TimelineMessagePart::Image { .. }));
         let mut message = compose_attachment_message(character, text, parts, provenance).map_err(|error| error.to_string())?;
         message.audience = roster.audience(ConversationSpeaker::Player);
-        Ok(PreparedAttachment { message, fence, visual })
+        Ok(PreparedAttachment { message, fence, visual, capture_kind })
+    }
+
+    pub(crate) async fn prepare_attachment_async(
+        &self, roster: super::ChatRoster, text: String, source: AttachmentSource, fence: TimelineFence,
+    ) -> Result<PreparedAttachment, String> {
+        let owner = self.clone();
+        run_attachment_preparation(
+            self.attachment_slot.clone(),
+            tokio::time::sleep(std::time::Duration::from_secs(30)),
+            move |stop| owner.prepare_attachment_cancellable(roster, text, source, fence, stop),
+        ).await
+    }
+
+    pub(crate) async fn attach_file_async(
+        &self, character: CharacterId, text: String, source: std::path::PathBuf, fence: TimelineFence,
+    ) -> Result<crate::identity::EventId, String> {
+        let prepared = self.prepare_attachment_async(
+            super::ChatRoster::single(character), text, AttachmentSource::File(source), fence,
+        ).await?;
+        self.commit_attachment(prepared).map(|(id, _)| id)
     }
 
     fn check_attachment_fence(&self, fence: TimelineFence) -> Result<(), String> {
@@ -511,7 +740,7 @@ impl ConversationPresenter {
         fence: TimelineFence,
     ) -> Result<crate::identity::EventId, String> {
         let prepared = self.prepare_attachment(
-            super::ChatRoster::single(character), text, AttachmentSource::File(source), fence,
+            super::ChatRoster::single(character), text, AttachmentSource::File(source.to_owned()), fence,
         )?;
         self.commit_attachment(prepared).map(|(id, _)| id)
     }
@@ -521,6 +750,7 @@ impl ConversationPresenter {
         character: CharacterId,
         prepared: PreparedAttachment,
     ) -> Result<(crate::identity::EventId, Option<RequestHandle>), String> {
+        if let Some(kind) = prepared.capture_kind { self.check_capture_allowed(kind)?; }
         if !prepared.visual {
             return self.commit_attachment(prepared).map(|(event, _)| (event, None));
         }
@@ -533,6 +763,7 @@ impl ConversationPresenter {
     pub(crate) fn commit_attachment(
         &self, prepared: PreparedAttachment,
     ) -> Result<(crate::identity::EventId, TimelineFence), String> {
+        if let Some(kind) = prepared.capture_kind { self.check_capture_allowed(kind)?; }
         let PreparedAttachment { message, fence, .. } = prepared;
         let mut timeline = self
             .timeline
@@ -581,42 +812,69 @@ impl ConversationPresenter {
 
     fn launcher_history_at(&self, at: ContextAnchor) -> Result<Arc<LauncherHistory>, ConversationError> {
         let mut cache = self.launcher_history.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
-        if let Some((cached_at, history)) = cache.as_ref().filter(|(cached_at, _)| *cached_at == at) {
-            debug_assert_eq!(*cached_at, at);
-            return Ok(history.clone());
+        if let Some(history) = cache.cached(at) {
+            return Ok(history);
         }
-        use crate::timeline::domain::{self, KnownEvent};
-        let facts = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?.read_prefix(at)?;
-        let messages = domain::launcher_messages(&facts);
-        let speakers: std::collections::BTreeSet<_> = messages.iter()
-            .filter(|m| m.role == MessageRole::Assistant && m.request_id.is_some())
-            .filter_map(|m| m.speaker.as_deref().and_then(CharacterId::parse)).collect();
-        let mut accepted_replies = std::collections::BTreeMap::new();
-        if !speakers.is_empty() {
-            let known: Vec<_> = facts.iter().map(|fact| KnownEvent { fact: fact.clone(), learned_at: fact.sequence }).collect();
-            for speaker in speakers {
-                let (_, deltas) = crate::character::projection::character_state_projection(&facts, speaker, 0)?;
-                accepted_replies.extend(crate::character::project_accepted_replies(speaker, &known, &messages, &deltas)?);
+        let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
+        Ok(cache.read(&timeline, at)?)
+    }
+
+    fn capture_fence(&self) -> Result<TimelineFence, ConversationError> {
+        let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
+        Ok(TimelineFence { at: timeline.anchor(), selection: timeline.selection() })
+    }
+
+    async fn scoped_history_at(&self, scope: super::ChatScope, fence: TimelineFence) -> Result<Arc<ScopedHistory>, ConversationError> {
+        // Serialize misses; never hold the synchronous Timeline lock across a character RPC.
+        let mut cache = self.scoped_history.lock().await;
+        if let Some(history) = cache.projection.as_ref().filter(|h| h.fence == fence && h.scope == scope) {
+            return Ok(Arc::clone(history));
+        }
+        let view = self.characters.conversation_view(scope.selection.character, fence.at).await?;
+        let history = self.launcher_history_at(fence.at)?;
+        let (actionable_messages, last_group_input) = if scope.roster.is_group() {
+            if let Some(roster_history) = history.roster(scope.roster) {
+                let mut inputs = Vec::with_capacity(scope.roster.len()+1);
+                inputs.push(roster_history.events.clone());
+                for member in scope.roster.members() {
+                    inputs.push(if member == scope.selection.character { view.visible_messages.clone() }
+                        else { self.characters.conversation_view(member,fence.at).await?.visible_messages });
+                }
+                (GroupEligibility::reconcile(&mut cache.group, scope.roster, inputs), roster_history.last_input)
+            } else {
+                cache.group = None;
+                (EventSet::new(),None)
             }
-        }
-        let participants = super::launcher_history::participant_history(&facts);
-        let history = Arc::new(LauncherHistory { messages, accepted_replies, participants });
-        *cache = Some((at, history.clone()));
-        Ok(history)
+        } else {
+            cache.group = None;
+            (view.visible_messages,None)
+        };
+        let projection = Arc::new(ScopedHistory { fence, scope, history, state: view.state, actionable_messages: Arc::new(actionable_messages), last_group_input });
+        cache.projection = Some(Arc::clone(&projection));
+        Ok(projection)
     }
 
     /// Launcher chronology is independent of the selected model's subjective context.
-    pub async fn snapshot_scope(&self,scope:super::ChatScope,turn:Option<super::GroupTurn>)->Result<ConversationSnapshot,ConversationError> {
-        let mut snapshot=self.snapshot(scope.selection.character).await?;
-        let history = self.launcher_history_at(snapshot.at)?;
-        snapshot.messages = history.messages.clone();
-        snapshot.accepted_replies = history.accepted_replies.clone();
-        snapshot.participants = history.participants.clone();
-        if scope.roster.is_group() {
-            snapshot.actionable_messages = self.group_actionable(scope.roster, snapshot.at, &snapshot.messages).await?;
-            snapshot.group=Some(GroupConversation{roster:scope.roster,turn:turn.filter(|turn|turn.scope==scope && turn.timeline==snapshot.selection && snapshot.messages.iter().rev().find(|m|m.role==MessageRole::User && scope.roster.matches_message(m)).is_some_and(|m|m.event_id==turn.input))});
-        }
-        Ok(snapshot)
+    /// Request ticks do not acquire a CharacterView or clone history at the same fence/scope.
+    pub async fn snapshot_scope(&self, scope: super::ChatScope, turn: Option<super::GroupTurn>) -> Result<ConversationSnapshot, ConversationError> {
+        let requests = self.chat.snapshot();
+        let fence = self.capture_fence()?;
+        let projection = self.scoped_history_at(scope, fence).await?;
+        let character = scope.selection.character;
+        let (settings, preset, preset_name, model) = self.snapshot_metadata(character)?;
+        let group = scope.roster.is_group().then(|| GroupConversation {
+            roster: scope.roster,
+            turn: turn.filter(|turn| turn.scope == scope && turn.timeline == fence.selection && Some(turn.input) == projection.last_group_input),
+        });
+        Ok(ConversationSnapshot {
+            group, character, at: fence.at, selection: fence.selection,
+            state: projection.state.clone(),
+            messages: Arc::clone(&projection.history.messages),
+            actionable_messages: Arc::clone(&projection.actionable_messages),
+            participants: Arc::clone(&projection.history.participants),
+            accepted_replies: Arc::clone(&projection.history.accepted_replies),
+            requests, settings, preset, preset_name, preset_setup_required: preset.is_none() || (model.is_err() && !self.presets.has_configured()), model,
+        })
     }
 
     pub fn characters(&self) -> &'static [CharacterId] {
@@ -783,6 +1041,12 @@ impl ConversationPresenter {
         self.presets.observe()
     }
 
+    pub fn observe_timeline_commits(&self) -> Result<watch::Receiver<()>, ConversationError> {
+        Ok(self.timeline.lock()
+            .map_err(|_| ConversationError::TimelineUnavailable)?
+            .observe_commits())
+    }
+
     pub fn observe_selection(
         &self,
     ) -> Result<watch::Receiver<TimelineSelection>, ConversationError> {
@@ -793,18 +1057,6 @@ impl ConversationPresenter {
             .observe_selection())
     }
 
-    async fn group_actionable(&self, roster: super::ChatRoster, at: ContextAnchor, messages: &[ProjectedMessage]) -> Result<std::collections::HashSet<crate::identity::EventId>, ConversationError> {
-        let mut eligible: std::collections::HashSet<_> = messages.iter()
-            .filter(|message| roster.matches_message(message)).map(|message| message.event_id).collect();
-        for member in roster.members() {
-            if eligible.is_empty() { break; }
-            let context = self.characters.context(member, at).await?;
-            let known: std::collections::HashSet<_> = context.view.messages().iter().map(|message| message.event_id).collect();
-            eligible.retain(|id| known.contains(id));
-        }
-        Ok(eligible)
-    }
-
     /// Group mutations change the presentation for all current participants in one guarded fact.
     /// A context reset is a personal memory operation, not a group message action.
     pub async fn preview_scope_change(&self, scope: super::ChatScope, fence: TimelineFence, operation: ConversationChange) -> Result<ConversationChangePreview, ConversationError> {
@@ -812,8 +1064,9 @@ impl ConversationPresenter {
             return self.preview_history_change(scope.selection.character, fence, operation).await;
         }
         self.require_history_fence(fence)?;
-        let history = self.launcher_history_at(fence.at)?;
-        let eligible = self.group_actionable(scope.roster, fence.at, &history.messages).await?;
+        let projection = self.scoped_history_at(scope,fence).await?;
+        let history = &projection.history;
+        let eligible = &projection.actionable_messages;
         let targets = match &operation {
             ConversationChange::HideMessage(id) if eligible.contains(id) => vec![*id],
             ConversationChange::ReviseMessage(id, text) if eligible.contains(id) => {
@@ -847,7 +1100,8 @@ impl ConversationPresenter {
         if variables.anchor() != fence.at { return Err(ConversationError::StalePreview); }
         let captured = self.characters.context(character, fence.at).await?;
         let messages = captured.view.messages();
-        let cache = crate::api::KnowledgeCacheApi::preview().map_err(|e| e.to_string());
+        let cache = self.knowledge.upgrade().ok_or_else(|| "application is unavailable".to_owned())
+            .and_then(|knowledge| knowledge.preview_cache().ok_or_else(|| "semantic embedding cache is not configured".to_owned()));
         let result = super::character_inspector::InspectorSnapshot::new(variables, fence, &messages, cache);
         self.require_history_fence(fence)?;
         Ok(result)
@@ -871,7 +1125,7 @@ impl ConversationPresenter {
 
     async fn read_inspected_image(&self, fence: TimelineFence, messages: ImageProjection, event: crate::identity::EventId, part: usize) -> Result<Vec<u8>, String> {
         use crate::timeline::domain::{TimelineMessagePart, parse_message_content};
-        let reference = messages.as_ref().iter().find(|message| message.event_id == event)
+        let reference = messages.message(event)
             .and_then(|message| message.fields.get("content").and_then(|content|parse_message_content(content).ok()))
             .and_then(|parts|parts.into_iter().nth(part))
             .and_then(|part|match part { TimelineMessagePart::Image { asset } => Some(asset), _ => None })
@@ -880,7 +1134,10 @@ impl ConversationPresenter {
             return Err("Unsupported image preview type or image exceeds 16 MiB".into());
         }
         let assets = self.assets.clone().ok_or("Timeline asset owner is unavailable")?;
-        let bytes = tokio::task::spawn_blocking(move || assets.read_projected(messages.as_ref(),event,&reference))
+        let bytes = tokio::task::spawn_blocking(move || {
+            let message = messages.message(event).ok_or(crate::timeline::storage::assets::TimelineAssetError::NotVisible)?;
+            assets.read_projected(std::slice::from_ref(message),event,&reference)
+        })
             .await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
         self.require_history_fence(fence).map_err(|e|e.to_string())?;
         Ok(bytes)
@@ -970,63 +1227,42 @@ impl ConversationPresenter {
         })
     }
 
+    pub(crate) fn require_configured_preset(&self) -> Result<(), String> {
+        self.presets.has_configured().then_some(())
+            .ok_or_else(|| crate::request::SubmitError::PresetUnavailable.to_string())
+    }
+
+    fn snapshot_metadata(&self, character: CharacterId) -> Result<(Arc<SettingsSnapshot>, Option<PresetId>, Option<String>, Result<String, PresetCatalogError>), ConversationError> {
+        let settings = self.settings.snapshot_all()?;
+        let (preset, _, resolved) = self.presets.assigned_model(character, None);
+        let model = resolved.and_then(|model| model.ok_or(PresetCatalogError::NoSelection))
+            .map(|resolved| resolved.template().model().to_owned());
+        let preset_name = preset.and_then(|id| {
+            self.presets.observe().borrow().entries.get(&id).map(|record| record.name.clone())
+        });
+        Ok((settings, preset, preset_name, model))
+    }
+
     /// Returns a fixed-prefix character view and independent request observations.
     /// A terminal request alone does not prove membership in the selected branch.
-    pub async fn snapshot(
-        &self,
-        character: CharacterId,
-    ) -> Result<ConversationSnapshot, ConversationError> {
+    pub async fn snapshot(&self, character: CharacterId) -> Result<ConversationSnapshot, ConversationError> {
         let requests = self.chat.snapshot();
-        let (at, selection) = {
-            let timeline = self
-                .timeline
-                .lock()
-                .map_err(|_| ConversationError::TimelineUnavailable)?;
-            (timeline.anchor(), timeline.selection())
-        };
-        let view = self.characters.context(character, at).await?;
-        let settings = self.settings.snapshot_all()?;
-        let assigned = settings
-            .values
-            .characters
-            .for_character(character)
-            .presets
-            .reply;
-        let preset = match assigned {
-            PresetSelection::Active => settings.values.presets.active,
-            PresetSelection::Specific(id) => id,
-        };
-        let model = self
-            .presets
-            .get(preset)
-            .and_then(|value| value.ok_or(PresetCatalogError::NotFound(preset)))
-            .map(|resolved| resolved.template().model().to_owned());
-        let preset_name = self
-            .presets
-            .observe()
-            .borrow()
-            .entries
-            .get(&preset)
-            .map(|record| record.name.clone());
+        let fence = self.capture_fence()?;
+        let view = self.characters.context(character, fence.at).await?;
+        let (settings, preset, preset_name, model) = self.snapshot_metadata(character)?;
         let messages = view.view.messages();
         let actionable_messages = messages.iter().map(|m| m.event_id).collect();
         Ok(ConversationSnapshot {
-            group:None,
-            character,
-            at,
-            selection,
+            group: None, character, at: fence.at, selection: fence.selection,
             state: view.state,
-            messages,
-            actionable_messages,
+            messages: Arc::new(messages.into_iter().map(Arc::new).collect()),
+            actionable_messages: Arc::new(actionable_messages),
             participants: Default::default(),
-            accepted_replies: view.accepted_replies,
-            requests,
-            settings,
-            preset,
-            preset_name,
-            model,
+            accepted_replies: Arc::new(view.accepted_replies.into_iter().collect()),
+            requests, settings, preset, preset_name, preset_setup_required: preset.is_none() || (model.is_err() && !self.presets.has_configured()), model,
         })
     }
+
 }
 
 #[cfg(all(test, feature = "sqlite-system"))]
@@ -1039,8 +1275,41 @@ mod capture_tests {
     };
 
     #[tokio::test]
+    async fn staged_attachment_is_bounded_and_stale_commit_does_not_publish() {
+        let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
+        let directory = std::env::temp_dir().join(format!("neuromita-attachment-{}", uuid::Uuid::new_v4()));
+        let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
+        let limit = std::num::NonZeroUsize::new(8).unwrap();
+        let config = ApplicationConfig::persistent_unconfigured(
+            ResponseGenerator::new([provider]).unwrap(),
+            RuntimeLimits { request_queue: limit, discovery_buffer: limit, character_commands: limit, presenter_updates: limit, retained_finished: limit },
+            "127.0.0.1:0".parse().unwrap(), &directory,
+        ).unwrap();
+        let app = ApplicationLifecycle::start(config).await.unwrap();
+        let presenter = &app.presenter().conversation;
+        let path = directory.join("fixture.txt");
+        std::fs::write(&path, "test attachment").unwrap();
+        let roster = super::super::ChatRoster::single(CharacterId::Crazy);
+        let fence = presenter.current_fence().unwrap();
+        let slot = presenter.attachment_slot.clone().try_acquire_owned().unwrap();
+        assert!(presenter.prepare_attachment_async(roster, "blocked".into(), AttachmentSource::File(path.clone()), fence).await.is_err());
+        drop(slot);
+        let staged = presenter.prepare_attachment_async(roster, "stale".into(), AttachmentSource::File(path.clone()), fence).await.unwrap();
+        assert_eq!(presenter.current_fence().unwrap(), fence);
+        assert!(presenter.snapshot(CharacterId::Crazy).await.unwrap().messages.is_empty());
+        let first = presenter.attach_file_async(CharacterId::Crazy, "admitted".into(), path, fence).await.unwrap();
+        assert!(presenter.commit_attachment(staged).is_err());
+        let snapshot = presenter.snapshot(CharacterId::Crazy).await.unwrap();
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.messages[0].event_id, first);
+        app.shutdown().await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires ffmpeg in PATH"]
     async fn synthetic_capture_stages_frames_then_commits_one_visible_message() {
+        let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
         let directory =
             std::env::temp_dir().join(format!("neuromita-capture-{}", uuid::Uuid::new_v4()));
         let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
@@ -1083,8 +1352,9 @@ mod capture_tests {
             .await
             .unwrap()
             .messages
-            .into_iter()
+            .iter()
             .find(|message| message.event_id == event)
+            .cloned()
             .unwrap();
         let parts = parse_message_content(&event.fields["content"]).unwrap();
         assert_eq!(

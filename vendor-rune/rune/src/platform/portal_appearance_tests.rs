@@ -146,20 +146,20 @@ fn fallback_contrast_applies_only_until_portal_answers() {
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[test]
 fn reads_the_scheme_however_deeply_the_portal_wraps_it() {
-    use zbus::zvariant::Value;
+    use rune_dbus::Value;
     assert_eq!(dbus::scheme(&Value::U32(2)), Some(2));
-    assert_eq!(dbus::scheme(&Value::Value(Box::new(Value::U32(1)))), Some(1));
-    assert_eq!(dbus::scheme(&Value::Value(Box::new(Value::Value(Box::new(Value::U32(2)))))), Some(2));
+    assert_eq!(dbus::scheme(&Value::Variant(Box::new(Value::U32(1)))), Some(1));
+    assert_eq!(dbus::scheme(&Value::Variant(Box::new(Value::Variant(Box::new(Value::U32(2)))))), Some(2));
     assert_eq!(dbus::scheme(&Value::Str("prefer-dark".into())), None);
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[test]
 fn reads_enable_animations_however_deeply_the_portal_wraps_it() {
-    use zbus::zvariant::Value;
+    use rune_dbus::Value;
     assert_eq!(dbus::bool_value(&Value::Bool(false)), Some(false));
-    assert_eq!(dbus::bool_value(&Value::Value(Box::new(Value::Bool(true)))), Some(true));
-    assert_eq!(dbus::bool_value(&Value::Value(Box::new(Value::Value(Box::new(Value::Bool(false)))))), Some(false));
+    assert_eq!(dbus::bool_value(&Value::Variant(Box::new(Value::Bool(true)))), Some(true));
+    assert_eq!(dbus::bool_value(&Value::Variant(Box::new(Value::Variant(Box::new(Value::Bool(false)))))), Some(false));
     assert_eq!(dbus::bool_value(&Value::U32(0)), None);
 }
 
@@ -311,11 +311,11 @@ fn fallback_double_click_applies_only_until_portal_answers() {
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[test]
 fn reads_double_click_millis_however_deeply_the_portal_wraps_it() {
-    use zbus::zvariant::Value;
+    use rune_dbus::Value;
     assert_eq!(dbus::millis_value(&Value::I32(1200)), Some(1200));
     assert_eq!(dbus::millis_value(&Value::U32(400)), Some(400));
-    assert_eq!(dbus::millis_value(&Value::Value(Box::new(Value::I32(750)))), Some(750));
-    assert_eq!(dbus::millis_value(&Value::Value(Box::new(Value::Value(Box::new(Value::U32(300)))))), Some(300));
+    assert_eq!(dbus::millis_value(&Value::Variant(Box::new(Value::I32(750)))), Some(750));
+    assert_eq!(dbus::millis_value(&Value::Variant(Box::new(Value::Variant(Box::new(Value::U32(300)))))), Some(300));
     assert_eq!(dbus::millis_value(&Value::I32(0)), None);
     assert_eq!(dbus::millis_value(&Value::I32(-400)), None);
     assert_eq!(dbus::millis_value(&Value::U32(0)), None);
@@ -386,11 +386,41 @@ fn fallback_text_scale_applies_only_until_portal_answers() {
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[test]
 fn reads_text_scale_however_deeply_the_portal_wraps_it() {
-    use zbus::zvariant::Value;
+    use rune_dbus::Value;
     assert_eq!(dbus::f64_value(&Value::F64(1.25)), Some(1.25));
-    assert_eq!(dbus::f64_value(&Value::Value(Box::new(Value::F64(1.5)))), Some(1.5));
-    assert_eq!(dbus::f64_value(&Value::Value(Box::new(Value::Value(Box::new(Value::I32(2)))))), Some(2.0));
+    assert_eq!(dbus::f64_value(&Value::Variant(Box::new(Value::F64(1.5)))), Some(1.5));
+    assert_eq!(dbus::f64_value(&Value::Variant(Box::new(Value::Variant(Box::new(Value::I32(2)))))), Some(2.0));
     assert_eq!(dbus::f64_value(&Value::Str("1.5".into())), None);
+}
+
+#[test]
+fn portal_clock_format_and_fallback_precedence() {
+    use crate::HourCycle;
+
+    let slot = AtomicU8::new(CLOCK_UNKNOWN);
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), None);
+    assert!(!has_portal_clock_format(slot.load(Ordering::Relaxed)));
+
+    // Off-thread fallback applies before the portal answers.
+    assert!(record_fallback_clock_format(&slot, HourCycle::H12));
+    assert!(!has_portal_clock_format(slot.load(Ordering::Relaxed)));
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), Some(HourCycle::H12));
+    assert!(!record_fallback_clock_format(&slot, HourCycle::H12));
+
+    // Portal matching fallback marks authority without a redundant redraw.
+    assert!(!record_clock_format(&slot, "12h"));
+    assert!(has_portal_clock_format(slot.load(Ordering::Relaxed)));
+
+    // Subsequent fallback writes cannot override the portal.
+    assert!(!record_fallback_clock_format(&slot, HourCycle::H24));
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), Some(HourCycle::H12));
+
+    // Live SettingChanged flips to 24h and ignores invalid values.
+    assert!(record_clock_format(&slot, "24h"));
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), Some(HourCycle::H24));
+    assert!(!record_clock_format(&slot, "24h"));
+    assert!(!record_clock_format(&slot, "invalid"));
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), Some(HourCycle::H24));
 }
 
 #[test]
@@ -463,6 +493,7 @@ fn portal_rune_keys_are_disabled_when_preferences_left_to_app() {
         (APPEARANCE_NAMESPACE, BUTTON_PLACEMENT_KEY, PortalKey::ButtonPlacement),
         (GNOME_INTERFACE_NAMESPACE, ENABLE_ANIMATIONS_KEY, PortalKey::EnableAnimations),
         (GNOME_INTERFACE_NAMESPACE, TEXT_SCALING_FACTOR_KEY, PortalKey::TextScalingFactor),
+        (GNOME_INTERFACE_NAMESPACE, CLOCK_FORMAT_KEY, PortalKey::ClockFormat),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY, PortalKey::CursorBlink),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY, PortalKey::CursorBlinkTime),
         (GNOME_INTERFACE_NAMESPACE, OVERLAY_SCROLLING_KEY, PortalKey::OverlayScrolling),
@@ -510,24 +541,18 @@ fn portal_reduced_transparency_follows_spec_and_overrides_fallback() {
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[test]
 fn parse_portal_accent_unwraps_variants_and_rejects_invalid_structures() {
-    use zbus::zvariant::{StructureBuilder, Value};
+    use rune_dbus::Value;
     use crate::platform::accent::parse_portal_accent;
 
-    let make_rgb = |r: f64, g: f64, b: f64| -> Value<'static> {
-        let s = StructureBuilder::new()
-            .append_field(Value::F64(r))
-            .append_field(Value::F64(g))
-            .append_field(Value::F64(b))
-            .build()
-            .unwrap();
-        Value::Structure(s)
+    let make_rgb = |r: f64, g: f64, b: f64| -> Value {
+        Value::Struct(vec![Value::F64(r), Value::F64(g), Value::F64(b)])
     };
 
     let direct = make_rgb(0.0, 0.5, 1.0);
     let expected = parse_portal_accent(&direct).expect("valid (ddd)");
-    let once = Value::Value(Box::new(direct));
+    let once = Value::Variant(Box::new(direct));
     assert_eq!(parse_portal_accent(&once), Some(expected));
-    let twice = Value::Value(Box::new(once));
+    let twice = Value::Variant(Box::new(once));
     assert_eq!(parse_portal_accent(&twice), Some(expected));
 
     // Out-of-range and non-finite components rejected.
@@ -539,45 +564,24 @@ fn parse_portal_accent_unwraps_variants_and_rejects_invalid_structures() {
 
     // Wrong D-Bus type, arity, or element type rejected.
     assert_eq!(parse_portal_accent(&Value::U32(1)), None);
-    let two = Value::Structure(
-        StructureBuilder::new()
-            .append_field(Value::F64(0.2))
-            .append_field(Value::F64(0.4))
-            .build()
-            .unwrap(),
-    );
+    let two = Value::Struct(vec![Value::F64(0.2), Value::F64(0.4)]);
     assert_eq!(parse_portal_accent(&two), None);
-    let four = Value::Structure(
-        StructureBuilder::new()
-            .append_field(Value::F64(0.2))
-            .append_field(Value::F64(0.4))
-            .append_field(Value::F64(0.6))
-            .append_field(Value::F64(1.0))
-            .build()
-            .unwrap(),
-    );
+    let four = Value::Struct(vec![Value::F64(0.2), Value::F64(0.4), Value::F64(0.6), Value::F64(1.0)]);
     assert_eq!(parse_portal_accent(&four), None);
-    let ints = Value::Structure(
-        StructureBuilder::new()
-            .append_field(Value::I32(0))
-            .append_field(Value::I32(1))
-            .append_field(Value::I32(1))
-            .build()
-            .unwrap(),
-    );
+    let ints = Value::Struct(vec![Value::I32(0), Value::I32(1), Value::I32(1)]);
     assert_eq!(parse_portal_accent(&ints), None);
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[test]
 fn portal_overlay_scrolling_unwraps_bool_variants_and_ignores_invalid_types() {
-    use zbus::zvariant::Value;
+    use rune_dbus::Value;
     use crate::platform::scroll_bars::{PortalOverlayScrolling, ScrollBars};
 
     let slot = PortalOverlayScrolling::new();
     let direct_false = Value::Bool(false);
-    let read_one_true = Value::Value(Box::new(Value::Bool(true)));
-    let read_v1_false = Value::Value(Box::new(Value::Value(Box::new(Value::Bool(false)))));
+    let read_one_true = Value::Variant(Box::new(Value::Bool(true)));
+    let read_v1_false = Value::Variant(Box::new(Value::Variant(Box::new(Value::Bool(false)))));
 
     assert_eq!(dbus::bool_value(&direct_false).map(|v| slot.record_portal(v)), Some(true));
     assert_eq!(slot.bars(), ScrollBars::Always);

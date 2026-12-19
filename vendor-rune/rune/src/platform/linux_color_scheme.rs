@@ -6,12 +6,23 @@
 #[cfg(target_os = "linux")]
 use std::ffi::CStr;
 
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    h.len() >= suffix.len() && h[h.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Returns whether a GTK theme name explicitly denotes a dark variant (such as `Adwaita-dark`,
 /// `Yaru-dark`, or `Adwaita:dark`).
 pub(crate) fn gtk_theme_is_dark(name: &str) -> bool {
     let trimmed = name.trim().trim_matches(['\'', '"']);
-    let lower = trimmed.to_ascii_lowercase();
-    lower.ends_with("-dark") || lower.ends_with(":dark") || lower == "dark"
+    ends_with_ignore_ascii_case(trimmed, b"-dark")
+        || ends_with_ignore_ascii_case(trimmed, b":dark")
+        || trimmed.eq_ignore_ascii_case("dark")
 }
 
 /// Resolves GNOME GSettings `org.gnome.desktop.interface` `color-scheme` and optional
@@ -102,10 +113,9 @@ pub(crate) fn parse_kdeglobals_dark(contents: &str) -> Option<bool> {
                 }
             }
             Section::General if key == "ColorScheme" => {
-                let lower = val.to_ascii_lowercase();
-                if lower.contains("dark") {
+                if contains_ignore_ascii_case(val, b"dark") {
                     named_scheme = Some(true);
-                } else if lower.contains("light") {
+                } else if contains_ignore_ascii_case(val, b"light") {
                     named_scheme = Some(false);
                 }
             }
@@ -149,9 +159,9 @@ fn gnome_interface_string(key: &CStr) -> Option<String> {
     unsafe {
         crate::platform::preferences::with_gsettings(c"org.gnome.desktop.interface", key, |gio, settings, key_ptr| {
             let get = gio
-                .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char>(b"g_settings_get_string\0")
+                .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char>(c"g_settings_get_string")
                 .ok()?;
-            let free = gio.get::<unsafe extern "C" fn(*mut c_void)>(b"g_free\0").ok()?;
+            let free = gio.get::<unsafe extern "C" fn(*mut c_void)>(c"g_free").ok()?;
             let raw = get(settings, key_ptr);
             if raw.is_null() {
                 return None;

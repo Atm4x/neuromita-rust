@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Standard MIME types emitted for built-in `DragItem` payloads, shared with the clipboard.
-pub(crate) use crate::clipboard::mime::{MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST};
+pub(crate) use rune_transfer::clipboard::mime::{MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST};
+pub(crate) use super::file_transfer::MIME_PORTAL_FILETRANSFER;
 
 /// `wl_data_device_manager::dnd_action` bit constants (from `wayland.xml`).
 pub(crate) const DND_ACTION_NONE: u32 = 0;
@@ -26,7 +27,7 @@ impl LazyPayload {
     }
 
     /// Invokes the lazy producer and returns its encoded bytes, or `None` if production failed.
-    #[cfg_attr(not(any(test, x11, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn resolve(&self) -> Option<Arc<[u8]>> {
         (self.0)()
     }
@@ -100,18 +101,18 @@ impl OfferedMime {
     }
 }
 
-/// Maps [`crate::drag_out::DragOperations`] to the Wayland `wl_data_device_manager::dnd_action`
+/// Maps [`rune_transfer::drag_out::DragOperations`] to the Wayland `wl_data_device_manager::dnd_action`
 /// bitmask (`copy`, `move`, and `ask`). Wayland's `wl_data_device` protocol has no Link action.
 #[inline]
-pub(crate) const fn dnd_action_mask(ops: crate::drag_out::DragOperations) -> u32 {
+pub(crate) const fn dnd_action_mask(ops: rune_transfer::drag_out::DragOperations) -> u32 {
     let mut mask = DND_ACTION_NONE;
-    if ops.contains(crate::drag_out::DragOperation::Copy) {
+    if ops.contains(rune_transfer::drag_out::DragOperation::Copy) {
         mask |= DND_ACTION_COPY;
     }
-    if ops.contains(crate::drag_out::DragOperation::Move) {
+    if ops.contains(rune_transfer::drag_out::DragOperation::Move) {
         mask |= DND_ACTION_MOVE;
     }
-    if ops.contains(crate::drag_out::DragOperation::Ask) {
+    if ops.contains(rune_transfer::drag_out::DragOperation::Ask) {
         mask |= DND_ACTION_ASK;
     }
     mask
@@ -120,7 +121,7 @@ pub(crate) const fn dnd_action_mask(ops: crate::drag_out::DragOperations) -> u32
 /// Encodes local absolute paths as an RFC 2483 `text/uri-list` payload (`file://...\r\n`),
 /// percent-encoding raw path bytes on Unix (UTF-8 bytes elsewhere). Skips empty, non-absolute,
 /// or NUL-containing paths. Shared with the clipboard and X11 drag sources (`clipboard::uri_list`).
-pub(crate) use crate::clipboard::uri_list::encode as encode_uri_list;
+pub(crate) use rune_transfer::clipboard::uri_list::encode as encode_uri_list;
 
 /// Assembles the ordered, deduplicated list of offered MIME entries for a Wayland drag source.
 ///
@@ -159,36 +160,144 @@ pub(crate) fn assemble_offers<'a>(
         offers.push(OfferedMime::eager(MIME_PNG.to_owned(), Arc::from(png_bytes)));
     }
 
-    let fallback_text: Option<String> = if plain_text.is_none() && !paths.is_empty() {
-        let joined: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        Some(joined.join("\n"))
-    } else {
-        None
-    };
-    if let Some(text) = plain_text.or(fallback_text.as_deref()) {
-        let shared: Arc<[u8]> = Arc::from(text.as_bytes());
-        if !has(&offers, MIME_TEXT_UTF8) {
-            offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), shared.clone()));
-        }
-        if !has(&offers, MIME_TEXT_PLAIN) {
-            offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+    let needs_utf8 = !has(&offers, MIME_TEXT_UTF8);
+    let needs_plain = !has(&offers, MIME_TEXT_PLAIN);
+    if needs_utf8 || needs_plain {
+        let fallback_text = if plain_text.is_none() && !paths.is_empty() {
+            Some(join_paths_newline(paths))
+        } else {
+            None
+        };
+        if let Some(text) = plain_text.or(fallback_text.as_deref()) {
+            let shared: Arc<[u8]> = Arc::from(text.as_bytes());
+            match (needs_utf8, needs_plain) {
+                (true, true) => {
+                    offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), Arc::clone(&shared)));
+                    offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+                }
+                (true, false) => {
+                    offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), shared));
+                }
+                (false, true) => {
+                    offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+                }
+                (false, false) => {}
+            }
         }
     }
 
     offers
 }
 
-/// Assembles offered Wayland MIME entries from a `DragItem`.
+fn join_paths_newline(paths: &[PathBuf]) -> String {
+    let cap = paths.iter().map(|p| p.as_os_str().len()).sum::<usize>()
+        + paths.len().saturating_sub(1);
+    let mut out = String::with_capacity(cap);
+    for (i, path) in paths.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&path.to_string_lossy());
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct StagedSelection {
+    all_paths: Vec<PathBuf>,
+    complete: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stage_selection(
+    existing: &[PathBuf],
+    promises: &[rune_transfer::drag_out::PromisedFile],
+) -> Option<StagedSelection> {
+    let mut all_paths = existing.to_vec();
+    let mut staged_count = 0usize;
+    if !promises.is_empty()
+        && let Ok(dir) = rune_transfer::drag_out::promise::create_staging_dir()
+    {
+        let staged = rune_transfer::drag_out::promise::stage_promises_in(&dir, promises);
+        staged_count = staged.len();
+        if staged.is_empty() {
+            std::fs::remove_dir_all(&dir).ok();
+        } else {
+            all_paths.extend(staged);
+        }
+    }
+    if all_paths.is_empty() {
+        return None;
+    }
+    let complete = staged_count == promises.len();
+    Some(StagedSelection { all_paths, complete })
+}
+
+/// Assembles offered Wayland MIME entries from a `DragItem`, including
+/// `application/vnd.portal.filetransfer` when the Documents portal is available on this session.
+pub(crate) fn offers_from_item(item: &rune_transfer::drag_out::DragItem) -> Vec<OfferedMime> {
+    offers_from_item_with_portal(item, super::file_transfer::is_available())
+}
+
+/// Assembles offered MIME entries from a `DragItem` without `application/vnd.portal.filetransfer`
+/// (used by X11 XDND, which must never advertise the Wayland portal MIME type even when supplied
+/// explicitly via `DragItem::data`).
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
+pub(crate) fn offers_from_item_without_portal(item: &rune_transfer::drag_out::DragItem) -> Vec<OfferedMime> {
+    let mut offers = offers_from_item_with_portal(item, false);
+    offers.retain(|o| o.mime != MIME_PORTAL_FILETRANSFER);
+    offers
+}
+
+/// Assembles offered Wayland MIME entries from a `DragItem` with explicit portal availability.
 ///
 /// Explicit `DragItem::data` entries keep their insertion order and take precedence over colliding
-/// built-in MIME types (`text/uri-list`, `image/png`, `text/plain;charset=utf-8`, `text/plain`),
-/// matching macOS and Windows with zero duplicate offers. When promised files are attached,
-/// `text/uri-list` is offered lazily so promise writers run only when a receiver reads the drop.
-pub(crate) fn offers_from_item(item: &crate::drag_out::DragItem) -> Vec<OfferedMime> {
-    if item.promises().is_empty() {
-        return assemble_offers(item.custom_data(), item.paths(), item.png_data(), item.plain_text());
-    }
+/// built-in MIME types (`text/uri-list`, `application/vnd.portal.filetransfer`, `image/png`,
+/// `text/plain;charset=utf-8`, `text/plain`), matching macOS and Windows with zero duplicate
+/// offers. When eligible and `portal_available` is `true`, `application/vnd.portal.filetransfer`
+/// is placed lazily immediately after `text/uri-list` and ahead of `image/png` and `text/plain*`.
+/// When promised files are attached, `text/uri-list` and `application/vnd.portal.filetransfer`
+/// share one staging cell so promise writers run at most once across both MIME reads.
+pub(crate) fn offers_from_item_with_portal(
+    item: &rune_transfer::drag_out::DragItem,
+    portal_available: bool,
+) -> Vec<OfferedMime> {
     let has_custom_uri_list = item.custom_data().any(|(m, _)| m == MIME_URI_LIST);
+    let has_custom_portal = item.custom_data().any(|(m, _)| m == MIME_PORTAL_FILETRANSFER);
+    let offer_portal = portal_available
+        && super::file_transfer::paths_eligible_for_portal(
+            item.paths(),
+            !item.promises().is_empty(),
+            has_custom_uri_list,
+            has_custom_portal,
+        );
+
+    let url = item.paths().is_empty().then(|| item.url_str()).flatten();
+    let effective_text = item.plain_text().or(url);
+    if item.promises().is_empty() {
+        let mut offers =
+            assemble_offers(item.custom_data(), item.paths(), item.png_data(), effective_text);
+        if let Some(url) = url
+            && !offers.iter().any(|o| o.mime == MIME_URI_LIST)
+            && let Some(uri_list) = rune_transfer::clipboard::uri_list::encode_url(url)
+        {
+            let insert_at = item.custom_data().len().min(offers.len());
+            offers.insert(
+                insert_at,
+                OfferedMime::eager(MIME_URI_LIST.to_owned(), Arc::from(uri_list)),
+            );
+        } else if offer_portal
+            && let Some(uri_pos) = offers.iter().position(|o| o.mime == MIME_URI_LIST)
+        {
+            let lazy = super::file_transfer::lazy_portal_offer_for_paths(item.paths().to_vec());
+            offers.insert(
+                uri_pos + 1,
+                OfferedMime::lazy(MIME_PORTAL_FILETRANSFER.to_owned(), lazy),
+            );
+        }
+        return offers;
+    }
+
     let mut offers = assemble_offers(
         item.custom_data(),
         if has_custom_uri_list { item.paths() } else { &[] },
@@ -197,25 +306,69 @@ pub(crate) fn offers_from_item(item: &crate::drag_out::DragItem) -> Vec<OfferedM
     );
     #[cfg(not(target_arch = "wasm32"))]
     if !has_custom_uri_list {
-        let existing = item.paths().to_vec();
-        let promises = item.promises().to_vec();
-        let cached: Arc<std::sync::OnceLock<Option<Arc<[u8]>>>> = Arc::new(std::sync::OnceLock::new());
-        let lazy = LazyPayload::new(move || {
-            cached
-                .get_or_init(|| crate::drag_out::promise::stage_for_uri_list(&existing, &promises))
-                .clone()
+        let existing = Arc::new(item.paths().to_vec());
+        let promises = Arc::new(item.promises().to_vec());
+        let staged: Arc<std::sync::OnceLock<Option<StagedSelection>>> =
+            Arc::new(std::sync::OnceLock::new());
+
+        let existing_uri = Arc::clone(&existing);
+        let promises_uri = Arc::clone(&promises);
+        let staged_uri = Arc::clone(&staged);
+        let lazy_uri = LazyPayload::new(move || {
+            let selection = staged_uri
+                .get_or_init(|| stage_selection(&existing_uri, &promises_uri))
+                .as_ref()?;
+            let encoded = encode_uri_list(&selection.all_paths);
+            (!encoded.is_empty()).then(|| Arc::from(encoded))
         });
+
         let insert_at = item.custom_data().len().min(offers.len());
-        offers.insert(insert_at, OfferedMime::lazy(MIME_URI_LIST.to_owned(), lazy));
+        offers.insert(insert_at, OfferedMime::lazy(MIME_URI_LIST.to_owned(), lazy_uri));
+
+        if offer_portal {
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            let hold = super::file_transfer::PortalSessionHold::new();
+            let lazy_portal = LazyPayload::new(move || {
+                let selection = staged
+                    .get_or_init(|| stage_selection(&existing, &promises))
+                    .as_ref()?;
+                if !selection.complete {
+                    return None;
+                }
+                #[cfg(all(target_os = "linux", feature = "dbus"))]
+                {
+                    hold.key_for_paths(&selection.all_paths)
+                }
+                #[cfg(not(all(target_os = "linux", feature = "dbus")))]
+                {
+                    let _ = selection;
+                    None
+                }
+            });
+            offers.insert(
+                insert_at + 1,
+                OfferedMime::lazy(MIME_PORTAL_FILETRANSFER.to_owned(), lazy_portal),
+            );
+        }
     }
     if item.plain_text().is_none() && !item.paths().is_empty() {
-        let joined: Vec<String> = item.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        let shared: Arc<[u8]> = Arc::from(joined.join("\n").as_bytes());
-        if !offers.iter().any(|o| o.mime == MIME_TEXT_UTF8) {
-            offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), shared.clone()));
-        }
-        if !offers.iter().any(|o| o.mime == MIME_TEXT_PLAIN) {
-            offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+        let needs_utf8 = !offers.iter().any(|o| o.mime == MIME_TEXT_UTF8);
+        let needs_plain = !offers.iter().any(|o| o.mime == MIME_TEXT_PLAIN);
+        if needs_utf8 || needs_plain {
+            let shared: Arc<[u8]> = Arc::from(join_paths_newline(item.paths()).into_bytes());
+            match (needs_utf8, needs_plain) {
+                (true, true) => {
+                    offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), Arc::clone(&shared)));
+                    offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+                }
+                (true, false) => {
+                    offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), shared));
+                }
+                (false, true) => {
+                    offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+                }
+                (false, false) => {}
+            }
         }
     }
     offers

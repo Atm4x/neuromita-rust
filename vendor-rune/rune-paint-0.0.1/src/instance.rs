@@ -3,18 +3,15 @@
 
 use std::mem::{offset_of, size_of};
 
-use bytemuck::{Pod, Zeroable};
-
+use bytemuck::Zeroable;
 use rune_core::{Blend, BlendMode, Color};
 
 mod pack;
 
 pub use pack::{
-    STOP_FADE_BIAS, f16_bits_to_f32, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii,
-    unpack_fade, unpack_u64_f32,
+    STOP_FADE_BIAS, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii, unpack_fade,
+    unpack_u64_f32,
 };
-#[cfg(test)]
-use pack::{f16_bits_to_f32_scalar, f32_to_f16_bits_scalar};
 
 use crate::layer::{ClipCurve, LayerSpec, encode_signed_clip_radius, layer_blur_sigma};
 use crate::shader_consts;
@@ -259,9 +256,34 @@ pub const KIND_EFFECT: f32 = Kind::Effect.as_f32();
 /// device pixels per point.
 pub const KIND_BACKDROP_BLUR: f32 = Kind::BackdropBlur.as_f32();
 
+macro_rules! impl_pod_zeroable {
+    ($name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
+        const _: () = {
+            const fn assert_pod<T: bytemuck::Pod>() {}
+            $(assert_pod::<$ty>();)+
+            const fn _check_fields(v: &$name) {
+                let $name { $($field),+ } = v;
+                $(let _: &$ty = $field;)+
+            }
+            let _ = _check_fields;
+            assert!(
+                core::mem::size_of::<$name>() == 0 $(+ core::mem::size_of::<$ty>())+
+            );
+        };
+        // SAFETY: `#[repr(C)]` struct whose fields are exhaustively matched with exact types above,
+        // every field implements `bytemuck::Pod` (hence `Zeroable`), and `size_of` equals the sum
+        // of field sizes so there are zero implicit padding bytes.
+        #[allow(unsafe_code)]
+        unsafe impl bytemuck::Zeroable for $name {}
+        // SAFETY: Every bit pattern is valid for every `Pod` field and zero padding bytes exist.
+        #[allow(unsafe_code)]
+        unsafe impl bytemuck::Pod for $name {}
+    };
+}
+
 /// Uniform block bound at `@group(0) @binding(0)` by `shader.wgsl` and `backdrop_composite.wgsl`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct Globals {
     pub viewport: [f32; 2],
     /// Padding to 16-byte alignment for `flags`.
@@ -276,10 +298,11 @@ const _: () = {
     assert!(offset_of!(Globals, pad) == 8);
     assert!(offset_of!(Globals, flags) == 16);
 };
+impl_pod_zeroable!(Globals { viewport: [f32; 2], pad: [f32; 2], flags: [f32; 4] });
 
 /// One instance, in device pixels.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct Instance {
     pub rect: [f32; 4],
     pub radii: [f32; 4],
@@ -300,7 +323,21 @@ pub struct Instance {
     pub fade: [u32; 4],
 }
 
-const _: () = assert!(size_of::<Instance>() == 128);
+const _: () = {
+    assert!(size_of::<Instance>() == 128);
+    assert!(offset_of!(Instance, rect) == 0);
+    assert!(offset_of!(Instance, radii) == 16);
+    assert!(offset_of!(Instance, fill) == 32);
+    assert!(offset_of!(Instance, border) == 48);
+    assert!(offset_of!(Instance, params) == 64);
+    assert!(offset_of!(Instance, uv) == 80);
+    assert!(offset_of!(Instance, clip) == 96);
+    assert!(offset_of!(Instance, fade) == 112);
+};
+impl_pod_zeroable!(Instance {
+    rect: [f32; 4], radii: [f32; 4], fill: [f32; 4], border: [f32; 4],
+    params: [f32; 4], uv: [f32; 4], clip: [f32; 4], fade: [u32; 4],
+});
 
 /// Word count of [`Instance`] when viewed as `[u32; INSTANCE_WORDS]`.
 pub const INSTANCE_WORDS: usize = size_of::<Instance>() / 4;
@@ -331,6 +368,7 @@ pub mod word {
     };
 
     pub const RECT: usize = word_of(offset_of!(Instance, rect));
+    pub const RECT_X: usize = RECT;
     pub const RECT_Y: usize = RECT + 1;
     pub const RADII: usize = word_of(offset_of!(Instance, radii));
     pub const FILL: Range<usize> = word_of(offset_of!(Instance, fill))..word_of(offset_of!(Instance, fill)) + 4;
@@ -339,11 +377,20 @@ pub mod word {
     pub const PARAMS_W: usize = PARAMS + 3;
     pub const UV: usize = word_of(offset_of!(Instance, uv));
     pub const CLIP: usize = word_of(offset_of!(Instance, clip));
+    pub const CLIP_X0: usize = CLIP;
     pub const CLIP_Y0: usize = CLIP + 1;
+    pub const CLIP_X1: usize = CLIP + 2;
     pub const CLIP_Y1: usize = CLIP + 3;
 }
 
 pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
+
+/// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker whose composite evaluates
+/// `clip_alpha_stops` with its own packed explicit stop curve (`fill[0..2]`) instead of the
+/// frame-wide `Globals::flags[2..4]` (distinct from `0.0` plain, `1.0` `El::cache`, `2.0`
+/// `El::shader`, `3.0` affine, `4.0` linear mask, `5.0` perspective, `6.0` motion blur,
+/// `7.0` scroll-fade blur, and `8.0` drop shadow).
+pub const LAYER_FADE_STOPS_PARAM: f32 = 9.0;
 
 impl Instance {
     /// Decodes the primitive kind stored in `params[1]`.
@@ -372,7 +419,7 @@ impl Instance {
     /// native surfaces. Primitive bounds (including shadow support) expand it during prepare.
     #[inline]
     pub fn begin_layer(bounds: [f32; 4], clip: [f32; 4], spec: LayerSpec) -> Self {
-        let mut instance = Self { rect: bounds, clip, fill: [0.0, 0.0, 0.0, spec.opacity.clamp(0.0, 1.0)],
+        let mut instance = Self { rect: bounds, clip, fill: [0.0, 0.0, 0.0, sanitize_unit_opacity(spec.opacity)],
             params: [if spec.blend == Blend::PlusLighter { shader_consts::LAYER_ADDITIVE_PARAM } else { 0.0 }, KIND_LAYER,
                 layer_blur_sigma(spec.blur), 0.0], ..Self::zeroed() };
         instance.round_clip(spec.clip_radius, spec.clip_curve);
@@ -383,6 +430,14 @@ impl Instance {
     /// The contents draw upright; the layer's clip applies after the turn. Layer records keep
     /// it in `border[1..4]` as `[angle, pivot.x, pivot.y]`.
     pub fn turned(mut self, angle: f32, pivot: [f32; 2]) -> Self {
+        if self.is_perspective_layer() {
+            self.params[3] = 0.0;
+            self.uv[..2].fill(0.0);
+            self.fill[..3].fill(0.0);
+        } else if self.is_affine_layer() {
+            self.params[3] = 0.0;
+            self.uv[..2].fill(0.0);
+        }
         self.border = [0.0, angle, pivot[0], pivot[1]];
         self
     }
@@ -404,20 +459,81 @@ impl Instance {
         if self.layer_flags().is_some_and(|f| f & 1 != 0) { Blend::PlusLighter } else { Blend::SourceOver }
     }
 
-    /// Decodes the composite [`BlendMode`] (`params[0]` bits `1..`) from a `Kind::Layer` record.
+    /// Decodes the composite [`BlendMode`] (`params[0]` bits `1..=7`) from a `Kind::Layer` record.
     #[inline]
     pub fn layer_blend_mode(&self) -> BlendMode {
-        self.layer_flags().and_then(|f| BlendMode::from_u8((f >> 1) as u8)).unwrap_or(BlendMode::Normal)
+        self.layer_flags()
+            .and_then(|f| BlendMode::from_u8(((f >> 1) & LAYER_BLEND_MODE_MASK) as u8))
+            .unwrap_or(BlendMode::Normal)
     }
 
-    /// Attaches a composite [`BlendMode`] to a `Kind::Layer` record, preserving inner `PlusLighter`.
+    /// Attaches a composite [`BlendMode`] to a `Kind::Layer` record, preserving inner `PlusLighter`
+    /// and explicit isolation flags.
     #[inline]
     pub fn with_blend_mode(mut self, mode: BlendMode) -> Self {
         if matches!(self.kind(), Some(Kind::Layer)) {
-            let add = u32::from(self.layer_blend() == Blend::PlusLighter);
-            self.params[0] = (add | (u32::from(mode.as_u8()) << 1)) as f32;
+            let preserve = self.layer_flags().unwrap_or(0) & (1 | LAYER_ISOLATE_BIT);
+            self.params[0] = (preserve | (u32::from(mode.as_u8()) << 1)) as f32;
         }
         self
+    }
+
+    /// Returns `true` when this `Kind::Layer` record explicitly opts into offscreen isolation
+    /// (`params[0]` bit 8, equivalent to CSS `isolation: isolate`), preventing the planner from
+    /// flattening an otherwise integer-aligned opaque scope into its parent pass.
+    #[inline]
+    pub fn layer_isolated(&self) -> bool {
+        self.layer_flags().is_some_and(|f| f & LAYER_ISOLATE_BIT != 0)
+    }
+
+    /// Sets or clears explicit offscreen isolation (`params[0]` bit 8, CSS `isolation: isolate`)
+    /// on a `Kind::Layer` record, preserving inner `PlusLighter` and composite [`BlendMode`].
+    #[inline]
+    pub fn with_isolated(mut self, isolated: bool) -> Self {
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            let flags = self.layer_flags().unwrap_or(0);
+            let next = if isolated { flags | LAYER_ISOLATE_BIT } else { flags & !LAYER_ISOLATE_BIT };
+            self.params[0] = next as f32;
+        }
+        self
+    }
+
+    /// Opts this `Kind::Layer` record into explicit offscreen isolation (shorthand for
+    /// [`Self::with_isolated(true)`](Self::with_isolated)).
+    #[inline]
+    pub fn isolated(self) -> Self {
+        self.with_isolated(true)
+    }
+
+    /// Attaches an explicit per-layer `ScrollFade::stops` curve (`fill[0..2]`) to a `Kind::Layer`
+    /// marker so its composite evaluates `clip_alpha_stops` against `stops` independently of the
+    /// frame-wide `Globals::flags[2..4]`.
+    #[inline]
+    pub fn with_fade_stops(mut self, stops: [f32; 2]) -> Self {
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            if self.is_affine_layer() || self.is_perspective_layer() {
+                self.border = [0.0; 4];
+                self.uv[..2].fill(0.0);
+                self.fill[2] = 0.0;
+            }
+            self.params[3] = LAYER_FADE_STOPS_PARAM;
+            self.fill[0] = stops[0];
+            self.fill[1] = stops[1];
+        }
+        self
+    }
+
+    /// Per-layer explicit `ScrollFade::stops` curve carried by a `Kind::Layer` marker tagged with
+    /// [`LAYER_FADE_STOPS_PARAM`], or `None` for layers using the frame-wide curve.
+    #[inline]
+    pub const fn layer_fade_stops(&self) -> Option<[f32; 2]> {
+        if matches!(self.kind(), Some(Kind::Layer))
+            && self.params[3].to_bits() == LAYER_FADE_STOPS_PARAM.to_bits()
+        {
+            Some([self.fill[0], self.fill[1]])
+        } else {
+            None
+        }
     }
 
     /// The `El::effect` tag carried by a `Kind::Effect` record (`EffectSite::mark`), or `None`
@@ -476,7 +592,7 @@ impl Instance {
         if !matches!(self.kind(), Some(Kind::Effect)) {
             return None;
         }
-        if self.rect[2] <= 0.0 || self.rect[3] <= 0.0 {
+        if !self.rect.iter().all(|v| v.is_finite()) || self.rect[2] <= 0.0 || self.rect[3] <= 0.0 {
             return None;
         }
         let tag_f = self.fill[2];
@@ -491,7 +607,10 @@ impl Instance {
         if (alphas & EFFECT_FALLBACK_MASK) != EFFECT_FALLBACK_TAG {
             return None;
         }
-        let opacity = self.fill[3].clamp(0.0, 1.0);
+        if !self.fill[3].is_finite() {
+            return None;
+        }
+        let opacity = sanitize_unit_opacity(self.fill[3]);
         if opacity <= 0.0 {
             return None;
         }
@@ -523,7 +642,11 @@ impl Instance {
         let slant = self.border[2];
         let uv = if slant.is_finite() && slant != 0.0 {
             let max_t = self.rect[2] / self.rect[3];
-            [slant.clamp(-max_t, max_t), 0.0, 0.0, -1.0]
+            if max_t.is_finite() && max_t >= 0.0 {
+                [slant.clamp(-max_t, max_t), 0.0, 0.0, -1.0]
+            } else {
+                [0.0; 4]
+            }
         } else {
             [0.0; 4]
         };
@@ -551,41 +674,70 @@ impl Instance {
             return false;
         }
         if self.radii[3] > 0.0 {
-            (self.border[3] + 0.5) as u32 == shader_consts::OUTLINE_MODE_RGB
+            let mode = (self.border[3] + 0.5) as u32;
+            mode == shader_consts::OUTLINE_MODE_RGB || mode == shader_consts::OUTLINE_MODE_BGR
         } else {
             let filtered = self.uv[2] > 0.0 || self.params[0] != 0.0;
             self.radii[0] > shader_consts::FLAG_ON_THRESHOLD && !filtered
         }
     }
 
-    /// Scales only the colour and opacity fields of this instance by `opacity`, leaving
+    /// Scales only the colour and opacity fields of this instance by `opacity` (clamping finite
+    /// positive factors to `1.0` and mapping non-finite or non-positive factors to `0.0`), leaving
     /// non-colour payloads (outline glyph records, wrapped-image placement rects, layer pivots,
-    /// effect marks, wrap modes, etc.) untouched.
+    /// affine/perspective/fade-stops layer payloads, effect marks, wrap modes, etc.) untouched.
     #[doc(hidden)]
     pub fn scale_opacity(&mut self, opacity: f32) {
+        let opacity = if opacity.is_finite() && opacity > 0.0 { opacity.min(1.0) } else { 0.0 };
         if opacity == 1.0 {
             return;
         }
         let Some(kind) = self.kind() else {
             return;
         };
-        if self.is_perspective_layer() {
-            self.fill[3] *= opacity;
+        let scale_ch = |v: f32| if opacity == 0.0 { 0.0 } else { v * opacity };
+        if self.is_affine_layer()
+            || self.is_perspective_layer()
+            || self.layer_fade_stops().is_some()
+        {
+            self.fill[3] = scale_ch(self.fill[3]);
             return;
         }
         let f = kind.opacity_fields();
-        if f.fill { self.fill = self.fill.map(|v| v * opacity); }
-        if f.border { self.border = self.border.map(|v| v * opacity); }
-        if f.uv { self.uv = self.uv.map(|v| v * opacity); }
-        if f.params_w { self.params[3] *= opacity; }
+        if f.fill { self.fill = self.fill.map(scale_ch); }
+        if f.border { self.border = self.border.map(scale_ch); }
+        if f.uv { self.uv = self.uv.map(scale_ch); }
+        if f.params_w { self.params[3] = scale_ch(self.params[3]); }
     }
 }
+
+/// Mask for the 7-bit [`BlendMode`] discriminant stored in `Kind::Layer` `params[0]` bits `1..=7`.
+const LAYER_BLEND_MODE_MASK: u32 = 0x7F;
+/// Bit 8 of `Kind::Layer` `params[0]` marking explicit offscreen isolation (CSS `isolation: isolate`).
+const LAYER_ISOLATE_BIT: u32 = 1 << 8;
 
 /// Sentinel tag in bits `16..24` of `fill[2]` on `KIND_EFFECT` records carrying a CPU fallback
 /// (`0x00A5_0000..=0x00A5_FFFF < 2^24`, exact in `f32`). Prevents normalized `0.0..=1.0` floats
 /// in synthetic `KIND_EFFECT` test fixtures from being misread as a fallback.
 const EFFECT_FALLBACK_TAG: u32 = 0x00A5_0000;
 const EFFECT_FALLBACK_MASK: u32 = 0x00FF_0000;
+
+/// Clamps an opacity to canonical `0.0..=1.0`, mapping `NaN`, `-Inf`, and `-0.0` to `+0.0` and
+/// `+Inf` to `1.0`.
+#[allow(clippy::manual_clamp)]
+#[inline]
+fn sanitize_unit_opacity(v: f32) -> f32 {
+    if !v.is_finite() {
+        return if v > 0.0 { 1.0 } else { 0.0 };
+    }
+    if v <= 0.0 {
+        return 0.0;
+    }
+    if v >= 1.0 {
+        return 1.0;
+    }
+    v
+}
 
 #[inline]
 fn color_to_srgb_u8(c: Color) -> [u8; 4] {
@@ -606,8 +758,8 @@ pub const fn effect_mark(i: &Instance) -> u32 {
 }
 
 #[cfg(test)]
-#[path = "f16_tests.rs"]
-mod f16_tests;
-#[cfg(test)]
 #[path = "clip_radii_tests.rs"]
 mod clip_radii_tests;
+#[cfg(test)]
+#[path = "instance_abi_tests.rs"]
+mod instance_abi_tests;

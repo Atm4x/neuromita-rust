@@ -1,13 +1,10 @@
 //! Clearing the corners a Wayland client-side frame leaves outside its rounded window.
 //!
-//! Under `sctk-adwaita` the frame draws the window's shadow and its one-point visible border on
-//! subsurfaces around the content, and rounds the window's corners while it floats
-//! (`vendor/sctk-adwaita`). The content's own surface is a rectangle, so its square corners would
-//! show past that border. This fades the pixels outside the arc at the two bottom corners, which
-//! the frame's border covers, so the surface composites them fully transparent. The top corners
-//! need nothing: the headerbar's own surface covers the content's top edge.
+//! Under Rune's Linux/Wayland client-side frame, floating windows round all four corners
+//! while maximizing, tiling, or entering full screen squares them. This pass fades the pixels
+//! outside the arc at all four corners so the surface composites them transparently.
 //!
-//! The fade multiplies whatever the app drew there, so it assumes the content is opaque in the two
+//! The fade multiplies whatever the app drew there, so it assumes the content is opaque in the four
 //! corner squares: Rune's root fill is (an app's window is opaque unless it asked to be
 //! translucent, and then its own alpha fades with the corners rather than behind them). A pixel the
 //! arc crosses keeps its colour and loses the same share of its alpha, which is the frame's ring's
@@ -26,18 +23,18 @@
 /// blending there works in. The linear view `srgb_blend(true)` draws into needs no conversion at
 /// all, so the fade is the same on both; a fully faded pixel is clear either way.
 pub struct CsdCorners {
-    pipeline: wgpu::RenderPipeline,
-    format: wgpu::TextureFormat,
-    vertices: wgpu::Buffer,
+    pipeline: rune_gpu::RenderPipeline,
+    format: rune_gpu::TextureFormat,
+    vertices: rune_staging::OwnedBuffer,
     /// The radius, in device pixels, and target size `vertices` were written for.
     prepared: Option<(f32, (u32, u32))>,
 }
 
 impl CsdCorners {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
         // A vertex is its clip-space position, its corner arc's centre in device pixels, and the
         // arc's radius.
-        let vertex = std::mem::size_of::<f32>() as wgpu::BufferAddress;
+        let vertex = std::mem::size_of::<f32>() as rune_gpu::BufferAddress;
         let stride = 5 * vertex;
         let cache = super::pipelines::cache::for_device(device);
         let pipeline = cache
@@ -48,10 +45,10 @@ impl CsdCorners {
                     .as_ref()
                     .and_then(|c| c.get_csd_corners_shader())
                     .unwrap_or_else(|| {
-                        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("rounded corners"),
-                            source: wgpu::ShaderSource::Wgsl(
-                                r#"
+                        let shader = crate::dxbc::shader_from_wgsl(
+                            device,
+                            Some("rounded corners"),
+                            r#"
 // `centre` is the corner arc's centre in device pixels, flat across the corner's square, and
 // `radius` is the arc's radius in device pixels, so the fade is one pixel wide whatever the scale.
 // Measuring from `@builtin(position).xy` uses the rasterizer's exact pixel centre instead of an
@@ -77,130 +74,153 @@ struct Vertex {
     }
     return vec4(0.0, 0.0, 0.0, outside);
 }
-"#
-                                .into(),
-                            ),
-                        });
+"#,
+                        );
                         if let Some(c) = &cache {
                             c.put_csd_corners_shader(shader.clone());
                         }
                         shader
                     });
-                let pipeline_cache = super::pipelines::cache::borrow_pipeline_cache(device);
-                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
                     label: Some("rounded corners"),
-                    layout: None,
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs"),
-                        compilation_options: Default::default(),
-                        buffers: &[Some(wgpu::VertexBufferLayout {
+                    bind_group_layouts: &[],
+                    immediate_size: 0,
+                });
+                let pipeline_cache = super::pipelines::cache::borrow_pipeline_cache(device);
+                let pipeline = crate::dxbc::create_render_pipeline_with_shader(
+                    device,
+                    &shader,
+                    false,
+                    &crate::dxbc::RenderPipelineSpec {
+                        label: Some("rounded corners"),
+                        layout: Some(&pipeline_layout),
+                        vertex_entry: Some("vs"),
+                        vertex_buffers: &[Some(rune_gpu::VertexBufferLayout {
                             array_stride: stride,
-                            step_mode: wgpu::VertexStepMode::Vertex,
+                            step_mode: rune_gpu::VertexStepMode::Vertex,
                             attributes: &[
-                                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
-                                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 2 * vertex, shader_location: 1 },
-                                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4 * vertex, shader_location: 2 },
+                                rune_gpu::VertexAttribute { format: rune_gpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
+                                rune_gpu::VertexAttribute { format: rune_gpu::VertexFormat::Float32x2, offset: 2 * vertex, shader_location: 1 },
+                                rune_gpu::VertexAttribute { format: rune_gpu::VertexFormat::Float32, offset: 4 * vertex, shader_location: 2 },
                             ],
                         })],
-                    },
-                    primitive: Default::default(),
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
+                        primitive: Default::default(),
+                        fragment_entry: Some("fs"),
+                        fragment_constants: &[],
+                        targets: &[Some(rune_gpu::ColorTargetState {
                             format,
                             // The target's colour and alpha both times the arc's coverage: what the
                             // fragment keeps, and nothing where it is outside the arc.
-                            blend: Some(wgpu::BlendState {
-                                color: wgpu::BlendComponent {
-                                    src_factor: wgpu::BlendFactor::Zero,
-                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                    operation: wgpu::BlendOperation::Add,
+                            blend: Some(rune_gpu::BlendState {
+                                color: rune_gpu::BlendComponent {
+                                    src_factor: rune_gpu::BlendFactor::Zero,
+                                    dst_factor: rune_gpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: rune_gpu::BlendOperation::Add,
                                 },
-                                alpha: wgpu::BlendComponent {
-                                    src_factor: wgpu::BlendFactor::Zero,
-                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                    operation: wgpu::BlendOperation::Add,
+                                alpha: rune_gpu::BlendComponent {
+                                    src_factor: rune_gpu::BlendFactor::Zero,
+                                    dst_factor: rune_gpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: rune_gpu::BlendOperation::Add,
                                 },
                             }),
-                            write_mask: wgpu::ColorWrites::ALL,
+                            write_mask: rune_gpu::ColorWrites::ALL,
                         })],
-                    }),
-                    multiview_mask: None,
-                    cache: pipeline_cache.as_deref(),
-                });
+                        cache: pipeline_cache.as_deref(),
+                    },
+                );
                 super::pipelines::cache::note_pipeline_compiled(device);
                 if let Some(c) = &cache {
                     c.put_csd_corners(format, pipeline.clone());
                 }
                 pipeline
             });
-        let vertices = device.create_buffer(&wgpu::BufferDescriptor {
+        let vertices = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("rounded corners"),
-            // Two corners, two triangles each, five values a vertex.
-            size: 12 * stride,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            // Four corners, two triangles each, five values a vertex.
+            size: 24 * stride,
+            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         Self { pipeline, format, vertices, prepared: None }
     }
 
     /// The format it draws into: a surface that changed its format needs another pass.
-    pub fn format(&self) -> wgpu::TextureFormat { self.format }
+    pub fn format(&self) -> rune_gpu::TextureFormat { self.format }
 
     /// Whether it already clears `size` with arcs of `radius` device pixels.
     pub fn is_prepared_for(&self, size: (u32, u32), radius: f32) -> bool { self.prepared == Some((radius, size)) }
 
-    /// Writes the two bottom corner squares of a `size` target, whose arcs have `radius` device
+    /// Writes all four corner squares of a `size` target, whose arcs have `radius` device
     /// pixels. A radius of zero draws nothing: production never asks for one (`window::surface::corners`).
-    pub fn prepare(&mut self, queue: &wgpu::Queue, size: (u32, u32), radius: f32) {
+    pub fn prepare(&mut self, queue: &rune_gpu::Queue, size: (u32, u32), radius: f32) {
         if self.is_prepared_for(size, radius) || radius <= 0. { return; }
         let (width, height) = (size.0.max(1) as f32, size.1.max(1) as f32);
-        let mut vertices: Vec<f32> = Vec::with_capacity(12 * 5);
+        let r = radius.min(width * 0.5).min(height * 0.5);
+        // Four corners, six vertices each, five values a vertex: a fixed stack array, no heap.
+        let mut vertices = [0.0f32; 24 * 5];
+        let mut slots = vertices.as_chunks_mut::<5>().0.iter_mut();
         // Each corner's square runs from the arc's centre out to the window's edges, a radius
-        // either way; the bottom two sit a radius in from the foot's sides and off its edge, one
-        // reaching left and the other right.
-        for (centre, side) in [((radius, height - radius), -1.), ((width - radius, height - radius), 1.)] {
+        // either way: top-left, top-right, bottom-left, bottom-right.
+        for (centre, sx, sy) in [
+            ((r, r), -1.0, -1.0),
+            ((width - r, r), 1.0, -1.0),
+            ((r, height - r), -1.0, 1.0),
+            ((width - r, height - r), 1.0, 1.0),
+        ] {
             for (u, v) in [(0., 0.), (1., 0.), (0., 1.), (1., 0.), (1., 1.), (0., 1.)] {
-                let (x, y) = (centre.0 + side * u * radius, centre.1 + v * radius);
-                vertices.extend_from_slice(&[
-                    x / width * 2.0 - 1.0,
-                    1.0 - y / height * 2.0,
-                    centre.0,
-                    centre.1,
-                    radius,
-                ]);
+                let (x, y) = (centre.0 + sx * u * r, centre.1 + sy * v * r);
+                if let Some(slot) = slots.next() {
+                    *slot = [
+                        x / width * 2.0 - 1.0,
+                        1.0 - y / height * 2.0,
+                        centre.0,
+                        centre.1,
+                        r,
+                    ];
+                }
             }
         }
-        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(&vertices));
+        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(vertices.as_slice()));
         self.prepared = Some((radius, size));
+    }
+
+    /// Whether `prepare` has populated vertex data so `draw` / `draw_timed` will open a pass.
+    #[inline]
+    pub fn is_prepared(&self) -> bool {
+        self.prepared.is_some()
     }
 
     /// Fades out what lies outside the arcs, leaving every other pixel of `target` as it was
     /// drawn: it is a premultiplied composition, before a straight-alpha surface converts it.
-    pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+    pub fn draw(&self, encoder: &mut rune_gpu::CommandEncoder, target: &rune_gpu::TextureView) {
+        self.draw_timed(encoder, target, None);
+    }
+
+    /// Like [`Self::draw`], attaching optional render-pass GPU timestamp writes.
+    pub fn draw_timed(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+        target: &rune_gpu::TextureView,
+        timestamp_writes: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
+    ) {
         if self.prepared.is_none() {
             return;
         }
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("rounded corners"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: target,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
-        pass.draw(0..12, 0..1);
+        pass.draw(0..24, 0..1);
     }
 }

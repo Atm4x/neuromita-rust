@@ -60,11 +60,11 @@ fn canonicalize_sorts_merges_and_clamps_utf8_boundaries() {
         let m_start = map.display_to_model_start(d);
         assert_eq!(map.model_to_display(m_end), d, "trailing round-trip at d={d}");
         assert_eq!(map.model_to_display(m_start), d, "leading round-trip at d={d}");
-        assert_eq!(e.model_index(d), m_end);
-        assert_eq!(e.model_index_start(d), m_start);
+        assert_eq!(e.model_index(d), e.text.floor_char_boundary(m_end));
+        assert_eq!(e.model_index_start(d), e.text.floor_char_boundary(m_start));
     }
     for m in 0..=e.text.len() {
-        assert_eq!(e.display_index(m), map.model_to_display(m));
+        assert_eq!(e.display_index(m), map.model_to_display(e.text.floor_char_boundary(m)));
     }
 }
 
@@ -907,7 +907,7 @@ fn a_direct_text_assignment_invalidates_a_warm_plain_map() {
 }
 
 #[test]
-fn display_map_cow_borrows_the_frame_cache_and_takes_a_preedit_copy() {
+fn display_map_cow_borrows_plain_and_preedit_caches() {
     let mut e = TextEdit::new("one two");
     e.set_replacements([(0..3, "1")]);
     assert_eq!(e.display_map_plain().display_len(), 5);
@@ -917,11 +917,11 @@ fn display_map_cow_borrows_the_frame_cache_and_takes_a_preedit_copy() {
     assert!(matches!(&borrowed, std::borrow::Cow::Borrowed(_)));
     assert!(std::ptr::eq(&*borrowed, &*e.display_map_plain()));
 
-    // A composition splices its own preedit span, so it needs a map of its own.
+    // A composition caches its own preedit-adjusted map and borrows it on repeated reads.
     e.ime(&Ime::Preedit("か".into(), None, Vec::new()));
     let spliced = e.display_map_cow();
-    assert!(matches!(&spliced, std::borrow::Cow::Owned(_)));
-    assert!(spliced.display_len() > e.display_map_plain().display_len());
+    assert!(matches!(&spliced, std::borrow::Cow::Borrowed(_)) && std::ptr::eq(&*spliced, &*e.display_map_cow()));
+    assert!(!std::ptr::eq(&*spliced, &*e.display_map_plain()) && spliced.display_len() > e.display_map_plain().display_len());
 
     // Which goes back to the cached map once the composition ends.
     e.ime(&Ime::Commit("か".into()));

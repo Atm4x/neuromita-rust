@@ -19,38 +19,114 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL codecs, and OS app icon rasterization for Rune."
+description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL/EXR/HEIF codecs, and OS app icon rasterization for Rune."
 readme = false
 license = "MIT"
 
 [features]
+animated = ["runtime"]
 avif = [
-    "dep:avif-parse",
+    "runtime",
     "dep:libc",
-    "dep:rav1d",
-    "dep:yuv",
+    "dep:rune-avif-parse",
 ]
+bmp = ["runtime"]
 default = [
+    "animated",
+    "bmp",
+    "gif",
+    "icc",
+    "ico",
+    "jpeg",
+    "json",
+    "lottie",
+    "pdf-preview",
     "png",
+    "runtime",
     "svg",
+    "svg-raster",
+    "web-browser",
+    "webp",
 ]
-jxl = ["dep:jxl-oxide"]
+exr = [
+    "runtime",
+    "dep:rune-exr",
+]
+gif = [
+    "runtime",
+    "dep:rune-codecs",
+]
+heif = [
+    "runtime",
+    "dep:libc",
+]
+icc = []
+ico = [
+    "runtime",
+    "png",
+]
+jpeg = [
+    "runtime",
+    "dep:rune-jpeg",
+]
+jpeg-encode = []
+json = [
+    "runtime",
+    "rune-vector/json",
+]
+jxl = [
+    "runtime",
+    "icc",
+    "dep:jxl-oxide",
+]
+lottie = [
+    "runtime",
+    "json",
+]
+native-svg = ["svg"]
+native-svg-text = ["svg-text"]
+pdf-preview = ["runtime"]
 png = [
-    "dep:image",
-    "dep:moxcms",
-    "dep:png",
+    "runtime",
+    "dep:rune-codecs",
 ]
-svg = ["dep:resvg"]
+runtime = []
+svg = [
+    "runtime",
+    "dep:rune-svg",
+    "rune-svg/svg",
+]
+svg-raster = [
+    "svg",
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+]
+svg-text = [
+    "svg",
+    "rune-svg/text",
+]
+test-hooks = ["runtime"]
+web-browser = [
+    "runtime",
+    "dep:js-sys",
+    "dep:wasm-bindgen",
+]
+webp = [
+    "runtime",
+    "dep:rune-webp",
+]
 
 [lib]
 name = "rune_image"
 path = "src/lib.rs"
 
-[dependencies.blake3]
-version = "1"
+[dependencies.procwatch]
+path = '..\procwatch'
 
-[dependencies.resvg]
-version = "0.50"
+[dependencies.rune-codecs]
+path = '..\rune-codecs'
 optional = true
 default-features = false
 
@@ -58,102 +134,64 @@ default-features = false
 path = '..\rune-core'
 default-features = false
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.image]
-version = "0.25"
-features = ["png"]
+[dependencies.rune-deflate]
+path = '..\rune-deflate'
+default-features = false
+
+[dependencies.rune-jpeg]
+path = '..\rune-jpeg'
+optional = true
+default-features = false
+
+[dependencies.rune-svg]
+path = '..\rune-svg'
+optional = true
+default-features = false
+
+[dependencies.rune-vector]
+path = '..\rune-vector'
+default-features = false
+
+[dependencies.rune-webp]
+path = '..\rune-webp'
 optional = true
 default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.moxcms]
-version = "0.8"
-optional = true
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.png]
-version = "0.18"
 optional = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
 version = "0.2"
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen-futures]
-version = "0.4"
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.avif-parse]
-version = "2.1"
 optional = true
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.image]
-version = "0.25"
-features = [
-    "png",
-    "jpeg",
-    "gif",
-    "webp",
-    "bmp",
-    "ico",
-]
-default-features = false
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.jpeg-decoder]
-version = "0.3"
-default-features = false
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.jxl-oxide]
 version = "0.12"
-features = ["moxcms"]
 optional = true
 default-features = false
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.libc]
-version = "0.2"
+version = "0.2.191"
 optional = true
 
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.moxcms]
-version = "0.8"
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.png]
-version = "0.18"
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.rav1d]
-version = "1.1"
-features = [
-    "bitdepth_8",
-    "bitdepth_16",
-]
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.rune-exr]
+path = '..\rune-exr'
 optional = true
 default-features = false
 
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.yuv]
-version = "0.8"
+[target.'cfg(not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies.rune-avif-parse]
+path = '..\rune-avif-parse'
 optional = true
 
-[target.'cfg(target_os = "macos")'.dependencies.objc2]
-version = "0.6"
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
-version = "0.3"
-features = [
-    "std",
-    "NSGeometry",
-    "NSObject",
-    "NSString",
-    "objc2-core-foundation",
-]
+[target.'cfg(target_os = "macos")'.dev-dependencies.rune-codecs]
+path = '..\rune-codecs'
 default-features = false
 
-[target.'cfg(target_os = "macos")'.dev-dependencies.png]
-version = "0.18"
+[target.'cfg(target_os = "windows")'.dependencies.rune-win32]
+path = '..\rune-win32'
 
-[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
-version = "0.61"
-features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_UI_WindowsAndMessaging",
-]
+[target.'cfg(target_vendor = "apple")'.dependencies.rune-objc]
+path = '..\rune-objc'
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -190,3 +228,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

@@ -4,6 +4,12 @@ mod build_check;
 mod extract;
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var("DEBUG").as_deref() == Ok("false")
+    {
+        println!("cargo:rustc-link-arg=/DEBUG:NONE");
+    }
+
     // Rune's Windows DX12 first frame needs more than the default PE stack reserve.
     // Reserve virtual address space for this executable only; keep the GPU backend unchanged.
     if std::env::var_os("CARGO_FEATURE_RUNE_UI").is_some()
@@ -70,13 +76,6 @@ fn main() {
         &output.join("bundled-worker-metadata.rs"),
         "BUNDLED_WORKER_METADATA",
     );
-    #[cfg(feature = "gui")]
-    slint_build::compile_with_config(
-        "ui/app.slint",
-        slint_build::CompilerConfiguration::new()
-            .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles),
-    )
-    .expect("compile desktop interface");
 }
 
 fn bundle_files(root: &std::path::Path, output: &std::path::Path, constant: &str) {

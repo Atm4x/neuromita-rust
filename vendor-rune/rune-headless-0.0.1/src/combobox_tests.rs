@@ -1,5 +1,5 @@
 use rune::{Cx, El, Env, HasPopup, Ime, Key, KeyEvent, Mods, Runtime, col, row, text};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::*;
 use crate::root;
@@ -226,7 +226,7 @@ fn combobox_wai_aria_attributes_and_split_trigger_overlay_parity() {
     assert_eq!(trigger["name"], "Model");
     assert_eq!(trigger["value"], "Fast");
     assert_eq!(trigger["hasPopup"], "listbox");
-    assert_eq!(trigger["controls"], serde_json::json!(["model-content"]));
+    assert_eq!(trigger["controls"], rune::rune_json::json!(["model-content"]));
     assert!(has_state(trigger, "expanded"));
     assert!(trigger.get("autoComplete").is_none());
 
@@ -238,7 +238,7 @@ fn combobox_wai_aria_attributes_and_split_trigger_overlay_parity() {
     assert_eq!(search["role"], "text-input");
     assert_eq!(search["name"], "Search Model");
     assert_eq!(search["autoComplete"], "list");
-    assert_eq!(search["controls"], serde_json::json!(["model-listbox"]));
+    assert_eq!(search["controls"], rune::rune_json::json!(["model-listbox"]));
     assert_eq!(search["activeDescendant"], "model-option-smart");
     assert!(has_state(search, "focused"));
 
@@ -357,4 +357,201 @@ fn combobox_filtering_keyboard_navigation_ime_hover_and_dismiss() {
     rt.frame(0.0);
     click_el(&mut rt, "model-value-trigger");
     assert!(!rt.state.combo.is_open());
+}
+
+#[test]
+fn combobox_multi_select_helpers_resolve_keys_and_labels() {
+    assert_eq!(combobox_chip_key("tags", "fast"), "tags-chip-fast");
+    assert_eq!(combobox_chip_remove_key("tags", "fast"), "tags-chip-remove-fast");
+
+    let opts = [
+        ComboboxOption::new("fast", "Fast"),
+        ComboboxOption::new("smart", "Smart"),
+    ];
+    let selected = vec!["fast".to_owned(), "missing".to_owned(), "smart".to_owned()];
+    assert_eq!(
+        resolve_combobox_selected_labels(&opts, &selected, None),
+        vec![("fast", "Fast"), ("missing", "missing"), ("smart", "Smart")],
+    );
+    let explicit = vec!["".to_owned(), "External Label".to_owned()];
+    assert_eq!(
+        resolve_combobox_selected_labels(&opts, &selected, Some(&explicit)),
+        vec![("fast", "Fast"), ("missing", "External Label"), ("smart", "Smart")],
+    );
+    assert_eq!(resolve_combobox_multi_trigger_value(&opts, &[], None, None), None);
+    assert_eq!(
+        resolve_combobox_multi_trigger_value(&opts, &selected, Some(&explicit), None).as_deref(),
+        Some("Fast, External Label, Smart"),
+    );
+    assert_eq!(
+        resolve_combobox_multi_trigger_value(&opts, &selected, None, Some("3 selected")).as_deref(),
+        Some("3 selected"),
+    );
+}
+
+#[test]
+fn combobox_multi_select_stays_open_toggles_aria_chips_and_backspace() {
+    struct MultiApp {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        selected: Vec<String>,
+        close_on_choose: Option<bool>,
+        use_on_remove: bool,
+        removed: Vec<String>,
+    }
+
+    fn toggle_id(selected: &mut Vec<String>, id: &str) {
+        if let Some(pos) = selected.iter().position(|s| s == id) {
+            selected.remove(pos);
+        } else {
+            selected.push(id.to_owned());
+        }
+    }
+
+    fn view(s: &MultiApp, _: &mut Cx<MultiApp>) -> El {
+        let mut layer = Vec::new();
+        let mut cb = Combobox::new("tags", &s.combo, &s.options, |s: &mut MultiApp| &mut s.combo)
+            .label("Tags")
+            .placeholder("Select tags")
+            .multiple(true)
+            .selected(&s.selected)
+            .render_option(|st| row().size(160.0, 24.0).child(text(&st.option.label).a11y_hidden()))
+            .on_choose(|s: &mut MultiApp, id, _| toggle_id(&mut s.selected, id));
+        if let Some(close) = s.close_on_choose {
+            cb = cb.close_on_choose(close);
+        }
+        if s.use_on_remove {
+            cb = cb.on_remove(|s: &mut MultiApp, id, _| {
+                s.selected.retain(|x| x != id);
+                s.removed.push(id.to_owned());
+            });
+        }
+        let trigger = cb.build(&mut layer);
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+
+    let app = MultiApp {
+        combo: ComboboxState::default(),
+        options: vec![
+            ComboboxOption::new("fast", "Fast"),
+            ComboboxOption::new("retired", "Retired").disabled(true),
+            ComboboxOption::new("smart", "Smart"),
+            ComboboxOption::new("mini", "Mini Fast"),
+        ],
+        selected: Vec::new(),
+        close_on_choose: None,
+        use_on_remove: false,
+        removed: Vec::new(),
+    };
+
+    let mut rt = Runtime::new(app, view, (400.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Open popover via trigger click.
+    click_el(&mut rt, "tags-value-trigger");
+    assert!(rt.state.combo.is_open());
+
+    // Listbox is marked multiselectable and options expose unselected state initially.
+    let tree = rt.accessibility_json();
+    let lb = find_a11y(&tree, "tags-listbox").expect("listbox");
+    assert!(has_state(lb, "multiselectable"), "listbox must be multiselectable: {lb}");
+    assert!(has_state(find_a11y(&tree, "tags-option-fast").unwrap(), "unselected"));
+    assert!(!has_state(find_a11y(&tree, "tags-option-fast").unwrap(), "selected"));
+
+    // Type filter "fa", press Enter on "fast" -> stays open, keeps filter & highlight, selects "fast".
+    press(&mut rt, Key::Text("fa".into()), Mods::default());
+    press(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.combo.is_open(), "multi-select Enter must keep popover open");
+    assert_eq!(rt.state.combo.search().text, "fa", "search filter must be preserved");
+    assert_eq!(rt.state.selected, vec!["fast"]);
+
+    // Move Down to "mini" and press Enter -> stays open, keeps filter & active highlight, selects both.
+    press(&mut rt, Key::Down, Mods::default());
+    assert_eq!(rt.state.combo.active(), Some("mini"));
+    press(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.combo.is_open());
+    assert_eq!(rt.state.combo.search().text, "fa");
+    assert_eq!(rt.state.combo.active(), Some("mini"));
+    assert_eq!(rt.state.selected, vec!["fast", "mini"]);
+
+    // Verify ARIA selected states on both rows, chips in trigger, and trigger value.
+    let tree = rt.accessibility_json();
+    assert!(has_state(find_a11y(&tree, "tags-option-fast").unwrap(), "selected"));
+    assert!(has_state(find_a11y(&tree, "tags-option-mini").unwrap(), "selected"));
+    let trig = find_a11y(&tree, "tags-value-trigger").expect("trigger");
+    assert_eq!(trig["value"], "Fast, Mini Fast");
+    let remove_fast = find_a11y(&tree, "tags-chip-remove-fast").expect("remove fast button");
+    assert_eq!(remove_fast["role"], "button");
+    assert_eq!(remove_fast["name"], "Remove Fast");
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("tags-chip-fast")));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("tags-chip-mini")));
+
+    // Pointer click on "fast" toggles it OFF while staying open, preserving filter and search focus.
+    click_el(&mut rt, "tags-option-fast");
+    assert!(rt.state.combo.is_open());
+    assert!(rt.state.combo.search().focused);
+    assert_eq!(rt.state.combo.search().text, "fa");
+    assert_eq!(rt.state.selected, vec!["mini"]);
+    let tree = rt.accessibility_json();
+    assert!(has_state(find_a11y(&tree, "tags-option-fast").unwrap(), "unselected"));
+    assert!(has_state(find_a11y(&tree, "tags-option-mini").unwrap(), "selected"));
+
+    // Backspace deletes search characters first without removing chips.
+    press(&mut rt, Key::Backspace, Mods::default());
+    assert_eq!(rt.state.combo.search().text, "f");
+    assert_eq!(rt.state.selected, vec!["mini"]);
+    press(&mut rt, Key::Backspace, Mods::default());
+    assert_eq!(rt.state.combo.search().text, "");
+    assert_eq!(rt.state.selected, vec!["mini"]);
+
+    // Backspace on empty search removes the last selected chip while keeping popover open.
+    press(&mut rt, Key::Backspace, Mods::default());
+    assert!(rt.state.combo.is_open());
+    assert!(rt.state.selected.is_empty());
+
+    // Select two items, enable explicit on_remove, close with Escape, and remove chip by button.
+    rt.update(|s, _| {
+        s.selected = vec!["fast".into(), "smart".into()];
+        s.use_on_remove = true;
+    });
+    rt.frame(0.0);
+    press(&mut rt, Key::Escape, Mods::default());
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(!rt.state.combo.is_open());
+
+    click_el(&mut rt, "tags-chip-remove-fast");
+    assert!(!rt.state.combo.is_open(), "chip remove click must not toggle popover open");
+    assert_eq!(rt.state.selected, vec!["smart"]);
+    assert_eq!(rt.state.removed, vec!["fast"]);
+
+    // Explicit close_on_choose(true) closes multi-select on Enter.
+    rt.update(|s, _| s.close_on_choose = Some(true));
+    rt.frame(0.0);
+    click_el(&mut rt, "tags-value-trigger");
+    assert!(rt.state.combo.is_open());
+    press(&mut rt, Key::Enter, Mods::default());
+    assert!(!rt.state.combo.is_open());
+}
+
+#[test]
+fn combobox_active_index_and_hover_ignore_out_of_bounds_indices() {
+    let opts = vec![
+        ComboboxOption::new("dis", "Disabled").disabled(true),
+        ComboboxOption::new("ok", "Enabled"),
+    ];
+    let mut state = ComboboxState::default();
+    state.step(ComboboxEvent::Toggle { current: Some("ok") });
+
+    assert_eq!(state.active_index(&opts, &[99, usize::MAX, 0, 1]), Some(1));
+    assert_eq!(state.active_index(&opts, &[2, usize::MAX]), None);
+    state.step(ComboboxEvent::Highlight { id: "missing".into(), reveal: false });
+    assert_eq!(state.active_index(&opts, &[5, 0, 1]), Some(1));
+
+    on_combobox_option_hover(&mut state, &opts, &[1, 99], 5);
+    assert_eq!(state.active(), Some("missing"));
+    on_combobox_option_hover(&mut state, &opts, &[1, 99], 1);
+    assert_eq!(state.active(), Some("missing"));
+    on_combobox_option_hover(&mut state, &opts, &[1, 99], 0);
+    assert_eq!(state.active(), Some("ok"));
 }

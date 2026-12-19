@@ -1,10 +1,18 @@
 //! Shared atomic no-clobber publication of explicitly selected export files.
 use std::io::{self, Write};
 
-#[derive(Debug)]
-pub enum ExportPublication {
-    Durable,
-    PublishedDurabilityUnconfirmed(String),
+pub use crate::portable::PublicationDurability as ExportPublication;
+
+#[test]
+fn export_preserves_a_destination_created_during_preflight() {
+    let dir = std::env::temp_dir().join(format!("export-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("export.json");
+    let result = publish_with_preflight(&path, b"ours", 64, || std::fs::write(&path, b"theirs"));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 pub fn publish(
@@ -16,7 +24,7 @@ pub fn publish(
 }
 
 /// Publishes only fully written and synced bytes, never replacing an existing path.
-/// Hard-link publication is intentionally required; unsupported filesystems fail closed.
+/// Uses a write-through move on Windows and hard-link publication elsewhere.
 pub fn publish_with_preflight(
     path: &std::path::Path,
     bytes: &[u8],
@@ -69,31 +77,12 @@ pub fn publish_with_preflight(
         .and_then(|_| file.sync_all())
         .and_then(|_| before_publish());
     drop(file);
-    let publication = prepublish.and_then(|_| std::fs::hard_link(&temp, path));
-    if let Err(error) = publication {
-        return match std::fs::remove_file(&temp) {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(io::Error::other(format!(
-                "export not published ({error}); private staging cleanup failed at {}: {cleanup}",
-                temp.display()
-            ))),
-        };
-    }
-    let mut warnings = Vec::new();
-    if let Err(error) = std::fs::remove_file(&temp) {
-        warnings.push(format!(
-            "private staging cleanup failed at {}: {error}",
+    let publication = prepublish.and_then(|_| crate::portable::file_publication::publish_staged(&temp, path, false));
+    publication.or_else(|error| match std::fs::remove_file(&temp) {
+        Ok(()) => Err(error),
+        Err(cleanup) => Err(io::Error::other(format!(
+            "export not published ({error}); private staging cleanup failed at {}: {cleanup}",
             temp.display()
-        ));
-    }
-    if let Err(error) = std::fs::File::open(parent).and_then(|directory| directory.sync_all()) {
-        warnings.push(format!("directory sync unavailable: {error}"));
-    }
-    if warnings.is_empty() {
-        Ok(ExportPublication::Durable)
-    } else {
-        Ok(ExportPublication::PublishedDurabilityUnconfirmed(
-            warnings.join("; "),
-        ))
-    }
+        ))),
+    })
 }

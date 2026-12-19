@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use parley::PositionedLayoutItem;
+use crate::text::PositionedItem;
 
 use crate::color::{hex, srgb_encode};
 use crate::render::{Gpu, NO_CLIP, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
@@ -228,10 +228,17 @@ pub fn system_mono_path() -> Option<PathBuf> {
 fn text_system() -> Result<TextSystem, String> {
     let mut fonts: Vec<&'static [u8]> = Vec::new();
     for path in font_paths() {
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = std::fs::read(&path).map_err(|e| path_error(&path, &e))?;
         fonts.push(Box::leak(bytes.into_boxed_slice()));
     }
     Ok(TextSystem::new(&fonts, ("Inter", "Inter")))
+}
+
+/// `"<path>: <detail>"`, outlined off the loaders' success paths.
+#[cold]
+#[inline(never)]
+fn path_error(path: &Path, detail: &dyn std::fmt::Display) -> String {
+    format!("{}: {detail}", path.display())
 }
 
 fn style(case: &Case) -> TextStyle {
@@ -246,7 +253,7 @@ fn positions(text: &mut TextSystem, case: &Case, scale: f32) -> Vec<(u32, f32, f
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+            let PositionedItem::GlyphRun(run) = item else { continue };
             let baseline = (origin[1] + run.baseline()).round();
             let mut rel = run.offset();
             for g in run.glyphs() {
@@ -277,7 +284,7 @@ pub fn available(set: Set) -> Result<(), String> {
 }
 
 /// The layout the CoreText references are drawn from, for `scripts/coretext-reference.swift`.
-pub fn export(set: Set, scale: f32) -> Result<serde_json::Value, String> {
+pub fn export(set: Set, scale: f32) -> Result<rune_json::Value, String> {
     let mut text = text_system()?;
     let [regular, bold] = font_paths().map(|p| p.display().to_string());
     let system = system_font_path().map(|p| p.display().to_string());
@@ -290,18 +297,18 @@ pub fn export(set: Set, scale: f32) -> Result<serde_json::Value, String> {
     }
     let mut rows = Vec::new();
     for case in cases(set) {
-        let glyphs: Vec<_> = positions(&mut text, &case, scale).into_iter().map(|(id, x, y)| serde_json::json!([id, x, y])).collect();
-        rows.push(serde_json::json!({
-            "name": case.name, "font": case.font(), "size": case.size, "weight": case.weight, "opsz": case.size, "glyphs": glyphs,
+        let glyphs: Vec<_> = positions(&mut text, &case, scale).into_iter().map(|(id, x, y)| rune_json::json!([id, x, y])).collect();
+        rows.push(rune_json::json!({
+            "name": &case.name, "font": case.font(), "size": case.size, "weight": case.weight, "opsz": case.size, "glyphs": glyphs,
         }));
     }
     let sheets: Vec<_> = [Reference::Smoothed, Reference::Unsmoothed]
         .iter()
-        .flat_map(|r| r.pairs().iter().map(move |p| serde_json::json!({
+        .flat_map(|r| r.pairs().iter().map(move |p| rune_json::json!({
             "file": format!("{}{}-{scale}x.png", r.prefix(), p.name), "smooth": *r == Reference::Smoothed, "fg": p.fg, "bg": p.bg,
         })))
         .collect();
-    Ok(serde_json::json!({
+    Ok(rune_json::json!({
         "scale": scale,
         "width": (SHEET_WIDTH * scale) as u32,
         "height": (sheet_height(set) * scale) as u32,
@@ -315,7 +322,7 @@ pub fn export(set: Set, scale: f32) -> Result<serde_json::Value, String> {
 /// it differs from the one in `layout.txt`.
 pub fn layout_digest(set: Set, scale: f32) -> Result<String, String> {
     let mut text = text_system()?;
-    let mut h = blake3::Hasher::new();
+    let mut h = rune_core::blake3::Hasher::new();
     for case in cases(set) {
         for (id, x, y) in positions(&mut text, &case, scale) {
             h.update(&id.to_le_bytes());
@@ -323,7 +330,7 @@ pub fn layout_digest(set: Set, scale: f32) -> Result<String, String> {
             h.update(&y.to_le_bytes());
         }
     }
-    Ok(h.finalize().to_hex()[..16].to_string())
+    Ok(h.finalize().to_hex()[..16].to_owned())
 }
 
 /// `layout.txt`'s contents for the current layout of `set`.
@@ -353,18 +360,14 @@ impl Image {
     }
 
     pub fn read_png(path: &Path) -> Result<Image, String> {
-        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-        let mut buf = vec![0; reader.output_buffer_size().ok_or("png too large")?];
-        let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
-        let channels = info.color_type.samples();
-        let rgb = buf[..info.buffer_size()]
-            .chunks_exact(channels)
-            .flat_map(|p| if channels >= 3 { [p[0], p[1], p[2]] } else { [p[0]; 3] })
-            .collect();
-        Ok(Image { width: info.width, height: info.height, rgb })
+        let bytes = std::fs::read(path).map_err(|e| path_error(path, &e))?;
+        let decoded = rune_codecs::png::decode_rgba8(&bytes, rune_codecs::DecodeLimits::default())
+            .map_err(|e| e.to_string())?;
+        let mut rgb = Vec::with_capacity((decoded.pixels.len() / 4) * 3);
+        for &[r, g, b, _] in decoded.pixels.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+        Ok(Image { width: decoded.info.width, height: decoded.info.height, rgb })
     }
 
     pub fn write_png(&self, path: &Path) -> std::io::Result<()> {
@@ -374,14 +377,15 @@ impl Image {
 
     /// The green channel as a greyscale PNG, compressed hard: how the reference sheets are kept.
     pub fn write_green_png(&self, path: &Path) -> Result<(), String> {
-        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), self.width, self.height);
-        enc.set_color(png::ColorType::Grayscale);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::High);
-        enc.set_filter(png::Filter::Adaptive);
         let green: Vec<u8> = self.rgb.as_chunks::<3>().0.iter().map(|p| p[1]).collect();
-        enc.write_header().and_then(|mut w| w.write_image_data(&green)).map_err(|e| e.to_string())
+        let opts = rune_codecs::png::EncodeOptions {
+            compression: 9,
+            filter: rune_codecs::png::FilterStrategy::Adaptive,
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        let bytes = rune_codecs::png::encode_gray8_with_options(self.width, self.height, &green, &opts)
+            .map_err(|e| e.to_string())?;
+        std::fs::write(path, bytes).map_err(|e| path_error(path, &e))
     }
 }
 
@@ -540,7 +544,7 @@ impl Options {
     }
     pub fn smoothing(&self) -> FontSmoothing { self.smoothing.unwrap_or_default() }
     pub fn srgb_blend(&self) -> bool { self.srgb_blend.unwrap_or(true) }
-    pub fn reference(&self) -> Reference { self.reference.unwrap_or(Reference::for_mode(self.smoothing())) }
+    pub fn reference(&self) -> Reference { self.reference.unwrap_or_else(|| Reference::for_mode(self.smoothing())) }
 }
 
 /// Every case of every pair at every scale. Errs when the set can't be compared here

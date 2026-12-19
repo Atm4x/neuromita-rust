@@ -133,7 +133,7 @@ pub fn dedup_deps(deps: &mut Vec<RecordedDep>) {
             let id = deps[read].id;
             if let Some(prev) = deps[..write].iter().position(|d| d.id == id) {
                 if deps[read].rev > deps[prev].rev {
-                    deps[prev] = deps[read].clone();
+                    deps.swap(prev, read);
                 }
             } else {
                 if write != read {
@@ -147,18 +147,26 @@ pub fn dedup_deps(deps: &mut Vec<RecordedDep>) {
     }
     let mut seen: crate::HashMap<u64, usize> =
         crate::HashMap::with_capacity_and_hasher(deps.len(), Default::default());
-    let mut out: Vec<RecordedDep> = Vec::with_capacity(deps.len());
-    for dep in deps.drain(..) {
-        if let Some(&idx) = seen.get(&dep.id) {
-            if dep.rev > out[idx].rev {
-                out[idx] = dep;
+    let mut write = 0usize;
+    for read in 0..deps.len() {
+        // Single probe per dependency: `entry` replaces the `get` + `insert` pair on first reads.
+        match seen.entry(deps[read].id) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let prev = *e.get();
+                if deps[read].rev > deps[prev].rev {
+                    deps.swap(prev, read);
+                }
             }
-        } else {
-            seen.insert(dep.id, out.len());
-            out.push(dep);
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(write);
+                if write != read {
+                    deps.swap(write, read);
+                }
+                write += 1;
+            }
         }
     }
-    *deps = out;
+    deps.truncate(write);
 }
 
 /// Whether every recorded pull-validated selector dependency still holds at its recorded revision,

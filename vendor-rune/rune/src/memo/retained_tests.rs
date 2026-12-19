@@ -393,7 +393,12 @@ fn handler_retained_only_and_worker_token_wake_splice_without_root_view() {
     assert_eq!(root_views.load(Ordering::Relaxed), 1);
 
     // Click handler inside the retained region uses `Tx::retained_only`.
-    rt.click("inc-btn");
+    // Send pointer events directly instead of `Runtime::click`, which calls `settle_all()`
+    // (dirtying the root view for a full rebuild before delivering the click).
+    let (x, y) = rt.find("inc-btn").expect("inc-btn must be laid out");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
     assert_eq!(root_views.load(Ordering::Relaxed), 1);
     assert_eq!(rt.retained_stats().splices, 1);
@@ -809,7 +814,7 @@ fn identical_focus_exit_and_rewind_frames_vs_full_rebuild() {
 
     // Focusing a node INSIDE the dirty region automatically falls back to full rebuild, matching control.
     let (mut rt_in_iso, views_in_iso) = make();
-    let (mut rt_in_full, _) = make();
+    let (mut rt_in_full, views_in_full) = make();
     rt_in_iso.update(|_, tx| tx.focus("badge-a", true));
     rt_in_full.update(|_, tx| tx.focus("badge-a", true));
     rt_in_iso.frame(1.0 / 60.0);
@@ -827,7 +832,10 @@ fn identical_focus_exit_and_rewind_frames_vs_full_rebuild() {
     });
     rt_in_iso.frame(1.0 / 60.0);
     rt_in_full.frame(1.0 / 60.0);
-    assert_eq!(views_in_iso.load(Ordering::Relaxed), before + 1);
+    // Full fallback rebuild + `settle_reads_and_focus` re-measure after focus rescue activates
+    // `composer`'s `.on_edit` (`edit.focused = true`), matching control `rt_in_full`.
+    assert_eq!(views_in_iso.load(Ordering::Relaxed), before + 2);
+    assert_eq!(views_in_iso.load(Ordering::Relaxed), views_in_full.load(Ordering::Relaxed));
     assert_eq!(
         rt_in_iso.retained_stats().last_fallback,
         Some(RetainedFallbackReason::FocusOrIme)
@@ -861,10 +869,10 @@ fn verify_view(s: &VerifyState, cx: &mut Cx<VerifyState>) -> El {
 
 #[test]
 fn provided_scope_explicit_debug_verify_and_hot_struct_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 192);
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
 
     let root_views = Arc::new(AtomicUsize::new(0));
     let region_builds = Arc::new(AtomicUsize::new(0));
@@ -919,4 +927,49 @@ fn provided_scope_explicit_debug_verify_and_hot_struct_sizes() {
     assert_eq!(warnings.len(), 1, "expected 1 stale warning, got {warnings:?}");
     #[cfg(not(debug_assertions))]
     assert!(warnings.is_empty());
+}
+
+#[test]
+fn retained_region_reading_a11y_active_splices_without_fallback_and_rebuilds_on_toggle() {
+    struct S { tick: u32, read_a11y: bool, region: RetainedRegion, root_views: Arc<AtomicUsize> }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        col().size(220.0, 40.0).child(el().key("host").size(220.0, 40.0).retained(&s.region, |s: &S, cx| {
+            let label = if s.read_a11y { format!("{}:{}", s.tick, cx.a11y_active()) } else { format!("{}:skip", s.tick) };
+            text(label).key("a11y-label")
+        }))
+    }
+
+    let root_views = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::new(
+        S { tick: 0, read_a11y: false, region: RetainedRegion::new(), root_views: Arc::clone(&root_views) },
+        view,
+        (220.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.core().commit.a11y_view(), None);
+    let label = |rt: &Runtime<S>| find_el(&rt.elements(), "a11y-label").and_then(|e| e.text.as_deref()).map(str::to_owned);
+
+    // First retained splice calls `cx.a11y_active()`: splices without fallback and records `Some(false)`.
+    rt.update_retained(|s, tx| { s.tick = 1; s.read_a11y = true; tx.instant(); s.region.invalidate(); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((root_views.load(Ordering::Relaxed), rt.retained_stats().splices, rt.retained_stats().fallbacks), (1, 1, 0));
+    assert_eq!((rt.core().commit.a11y_view(), label(&rt).as_deref()), (Some(false), Some("1:false")));
+
+    // Activating a11y invalidates via `a11y_view_changed()`, rebuilding so the region observes `true`.
+    rt.core_mut().a11y_activate("Window");
+    rt.frame(1.0 / 60.0);
+    assert_eq!((root_views.load(Ordering::Relaxed), rt.core().commit.a11y_view(), label(&rt).as_deref()), (2, Some(true), Some("1:true")));
+
+    // Subsequent retained splice while a11y stays active splices cleanly with `cx.a11y_active() == true`.
+    rt.update_retained(|s, tx| { s.tick = 2; tx.instant(); s.region.invalidate(); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((root_views.load(Ordering::Relaxed), rt.retained_stats().splices, rt.retained_stats().fallbacks), (2, 2, 0));
+    assert_eq!(label(&rt).as_deref(), Some("2:true"));
+
+    // Deactivating a11y invalidates again and returns the region to `false`.
+    rt.core_mut().a11y_deactivate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!((root_views.load(Ordering::Relaxed), rt.core().commit.a11y_view(), label(&rt).as_deref()), (3, Some(false), Some("2:false")));
 }

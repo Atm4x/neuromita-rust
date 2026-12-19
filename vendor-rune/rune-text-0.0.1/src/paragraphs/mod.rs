@@ -19,20 +19,61 @@ use crate::Block;
 use crate::{Direction, Flow, TextInput};
 
 #[cfg(test)]
+mod blank_tests;
+#[cfg(test)]
 mod certified_tests;
+#[cfg(test)]
+mod classified_splice_tests;
+mod fallback_retain;
+#[cfg(test)]
+mod fallback_retain_tests;
+#[cfg(test)]
+mod fill_reuse_tests;
+#[cfg(test)]
+mod fixed_wrap_evict_tests;
 mod flow;
-mod keying;
+pub(crate) mod keying;
 mod layout;
 mod lazy;
 #[cfg(test)]
+mod lazy_burst_tests;
+#[cfg(test)]
+mod lazy_splice_tests;
+#[cfg(test)]
+mod nowrap_tests;
+#[cfg(test)]
+mod piece_tests;
+#[cfg(test)]
+mod prop_wrap_evict_tests;
+#[cfg(test)]
+mod rebreak_transfer_tests;
+#[cfg(test)]
+mod rebreak_waiting_tests;
+#[cfg(test)]
+mod reflow_keys_tests;
+#[cfg(test)]
+mod settled_cost_tests;
+#[cfg(test)]
+mod settled_ime_tests;
+mod splice;
+#[cfg(test)]
+mod splice_tests;
+#[cfg(test)]
 mod tests;
 mod types;
+#[cfg(test)]
+mod waiting_flow_tests;
 
-use keying::{Found, Keyed, Runs, count_newlines, flow_of, key_paragraphs, next_line_start, reuse_keys, with_isolates};
+use keying::{EditHint, Found, Keyed, ReuseBounds, Runs, count_newlines, flow_of, key_paragraphs, lookup_edit_hint, next_line_start, with_isolates};
+#[cfg(test)]
+use keying::reuse_bounds;
 pub(crate) use keying::LineScan;
 pub use keying::{common_end, common_start};
 pub use lazy::AsciiLine;
-pub(crate) use lazy::Lazy;
+pub(crate) use lazy::{
+    AsciiFastBreak, FixedWrapCfg, Lazy, scan_printable_or_tab, scan_printable_or_tab_mask,
+};
+pub(crate) use types::Top2Width;
 pub use types::*;
 use types::{inside, move_line_columns, no_wrap_ranges_in, pills_in, span_boxes_in, spans_in};
 
@@ -42,7 +83,7 @@ const ISOLATE: usize = 3;
 const PARAGRAPHS: u64 = 0x3c6e_f372_fe94_f82b;
 /// More new paragraphs than this in one layout (a long paste) shape only those near the edit;
 /// the others wait (`Lazy`).
-const LAZY_MIN: usize = 64;
+const LAZY_MIN: usize = 8;
 /// How many paragraphs before an edit's end a long paste shapes at once (a field's lines above
 /// its caret, which follows the paste's end), and after its start.
 const EAGER_END: usize = 24;

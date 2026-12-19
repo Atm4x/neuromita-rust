@@ -6,29 +6,28 @@
 
 #![allow(unsafe_code)]
 
-use super::super::MediaStream;
+mod dmabuf;
+mod element;
+
+pub(super) use element::GstElementRef;
+
 use super::abi::{
-    G_TYPE_BOOLEAN, G_TYPE_DOUBLE, G_TYPE_INT, G_TYPE_STRING, GError, GST_APP_STREAM_TYPE_RANDOM_ACCESS,
-    GST_FORMAT_TIME, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_DURATION_CHANGED,
-    GST_MESSAGE_EOS, GST_MESSAGE_ERROR, GST_SEEK_FLAG_ACCURATE, GST_SEEK_FLAG_FLUSH,
-    GST_SEEK_FLAG_KEY_UNIT, GST_SEEK_TYPE_NONE, GST_SEEK_TYPE_SET, GST_STREAM_TYPE_AUDIO, GValue,
-    GstApi, GstBuffer, GstMapInfo, GstMessage, GstState, GstStateChange, GstVideoMeta,
-    has_property, take_gerror,
+    GError, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_DURATION_CHANGED, GST_MESSAGE_EOS,
+    GST_MESSAGE_ERROR, GST_STREAM_TYPE_AUDIO, GstApi, GstBuffer, GstMapInfo, GstMessage,
+    take_gerror,
 };
 use super::caps::{
-    GstPixelFormat, NegotiatedCaps, PlaneLayout, default_plane_layouts, parse_colorimetry,
-    parse_framerate, unpack_video_frame,
+    DmabufFallbackAction, DrmFormatCaps, GstPixelFormat, NegotiatedCaps, PlaneLayout,
+    classify_dmabuf_fallback, default_plane_layouts, parse_colorimetry, parse_drm_format_caps,
+    parse_framerate, unpack_video_frame, unpack_video_frame_pooled,
 };
-use super::state::{format_gst_error, format_missing_element_error, gst_ns_to_secs};
+use super::lifecycle::DmabufLifecycle;
+use super::pool::{PlaneBufferPool, PooledByteFrame};
+use super::state::{DecodedFrame, format_gst_error, gst_ns_to_secs};
 use crate::native_surface::ByteFrame;
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-// Chunk bounds for `appsrc` reads.
-const APPSRC_DEFAULT_CHUNK: usize = 64 * 1024;
-const APPSRC_MAX_CHUNK: usize = 256 * 1024;
 
 /// High-level bus event parsed from a popped `GstMessage`.
 #[derive(Debug)]
@@ -39,434 +38,6 @@ pub(super) enum BusEvent {
     DurationChanged,
     StreamCollection { has_audio: bool },
     Other,
-}
-
-/// Owned, sunk reference to a `GstElement` (always released with `gst_object_unref` on `Drop`).
-pub(super) struct GstElementRef {
-    api: GstApi,
-    ptr: *mut c_void,
-}
-
-// SAFETY: GStreamer elements are internally thread-safe refcounted GObjects; each `GstElementRef`
-// is exclusively driven by a single worker or headless thread at a time.
-unsafe impl Send for GstElementRef {}
-
-impl Drop for GstElementRef {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` is an owned, sunk `GstElement*` reference.
-            unsafe { (self.api.gst_object_unref)(self.ptr) };
-            self.ptr = ptr::null_mut();
-        }
-    }
-}
-
-impl GstElementRef {
-    /// Creates an element by factory name and immediately sinks its floating reference.
-    pub(super) fn make(api: GstApi, factory: &CStr) -> Result<Self, String> {
-        // SAFETY: `factory` is NUL-terminated; `name` NULL asks GStreamer to pick a unique name.
-        let raw = unsafe { (api.gst_element_factory_make)(factory.as_ptr(), ptr::null()) };
-        if raw.is_null() {
-            return Err(format_missing_element_error(&factory.to_string_lossy()));
-        }
-        // SAFETY: `raw` is a freshly created `GstElement` with a floating reference; sinking it
-        // transfers a single strong reference to `GstElementRef`.
-        let sunk = unsafe { (api.gst_object_ref_sink)(raw) };
-        Ok(Self { api, ptr: sunk })
-    }
-
-    pub(super) fn set_state(&self, state: GstState) -> GstStateChange {
-        // SAFETY: `self.ptr` is a live `GstElement*`.
-        let ret = unsafe { (self.api.gst_element_set_state)(self.ptr, state as c_int) };
-        GstStateChange::from_raw(ret)
-    }
-
-    pub(super) fn set_null(&self) {
-        let _state = self.set_state(GstState::Null);
-    }
-
-    pub(super) fn set_bool_prop(&self, name: &CStr, value: bool) {
-        let mut gval = GValue::zeroed();
-        // SAFETY: `gval` is initialized as `G_TYPE_BOOLEAN` and unset after `g_object_set_property`.
-        unsafe {
-            (self.api.g_value_init)(&mut gval, G_TYPE_BOOLEAN);
-            (self.api.g_value_set_boolean)(&mut gval, c_int::from(value));
-            (self.api.g_object_set_property)(self.ptr, name.as_ptr(), &gval);
-            (self.api.g_value_unset)(&mut gval);
-        }
-    }
-
-    pub(super) fn set_double_prop(&self, name: &CStr, value: f64) {
-        let mut gval = GValue::zeroed();
-        // SAFETY: `gval` is initialized as `G_TYPE_DOUBLE` and unset after `g_object_set_property`.
-        unsafe {
-            (self.api.g_value_init)(&mut gval, G_TYPE_DOUBLE);
-            (self.api.g_value_set_double)(&mut gval, value);
-            (self.api.g_object_set_property)(self.ptr, name.as_ptr(), &gval);
-            (self.api.g_value_unset)(&mut gval);
-        }
-    }
-
-    pub(super) fn set_string_prop(&self, name: &CStr, value: &CStr) {
-        let mut gval = GValue::zeroed();
-        // SAFETY: `gval` is initialized as `G_TYPE_STRING`, copies `value`, and is unset afterward.
-        unsafe {
-            (self.api.g_value_init)(&mut gval, G_TYPE_STRING);
-            (self.api.g_value_set_string)(&mut gval, value.as_ptr());
-            (self.api.g_object_set_property)(self.ptr, name.as_ptr(), &gval);
-            (self.api.g_value_unset)(&mut gval);
-        }
-    }
-
-    pub(super) fn set_element_prop(&self, name: &CStr, child: &GstElementRef) {
-        let mut gval = GValue::zeroed();
-        // SAFETY: `gst_element_get_type` returns `GST_TYPE_ELEMENT`; `g_value_set_object` refs
-        // `child.ptr`, `g_object_set_property` assigns it, and `g_value_unset` releases `gval`.
-        unsafe {
-            let elem_type = (self.api.gst_element_get_type)();
-            (self.api.g_value_init)(&mut gval, elem_type);
-            (self.api.g_value_set_object)(&mut gval, child.ptr);
-            (self.api.g_object_set_property)(self.ptr, name.as_ptr(), &gval);
-            (self.api.g_value_unset)(&mut gval);
-        }
-    }
-
-    pub(super) fn set_arg(&self, name: &CStr, value: &CStr) {
-        // SAFETY: `self.ptr` is a live `GstElement*` and both strings are NUL-terminated.
-        unsafe { (self.api.gst_util_set_object_arg)(self.ptr, name.as_ptr(), value.as_ptr()) };
-    }
-
-    pub(super) fn get_int_prop(&self, name: &CStr) -> Option<i32> {
-        if !has_property(self.api, self.ptr, name) {
-            return None;
-        }
-        let mut gval = GValue::zeroed();
-        // SAFETY: property existence was verified above; `gval` is initialized to `G_TYPE_INT`.
-        let value = unsafe {
-            (self.api.g_value_init)(&mut gval, G_TYPE_INT);
-            (self.api.g_object_get_property)(self.ptr, name.as_ptr(), &mut gval);
-            let v = (self.api.g_value_get_int)(&gval);
-            (self.api.g_value_unset)(&mut gval);
-            v
-        };
-        Some(value)
-    }
-
-    pub(super) fn seek(&self, rate: f64, at_ns: i64, exact: bool) -> bool {
-        let flags = GST_SEEK_FLAG_FLUSH
-            | if exact { GST_SEEK_FLAG_ACCURATE } else { GST_SEEK_FLAG_KEY_UNIT };
-        // SAFETY: `self.ptr` is a live `GstElement*`.
-        let ok = unsafe {
-            (self.api.gst_element_seek)(
-                self.ptr,
-                rate,
-                GST_FORMAT_TIME,
-                flags,
-                GST_SEEK_TYPE_SET,
-                at_ns.max(0),
-                GST_SEEK_TYPE_NONE,
-                -1,
-            )
-        };
-        ok != 0
-    }
-
-    pub(super) fn query_duration_ns(&self) -> Option<i64> {
-        let mut dur: i64 = -1;
-        // SAFETY: `self.ptr` is a live `GstElement*` and `dur` is a valid out-pointer.
-        let ok = unsafe { (self.api.gst_element_query_duration)(self.ptr, GST_FORMAT_TIME, &mut dur) };
-        (ok != 0 && dur >= 0).then_some(dur)
-    }
-
-    pub(super) fn query_position_ns(&self) -> Option<i64> {
-        let mut pos: i64 = -1;
-        // SAFETY: `self.ptr` is a live `GstElement*` and `pos` is a valid out-pointer.
-        let ok = unsafe { (self.api.gst_element_query_position)(self.ptr, GST_FORMAT_TIME, &mut pos) };
-        (ok != 0 && pos >= 0).then_some(pos)
-    }
-
-    pub(super) fn bus(&self) -> Option<GstBusRef> {
-        // SAFETY: `gst_element_get_bus` returns a new strong reference to the pipeline's bus.
-        let ptr = unsafe { (self.api.gst_element_get_bus)(self.ptr) };
-        (!ptr.is_null()).then_some(GstBusRef { api: self.api, ptr })
-    }
-
-    pub(super) fn appsink_configure(&self, caps: &GstCapsRef, sync: bool, drop: bool, max_buffers: u32) {
-        // SAFETY: `self.ptr` is a live `GstAppSink` element and `caps.ptr` is a live `GstCaps`.
-        unsafe {
-            (self.api.gst_app_sink_set_caps)(self.ptr, caps.ptr.cast_const());
-            (self.api.gst_app_sink_set_drop)(self.ptr, c_int::from(drop));
-            (self.api.gst_app_sink_set_max_buffers)(self.ptr, max_buffers as c_uint);
-            (self.api.gst_app_sink_set_emit_signals)(self.ptr, 0);
-        }
-        self.set_bool_prop(c"sync", sync);
-    }
-
-    pub(super) fn appsink_try_pull_sample(&self, timeout_ns: u64) -> Option<GstSampleRef> {
-        // SAFETY: `self.ptr` is a live `GstAppSink`; returned sample (if non-null) is transfer-full.
-        let ptr = unsafe { (self.api.gst_app_sink_try_pull_sample)(self.ptr, timeout_ns) };
-        (!ptr.is_null()).then_some(GstSampleRef { api: self.api, ptr })
-    }
-
-    pub(super) fn appsink_try_pull_preroll(&self, timeout_ns: u64) -> Option<GstSampleRef> {
-        // SAFETY: `self.ptr` is a live `GstAppSink`; returned sample (if non-null) is transfer-full.
-        let ptr = unsafe { (self.api.gst_app_sink_try_pull_preroll)(self.ptr, timeout_ns) };
-        (!ptr.is_null()).then_some(GstSampleRef { api: self.api, ptr })
-    }
-
-    /// Connects `playbin3`/`playbin`'s `source-setup` signal to attach custom HTTP headers to any
-    /// source element exposing an `extra-headers` property (such as `souphttpsrc`).
-    pub(super) fn connect_source_setup_headers(&self, headers: Vec<(String, String)>) {
-        if headers.is_empty() {
-            return;
-        }
-        let ctx = Box::into_raw(Box::new(HeadersSetupCtx { api: self.api, headers }));
-        let handler: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-            on_source_setup_headers;
-        let destroy: unsafe extern "C" fn(*mut c_void, *mut c_void) = drop_boxed::<HeadersSetupCtx>;
-        // SAFETY: `self.ptr` is a live `playbin`/`playbin3`; `destroy` frees `ctx` on finalize.
-        let id = unsafe {
-            (self.api.g_signal_connect_data)(
-                self.ptr,
-                c"source-setup".as_ptr(),
-                handler as *const c_void,
-                ctx.cast::<c_void>(),
-                destroy as *const c_void,
-                0,
-            )
-        };
-        if id == 0 {
-            // SAFETY: signal connection failed so GLib will not invoke `drop_boxed`.
-            drop(unsafe { Box::from_raw(ctx) });
-        }
-    }
-
-    /// Connects `playbin3`/`playbin`'s `source-setup` signal to feed an in-memory [`MediaStream`]
-    /// through GStreamer's `appsrc` (`appsrc://`).
-    pub(super) fn connect_source_setup_stream(&self, stream: MediaStream) {
-        let ctx = Box::into_raw(Box::new(StreamSetupCtx { api: self.api, stream }));
-        let handler: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-            on_source_setup_stream;
-        let destroy: unsafe extern "C" fn(*mut c_void, *mut c_void) = drop_boxed::<StreamSetupCtx>;
-        // SAFETY: `self.ptr` is a live `playbin`/`playbin3`; `destroy` frees `ctx` on finalize.
-        let id = unsafe {
-            (self.api.g_signal_connect_data)(
-                self.ptr,
-                c"source-setup".as_ptr(),
-                handler as *const c_void,
-                ctx.cast::<c_void>(),
-                destroy as *const c_void,
-                0,
-            )
-        };
-        if id == 0 {
-            // SAFETY: signal connection failed so GLib will not invoke `drop_boxed`.
-            drop(unsafe { Box::from_raw(ctx) });
-        }
-    }
-}
-
-struct HeadersSetupCtx {
-    api: GstApi,
-    headers: Vec<(String, String)>,
-}
-
-struct StreamSetupCtx {
-    api: GstApi,
-    stream: MediaStream,
-}
-
-struct AppSrcFeedCtx {
-    api: GstApi,
-    stream: MediaStream,
-    offset: AtomicU64,
-}
-
-unsafe extern "C" fn drop_boxed<T>(data: *mut c_void, _closure: *mut c_void) {
-    if !data.is_null() {
-        // SAFETY: `data` was allocated with `Box::into_raw` and GLib calls `GClosureNotify` once.
-        drop(unsafe { Box::from_raw(data.cast::<T>()) });
-    }
-}
-
-unsafe extern "C" fn on_source_setup_headers(
-    _playbin: *mut c_void,
-    source: *mut c_void,
-    user_data: *mut c_void,
-) {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if source.is_null() || user_data.is_null() {
-            return;
-        }
-        // SAFETY: `user_data` points to a live `HeadersSetupCtx` owned by the signal closure.
-        let ctx = unsafe { &*user_data.cast::<HeadersSetupCtx>() };
-        if !has_property(ctx.api, source, c"extra-headers") {
-            return;
-        }
-        // SAFETY: populates a `GstStructure` with validated header strings, assigns `extra-headers`,
-        // then frees the structure and unsets `GValue`.
-        unsafe {
-            let st = (ctx.api.gst_structure_new_empty)(c"extra-headers".as_ptr());
-            if st.is_null() {
-                return;
-            }
-            for (name, value) in &ctx.headers {
-                let (Ok(c_name), Ok(c_val)) = (CString::new(name.trim()), CString::new(value.as_str()))
-                else {
-                    continue;
-                };
-                let mut gval = GValue::zeroed();
-                (ctx.api.g_value_init)(&mut gval, G_TYPE_STRING);
-                (ctx.api.g_value_set_string)(&mut gval, c_val.as_ptr());
-                (ctx.api.gst_structure_set_value)(st, c_name.as_ptr(), &gval);
-                (ctx.api.g_value_unset)(&mut gval);
-            }
-            let mut boxed = GValue::zeroed();
-            let st_type = (ctx.api.gst_structure_get_type)();
-            (ctx.api.g_value_init)(&mut boxed, st_type);
-            (ctx.api.g_value_set_boxed)(&mut boxed, st.cast_const());
-            (ctx.api.g_object_set_property)(source, c"extra-headers".as_ptr(), &boxed);
-            (ctx.api.g_value_unset)(&mut boxed);
-            (ctx.api.gst_structure_free)(st);
-        }
-    }))
-    .ok();
-}
-
-unsafe extern "C" fn on_source_setup_stream(
-    _playbin: *mut c_void,
-    source: *mut c_void,
-    user_data: *mut c_void,
-) {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if source.is_null() || user_data.is_null() {
-            return;
-        }
-        // SAFETY: `user_data` points to a live `StreamSetupCtx` owned by the signal closure.
-        let ctx = unsafe { &*user_data.cast::<StreamSetupCtx>() };
-        let len = i64::try_from(ctx.stream.len()).unwrap_or(-1);
-        // SAFETY: `source` is the `appsrc` element created by `playbin` for `appsrc://`.
-        unsafe {
-            (ctx.api.gst_app_src_set_size)(source, len);
-            (ctx.api.gst_app_src_set_stream_type)(source, GST_APP_STREAM_TYPE_RANDOM_ACCESS);
-            (ctx.api.gst_util_set_object_arg)(source, c"format".as_ptr(), c"bytes".as_ptr());
-        }
-        let feed = Arc::new(AppSrcFeedCtx {
-            api: ctx.api,
-            stream: ctx.stream.clone(),
-            offset: AtomicU64::new(0),
-        });
-        let destroy_feed: unsafe extern "C" fn(*mut c_void, *mut c_void) =
-            drop_boxed::<Arc<AppSrcFeedCtx>>;
-        let need_ptr = Box::into_raw(Box::new(Arc::clone(&feed)));
-        let need_handler: unsafe extern "C" fn(*mut c_void, c_uint, *mut c_void) =
-            on_appsrc_need_data;
-        // SAFETY: connects `need-data` on `source`; `destroy_feed` frees `need_ptr` on destroy.
-        let need_id = unsafe {
-            (ctx.api.g_signal_connect_data)(
-                source,
-                c"need-data".as_ptr(),
-                need_handler as *const c_void,
-                need_ptr.cast::<c_void>(),
-                destroy_feed as *const c_void,
-                0,
-            )
-        };
-        if need_id == 0 {
-            // SAFETY: connection failed; reclaim `need_ptr`.
-            drop(unsafe { Box::from_raw(need_ptr) });
-        }
-        let seek_ptr = Box::into_raw(Box::new(feed));
-        let seek_handler: unsafe extern "C" fn(*mut c_void, u64, *mut c_void) -> c_int =
-            on_appsrc_seek_data;
-        // SAFETY: connects `seek-data` on `source`; `destroy_feed` frees `seek_ptr` on destroy.
-        let seek_id = unsafe {
-            (ctx.api.g_signal_connect_data)(
-                source,
-                c"seek-data".as_ptr(),
-                seek_handler as *const c_void,
-                seek_ptr.cast::<c_void>(),
-                destroy_feed as *const c_void,
-                0,
-            )
-        };
-        if seek_id == 0 {
-            // SAFETY: connection failed; reclaim `seek_ptr`.
-            drop(unsafe { Box::from_raw(seek_ptr) });
-        }
-    }))
-    .ok();
-}
-
-unsafe extern "C" fn on_appsrc_need_data(
-    appsrc: *mut c_void,
-    length: c_uint,
-    user_data: *mut c_void,
-) {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if appsrc.is_null() || user_data.is_null() {
-            return;
-        }
-        // SAFETY: `user_data` points to a live `Arc<AppSrcFeedCtx>` owned by the signal closure.
-        let ctx = unsafe { &*user_data.cast::<Arc<AppSrcFeedCtx>>() };
-        let total = ctx.stream.len();
-        let pos = ctx.offset.load(Ordering::Acquire);
-        if pos >= total {
-            // SAFETY: `appsrc` is a live `GstAppSrc*`.
-            let _flow = unsafe { (ctx.api.gst_app_src_end_of_stream)(appsrc) };
-            return;
-        }
-        let want = if length == 0 {
-            APPSRC_DEFAULT_CHUNK
-        } else {
-            (length as usize).clamp(4096, APPSRC_MAX_CHUNK)
-        };
-        let remaining = usize::try_from(total - pos).unwrap_or(APPSRC_MAX_CHUNK);
-        let mut buf = vec![0u8; want.min(remaining)];
-        let read = match ctx.stream.read_at(pos, &mut buf) {
-            Ok(n) if n > 0 => n.min(buf.len()),
-            _ => {
-                // SAFETY: `appsrc` is a live `GstAppSrc*`.
-                let _flow = unsafe { (ctx.api.gst_app_src_end_of_stream)(appsrc) };
-                return;
-            }
-        };
-        // SAFETY: `read <= buf.len()`; allocates a `GstBuffer` of `read` bytes, fills it from
-        // `buf[..read]`, and transfers ownership to `gst_app_src_push_buffer` (which unrefs the
-        // buffer even on non-OK flow returns).
-        unsafe {
-            let gst_buf = (ctx.api.gst_buffer_new_allocate)(ptr::null_mut(), read, ptr::null_mut());
-            if gst_buf.is_null() {
-                let _flow = (ctx.api.gst_app_src_end_of_stream)(appsrc);
-                return;
-            }
-            let _filled = (ctx.api.gst_buffer_fill)(gst_buf, 0, buf.as_ptr().cast::<c_void>(), read);
-            ctx.offset.store(pos.saturating_add(read as u64), Ordering::Release);
-            let _flow = (ctx.api.gst_app_src_push_buffer)(appsrc, gst_buf);
-        }
-    }))
-    .ok();
-}
-
-unsafe extern "C" fn on_appsrc_seek_data(
-    _appsrc: *mut c_void,
-    offset: u64,
-    user_data: *mut c_void,
-) -> c_int {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if user_data.is_null() {
-            return 0;
-        }
-        // SAFETY: `user_data` points to a live `Arc<AppSrcFeedCtx>` owned by the signal closure.
-        let ctx = unsafe { &*user_data.cast::<Arc<AppSrcFeedCtx>>() };
-        if offset <= ctx.stream.len() {
-            ctx.offset.store(offset, Ordering::Release);
-            1
-        } else {
-            0
-        }
-    }))
-    .unwrap_or(0)
 }
 
 /// Owned reference to a `GstBus`.
@@ -489,6 +60,13 @@ impl Drop for GstBusRef {
 }
 
 impl GstBusRef {
+    pub(super) fn set_flushing(&self, flushing: bool) {
+        if let Some(set_flushing) = self.api.gst_bus_set_flushing {
+            // SAFETY: `self.ptr` is a live `GstBus*`.
+            unsafe { set_flushing(self.ptr, c_int::from(flushing)) };
+        }
+    }
+
     pub(super) fn pop(&self) -> Option<BusEvent> {
         // SAFETY: `self.ptr` is a live `GstBus*`; returned message (if non-null) is transfer-full.
         let msg = unsafe { (self.api.gst_bus_pop)(self.ptr) };
@@ -617,6 +195,11 @@ pub(super) struct GstSampleRef {
     ptr: *mut c_void,
 }
 
+// SAFETY: `GstSample` is a `GstMiniObject` with atomic reference counting; unreffing it from
+// another thread (such as Rune's dmabuf read-completion callback) safely returns its `GstBuffer`
+// to the upstream `GstBufferPool`.
+unsafe impl Send for GstSampleRef {}
+
 impl Drop for GstSampleRef {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
@@ -627,10 +210,85 @@ impl Drop for GstSampleRef {
     }
 }
 
+/// Result of unpacking a live `appsink` `GstSampleRef`.
+pub(super) enum SampleUnpack {
+    /// Successfully unpacked a zero-copy `Dmabuf` or CPU `ByteFrame`.
+    Frame { frame: DecodedFrame, caps: NegotiatedCaps, pts: Option<f64> },
+    /// The sample carried invalid/unsupported `DMA_DRM` caps or a non-linear (tiled/compressed)
+    /// dmabuf whose extraction failed. The caller must downgrade `appsink` to system-memory
+    /// `VIDEO_APPSINK_CAPS`, trigger upstream `GST_EVENT_RECONFIGURE`, and skip this frame without
+    /// failing playback.
+    DowngradeDmabufAndSkip,
+}
+
+enum ParsedSampleCaps {
+    Ready {
+        caps: NegotiatedCaps,
+        drm: Option<DrmFormatCaps>,
+        has_dmabuf: bool,
+        format_name: String,
+    },
+    DowngradeDmabufAndSkip,
+}
+
 impl GstSampleRef {
-    /// Extracts the decoded video frame, negotiated caps, and optional presentation timestamp
-    /// (in seconds) from this `GstSample`.
+    /// Extracts the decoded video frame as a zero-copy `Dmabuf` when the sample carries valid
+    /// dmabuf planes matching `allowed_formats`, retaining `self` inside `Dmabuf::on_read` via
+    /// `lifecycle` so GPU read timeouts/shutdowns quarantine the sample until `GST_STATE_NULL` and
+    /// deferred Vulkan import failures trigger seamless system-memory downgrade.
+    ///
+    /// Never maps tiled/compressed dmabufs linearly on CPU and never fails fatally on invalid or
+    /// unsupported `DMA_DRM` caps: both return [`SampleUnpack::DowngradeDmabufAndSkip`].
+    pub(super) fn unpack_frame(
+        self,
+        allowed_formats: &[(u32, u64)],
+        lifecycle: &Arc<DmabufLifecycle<Self>>,
+        plane_pool: &PlaneBufferPool,
+    ) -> Result<SampleUnpack, String> {
+        let (caps_ptr, buf_ptr) = self.caps_and_buffer()?;
+        let ParsedSampleCaps::Ready { caps, drm, has_dmabuf, format_name } =
+            parse_caps(self.api, caps_ptr)?
+        else {
+            return Ok(SampleUnpack::DowngradeDmabufAndSkip);
+        };
+        // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
+        let pts = gst_ns_to_secs(unsafe { (*buf_ptr.cast::<GstBuffer>()).pts });
+
+        if let Some(drm) = drm
+            && !allowed_formats.is_empty()
+            && let Some(dmabuf) =
+                dmabuf::try_extract_dmabuf(self.api, buf_ptr, &caps, drm, allowed_formats)
+        {
+            plane_pool.on_external_frame();
+            let lc = Arc::clone(lifecycle);
+            let dmabuf = dmabuf.on_read(move |result| lc.handle_read_result(self, &result));
+            return Ok(SampleUnpack::Frame { frame: DecodedFrame::Dmabuf(dmabuf), caps, pts });
+        }
+
+        if classify_dmabuf_fallback(has_dmabuf, &format_name, drm)
+            == DmabufFallbackAction::DowngradeAndSkip
+        {
+            return Ok(SampleUnpack::DowngradeDmabufAndSkip);
+        }
+
+        let frame = unpack_mapped_bytes_pooled(self.api, buf_ptr, &caps, plane_pool)?;
+        Ok(SampleUnpack::Frame { frame: DecodedFrame::PooledBytes(frame), caps, pts })
+    }
+
+    /// Extracts the decoded video frame into CPU system memory (`ByteFrame`), used by headless
+    /// `StillDecoder`.
     pub(super) fn unpack(&self) -> Result<(ByteFrame, NegotiatedCaps, Option<f64>), String> {
+        let (caps_ptr, buf_ptr) = self.caps_and_buffer()?;
+        let ParsedSampleCaps::Ready { caps, .. } = parse_caps(self.api, caps_ptr)? else {
+            return Err("unexpected DMA_DRM caps on headless CPU decoder".into());
+        };
+        // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
+        let pts = gst_ns_to_secs(unsafe { (*buf_ptr.cast::<GstBuffer>()).pts });
+        let frame = unpack_mapped_bytes(self.api, buf_ptr, &caps)?;
+        Ok((frame, caps, pts))
+    }
+
+    fn caps_and_buffer(&self) -> Result<(*const c_void, *mut c_void), String> {
         // SAFETY: `self.ptr` is a live `GstSample*`; caps and buffer are borrowed (transfer-none).
         let (caps_ptr, buf_ptr) = unsafe {
             (
@@ -644,43 +302,80 @@ impl GstSampleRef {
         if buf_ptr.is_null() {
             return Err("GStreamer video sample has no buffer".into());
         }
-
-        let caps = parse_caps(self.api, caps_ptr.cast_const())?;
-        // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
-        let pts = gst_ns_to_secs(unsafe { (*buf_ptr.cast::<GstBuffer>()).pts });
-
-        let mut map_info = GstMapInfo::zeroed();
-        // SAFETY: `buf_ptr` is a live `GstBuffer*` and `map_info` is zero-initialized.
-        if unsafe { (self.api.gst_buffer_map)(buf_ptr, &mut map_info, GST_MAP_READ) } == 0 {
-            return Err("failed to map GStreamer video buffer for reading".into());
-        }
-
-        struct UnmapGuard {
-            api: GstApi,
-            buf: *mut c_void,
-            info: GstMapInfo,
-        }
-        impl Drop for UnmapGuard {
-            fn drop(&mut self) {
-                // SAFETY: `self.buf` was successfully mapped into `self.info` above.
-                unsafe { (self.api.gst_buffer_unmap)(self.buf, &mut self.info) };
-            }
-        }
-        let guard = UnmapGuard { api: self.api, buf: buf_ptr, info: map_info };
-
-        if guard.info.data.is_null() || guard.info.size == 0 {
-            return Err("mapped GStreamer video buffer is empty".into());
-        }
-        // SAFETY: `gst_buffer_map` guarantees `data` is valid for `size` readable bytes until
-        // `guard` drops.
-        let data = unsafe { std::slice::from_raw_parts(guard.info.data, guard.info.size) };
-        let (planes, n_planes) = read_plane_layouts(self.api, buf_ptr, &caps, data.len())?;
-        let frame = unpack_video_frame(&caps, data, &planes[..n_planes])?;
-        Ok((frame, caps, pts))
+        Ok((caps_ptr.cast_const(), buf_ptr))
     }
 }
 
-fn parse_caps(api: GstApi, caps_ptr: *const c_void) -> Result<NegotiatedCaps, String> {
+fn with_mapped_bytes<T>(
+    api: GstApi,
+    buf_ptr: *mut c_void,
+    caps: &NegotiatedCaps,
+    f: impl FnOnce(&[u8], &[PlaneLayout]) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut map_info = GstMapInfo::zeroed();
+    // SAFETY: `buf_ptr` is a live `GstBuffer*` and `map_info` is zero-initialized.
+    if unsafe { (api.gst_buffer_map)(buf_ptr, &mut map_info, GST_MAP_READ) } == 0 {
+        return Err("failed to map GStreamer video buffer for reading".into());
+    }
+
+    struct UnmapGuard {
+        api: GstApi,
+        buf: *mut c_void,
+        info: GstMapInfo,
+    }
+    impl Drop for UnmapGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.buf` was successfully mapped into `self.info` above.
+            unsafe { (self.api.gst_buffer_unmap)(self.buf, &mut self.info) };
+        }
+    }
+    let guard = UnmapGuard { api, buf: buf_ptr, info: map_info };
+
+    if guard.info.data.is_null() || guard.info.size == 0 {
+        return Err("mapped GStreamer video buffer is empty".into());
+    }
+    // SAFETY: `gst_buffer_map` guarantees `data` is valid for `size` readable bytes until
+    // `guard` drops.
+    let data = unsafe { std::slice::from_raw_parts(guard.info.data, guard.info.size) };
+    let (planes, n_planes) = read_plane_layouts(api, buf_ptr, caps, data.len())?;
+    f(data, &planes[..n_planes])
+}
+
+fn unpack_mapped_bytes(
+    api: GstApi,
+    buf_ptr: *mut c_void,
+    caps: &NegotiatedCaps,
+) -> Result<ByteFrame, String> {
+    with_mapped_bytes(api, buf_ptr, caps, |data, planes| unpack_video_frame(caps, data, planes))
+}
+
+fn unpack_mapped_bytes_pooled(
+    api: GstApi,
+    buf_ptr: *mut c_void,
+    caps: &NegotiatedCaps,
+    pool: &PlaneBufferPool,
+) -> Result<PooledByteFrame, String> {
+    with_mapped_bytes(api, buf_ptr, caps, |data, planes| {
+        unpack_video_frame_pooled(caps, data, planes, pool)
+    })
+}
+
+fn caps_has_dmabuf_feature(api: GstApi, caps_ptr: *const c_void) -> bool {
+    let (Some(get_features), Some(contains)) =
+        (api.gst_caps_get_features, api.gst_caps_features_contains)
+    else {
+        return false;
+    };
+    // SAFETY: `caps_ptr` is a live `GstCaps*` with size > 0; returned pointer is borrowed.
+    let features = unsafe { get_features(caps_ptr, 0) };
+    if features.is_null() {
+        return false;
+    }
+    // SAFETY: `features` is non-null and feature name is NUL-terminated.
+    unsafe { contains(features, c"memory:DMABuf".as_ptr()) != 0 }
+}
+
+fn parse_caps(api: GstApi, caps_ptr: *const c_void) -> Result<ParsedSampleCaps, String> {
     // SAFETY: `caps_ptr` is a live `GstCaps*`.
     if unsafe { (api.gst_caps_get_size)(caps_ptr) } == 0 {
         return Err("GStreamer video caps are empty".into());
@@ -707,9 +402,31 @@ fn parse_caps(api: GstApi, caps_ptr: *const c_void) -> Result<NegotiatedCaps, St
         return Err("GStreamer video caps missing pixel format".into());
     }
     // SAFETY: `fmt_ptr` is non-null and NUL-terminated.
-    let fmt_name = unsafe { CStr::from_ptr(fmt_ptr) }.to_string_lossy();
-    let format = GstPixelFormat::parse(&fmt_name)
-        .ok_or_else(|| format!("unsupported GStreamer video format '{fmt_name}'"))?;
+    let fmt_name = unsafe { CStr::from_ptr(fmt_ptr) }.to_string_lossy().into_owned();
+
+    let has_dmabuf = caps_has_dmabuf_feature(api, caps_ptr);
+    // SAFETY: `st` is a live `GstStructure*`; returned `drm-format` string is borrowed if non-null.
+    let drm_ptr = unsafe { (api.gst_structure_get_string)(st, c"drm-format".as_ptr()) };
+    let drm_name = if drm_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `drm_ptr` is non-null and NUL-terminated.
+        Some(unsafe { CStr::from_ptr(drm_ptr) }.to_string_lossy())
+    };
+    let drm = if has_dmabuf { parse_drm_format_caps(&fmt_name, drm_name.as_deref()) } else { None };
+    if has_dmabuf && fmt_name.trim() == "DMA_DRM" && drm.is_none() {
+        // Invalid modifier (e.g. `DRM_FORMAT_MOD_INVALID`) or unsupported DRM fourcc: downgrade
+        // `appsink` to system-memory caps cleanly instead of failing the player fatally.
+        return Ok(ParsedSampleCaps::DowngradeDmabufAndSkip);
+    }
+    let format = match drm {
+        Some(d) => match GstPixelFormat::from_drm_fourcc(d.fourcc) {
+            Some(fmt) => fmt,
+            None => return Ok(ParsedSampleCaps::DowngradeDmabufAndSkip),
+        },
+        None => GstPixelFormat::parse(&fmt_name)
+            .ok_or_else(|| format!("unsupported GStreamer video format '{fmt_name}'"))?,
+    };
 
     let (mut fps_num, mut fps_den): (c_int, c_int) = (0, 1);
     // SAFETY: `st` is a live `GstStructure*`.
@@ -728,13 +445,18 @@ fn parse_caps(api: GstApi, caps_ptr: *const c_void) -> Result<NegotiatedCaps, St
     };
     let (full_range, color) = parse_colorimetry(colorimetry.as_deref(), format);
 
-    Ok(NegotiatedCaps {
-        width: w as u32,
-        height: h as u32,
-        format,
-        full_range,
-        color,
-        frame_duration,
+    Ok(ParsedSampleCaps::Ready {
+        caps: NegotiatedCaps {
+            width: w as u32,
+            height: h as u32,
+            format,
+            full_range,
+            color,
+            frame_duration,
+        },
+        drm,
+        has_dmabuf,
+        format_name: fmt_name,
     })
 }
 
@@ -744,20 +466,7 @@ fn read_plane_layouts(
     caps: &NegotiatedCaps,
     buf_len: usize,
 ) -> Result<([PlaneLayout; 2], usize), String> {
-    let Some(video_meta_api_get_type) = api.gst_video_meta_api_get_type else {
-        return default_plane_layouts(caps, buf_len);
-    };
-    // SAFETY: `gst_video_meta_api_get_type` returns `GST_VIDEO_META_API_TYPE`, and `buf_ptr` is
-    // a live `GstBuffer*`; `gst_buffer_get_meta` returns NULL or a borrowed `GstVideoMeta*`
-    // whose first field is `GstMeta`.
-    let meta = unsafe {
-        let api_type = video_meta_api_get_type();
-        if api_type == 0 {
-            ptr::null_mut()
-        } else {
-            (api.gst_buffer_get_meta)(buf_ptr, api_type).cast::<GstVideoMeta>()
-        }
-    };
+    let meta = dmabuf::buffer_get_video_meta(api, buf_ptr);
     if meta.is_null() {
         return default_plane_layouts(caps, buf_len);
     }
@@ -765,8 +474,11 @@ fn read_plane_layouts(
     let (n_planes, offsets, strides) =
         unsafe { ((*meta).n_planes as usize, (*meta).offset, (*meta).stride) };
     let expected = match caps.format {
-        GstPixelFormat::Nv12 => 2,
-        GstPixelFormat::Bgra | GstPixelFormat::Rgba => 1,
+        GstPixelFormat::Nv12 | GstPixelFormat::P010 => 2,
+        GstPixelFormat::Bgra
+        | GstPixelFormat::Bgrx
+        | GstPixelFormat::Rgba
+        | GstPixelFormat::Rgbx => 1,
     };
     if n_planes < expected {
         return default_plane_layouts(caps, buf_len);

@@ -38,7 +38,7 @@ fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
         .iter()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let left = n.target[0] + n.inset[0];
+    let left = n.target[0] + rt.core().tree.tables.node_inset(n)[0];
     if byte == 0 {
         return left + 0.5;
     }
@@ -47,7 +47,7 @@ fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
     let max_x = flow
         .range_boxes(0, byte, true)
         .into_iter()
-        .map(|(bb, _)| bb.x1 as f32 / scale)
+        .map(|(bb, _)| bb.x1 / scale)
         .fold(0.0f32, f32::max);
     left + max_x
 }
@@ -267,7 +267,7 @@ fn clear_bare_click_cancel_focus_flag_off_and_unmount_release_and_relayout() {
 
     // 3. Cancelled gesture before drag releases immediately.
     rt.update(|s, _| s.value = "1234".into());
-    rt.frame(0.0);
+    rt.frame(1.0);
     let y = mid_y(&rt, "counter");
     let x0 = byte_x(&rt, "counter", 0);
     rt.pointer_move(x0, y);
@@ -282,7 +282,7 @@ fn clear_bare_click_cancel_focus_flag_off_and_unmount_release_and_relayout() {
 
     // 4. Programmatic `Tx::clear_text_selection()` reveals latest value in one frame.
     rt.update(|s, _| s.value = "1234".into());
-    rt.frame(0.0);
+    rt.frame(1.0);
     let y = mid_y(&rt, "counter");
     let x0 = byte_x(&rt, "counter", 0);
     let x2 = byte_x(&rt, "counter", 2);
@@ -584,9 +584,8 @@ fn live_text_live_text_reflow_and_memo_freeze_and_unfreeze_cleanly() {
                         .live_text_reflow(&s.reflow),
                 ),
             )
-            .child(memo("memo_counter", mv.clone(), move || {
+            .child(memo("memo_lbl", mv.clone(), move || {
                 text(mv.clone())
-                    .key("memo_lbl")
                     .font(style())
                     .selectable(true)
                     .freeze_while_selected(true)
@@ -672,7 +671,7 @@ fn live_text_live_text_reflow_and_memo_freeze_and_unfreeze_cleanly() {
 }
 #[test]
 fn container_subtree_opt_in_child_opt_out_and_text_input_untouched() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
 
     struct SubtreeState {

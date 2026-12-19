@@ -18,7 +18,7 @@ impl SessionTimeline {
         context_epoch: u64,
         changed: &BTreeMap<String, Value>,
     ) -> Result<(), TimelineError> {
-        crate::character::projection::validate_character_variables(changed)
+        crate::timeline::character_projection::validate_character_variables(changed)
             .map_err(TimelineError::Invalid)?;
         self.assert_selection(selection)?;
         if self.anchor() != anchor

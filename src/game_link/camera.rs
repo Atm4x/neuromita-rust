@@ -9,12 +9,13 @@ use uuid::Uuid;
 
 use crate::{
     identity::{CharacterId, EventId},
-    vision::{self, ImageInput, Perspective, Trigger, VisualSource, MAX_CAPTURE_BYTES, MAX_CAPTURE_FRAMES},
+    vision::{ImageInput, Perspective, Trigger, VisualSource, MAX_CAPTURE_BYTES, MAX_CAPTURE_FRAMES},
     settings::GameCameraSettings,
     timeline::{
         camera_observation::{CameraFrame, CameraMode, CameraObservation},
         selection::TimelineAdmission,
         storage::assets::TimelineAssetStore,
+        visual_assets,
     },
 };
 
@@ -117,7 +118,7 @@ impl Upload {
             }
         }
         let inputs = self.bytes.iter().map(|bytes| ImageInput { media_type: "image/jpeg", bytes }).collect::<Vec<_>>();
-        let prepared = vision::prepare(assets, VisualSource::MitaCamera, Perspective::Character, Trigger::OnDemand, &inputs)
+        let prepared = visual_assets::prepare(assets, VisualSource::MitaCamera, Perspective::Character, Trigger::OnDemand, &inputs)
             .map_err(|error| error.to_string())?;
         let frames = prepared.assets.into_iter().zip(self.descriptor.frames).map(|(asset, descriptor)| {
             CameraFrame { captured_at_unix_ms: descriptor.captured_at_unix_ms, asset }

@@ -52,9 +52,9 @@ pub struct ClipboardWrite {
     secret: Option<Arc<Unwritten>>,
     /// A decoded image or `Pixels` handle to copy, encoded as PNG where the write is carried out.
     pub(super) image: Option<PendingImage>,
-    /// Straight-alpha sRGB RGBA8 retained beside the encoded PNG so Windows (`CF_DIBV5`) and
-    /// Linux (`arboard`) write without decoding the PNG back to pixels.
-    #[cfg(any(target_os = "windows", x11))]
+    /// Straight-alpha sRGB RGBA8 retained beside the encoded PNG so Windows (`CF_DIBV5`)
+    /// writes without decoding the PNG back to pixels.
+    #[cfg(target_os = "windows")]
     pub(super) encoded_rgba: Option<(u32, u32, Arc<[u8]>)>,
     pub(super) stamp: Option<WriteStamp>,
     copy_image_id: Option<u64>,
@@ -69,7 +69,7 @@ impl ClipboardWrite {
             clear_after: None,
             secret: None,
             image: None,
-            #[cfg(any(target_os = "windows", x11))]
+            #[cfg(target_os = "windows")]
             encoded_rgba: None,
             stamp: None,
             copy_image_id: None,
@@ -167,6 +167,19 @@ impl ClipboardWrite {
         self.copy_image_id
     }
 
+    /// Monotonic completion identifier for clipboard writes that registered a result callback
+    /// (`Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, `Tx::copy_image_then`,
+    /// and their `*_erased` variants), passed back to `Runtime::complete_copy` once the host
+    /// finishes or rejects the write.
+    ///
+    /// Returns `None` for fire-and-forget writes (`Tx::copy`, `Tx::copy_rich`, `Tx::copy_image`,
+    /// `Tx::copy_formats`, `Tx::copy_secret`, or built-in field copy) that registered no
+    /// completion callback.
+    #[inline]
+    pub fn id(&self) -> Option<u64> {
+        self.copy_image_id
+    }
+
     #[doc(hidden)]
     pub fn attach_copy_reply(&mut self, reply: CopyReply) {
         self.copy_reply = Some(reply);
@@ -219,7 +232,7 @@ impl ClipboardWrite {
             return Err(CopyImageError::TooLarge);
         }
         let png = ClipboardImage::from_png(png_bytes).ok_or(CopyImageError::TooLarge)?;
-        #[cfg(any(target_os = "windows", x11))]
+        #[cfg(target_os = "windows")]
         {
             self.encoded_rgba = Some((w, h, Arc::from(rgba)));
         }
@@ -236,7 +249,7 @@ impl ClipboardWrite {
             clear_after: Some(clear_after),
             secret: Some(Arc::new(Unwritten(slot.clone()))),
             image: None,
-            #[cfg(any(target_os = "windows", x11))]
+            #[cfg(target_os = "windows")]
             encoded_rgba: None,
             stamp: None,
             copy_image_id: None,
@@ -253,6 +266,12 @@ impl ClipboardWrite {
 
     pub fn is_secret(&self) -> bool {
         self.clear_after.is_some()
+    }
+
+    /// Whether this queued secret write has been cancelled (for example via
+    /// [`SecretCopy::clear_now`]) before reaching the clipboard backend.
+    pub fn is_cancelled(&self) -> bool {
+        self.slot().is_some_and(|s| s.cancelled())
     }
 
     #[doc(hidden)]

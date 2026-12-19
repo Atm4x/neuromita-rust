@@ -5,7 +5,7 @@
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::JNIEnv;
+use rune_core::android_ffi::JNIEnv;
 
 use crate::platform::android::machine::Event;
 use crate::platform::android::selection::{self, HandleKind, Presentation};
@@ -67,7 +67,7 @@ fn dispatch_selection_jni(env: *mut JNIEnv, make_event: impl FnOnce(&Host) -> Op
     HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return };
-        if host.state.destroyed { return; }
+        if host.state.is_inactive() { return; }
         let Some(ev) = make_event(host) else { return };
         let (apply, frame) = step_selection(host, ev);
         needs_frame = frame;

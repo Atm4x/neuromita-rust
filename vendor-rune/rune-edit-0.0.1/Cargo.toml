@@ -23,35 +23,31 @@ description = "Single and rich text-field editing, undo history, IME composition
 readme = false
 license = "MIT"
 
+[features]
+default = ["json"]
+json = ["dep:rune-json"]
+
 [lib]
 name = "rune_edit"
 path = "src/lib.rs"
-
-[dependencies.parley]
-version = "0.12"
-features = ["std"]
-default-features = false
 
 [dependencies.rune-core]
 path = '..\rune-core'
 default-features = false
 
-[dependencies.rune-text]
-path = '..\rune-text'
-default-features = false
+[dependencies.rune-json]
+path = '..\rune-json'
+optional = true
 
-[dependencies.serde_json]
-version = "1"
-
-[dependencies.unicode-segmentation]
-version = "1.13"
-
-[dependencies.zeroize]
-version = "1.8"
+[dependencies.rune-text-types]
+path = '..\rune-text-types'
 
 [dev-dependencies.rune-text]
 path = '..\rune-text'
-features = ["embedded-fonts"]
+features = [
+    "embedded-fonts",
+    "text-full",
+]
 default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
@@ -92,3 +88,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

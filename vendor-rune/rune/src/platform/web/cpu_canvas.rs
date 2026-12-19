@@ -1,40 +1,42 @@
 //! A page's frames painted on the CPU (`render::cpu_boot`), from the module's first frame until
 //! WebGPU takes over, and for good where it never does. The painter keeps a BGRA buffer of the
 //! frame it painted last and says which rectangles changed; those go to a 2D canvas under the
-//! GPU's, swizzled to RGBA into a reusable JS-heap `ImageData` and uploaded in one
-//! `putImageData(imageData, 0, 0, dx, dy, dw, dh)` call per dirty rectangle (`cpu_canvas.js`).
-//! The GPU's canvas lies over it, see-through until the GPU's first frame is done (`web.rs`),
-//! and takes the page's input all along.
+//! GPU's, swizzled to RGBA into a bounded `<= 256`-row reusable JS-heap `ImageData` strip and
+//! uploaded in horizontal `putImageData(imageData, 0, dstY, x0, 0, rw, chunkH)` slices
+//! (`cpu_canvas.js`). The GPU's canvas lies over it, see-through until the GPU's first frame is
+//! done (`web.rs`), and takes the page's input all along.
 
 use std::cell::Cell;
 
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
 
 use super::web_math::cpu_canvas::{
-    NeedsGpuLogMask, WebCpuNeedsGpuAction, classify_cpu_needs_gpu, dirty_rect_row_slice,
+    CPU_IMAGE_STRIP_MAX_ROWS, CpuBackingCap, CpuBackingPrep, CpuGiveBackOutcome, NeedsGpuLogMask,
+    WebCpuNeedsGpuAction, check_in_place_2d_context, classify_cpu_needs_gpu,
+    cpu_backing_scale_for_size, cpu_effective_native_size, cpu_strip_height, dirty_rect_strip_slices,
+    plan_cpu_backing_prep_with_dom, plan_cpu_give_back, swizzle_bgra_strip_to_rgba,
 };
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 use crate::runtime::RuntimeCore;
 
 #[wasm_bindgen(module = "/src/platform/web/cpu_canvas.js")]
 extern "C" {
-    #[wasm_bindgen(catch, js_name = putCpuRect)]
-    fn put_cpu_rect(
+    #[wasm_bindgen(catch, js_name = putRgbaStrip)]
+    fn put_rgba_strip(
         ctx: &web_sys::CanvasRenderingContext2d,
         image: &web_sys::ImageData,
-        bgra_rows: &[u8],
-        canvas_width: u32,
+        rgba_bytes: &[u8],
         x0: u32,
-        y0: u32,
+        dst_y: u32,
         rw: u32,
-        rh: u32,
-        measure: bool,
-        transparent: bool,
-    ) -> Result<f64, JsValue>;
+        chunk_h: u32,
+    ) -> Result<bool, JsValue>;
 }
 
 pub(super) struct CpuCanvas {
-    over: web_sys::HtmlCanvasElement,
+    /// Overlay GPU canvas this 2D canvas sits beneath (`CpuCanvas::under`), or `None` when
+    /// painting directly onto the host's own inline `<canvas>` (`CpuCanvas::on`).
+    over: Option<web_sys::HtmlCanvasElement>,
     canvas: web_sys::HtmlCanvasElement,
     ctx: web_sys::CanvasRenderingContext2d,
     painter: CpuPainter,
@@ -42,17 +44,28 @@ pub(super) struct CpuCanvas {
     /// The frame painted last, `size.0 * 4` bytes a row, B, G, R, A.
     buffer: Vec<u8>,
     size: (u32, u32),
-    /// Reusable full-canvas `ImageData` in the page's own memory: an `ImageData` backed directly
-    /// by WASM linear memory takes Chromium tens of milliseconds to put, whereas uploading dirty
-    /// rectangles through a JS-heap `ImageData` with `putImageData(image, 0, 0, x0, y0, rw, rh)`
-    /// avoids per-scanline WASM<->JS crossings and keeps WASM linear memory free of a duplicate
-    /// RGBA framebuffer.
+    /// Effective device-pixel ratio used for the most recently painted `buffer`.
+    scale: f32,
+    /// Backing resolution cap tier (`Boot` while `PendingGpu`, `Permanent` on `CpuOnly` or
+    /// fallback/recovery, `Native` when scaled backing is disabled).
+    cap: CpuBackingCap,
+    /// Reusable Wasm-side RGBA strip scratch (`<= w * min(h, 256) * 4` bytes), swizzled from
+    /// `self.buffer` before calling `put_rgba_strip` so Wasm memory growth never invalidates JS views.
+    rgba_strip: Vec<u8>,
+    /// Reusable bounded `w x min(h, 256)` `ImageData` strip in the page's own memory: an
+    /// `ImageData` backed directly by WASM linear memory takes Chromium tens of milliseconds to
+    /// put, whereas uploading dirty rectangles in `<= 256`-row horizontal slices through a
+    /// bounded JS-heap strip avoids per-scanline WASM<->JS crossings and bounds JS heap to
+    /// `<= 1.26 MiB` at `1290 px` width instead of a `13.76 MiB` full-viewport `ImageData`.
     image: Option<web_sys::ImageData>,
     /// Whether the last painted frame used `Scene::degraded(true)` fallback mode (so hand-over
     /// drift counting skips comparing deliberately degraded CPU pixels against the GPU frame).
     last_degraded: bool,
     /// Once-per-reason console warning mask for `NeedsGpu` degradation or hold events.
     logged_needs_gpu: NeedsGpuLogMask,
+    /// True when the previous CPU frame composited one or more `NativeSurface` draws onto `ctx`.
+    #[cfg(all(target_os = "unknown", feature = "web-video"))]
+    had_surfaces: bool,
 }
 
 /// What a CPU frame cost, for a page that asks (`globalThis.__runeCpuFrames`, an array a
@@ -77,7 +90,58 @@ thread_local! {
     static STATS: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
+fn create_2d_context(
+    canvas: &web_sys::HtmlCanvasElement,
+    transparent: bool,
+) -> Option<web_sys::CanvasRenderingContext2d> {
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(&options, &"alpha".into(), &JsValue::from_bool(transparent)).ok();
+    let ctx: web_sys::CanvasRenderingContext2d = canvas
+        .get_context_with_context_options("2d", &options)
+        .ok()??
+        .dyn_into()
+        .ok()?;
+    ctx.set_image_smoothing_enabled(false);
+    Some(ctx)
+}
+
+/// Reads `ctx.getContextAttributes()?.alpha` via JS reflection when exposed by the browser.
+fn context_2d_alpha(ctx: &web_sys::CanvasRenderingContext2d) -> Option<bool> {
+    let target: &JsValue = ctx.as_ref();
+    let func = js_sys::Reflect::get(target, &"getContextAttributes".into())
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()?;
+    let attrs = func.call0(target).ok()?;
+    js_sys::Reflect::get(&attrs, &"alpha".into()).ok()?.as_bool()
+}
+
 impl CpuCanvas {
+    fn from_parts(
+        over: Option<web_sys::HtmlCanvasElement>,
+        canvas: web_sys::HtmlCanvasElement,
+        ctx: web_sys::CanvasRenderingContext2d,
+        transparent: bool,
+    ) -> CpuCanvas {
+        CpuCanvas {
+            over,
+            canvas,
+            ctx,
+            painter: CpuPainter::new(1),
+            transparent,
+            buffer: Vec::new(),
+            size: (0, 0),
+            scale: 1.0,
+            cap: CpuBackingCap::Permanent,
+            rgba_strip: Vec::new(),
+            image: None,
+            last_degraded: false,
+            logged_needs_gpu: NeedsGpuLogMask::default(),
+            #[cfg(all(target_os = "unknown", feature = "web-video"))]
+            had_surfaces: false,
+        }
+    }
+
     /// A 2D canvas laid out exactly as `over` (the GPU's), drawn under it and taking no input.
     pub(super) fn under(over: &web_sys::HtmlCanvasElement, transparent: bool) -> Option<CpuCanvas> {
         let document = over.owner_document()?;
@@ -88,28 +152,76 @@ impl CpuCanvas {
         canvas.set_attribute("aria-hidden", "true").ok();
         canvas.set_attribute("data-rune-cpu", "").ok();
         over.parent_node()?.insert_before(&canvas, Some(over)).ok()?;
-        let options = js_sys::Object::new();
-        js_sys::Reflect::set(&options, &"alpha".into(), &JsValue::from_bool(transparent)).ok();
-        let ctx: web_sys::CanvasRenderingContext2d = canvas.get_context_with_context_options("2d", &options).ok()??.dyn_into().ok()?;
-        ctx.set_image_smoothing_enabled(false);
-        Some(CpuCanvas {
-            over: over.clone(),
-            canvas,
-            ctx,
-            painter: CpuPainter::new(1),
-            transparent,
-            buffer: Vec::new(),
-            size: (0, 0),
-            image: None,
-            last_degraded: false,
-            logged_needs_gpu: NeedsGpuLogMask::default(),
-        })
+        let Some(ctx) = create_2d_context(&canvas, transparent) else {
+            canvas.remove();
+            return None;
+        };
+        Some(Self::from_parts(Some(over.clone()), canvas, ctx, transparent))
+    }
+
+    /// Paints directly into `canvas` via its 2D context without inserting an underlay sibling,
+    /// matching how WebGPU/WebGL2 inline islands own the host's `<canvas>` directly in flow.
+    ///
+    /// Per the HTML Canvas specification, the first successful `getContext` call permanently locks
+    /// a `<canvas>` element to that context type (`2d` vs `webgpu`/`webgl2`) and its `alpha`
+    /// mode. Returns a descriptive error if `canvas` cannot acquire a compatible 2D context so
+    /// callers know to remount with a fresh `<canvas>` element when switching renderer or
+    /// transparency mode.
+    pub(super) fn on(
+        canvas: &web_sys::HtmlCanvasElement,
+        transparent: bool,
+    ) -> Result<CpuCanvas, &'static str> {
+        let ctx = create_2d_context(canvas, transparent);
+        let actual_alpha = ctx.as_ref().and_then(context_2d_alpha);
+        check_in_place_2d_context(ctx.is_some(), actual_alpha, transparent)?;
+        let ctx = ctx.expect("checked above");
+        canvas.set_attribute("data-rune-cpu", "").ok();
+        Ok(Self::from_parts(None, canvas.clone(), ctx, transparent))
+    }
+
+    /// Configures this canvas's initial backing resolution cap tier.
+    pub(super) fn with_cap(mut self, cap: CpuBackingCap) -> Self {
+        self.cap = cap;
+        self
+    }
+
+    /// Updates this canvas's backing resolution cap tier.
+    pub(super) fn set_cap(&mut self, cap: CpuBackingCap) {
+        self.cap = cap;
+    }
+
+    /// Current backing resolution cap tier on this canvas.
+    pub(super) fn cap(&self) -> CpuBackingCap {
+        self.cap
+    }
+
+    /// Physical pixel size of the most recently painted CPU framebuffer.
+    pub(super) fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Effective device-pixel ratio of the most recently painted CPU framebuffer.
+    pub(super) fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Invalidates cached tile hashes and restores 2D context defaults when the host resized an
+    /// in-place inline `<canvas>` (`CpuCanvas::on`), since mutating `canvas.width`/`height`
+    /// clears the 2D backing store even if dimensions bounce back to `self.size` before paint.
+    pub(super) fn on_host_resized(&mut self) {
+        if self.over.is_none() {
+            self.painter.forget();
+            self.ctx.set_image_smoothing_enabled(false);
+        }
     }
 
     /// Keeps the CPU canvas's CSS bounds aligned with `over` if its inline box changed outside
-    /// `platform.js::viewport`.
+    /// `platform.js::viewport`. Leaves an in-place host canvas (`CpuCanvas::on`) untouched.
     fn sync_bounds(&self) {
-        let src = self.over.style();
+        let Some(over) = &self.over else {
+            return;
+        };
+        let src = over.style();
         let dst = self.canvas.style();
         for prop in ["width", "height", "left", "top", "transform"] {
             let value = src.get_property_value(prop).unwrap_or_default();
@@ -123,183 +235,386 @@ impl CpuCanvas {
         }
     }
 
-    /// Paints the runtime's last frame at `size` physical pixels and puts what changed on the
-    /// canvas. Degradable GPU-only features (`LayerBlur`, `TurnedLayer`, nested `BackdropBlur`,
-    /// `Effect`, `NativeSurface`, `LinearBlend`) paint live via `Scene::degraded(true)` instead
-    /// of freezing frames; non-degradable reasons (`SlugText`, `OutlineGlyph`, `UnknownKind`,
-    /// `Target`) log once, leave the last frame up, and return `Err(reason)`.
-    pub(super) fn paint(&mut self, rt: &mut RuntimeCore, size: (u32, u32), has_compositor: bool, sync_caches: bool) -> Result<Cost, NeedsGpu> {
-        debug_assert_eq!(rt.renderer_kind(), crate::RendererKind::Cpu);
-        let (w, h) = (size.0.max(1), size.1.max(1));
-        if self.size != (w, h) {
-            self.sync_bounds();
-            // A new size clears the canvas, and the buffer starts again: every tile paints.
-            self.canvas.set_width(w);
-            self.canvas.set_height(h);
-            // Resizing resets the 2D context state back to defaults.
-            self.ctx.set_image_smoothing_enabled(false);
-            self.buffer.clear();
-            self.buffer.resize(w as usize * h as usize * 4, 0);
-            self.image = self.ctx.create_image_data_with_sw_and_sh(f64::from(w), f64::from(h)).ok();
-            self.painter.forget();
-            self.size = (w, h);
-        } else if self.image.is_none() {
-            self.image = self.ctx.create_image_data_with_sw_and_sh(f64::from(w), f64::from(h)).ok();
+    /// Paints the runtime's last frame at `size` physical pixels (or capped by `cap`: `<= 1.25x`
+    /// / `<= 2.0M` px for `Boot`, `<= 2.0x` / `<= 6.0M` soft / `<= 8.3M` hard px for `Permanent`, keeping CSS
+    /// dimensions at `100% x 100%`) and puts what changed on the canvas. Degradable GPU-only features (`LayerBlur`,
+    /// `TurnedLayer`, nested `BackdropBlur`, `Effect`, `NativeSurface`, `LinearBlend`) paint live
+    /// via `Scene::degraded(true)` instead of freezing frames; non-degradable reasons (`SlugText`,
+    /// `OutlineGlyph`, `UnknownKind`, `Target`) log once, leave the last frame up, and return
+    /// `Err(reason)`.
+    pub(super) fn paint(
+        &mut self,
+        app: &mut dyn super::app::WebApp,
+        size: (u32, u32),
+        cap: CpuBackingCap,
+        sync_caches: bool,
+        dt: f64,
+        update_ms: f64,
+    ) -> Result<(Cost, bool), NeedsGpu> {
+        let has_compositor = app.has_compositor();
+        let cpu_comp = has_compositor && app.compositor_supports_cpu();
+        debug_assert_eq!(app.rt().renderer_kind(), crate::RendererKind::Cpu);
+        let rt = app.rt();
+        let native_scale = rt.env.scale;
+        let paint_native = cpu_effective_native_size(size, rt.viewport, native_scale);
+        let backing_scale = cpu_backing_scale_for_size(paint_native, native_scale, cap.effective(!cpu_comp));
+        let scaled = if !cpu_comp && backing_scale < native_scale {
+            app.rt_mut().paint_at_scale(backing_scale).ok()
+        } else {
+            None
+        };
+        let (w, h, effective_scale) = match &scaled {
+            Some(s) => (s.size.0.max(1), s.size.1.max(1), s.scale),
+            None => (size.0.max(1), size.1.max(1), native_scale),
+        };
+        let dom_size = (self.canvas.width(), self.canvas.height());
+        match plan_cpu_backing_prep_with_dom(self.size, dom_size, (w, h), self.image.is_some()) {
+            CpuBackingPrep::ResizeAndReset => {
+                self.sync_bounds();
+                // A new size clears the canvas, and the buffer starts again: every tile paints.
+                self.canvas.set_width(w);
+                self.canvas.set_height(h);
+                // Resizing resets the 2D context state back to defaults.
+                self.ctx.set_image_smoothing_enabled(false);
+                self.painter.forget();
+                self.image = self
+                    .ctx
+                    .create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h)))
+                    .ok();
+                if self.image.is_none() {
+                    self.buffer = Vec::new();
+                    self.rgba_strip = Vec::new();
+                    self.size = (0, 0);
+                    self.last_degraded = false;
+                    self.canvas.set_width(0);
+                    self.canvas.set_height(0);
+                    return Err(NeedsGpu::Target);
+                }
+                self.buffer.clear();
+                self.buffer.resize(w as usize * h as usize * 4, 0);
+                self.size = (w, h);
+            }
+            CpuBackingPrep::ReallocStripAndForget => {
+                self.painter.forget();
+                self.image = self
+                    .ctx
+                    .create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h)))
+                    .ok();
+                if self.image.is_none() {
+                    self.rgba_strip = Vec::new();
+                    self.size = (0, 0);
+                    self.last_degraded = false;
+                    return Err(NeedsGpu::Target);
+                }
+            }
+            CpuBackingPrep::Keep => {}
         }
-        let start = crate::time::Instant::now();
-        self.painter.fill_masks(&mut rt.text.atlas);
-        let filled = crate::time::Instant::now();
-        let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color())
-            .srgb_blend(rt.srgb_blend())
-            .fade_stops(rt.fade_stops())
-            .native_surfaces(!rt.surfaces.is_empty())
-            .compositor(has_compositor)
-            .font_smoothing(rt.font_smoothing());
-        if self.transparent {
-            scene = scene.lcd(false);
-        }
-        let (painted, degraded) = match self.painter.paint(&scene, &mut Target::new(&mut self.buffer, w, h)) {
-            Ok(painted) => (painted, false),
-            Err(reason) => {
-                let cause_idx = scene.needs_gpu_cause().and_then(|(_, idx)| idx);
-                match classify_cpu_needs_gpu(reason) {
+        self.scale = effective_scale;
+        let start = crate::time::now();
+        self.painter.fill_masks(&mut app.rt_mut().text.atlas);
+        let filled = crate::time::now();
+        let effective_sync_caches = scaled.is_none() && sync_caches;
+        let (painted, degraded, comp_animating) = if cpu_comp {
+            let lcd = !self.transparent && app.rt().text.atlas.lcd;
+            let first = app.render_cpu_compositor(crate::frame::compositor::CpuCompositorArgs {
+                painter: &mut self.painter,
+                pixels: &mut self.buffer,
+                size: (w, h),
+                stride: w as usize * 4,
+                lcd,
+                degraded: false,
+                dt,
+                update_ms,
+            });
+            match first.painted {
+                Ok(painted) => (painted, false, first.animating),
+                Err(reason) => match classify_cpu_needs_gpu(reason) {
                     WebCpuNeedsGpuAction::PaintDegraded(why) => {
                         if self.logged_needs_gpu.note(why) {
-                            let element = rt.needs_gpu_element_label(why, cause_idx);
-                            let detail = match element.as_deref() {
-                                Some(path) => format!("{}, element {path:?}", why.name()),
-                                None => why.name().to_owned(),
-                            };
                             web_sys::console::warn_1(
                                 &format!(
-                                    "rune: web CPU canvas degraded GPU-only feature ({detail}) so frames stay live until GPU hand-over"
+                                    "rune: web CPU canvas degraded GPU-only feature ({}) so frames stay live until GPU hand-over",
+                                    why.name(),
                                 )
                                 .into(),
                             );
                         }
-                        let degraded_scene = scene.degraded(true);
-                        match self.painter.paint(&degraded_scene, &mut Target::new(&mut self.buffer, w, h)) {
+                        let deg = app.render_cpu_compositor(crate::frame::compositor::CpuCompositorArgs {
+                            painter: &mut self.painter,
+                            pixels: &mut self.buffer,
+                            size: (w, h),
+                            stride: w as usize * 4,
+                            lcd,
+                            degraded: true,
+                            dt,
+                            update_ms,
+                        });
+                        match deg.painted {
                             Ok(painted) => {
-                                drop(degraded_scene);
                                 crate::marks::mark("cpu_first.degraded_paint");
-                                (painted, true)
+                                (painted, true, deg.animating)
                             }
                             Err(non_degradable) => {
                                 self.last_degraded = false;
-                                let block_idx = degraded_scene
-                                    .blocking_needs_gpu_cause()
-                                    .and_then(|(_, idx)| idx);
-                                let element = rt.needs_gpu_element_label(non_degradable, block_idx);
                                 if self.logged_needs_gpu.note(non_degradable) {
-                                    let detail = match element.as_deref() {
-                                        Some(path) => {
-                                            format!("{}, element {path:?}", non_degradable.name())
-                                        }
-                                        None => non_degradable.name().to_owned(),
-                                    };
-                                    web_sys::console::warn_1(
-                                        &format!(
-                                            "rune: web CPU canvas cannot paint ({detail}); holding previous frame for GPU"
-                                        )
-                                        .into(),
+                                    let msg = format!("web CPU canvas cannot paint ({}); holding previous frame for GPU", non_degradable.name());
+                                    web_sys::console::warn_1(&format!("rune: {msg}").into());
+                                    rune_core::diagnostic::emit(
+                                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                                        rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                                        app.rt().window_key(),
+                                        &msg,
                                     );
                                 }
-                                crate::window::cpu_first::record_needs_gpu_marks(
-                                    non_degradable,
-                                    element.as_deref(),
-                                );
+                                crate::window::cpu_first::record_needs_gpu_marks(non_degradable, None);
                                 return Err(non_degradable);
                             }
                         }
                     }
                     WebCpuNeedsGpuAction::HoldPreviousFrame(why) => {
                         self.last_degraded = false;
-                        let element = rt.needs_gpu_element_label(why, cause_idx);
                         if self.logged_needs_gpu.note(why) {
-                            let detail = match element.as_deref() {
-                                Some(path) => format!("{}, element {path:?}", why.name()),
-                                None => why.name().to_owned(),
-                            };
-                            web_sys::console::warn_1(
-                                &format!(
-                                    "rune: web CPU canvas cannot paint ({detail}); holding previous frame for GPU"
-                                )
-                                .into(),
+                            let msg = format!("web CPU canvas cannot paint ({}); holding previous frame for GPU", why.name());
+                            web_sys::console::warn_1(&format!("rune: {msg}").into());
+                            rune_core::diagnostic::emit(
+                                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                                rune_core::diagnostic::DiagnosticSeverity::Error,
+                                rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                                app.rt().window_key(),
+                                &msg,
                             );
                         }
-                        crate::window::cpu_first::record_needs_gpu_marks(why, element.as_deref());
+                        crate::window::cpu_first::record_needs_gpu_marks(why, None);
                         return Err(why);
+                    }
+                },
+            }
+        } else {
+            let rt = app.rt();
+            let (instances, backdrop_filters, effect_backdrops, fade_stops, srgb_blend, lcd_off) =
+                match &scaled {
+                    Some(s) => (
+                        s.instances.as_slice(),
+                        s.backdrop_filters.as_slice(),
+                        s.effect_backdrops.as_slice(),
+                        s.fade_stops,
+                        s.srgb_blend,
+                        self.transparent || s.grayscale_text,
+                    ),
+                    None => (
+                        rt.instances.as_slice(),
+                        rt.backdrop_filters(),
+                        rt.effect_backdrops(),
+                        rt.fade_stops(),
+                        rt.srgb_blend(),
+                        self.transparent,
+                    ),
+                };
+            let mut scene = Scene::new(instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color_for([w as f32, h as f32]))
+                .srgb_blend(srgb_blend)
+                .fade_stops(fade_stops)
+                .backdrop_filters(backdrop_filters)
+                .effect_backdrops(effect_backdrops)
+                .native_surfaces(!rt.surfaces.is_empty())
+                .compositor(has_compositor)
+                .font_smoothing(rt.font_smoothing());
+            if lcd_off {
+                scene = scene.lcd(false);
+            }
+            match self.painter.paint(&scene, &mut Target::new(&mut self.buffer, w, h)) {
+                Ok(painted) => (painted, false, false),
+                Err(reason) => {
+                    let cause_idx = if scaled.is_some() {
+                        native_scene_for_attribution(rt, size, has_compositor, self.transparent)
+                            .needs_gpu_cause()
+                            .and_then(|(_, idx)| idx)
+                    } else {
+                        scene.needs_gpu_cause().and_then(|(_, idx)| idx)
+                    };
+                    match classify_cpu_needs_gpu(reason) {
+                        WebCpuNeedsGpuAction::PaintDegraded(why) => {
+                            if self.logged_needs_gpu.note(why) {
+                                let element = rt.needs_gpu_element_label(why, cause_idx);
+                                let detail = match element.as_deref() {
+                                    Some(path) => format!("{}, element {path:?}", why.name()),
+                                    None => why.name().to_owned(),
+                                };
+                                web_sys::console::warn_1(
+                                    &format!(
+                                        "rune: web CPU canvas degraded GPU-only feature ({detail}) so frames stay live until GPU hand-over"
+                                    )
+                                    .into(),
+                                );
+                            }
+                            let degraded_scene = scene.degraded(true);
+                            match self.painter.paint(&degraded_scene, &mut Target::new(&mut self.buffer, w, h)) {
+                                Ok(painted) => {
+                                    drop(degraded_scene);
+                                    crate::marks::mark("cpu_first.degraded_paint");
+                                    (painted, true, false)
+                                }
+                                Err(non_degradable) => {
+                                    self.last_degraded = false;
+                                    let block_idx = if scaled.is_some() {
+                                        native_scene_for_attribution(rt, size, has_compositor, self.transparent)
+                                            .degraded(true)
+                                            .blocking_needs_gpu_cause()
+                                            .and_then(|(_, idx)| idx)
+                                    } else {
+                                        degraded_scene
+                                            .blocking_needs_gpu_cause()
+                                            .and_then(|(_, idx)| idx)
+                                    };
+                                    let element = rt.needs_gpu_element_label(non_degradable, block_idx);
+                                    if self.logged_needs_gpu.note(non_degradable) {
+                                        let detail = match element.as_deref() {
+                                            Some(path) => {
+                                                format!("{}, element {path:?}", non_degradable.name())
+                                            }
+                                            None => non_degradable.name().to_owned(),
+                                        };
+                                        let msg = format!("web CPU canvas cannot paint ({detail}); holding previous frame for GPU");
+                                        web_sys::console::warn_1(&format!("rune: {msg}").into());
+                                        rune_core::diagnostic::emit(
+                                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                                            rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                                            rt.window_key(),
+                                            &msg,
+                                        );
+                                    }
+                                    crate::window::cpu_first::record_needs_gpu_marks(
+                                        non_degradable,
+                                        element.as_deref(),
+                                    );
+                                    return Err(non_degradable);
+                                }
+                            }
+                        }
+                        WebCpuNeedsGpuAction::HoldPreviousFrame(why) => {
+                            self.last_degraded = false;
+                            let element = rt.needs_gpu_element_label(why, cause_idx);
+                            if self.logged_needs_gpu.note(why) {
+                                let detail = match element.as_deref() {
+                                    Some(path) => format!("{}, element {path:?}", why.name()),
+                                    None => why.name().to_owned(),
+                                };
+                                let msg = format!("web CPU canvas cannot paint ({detail}); holding previous frame for GPU");
+                                web_sys::console::warn_1(&format!("rune: {msg}").into());
+                                rune_core::diagnostic::emit(
+                                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                                    rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                                    rt.window_key(),
+                                    &msg,
+                                );
+                            }
+                            crate::window::cpu_first::record_needs_gpu_marks(why, element.as_deref());
+                            return Err(why);
+                        }
                     }
                 }
             }
         };
-        if sync_caches {
-            self.painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
+        if effective_sync_caches {
+            self.painter.sync_resident_caches(&mut app.rt_mut().text.atlas.resident_caches);
         }
         self.last_degraded = degraded;
-        let put = crate::time::Instant::now();
-        let plan = self.painter.upload_plan(&painted, (w, h));
-        // When the frame scrolled cleanly, shift the moved region inside the opaque 2D canvas
-        // directly (exact 1:1 copy without readback or putImageData) and upload only the dirty
-        // tiles; skip on transparent canvases where `source-over` drawImage would composite over
-        // prior pixels instead of replacing them, or if the self-blit fails.
-        let rects = match plan.blit {
-            Some(b)
-                if !self.transparent
-                    && self
-                        .ctx
-                        .draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
-                            &self.canvas,
-                            f64::from(b.src_x),
-                            f64::from(b.src_y),
-                            f64::from(b.width),
-                            f64::from(b.height),
-                            f64::from(b.dst_x),
-                            f64::from(b.dst_y),
-                            f64::from(b.width),
-                            f64::from(b.height),
-                        )
-                        .is_ok() => plan.uploads,
-            _ => &painted.rects,
-        };
+        let put = crate::time::now();
         let measure = stats_wanted();
-        let mut px = 0u64;
-        let mut swizzle_ms = 0.0f64;
-        if let Some(image) = &self.image {
-            for &rect in rects {
-                let Some(upload) = dirty_rect_row_slice(w, h, rect) else { continue };
-                if let Ok(ms) = put_cpu_rect(
-                    &self.ctx,
-                    image,
-                    &self.buffer[upload.byte_start..upload.byte_end],
-                    w,
-                    upload.x0,
-                    upload.y0,
-                    upload.rw,
-                    upload.rh,
-                    measure,
-                    self.transparent,
-                ) {
-                    swizzle_ms += ms;
+        let Some((px, swizzle_us)) = self.upload_rects(&painted.rects, w, h, measure) else {
+            self.rgba_strip = Vec::new();
+            self.size = (0, 0);
+            self.last_degraded = false;
+            self.painter.forget();
+            return Err(NeedsGpu::Target);
+        };
+        app.rt_mut().record_presented_damage_u32_at_scale(&painted.rects, effective_scale);
+        #[cfg(all(target_os = "unknown", feature = "web-video"))]
+        {
+            let rt = app.rt();
+            let surfaces = match &scaled {
+                Some(s) => s.surfaces.as_slice(),
+                None => rt.surfaces.as_slice(),
+            };
+            let mut drew_any = false;
+            for draw in surfaces {
+                if draw.surface.draw_to_canvas_2d(&self.ctx, draw).unwrap_or(false) {
+                    drew_any = true;
                 }
-                px += u64::from(upload.rw) * u64::from(upload.rh);
             }
+            if drew_any || self.had_surfaces {
+                // Composited surfaces live on `self.ctx` rather than `self.buffer`; reset tile
+                // hashes so the next CPU frame refreshes pixels cleanly beneath moved or cleared
+                // surfaces without ghosting.
+                self.painter.forget();
+            }
+            self.had_surfaces = drew_any;
         }
-        rt.record_presented_damage_u32(rects);
-        let end = crate::time::Instant::now();
+        let end = crate::time::now();
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
         let cost = Cost {
-            fill_us: us(filled - start),
-            paint_us: us(put - filled),
+            fill_us: us(filled.saturating_duration_since(start)),
+            paint_us: us(put.saturating_duration_since(filled)),
             raster_us: painted.report.raster_ns as f64 / 1e3,
-            put_us: us(end - put),
-            swizzle_us: swizzle_ms * 1e3,
+            put_us: us(end.saturating_duration_since(put)),
+            swizzle_us,
             put_px: px,
         };
         if measure {
             report(&cost);
         }
-        Ok(cost)
+        Ok((cost, comp_animating))
+    }
+
+    /// Swizzles and uploads `rects` from `self.buffer` in `<= 256`-row horizontal strips.
+    ///
+    /// Runs Wasm BGRA->RGBA swizzle into `self.rgba_strip` BEFORE calling `put_rgba_strip` so
+    /// any `Vec` growth happens before `wasm-bindgen` creates its transient `Uint8Array` view.
+    fn upload_rects(
+        &mut self,
+        rects: &[[u32; 4]],
+        w: u32,
+        h: u32,
+        measure: bool,
+    ) -> Option<(u64, f64)> {
+        let image = self.image.as_ref()?;
+        let mut px = 0u64;
+        let mut swizzle_us = 0.0f64;
+        for &rect in rects {
+            for upload in dirty_rect_strip_slices(w, h, rect, CPU_IMAGE_STRIP_MAX_ROWS) {
+                let began = measure.then(crate::time::now);
+                let ok = swizzle_bgra_strip_to_rgba(
+                    &self.buffer[upload.byte_start..upload.byte_end],
+                    w,
+                    upload.x0,
+                    upload.rw,
+                    upload.rh,
+                    self.transparent,
+                    &mut self.rgba_strip,
+                );
+                if let Some(t0) = began {
+                    swizzle_us += crate::time::now().saturating_duration_since(t0).as_secs_f64() * 1e6;
+                }
+                if !ok {
+                    return None;
+                }
+                match put_rgba_strip(
+                    &self.ctx,
+                    image,
+                    &self.rgba_strip,
+                    upload.x0,
+                    upload.y0,
+                    upload.rw,
+                    upload.rh,
+                ) {
+                    Ok(true) => px += u64::from(upload.rw) * u64::from(upload.rh),
+                    Ok(false) | Err(_) => return None,
+                }
+            }
+        }
+        Some((px, swizzle_us))
     }
 
     /// Composites visible in-canvas windows and overlays onto `self.buffer`, uploads their
@@ -309,14 +624,8 @@ impl CpuCanvas {
         if self.size != (w, h) { return; }
         let mut dirty = Vec::new();
         if !windows.paint_cpu_over(&mut self.buffer, (w, h), &mut dirty) { return; }
-        if let Some(image) = &self.image {
-            for rect in dirty {
-                let Some(upload) = dirty_rect_row_slice(w, h, rect) else { continue };
-                put_cpu_rect(
-                    &self.ctx, image, &self.buffer[upload.byte_start..upload.byte_end],
-                    w, upload.x0, upload.y0, upload.rw, upload.rh, false, self.transparent,
-                ).ok();
-            }
+        if self.upload_rects(&dirty, w, h, false).is_none() {
+            self.rgba_strip = Vec::new();
         }
         self.painter.forget();
     }
@@ -337,16 +646,86 @@ impl CpuCanvas {
         true
     }
 
+    /// Releases retained CPU painter caches, scratch buffers, and — when `all == true` (tab
+    /// hide or occlusion) — the BGRA framebuffer, reusable JS `ImageData` strip, and DOM
+    /// `<canvas>` backing store. Reports both cache eviction (requiring `RuntimeCore::invalidate`)
+    /// and backing-store release (requiring a full repaint on reveal even when no cached layer
+    /// was evicted).
+    pub(super) fn give_back(
+        &mut self,
+        all: bool,
+        resident: &mut std::collections::HashMap<u64, u64>,
+    ) -> CpuGiveBackOutcome {
+        let evicted = self.painter.give_back(all, resident);
+        if all {
+            self.buffer = Vec::new();
+            self.rgba_strip = Vec::new();
+            self.image = None;
+            self.size = (0, 0);
+            self.last_degraded = false;
+            // A 0x0 canvas frees the browser's 2D backing store immediately instead of waiting for
+            // GC; the next `paint()` sees `self.size != (w, h)`, resizes the canvas, and restores
+            // `ctx.set_image_smoothing_enabled(false)` after the HTML spec's context-state reset.
+            self.canvas.set_width(0);
+            self.canvas.set_height(0);
+        }
+        plan_cpu_give_back(all, evicted)
+    }
+
     /// The frame painted last: B, G, R, A, `size.0 * 4` bytes a row.
     pub(super) fn pixels(&self) -> &[u8] { &self.buffer }
 
-    /// The canvas goes: the GPU's frames are on screen in its place. Its pixels go now (a 0x0
-    /// canvas has none), not when the page next collects garbage: 15.6 MB at 1280x800 until then.
+    /// Releases the 2D backing store immediately (a 0x0 canvas holds no backing pixels) and
+    /// removes the sibling canvas when created via [`Self::under`], leaving an in-place host
+    /// canvas in the DOM.
     pub(super) fn remove(self) {
+        drop(self);
+    }
+}
+
+impl Drop for CpuCanvas {
+    fn drop(&mut self) {
+        self.buffer = Vec::new();
+        self.rgba_strip = Vec::new();
+        self.image = None;
         self.canvas.set_width(0);
         self.canvas.set_height(0);
-        self.canvas.remove();
+        if self.over.is_some() {
+            self.canvas.remove();
+        } else {
+            self.canvas.remove_attribute("data-rune-cpu").ok();
+        }
     }
+}
+
+/// Builds a temporary `Scene` borrowing live `rt.instances` for cold-path `NeedsGpu` element
+/// attribution when `CpuCanvas::paint` painted a boot-capped `ScaledPaint`.
+#[cold]
+#[inline(never)]
+fn native_scene_for_attribution<'a>(
+    rt: &'a RuntimeCore,
+    size: (u32, u32),
+    has_compositor: bool,
+    transparent: bool,
+) -> Scene<'a> {
+    let mut scene = Scene::new(
+        &rt.instances,
+        &rt.text.atlas,
+        &rt.images,
+        (size.0.max(1), size.1.max(1)),
+        rt.clear_color(),
+    )
+    .srgb_blend(rt.srgb_blend())
+    .fade_stops(rt.fade_stops())
+    .backdrop_filters(rt.backdrop_filters())
+    .effect_backdrops(rt.effect_backdrops())
+    .native_surfaces(!rt.surfaces.is_empty())
+    .compositor(has_compositor)
+    .font_smoothing(rt.font_smoothing());
+    if transparent {
+        scene = scene.lcd(false);
+    }
+    scene
 }
 
 /// Whether the page attached `globalThis.__runeCpuFrames` to collect per-frame CPU timings.

@@ -10,7 +10,7 @@
 //! - **Direct-sampled zero-copy:** single-plane RGB/f16 formats (`ARGB8888`, `ABGR8888`,
 //!   `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`, `XBGR16161616F`) whose
 //!   explicit modifier supports linear-filterable `SAMPLED_IMAGE` are wrapped directly as
-//!   `wgpu::TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) with zero per-frame GPU copy
+//!   `rune_gpu::TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) with zero per-frame GPU copy
 //!   (opaque `XRGB`/`XBGR` formats force alpha to `1.0` via `VkImageView` component swizzle) and
 //!   cached in a bounded LRU ring keyed by [`DmabufBuffer`] identity. Every sampling submission is
 //!   bracketed by `FOREIGN`/`EXTERNAL` <-> graphics-queue acquire and release barriers.
@@ -43,8 +43,8 @@ pub use dmabuf_format::{
 };
 
 const _: () = {
-    assert!(dmabuf_barrier::VK_QUEUE_FAMILY_EXTERNAL == ash::vk::QUEUE_FAMILY_EXTERNAL);
-    assert!(dmabuf_barrier::VK_QUEUE_FAMILY_FOREIGN_EXT == ash::vk::QUEUE_FAMILY_FOREIGN_EXT);
+    assert!(dmabuf_barrier::VK_QUEUE_FAMILY_EXTERNAL == rune_gpu::vk::QUEUE_FAMILY_EXTERNAL);
+    assert!(dmabuf_barrier::VK_QUEUE_FAMILY_FOREIGN_EXT == rune_gpu::vk::QUEUE_FAMILY_FOREIGN_EXT);
 };
 
 /// Where one memory plane of a dmabuf lies in its file, in bytes.
@@ -151,21 +151,21 @@ enum Release {
     Told,
 }
 
-type CopyEntry = (wgpu::Device, [wgpu::Texture; 2], Option<Arc<()>>);
+type CopyEntry = (rune_gpu::Device, [rune_gpu::Texture; 2], Option<Arc<()>>);
 
 /// Live direct-sampled Vulkan dmabuf binding attached to a [`DmabufState`].
 ///
 /// Dropped before `on_read` fires so the cached `DmabufSlotRing` lease releases first and any
 /// unsubmitted binary `wait_sem` is destroyed cleanly.
 struct DirectSampleState {
-    device: wgpu::Device,
-    textures: [wgpu::Texture; 2],
-    raw_image: ash::vk::Image,
+    device: rune_gpu::Device,
+    textures: [rune_gpu::Texture; 2],
+    raw_image: rune_gpu::vk::Image,
     aspects: BarrierAspects,
     external_queue_family: ExternalQueueFamily,
     queue_family_index: u32,
     lease: Option<Arc<()>>,
-    wait_sem: Option<ash::vk::Semaphore>,
+    wait_sem: Option<rune_gpu::vk::Semaphore>,
     sampled: bool,
 }
 
@@ -185,14 +185,14 @@ struct DmabufState {
 
 impl DmabufState {
     fn tell(&self) -> Option<OnRead> {
-        match std::mem::replace(&mut *crate::lock::lock(&self.release), Release::Told) {
+        match std::mem::replace(&mut *crate::native_surface::lock::lock(&self.release), Release::Told) {
             Release::Waiting(f) => Some(f),
             Release::Unasked | Release::Told => None,
         }
     }
 
     fn told(&self) -> bool {
-        matches!(*crate::lock::lock(&self.release), Release::Told)
+        matches!(*crate::native_surface::lock::lock(&self.release), Release::Told)
     }
 }
 
@@ -305,7 +305,7 @@ impl Dmabuf {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result))).ok();
         });
         let old = std::mem::replace(
-            &mut *crate::lock::lock(&self.state.release),
+            &mut *crate::native_surface::lock::lock(&self.state.release),
             Release::Waiting(wrapped),
         );
         drop(old);
@@ -346,37 +346,57 @@ pub struct ImportTarget {
     pub render_node: Option<String>,
 }
 
+/// PCI vendor ID and optional DRM render node of the Vulkan physical device Rune draws windows on.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderGpuInfo {
+    pub vendor_id: u32,
+    pub render_node: Option<String>,
+}
+
+static RENDER_GPU: Mutex<Option<RenderGpuInfo>> = Mutex::new(None);
 static TARGET: Mutex<Option<ImportTarget>> = Mutex::new(None);
 static FORMATS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+/// The Vulkan render GPU recorded by the last window Rune created, when available.
+#[doc(hidden)]
+pub fn render_gpu_info() -> Option<RenderGpuInfo> {
+    crate::native_surface::lock::lock(&RENDER_GPU).clone()
+}
 
 /// The GPU the last window Rune made draws on, once one has been made with a Vulkan device that
 /// imports dmabufs (`VK_EXT_external_memory_dma_buf` and `VK_EXT_image_drm_format_modifier`);
 /// `None` before, or when it can't.
 pub fn import_target() -> Option<ImportTarget> {
-    crate::lock::lock(&TARGET).clone()
+    crate::native_surface::lock::lock(&TARGET).clone()
 }
 
 /// Explicit `(fourcc, modifier)` pairs the last window's Vulkan device can import via
 /// `VK_EXT_image_drm_format_modifier`. Empty before a window device is noted or when dmabuf import
 /// is unavailable; never contains [`DRM_FORMAT_MOD_INVALID`].
 pub fn import_formats() -> Vec<(u32, u64)> {
-    crate::lock::lock(&FORMATS).clone()
+    crate::native_surface::lock::lock(&FORMATS).clone()
 }
 
 /// Queries explicit `(fourcc, modifier)` pairs `device` can import via
 /// `VK_EXT_image_drm_format_modifier`. Never contains [`DRM_FORMAT_MOD_INVALID`].
-pub fn import_formats_for_device(device: &wgpu::Device) -> Vec<(u32, u64)> {
+pub fn import_formats_for_device(device: &rune_gpu::Device) -> Vec<(u32, u64)> {
     vulkan::query_device_modifiers(device).pairs(device.features())
 }
 
-/// Remembers `device`'s GPU and importable DRM `(fourcc, modifier)` pairs for [`import_target`]
-/// and [`import_formats`].
-pub(crate) fn note_device(device: &wgpu::Device) {
-    let supported = device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
-    let target = supported.then(|| ImportTarget { render_node: vulkan::render_node(device) });
+/// Remembers `device`'s GPU and importable DRM `(fourcc, modifier)` pairs for [`import_target`],
+/// [`import_formats`], and [`render_gpu_info`].
+pub(crate) fn note_device(device: &rune_gpu::Device) {
+    let gpu = vulkan::render_gpu_info(device);
+    let supported = device.features().contains(rune_gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
+    let target = supported.then(|| ImportTarget {
+        render_node: gpu.as_ref().and_then(|info| info.render_node.clone()),
+    });
     let formats = if supported { import_formats_for_device(device) } else { Vec::new() };
-    *crate::lock::lock(&TARGET) = target;
-    *crate::lock::lock(&FORMATS) = formats;
+    let old_gpu = std::mem::replace(&mut *crate::native_surface::lock::lock(&RENDER_GPU), gpu);
+    let old_target = std::mem::replace(&mut *crate::native_surface::lock::lock(&TARGET), target);
+    let old_formats = std::mem::replace(&mut *crate::native_surface::lock::lock(&FORMATS), formats);
+    drop((old_gpu, old_target, old_formats));
 }
 
 /// `frame`'s picture on `device`, through the importer in `slot`. Tells the producer about every
@@ -384,13 +404,13 @@ pub(crate) fn note_device(device: &wgpu::Device) {
 /// true, copy-fallback frames accumulate in one encoder until `Importer::flush_batch`.
 pub(crate) fn import(
     slot: &mut Option<Importer>,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     surface: usize,
     frame: &Dmabuf,
     max_texture_dimension_2d: u32,
     batch: bool,
-) -> Result<fence::ImportStep<([wgpu::Texture; 2], bool)>, String> {
+) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], bool)>, String> {
     let result = if frame.size().iter().any(|v| *v > max_texture_dimension_2d) {
         Err("video dimensions exceed this GPU device's texture limit".into())
     } else {
@@ -400,11 +420,11 @@ pub(crate) fn import(
         }
         .and_then(|importer| importer.import(queue, surface, frame, batch))
     };
-    if let Err(e) = &result
-        && crate::lock::lock(&frame.state.direct).is_none()
-        && let Some(f) = frame.tell()
-    {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(Err(e.clone())))).ok();
+    if let Err(e) = &result {
+        let no_direct = crate::native_surface::lock::lock(&frame.state.direct).is_none();
+        if no_direct && let Some(f) = frame.tell() {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(Err(e.clone())))).ok();
+        }
     }
     result
 }
@@ -412,24 +432,24 @@ pub(crate) fn import(
 /// Acquire/release barrier command buffers bracketing a `SurfaceRenderer::submit` or
 /// `SurfaceImporter::submit` that samples one or more direct-imported Linux dmabufs.
 pub(crate) struct DirectBarriers {
-    acquire: Option<wgpu::CommandBuffer>,
-    release: Option<wgpu::CommandBuffer>,
+    acquire: Option<rune_gpu::CommandBuffer>,
+    release: Option<rune_gpu::CommandBuffer>,
 }
 
 /// Stages any pending `sync_file` wait semaphores on `queue` and records matching
 /// `FOREIGN/EXTERNAL <-> graphics_qfi` acquire and release barriers for all direct-sampled
 /// Linux dmabuf frames in `dmabufs`.
 pub(crate) fn prepare_direct_submit<'a>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     dmabufs: impl IntoIterator<Item = &'a Dmabuf>,
 ) -> (Option<DirectBarriers>, Option<acquire::WaitSemGuard>) {
-    let mut raw_images: Vec<(ash::vk::Image, BarrierAspects)> = Vec::new();
-    let mut wait_sems: Vec<ash::vk::Semaphore> = Vec::new();
+    let mut raw_images: Vec<(rune_gpu::vk::Image, BarrierAspects)> = Vec::new();
+    let mut wait_sems: Vec<rune_gpu::vk::Semaphore> = Vec::new();
     let mut barrier_params: Option<(ExternalQueueFamily, u32)> = None;
 
     for dmabuf in dmabufs {
-        let mut guard = crate::lock::lock(&dmabuf.state.direct);
+        let mut guard = crate::native_surface::lock::lock(&dmabuf.state.direct);
         let Some(ds) = guard.as_mut() else {
             continue;
         };
@@ -473,10 +493,10 @@ pub(crate) fn prepare_direct_submit<'a>(
 /// Submits `encoder` on `queue`, bracketing it with `barriers` when direct-sampled Linux dmabufs
 /// were sampled by `encoder`.
 pub(crate) fn submit_with_barriers(
-    queue: &wgpu::Queue,
-    encoder: wgpu::CommandEncoder,
+    queue: &rune_gpu::Queue,
+    encoder: rune_gpu::CommandEncoder,
     barriers: Option<DirectBarriers>,
-) -> wgpu::SubmissionIndex {
+) -> rune_gpu::SubmissionIndex {
     match barriers {
         Some(DirectBarriers { acquire, release }) => {
             let mut cbs = Vec::with_capacity(3);

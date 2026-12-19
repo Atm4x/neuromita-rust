@@ -1,35 +1,46 @@
 #![forbid(unsafe_code)]
 
-//! PNG encoding (both full `png` crate and minimal stored-block writer for `wasm32`).
+//! PNG encoding (compressed via `rune-codecs` when `png` is enabled and an unconditional
+//! dependency-free stored-block writer for clipboard/drag RGBA writes).
 
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let expected = usize::try_from(width)
         .ok()
         .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)?.checked_mul(4)))?;
     if width == 0 || height == 0 || rgba.len() != expected { return None; }
-    #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+    #[cfg(feature = "png")]
     {
-        let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, width, height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-        let mut w = enc.write_header().ok()?;
-        w.write_image_data(rgba).ok()?;
-        w.finish().ok()?;
-        Some(out)
+        let opts = rune_codecs::png::EncodeOptions {
+            srgb: Some(rune_codecs::png::SrgbIntent::Perceptual),
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        rune_codecs::png::encode_rgba8_with_options(width, height, rgba, &opts).ok()
     }
-    #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+    #[cfg(not(feature = "png"))]
     {
         encode_png_stored(width, height, rgba)
     }
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 /// Minimal dependency-free RGBA8 PNG encoder (uncompressed RFC 1950/1951 stored deflate blocks
-/// with an sRGB Perceptual chunk), used on `wasm32` when the `png` feature is off so
-/// `ClipboardImage::from_rgba` and `DragImage::from_rgba` keep working without linking `png`,
-/// `fdeflate`, or `miniz_oxide`.
-#[cfg(any(test, all(target_arch = "wasm32", not(feature = "png"))))]
+/// with an sRGB Perceptual chunk), kept unconditional so `ClipboardImage::from_rgba`,
+/// `DragImage::from_rgba`, and 8-bit `write_png` keep working without linking `rune-codecs`.
 pub fn encode_png_stored(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
     let h = usize::try_from(height).ok()?;
@@ -40,10 +51,7 @@ pub fn encode_png_stored(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>
     let crc32 = |data: &[u8]| -> u32 {
         let mut crc = 0xffff_ffffu32;
         for &b in data {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-            }
+            crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
         }
         !crc
     };

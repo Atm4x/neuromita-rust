@@ -196,11 +196,11 @@ fn supplied_postdsl_rules_match_python_reference() {
             ]));
         }
         let result = program
-            .apply(response, &vars)
+            .apply(response.segments, response.custom_fields, &vars)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         vars.extend(result.variables);
         assert_eq!(
-            fingerprint(&result.response.segments[0].text),
+            fingerprint(&result.segments[0].text),
             expected["text_sha256"],
             "{name}: Python PostDSL text mismatch"
         );
@@ -233,7 +233,7 @@ fn supplied_custom_params_apply_real_formulas_and_boolean_fields() {
             ("secret_trial".into(), json!(true)),
         ]));
         let vars = BTreeMap::from([("Love".into(), json!(5))]);
-        let result = program.apply(response, &vars).unwrap();
+        let result = program.apply(response.segments, response.custom_fields, &vars).unwrap();
         assert_eq!(result.variables["Love"], json!(7.0));
         assert_eq!(result.variables["secret_trial"], json!(true));
     }

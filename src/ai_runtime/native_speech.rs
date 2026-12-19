@@ -540,7 +540,7 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
             if saved.values.speech.asr.recognition_mode == crate::settings::AsrRecognitionMode::Batch { return Ok(None); }
             let model = saved.values.speech.model_for(super::AiService::Asr).ok_or_else(|| SpeechSessionError::Asr("No exact ASR model selected".into()))?;
             let worker = self.worker.as_ref().ok_or_else(|| SpeechSessionError::Asr("ASR worker unavailable".into()))?;
-            let binding = self.registry.connect(ServiceModel { service: super::AiService::Asr, model: model.clone().into() }, Arc::clone(worker)).map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            let binding = self.registry.connect(ServiceModel { service: super::AiService::Asr, model: model.clone() }, Arc::clone(worker)).map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
             let call = binding.begin().await.map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
             let caps = call.dispatch(call.backend().capabilities(&model)).await.map_err(|e| SpeechSessionError::Asr(e.to_string()))??;
             caps.streaming.map(Some).ok_or_else(|| SpeechSessionError::Asr("Selected ASR model does not advertise streaming; choose batch recognition".into()))
@@ -556,7 +556,7 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
             }
             let model = speech.model_for(super::AiService::Asr).ok_or_else(|| SpeechSessionError::Asr("No exact ASR model selected".into()))?;
             let worker = self.worker.as_ref().ok_or_else(|| SpeechSessionError::Asr("ASR worker unavailable".into()))?;
-            let binding = self.registry.connect(ServiceModel { service: super::AiService::Asr, model: model.clone().into() }, Arc::clone(worker)).map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            let binding = self.registry.connect(ServiceModel { service: super::AiService::Asr, model: model.clone() }, Arc::clone(worker)).map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
             let call = binding.begin().await.map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
             let result = call.dispatch(call.backend().stream(&model, call.permit(), input, partial, stop)).await.map_err(|e| SpeechSessionError::Asr(e.to_string()))??;
             let current = self.settings.snapshot_all().map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
@@ -680,7 +680,7 @@ mod routing_tests {
         let _claim = registry
             .claim(ServiceModel {
                 service: AiService::Tts,
-                model: model.into(),
+                model,
             })
             .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));

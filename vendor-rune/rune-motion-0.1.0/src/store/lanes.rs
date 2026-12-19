@@ -1,6 +1,6 @@
 //! Lane segments, additive layer stacks, delayed pending queues, settling and track lifecycle.
 
-use super::{AnimationStore, Extra, MotionEvent, NONE, Pending};
+use super::{AnimationStore, Extra, META_REFLOW, MotionEvent, NONE, Pending};
 use crate::curve::{Blend, Curve};
 use crate::layer::{Eps, Kind, Layer, proportional_tween};
 use crate::props::NodeId;
@@ -30,6 +30,7 @@ impl AnimationStore {
                 self.l_layer[l] = Layer::REST;
                 self.l_target[l] = target;
                 self.l_origin[l] = target;
+                self.l_value[l] = target;
                 0.0
             }
             Curve::Decay(d) => {
@@ -220,13 +221,14 @@ impl AnimationStore {
     pub(super) fn settle(&mut self, t: usize) {
         let l0 = self.t_lane0[t] as usize;
         let n = self.t_n[t] as usize;
-        for l in l0..l0 + n {
+        let range = l0..l0 + n;
+        for l in range.clone() {
             self.free_extra(l);
-            self.l_layer[l] = Layer::REST;
-            self.l_origin[l] = self.l_target[l];
-            self.l_value[l] = self.l_target[l];
-            self.l_vel[l] = 0.0;
         }
+        self.l_layer[range.clone()].fill(Layer::REST);
+        self.l_origin[range.clone()].copy_from_slice(&self.l_target[range.clone()]);
+        self.l_value[range.clone()].copy_from_slice(&self.l_target[range.clone()]);
+        self.l_vel[range].fill(0.0);
         let m = self.t_meta[t];
         self.events.push(MotionEvent::Settled { track: self.id_of(t), node: m.node, prop: m.prop });
         self.take_token(t, true);
@@ -255,6 +257,7 @@ impl AnimationStore {
             self.t_slot[moved] = slot as u32;
         }
         self.t_slot[t] = NONE;
+        self.t_meta[t].flags &= !META_REFLOW;
     }
 
     pub(super) fn push_pending(&mut self, l: usize, mut ev: Pending) {
@@ -313,6 +316,7 @@ impl AnimationStore {
         let m = &mut self.t_meta[t];
         m.token = token;
         m.logical_at = logical_at;
+        m.flags &= !META_REFLOW;
         m.epoch = m.epoch.wrapping_add(1);
         self.recompute(t);
         self.activate(t);
@@ -376,7 +380,7 @@ impl AnimationStore {
     }
 
     pub(super) fn free_track(&mut self, t: usize) {
-        if !self.t_meta[t].alive {
+        if !self.t_meta[t].is_alive() {
             return;
         }
         let l0 = self.t_lane0[t] as usize;
@@ -394,7 +398,7 @@ impl AnimationStore {
         self.lane_free[n].push(l0 as u32);
         // Removal cancels the animation: whoever waits on its completion hears so.
         self.take_token(t, false);
-        self.t_meta[t].alive = false;
+        self.t_meta[t].mark_dead();
         self.track_free.push(t as u32);
     }
 }

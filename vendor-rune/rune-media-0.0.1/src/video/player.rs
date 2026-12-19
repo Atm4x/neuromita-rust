@@ -1,5 +1,9 @@
 //! A clip's handle: what an app calls to play, pause, seek and read state.
 
+pub use crate::native_surface::PlayerState;
+#[doc(hidden)]
+pub use crate::native_surface::{Clock, Kind};
+
 use super::control::{Control, Shared};
 use super::phases::{Event, step};
 use super::MediaRequest;
@@ -7,32 +11,9 @@ use super::source::{MediaSource, MediaStream};
 use super::{BACKEND, HEADLESS, WakerSlot, backend, headless_clock, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::NativeSurface;
-use rune_core::time::Instant;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard};
-
-/// Playback state. Video reports it as of the last frame that drew it; audio as of its last
-/// tick or edit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PlayerState {
-    /// Opening the source (and, for video, decoding its first frame).
-    Loading,
-    /// Loaded and paused.
-    Ready,
-    Playing,
-    /// Reached the end without looping. `play` starts again from the beginning.
-    Ended,
-    Failed(String),
-}
-
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Video,
-    Audio,
-}
 
 /// A video or audio clip. Clones share one player; dropping the last clone (and, for video,
 /// every element showing it) stops and frees it. Video starts muted; audio starts unmuted.
@@ -85,7 +66,7 @@ impl std::fmt::Debug for Player {
 impl Player {
     /// A video, muted.
     pub fn new(source: MediaSource) -> Self {
-        Self::create(source, Kind::Video, Vec::new())
+        Self::create(source, Kind::Video, Vec::new(), false)
     }
     /// A local movie file (mp4, mov; H.264 or HEVC), muted.
     pub fn file(path: impl Into<PathBuf>) -> Self {
@@ -109,11 +90,18 @@ impl Player {
     pub fn stream(stream: impl Into<MediaStream>) -> Self {
         Self::new(MediaSource::Stream(stream.into()))
     }
+    /// A video-only player (no audio track opened or routed), permanently muted.
+    ///
+    /// Useful for silent previews, looping backgrounds, or video-only feeds where the backend
+    /// should never probe or open a system audio output device.
+    pub fn video_only(source: impl Into<MediaSource>) -> Self {
+        Self::create(source.into(), Kind::Video, Vec::new(), true)
+    }
     /// An audio clip (mp3, m4a/AAC, wav, aiff, flac; Ogg Vorbis, Ogg Opus and WebM Opus with
     /// the default `ogg-audio` feature) from a path or URL, unmuted. It plays without any
     /// element, draws nothing and pulls no frames.
     pub fn audio(source: impl Into<MediaSource>) -> Self {
-        Self::create(source.into(), Kind::Audio, Vec::new())
+        Self::create(source.into(), Kind::Audio, Vec::new(), false)
     }
     /// An in-memory audio clip from a byte stream ([MediaStream]), unmuted, playing without an
     /// element like [`Player::audio`] and with no temporary file.
@@ -127,20 +115,32 @@ impl Player {
     /// clip.play();
     /// ```
     pub fn audio_stream(stream: impl Into<MediaStream>) -> Self {
-        Self::create(MediaSource::Stream(stream.into()), Kind::Audio, Vec::new())
+        Self::create(MediaSource::Stream(stream.into()), Kind::Audio, Vec::new(), false)
     }
     /// A URL to open with request headers: `Player::request(url).header(name, value).audio()`
-    /// (or `.video()`). See [`MediaRequest`](super::MediaRequest).
+    /// (or `.video()` / `.video_only()`). See [`MediaRequest`](super::MediaRequest).
     pub fn request(url: impl Into<String>) -> MediaRequest {
         MediaRequest::new(url)
     }
 
-    pub(super) fn create(source: MediaSource, kind: Kind, headers: Vec<(String, String)>) -> Self {
-        let ctl = Control { muted: kind == Kind::Video, kind, ..Control::default() };
+    pub(super) fn create(
+        source: MediaSource,
+        kind: Kind,
+        headers: Vec<(String, String)>,
+        video_only: bool,
+    ) -> Self {
+        let video_only = video_only && kind == Kind::Video;
+        let ctl = Control {
+            muted: kind == Kind::Video || video_only,
+            kind,
+            video_only,
+            ..Control::default()
+        };
         let shared = Arc::new(Shared {
             source,
             headers,
             kind,
+            video_only,
             ctl: Mutex::new(ctl),
             wakes: Mutex::new(Vec::new()),
             waker: WakerSlot::default(),
@@ -148,11 +148,12 @@ impl Player {
             native: Mutex::new(backend::Native::default()),
             backend: &BACKEND,
         });
+        super::register_enable_hook();
         backend::created(&shared);
         if kind == Kind::Audio && !playback_enabled() {
             HEADLESS.with_borrow_mut(|h| h.audio.push(Arc::downgrade(&shared)));
         }
-        Self { surface: NativeSurface::with_video(shared.clone()), shared }
+        Self { surface: NativeSurface::with_video_source(shared.clone()), shared }
     }
 
     pub fn source(&self) -> &MediaSource {
@@ -162,6 +163,11 @@ impl Player {
     pub fn is_audio(&self) -> bool {
         self.shared.kind == Kind::Audio
     }
+    /// Whether this is a video-only player from [`Player::video_only`] or
+    /// [`MediaRequest::video_only`].
+    pub fn is_video_only(&self) -> bool {
+        self.shared.video_only
+    }
 
     /// Decode the first frame now, off the main thread, so the first frame that draws this clip
     /// shows it rather than an empty box: for the page an app expects to show next. Headless
@@ -169,6 +175,10 @@ impl Player {
     pub fn preload(&self) {
         if playback_enabled() {
             backend::preload(&self.shared);
+        } else if self.shared.kind == Kind::Video {
+            lock(&self.shared.ctl).preloaded = true;
+            #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+            super::web::queue_pre_enable_video(&self.shared);
         }
     }
 
@@ -236,7 +246,11 @@ impl Player {
         self.edit(|c| c.looping = looping);
     }
     /// Sound plays only while unmuted. Videos start muted, audio clips unmuted.
+    /// No-op for video-only players ([`Player::video_only`]), which stay muted.
     pub fn set_muted(&self, muted: bool) {
+        if self.shared.video_only {
+            return;
+        }
         self.edit(|c| c.muted = muted);
     }
     /// The sound's gain while unmuted, from 0 (silent) to 1 (as recorded, the default).
@@ -340,10 +354,13 @@ impl Player {
         }
         lock(&self.shared.ctl).meta.and_then(|m| m.frame).filter(|f| f.is_finite() && *f > 0.0)
     }
-    /// Display size in pixels (rotation applied), once a video loads. None for audio.
     /// Whether the clip has a sound track it can play (a page's media controls grey the mute
-    /// button for one without); None until the clip's facts are read.
+    /// button for one without); returns `Some(false)` for [`Player::video_only`], and `None`
+    /// until the clip's facts are read otherwise.
     pub fn has_sound(&self) -> Option<bool> {
+        if self.shared.video_only {
+            return Some(false);
+        }
         lock(&self.shared.ctl).meta.map(|m| m.sound)
     }
     pub fn natural_size(&self) -> Option<(u32, u32)> {
@@ -373,6 +390,16 @@ impl Player {
     pub fn surface(&self) -> &NativeSurface {
         &self.surface
     }
+}
+
+impl rune_core::hosted_surface::AsHostedVideo for Player {
+    #[inline]
+    fn to_hosted_video_surface(&self) -> rune_core::hosted_surface::HostedSurface {
+        rune_core::hosted_surface::AsHostedSurface::to_hosted_surface(self.surface())
+    }
+}
+
+impl Player {
 
     /// On web (`wasm32`, with the `web-video` feature), returns the detached browser
     /// `HTMLVideoElement` (or `HTMLAudioElement` for [`Player::audio`]) backing this clip,
@@ -538,11 +565,11 @@ impl Player {
     /// - Always `false` on unsupported platforms (Windows, Linux, web without `web-video`), for
     ///   [`Player::audio`], in headless runs, and on failed clips.
     pub fn can_enter_picture_in_picture(&self) -> bool {
-        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             backend::can_enter_picture_in_picture(&self.shared)
         }
-        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
         {
             false
         }
@@ -564,7 +591,7 @@ impl Player {
     /// Missing APIs, disabled Picture-in-Picture, audio clips, headless runs, failed clips, and
     /// rejected promises are ignored without panicking. No-op on unsupported platforms.
     pub fn request_picture_in_picture(&self) {
-        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         backend::request_picture_in_picture(&self.shared);
     }
 
@@ -574,7 +601,7 @@ impl Player {
     /// Missing APIs and rejected promises are ignored cleanly. No-op on unsupported platforms or
     /// for [`Player::audio`].
     pub fn exit_picture_in_picture(&self) {
-        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         backend::exit_picture_in_picture(&self.shared);
     }
 
@@ -586,11 +613,11 @@ impl Player {
     /// waking views when state changes. Always `false` on unsupported platforms, in headless runs,
     /// or for [`Player::audio`].
     pub fn is_picture_in_picture(&self) -> bool {
-        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             backend::is_picture_in_picture(&self.shared)
         }
-        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
         {
             false
         }
@@ -669,12 +696,4 @@ impl Player {
         backend::apply(&self.shared);
         self.shared.wake_windows();
     }
-}
-
-/// The clock a pull samples: a window's next presentation, or a headless run's virtual time.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub enum Clock {
-    Display(Instant),
-    Virtual(f64),
 }

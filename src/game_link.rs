@@ -14,7 +14,6 @@ use crate::{
         InitiateRequest, ReactRequest, ReplyRequest, RequestHandle, RequestOutcome, RequestSource,
         RequestState,
     },
-    runtime::ApiBindings,
     timeline::{
         conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker},
         domain::EventKind,
@@ -34,9 +33,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::{Mutex as AsyncMutex, Semaphore, mpsc},
+    sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -75,10 +74,16 @@ pub struct GameLinkHandle {
     address: SocketAddr,
     sessions: Arc<Sessions>,
     beats: Option<Arc<GameBeatService>>,
+    lifetime: CancellationToken,
 }
 impl GameLinkHandle {
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Invalidation only; the session map remains the connection authority.
+    pub fn observe_connections(&self) -> watch::Receiver<()> {
+        self.sessions.1.subscribe()
     }
 
     pub fn connected_sessions(&self) -> usize {
@@ -86,12 +91,14 @@ impl GameLinkHandle {
     }
 
     pub fn beat_cache_view(&self) -> Result<BeatCacheView, String> {
+        if self.lifetime.is_cancelled() { return Err("GameLink stopped".into()); }
         self.beats.as_ref().ok_or("Beat Sync is not configured")?.view().map_err(|e| e.to_string())
     }
 
     /// Blocking indexing operation. Desktop callers run it on a blocking worker.
     pub fn index_beats(&self, cancel: &CancellationToken, progress: impl FnMut(crate::music::batch::BatchSummary)) -> Result<crate::music::batch::BatchSummary, String> {
-        self.beats.as_ref().ok_or("Beat Sync is not configured")?.index(cancel, progress)
+        if self.lifetime.is_cancelled() { return Err("GameLink stopped".into()); }
+        self.beats.as_ref().ok_or("Beat Sync is not configured")?.index(cancel, &self.lifetime, progress)
     }
 
     /// Inspect request and playback state owned by the GameLink session.
@@ -163,6 +170,12 @@ impl GameLinkHandle {
     }
 }
 
+impl crate::character::UnityConnectionPresence for GameLinkHandle {
+    fn is_connected(&self) -> bool {
+        self.connected_sessions() != 0
+    }
+}
+
 struct Session {
     token: Uuid,
     command_gate: Arc<AsyncMutex<()>>,
@@ -205,8 +218,12 @@ struct PttReport {
     cancelled: bool,
 }
 
-#[derive(Default)]
-struct Sessions(Mutex<HashMap<Uuid, Session>>);
+struct Sessions(Mutex<HashMap<Uuid, Session>>, watch::Sender<()>);
+impl Default for Sessions {
+    fn default() -> Self {
+        Self(Mutex::new(HashMap::new()), watch::channel(()).0)
+    }
+}
 impl Sessions {
     fn create(
         &self,
@@ -249,6 +266,7 @@ impl Sessions {
                 ptt: None,
             },
         );
+        self.1.send_replace(());
         Ok((id, token))
     }
     async fn resume(
@@ -273,12 +291,14 @@ impl Sessions {
         {
             return Err("session expired");
         }
+        let reconnecting = session.connection.is_none();
         if let Some((_, _, old_disconnect)) = session.connection.take() {
             old_disconnect.cancel();
         }
         session.connection = Some((connection, outbound, disconnect));
         session.disconnected_at = None;
         session.resume_count = session.resume_count.saturating_add(1);
+        if reconnecting { self.1.send_replace(()); }
         Ok(session
             .receipts
             .values()
@@ -320,16 +340,21 @@ impl Sessions {
         {
             session.connection = None;
             session.disconnected_at = Some(Instant::now());
+            self.1.send_replace(());
         }
     }
     fn disconnect_all(&self) {
         let now = Instant::now();
-        for session in self.0.lock().expect("game sessions poisoned").values_mut() {
+        let mut sessions = self.0.lock().expect("game sessions poisoned");
+        let mut changed = false;
+        for session in sessions.values_mut() {
             if let Some((_, _, stop)) = session.connection.take() {
                 stop.cancel();
                 session.disconnected_at = Some(now);
+                changed = true;
             }
         }
+        if changed { self.1.send_replace(()); }
     }
     fn context(&self, id: Uuid) -> Result<Arc<GameRuntimeContext>, &'static str> {
         self.0
@@ -627,7 +652,7 @@ fn error(command_id: Option<Uuid>, code: &str, reason: impl std::fmt::Display) -
     json!({"type":"error", "command_id":command_id, "code":code, "error":reason.to_string()})
 }
 fn request_frame(snapshot: &crate::request::RequestSnapshot, session_id: Uuid) -> Value {
-    let mut frame = crate::server::status_with_audio(snapshot, false);
+    let mut frame = crate::request_wire::status_with_audio(snapshot, false);
     frame["session_id"] = json!(session_id);
     frame["type"] = json!(match &snapshot.state {
         RequestState::Cancelled => "request_cancelled",
@@ -757,13 +782,13 @@ impl GameBeatService {
         Ok(BeatCacheView { cache_root: self.runtime.cache.root().to_owned(), ready: Self::root(&settings).is_ok(), enabled: settings.enabled, media_root: settings.media_root, stats: self.runtime.cache.stats()? })
     }
 
-    fn index(&self, cancel: &CancellationToken, progress: impl FnMut(crate::music::batch::BatchSummary)) -> Result<crate::music::batch::BatchSummary, String> {
+    fn index(&self, cancel: &CancellationToken, lifetime: &CancellationToken, progress: impl FnMut(crate::music::batch::BatchSummary)) -> Result<crate::music::batch::BatchSummary, String> {
         let _index = self.indexing.try_lock().map_err(|_| "Beat indexing already in progress")?;
         let _permit = self.permits.clone().try_acquire_owned().map_err(|_| "Beat Sync is busy")?;
         let settings = self.settings().map_err(|e| e.to_string())?;
         let root = Self::root(&settings).map_err(|e| e.to_string())?;
         let job = MusicJob { request_id: "index", track_name: "", audio_path: "", stream: false, min_confidence: 0.0, backend: BeatBackend::Dsp, enabled: true };
-        self.runtime.index_wav_directory(&root, &job, &|| cancel.is_cancelled() || self.changed(&settings), progress).map_err(|e| e.to_string())
+        self.runtime.index_wav_directory(&root, &job, &|| cancel.is_cancelled() || lifetime.is_cancelled() || self.changed(&settings), progress).map_err(|e| e.to_string())
     }
 
     fn resolve_source(root: &Path, source: &str) -> io::Result<PathBuf> {
@@ -784,7 +809,21 @@ pub struct GameLinkLifecycle {
     config: GameLinkConfig,
     sessions: Arc<Sessions>,
     beats: Option<Arc<GameBeatService>>,
+    lifetime: CancellationToken,
 }
+impl Drop for GameLinkLifecycle {
+    fn drop(&mut self) {
+        self.lifetime.cancel();
+        self.sessions.disconnect_all();
+    }
+}
+pub(crate) struct GameLinkServices {
+    pub(crate) settings: Arc<crate::settings::SettingsOwner>,
+    pub(crate) timeline: Arc<Mutex<crate::timeline::SessionTimeline>>,
+    pub(crate) timeline_assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
+    pub(crate) chat: Arc<crate::request::ChatApiState>,
+}
+
 impl GameLinkLifecycle {
     pub async fn bind(config: GameLinkConfig) -> io::Result<(Self, GameLinkHandle)> {
         Self::bind_with_beats(config, None).await
@@ -819,27 +858,30 @@ impl GameLinkLifecycle {
         let listener = TcpListener::bind(config.bind).await?;
         let address = listener.local_addr()?;
         let sessions = Arc::new(Sessions::default());
+        let lifetime = CancellationToken::new();
         Ok((
             Self {
                 listener,
                 config,
                 sessions: Arc::clone(&sessions),
                 beats: beats.clone(),
+                lifetime: lifetime.clone(),
             },
-            GameLinkHandle { address, sessions, beats },
+            GameLinkHandle { address, sessions, beats, lifetime },
         ))
     }
     pub(crate) async fn run_with_api(
         self,
         stop: CancellationToken,
-        api: Arc<ApiBindings>,
+        api: Arc<GameLinkServices>,
     ) -> io::Result<()> {
         let mut settings_updates = api.settings.observe().map_err(io::Error::other)?;
-        let mut connection_epoch = stop.child_token();
+        let mut connection_epoch = self.lifetime.child_token();
         if !settings_updates.borrow().values.game_link.enabled { connection_epoch.cancel(); }
         let mut connections = JoinSet::new();
         let permits = Arc::new(Semaphore::new(self.config.max_connections.max(1)));
         let camera_validation = Arc::new(Semaphore::new(2));
+        let outcome = async {
         loop {
             tokio::select! {
                 biased;
@@ -847,8 +889,9 @@ impl GameLinkLifecycle {
                 changed = settings_updates.changed() => {
                     if changed.is_err() { break; }
                     let settings = settings_updates.borrow_and_update().clone();
+                    if settings.closed { break; }
                     if settings.values.game_link.enabled {
-                        if connection_epoch.is_cancelled() { connection_epoch = stop.child_token(); }
+                        if connection_epoch.is_cancelled() { connection_epoch = self.lifetime.child_token(); }
                         self.sessions.broadcast(game_settings_frame(&settings, None, "game_settings_updated")).await;
                     } else {
                         connection_epoch.cancel();
@@ -876,42 +919,81 @@ impl GameLinkLifecycle {
                 }
             }
         }
+        Ok::<(), io::Error>(())
+        }.await;
+        self.lifetime.cancel();
         connections.abort_all();
         while connections.join_next().await.is_some() {}
-        Ok(())
+        self.sessions.disconnect_all();
+        outcome
     }
+}
+
+struct ConnectionLease {
+    sessions: Arc<Sessions>,
+    connection: Uuid,
+    session: Option<Uuid>,
+    stop: CancellationToken,
+}
+impl ConnectionLease {
+    fn clear(&mut self) {
+        if let Some(session) = self.session.take() {
+            self.sessions.clear(session, self.connection);
+        }
+    }
+}
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.clear();
+    }
+}
+
+async fn write_connection<W: AsyncWrite + Unpin>(
+    mut write: W,
+    mut rx: mpsc::Receiver<Value>,
+    writer_stop: CancellationToken,
+    writer_finish: CancellationToken,
+) -> io::Result<()> {
+    let _disconnect = writer_stop.clone().drop_guard();
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = writer_stop.cancelled() => break,
+            _ = writer_finish.cancelled(), if !rx.is_closed() => { rx.close(); continue; },
+            value = rx.recv() => match value { Some(value) => value, None => break },
+        };
+        let mut bytes = serde_json::to_vec(&frame).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        tokio::select! {
+            biased;
+            _ = writer_stop.cancelled() => break,
+            result = write.write_all(&bytes) => result?,
+        }
+    }
+    Ok(())
 }
 
 async fn client(
     stream: TcpStream,
     config: GameLinkConfig,
     sessions: Arc<Sessions>,
-    api: Arc<ApiBindings>,
+    api: Arc<GameLinkServices>,
     stop: CancellationToken,
     beats: Option<Arc<GameBeatService>>,
     camera_validation: Arc<Semaphore>,
 ) -> io::Result<()> {
     let connection = Uuid::new_v4();
     let beat_jobs = Arc::new(Mutex::new(HashMap::<Uuid, CancellationToken>::new()));
-    let (read, mut write) = stream.into_split();
-    let (tx, mut rx) = mpsc::channel::<Value>(config.outbound_capacity.max(1));
+    let (read, write) = stream.into_split();
+    let (tx, rx) = mpsc::channel::<Value>(config.outbound_capacity.max(1));
     let connection_stop = stop.child_token();
-    let writer_stop = stop.clone();
-    let writer = tokio::spawn(async move {
-        loop {
-            let frame = tokio::select! { biased; _ = writer_stop.cancelled() => break, value=rx.recv()=> match value {Some(value)=>value,None=>break} };
-            let mut bytes = serde_json::to_vec(&frame).map_err(io::Error::other)?;
-            bytes.push(b'\n');
-            tokio::select! {
-                biased;
-                _ = writer_stop.cancelled() => break,
-                result = write.write_all(&bytes) => result?,
-            }
-        }
-        Ok::<(), io::Error>(())
-    });
+    let mut lease = ConnectionLease { sessions: Arc::clone(&sessions), connection, session: None, stop: connection_stop.clone() };
+    let writer_stop = connection_stop.clone();
+    let finish = CancellationToken::new();
+    let writer_finish = finish.clone();
+    let mut writer = tokio::spawn(write_connection(write, rx, writer_stop, writer_finish));
     let mut reader = BufReader::new(read);
-    let mut session_id = None;
     let mut camera_upload: Option<camera::Upload> = None;
     let mut partial_line = Vec::new();
     let deadline = tokio::time::Instant::now() + config.handshake_timeout;
@@ -922,7 +1004,7 @@ async fn client(
                 biased;
                 _ = stop.cancelled() => break,
                 _ = connection_stop.cancelled() => break,
-                _ = tokio::time::sleep_until(deadline), if session_id.is_none() => {
+                _ = tokio::time::sleep_until(deadline), if lease.session.is_none() => {
                     tx.send(error(None,"handshake_timeout","game session handshake timed out")).await.map_err(io::Error::other)?;
                     break;
                 },
@@ -951,18 +1033,18 @@ async fn client(
             let id = frame.command_id;
             match frame.command {
                 GameCommand::Hello {} => {
-                    if session_id.is_some() { tx.send(error(Some(id),"already_connected","session already established")).await.map_err(io::Error::other)?; continue; }
+                    if lease.session.is_some() { tx.send(error(Some(id),"already_connected","session already established")).await.map_err(io::Error::other)?; continue; }
                     match sessions.create(connection,tx.clone(),connection_stop.clone(),config.max_sessions,config.disconnected_session_ttl) {
-                        Ok((session,token)) => { session_id=Some(session); tx.send(json!({"type":"hello_ack","command_id":id,"session_id":session,"session_token":token})).await.map_err(io::Error::other)?; },
+                        Ok((session,token)) => { lease.session=Some(session); tx.send(json!({"type":"hello_ack","command_id":id,"session_id":session,"session_token":token})).await.map_err(io::Error::other)?; },
                         Err(e)=>tx.send(error(Some(id),"capacity",e)).await.map_err(io::Error::other)?,
                     }
                 }
                 GameCommand::Resume {session_id: target, session_token} => {
-                    if session_id.is_some() { tx.send(error(Some(id),"already_connected","session already established")).await.map_err(io::Error::other)?; continue; }
+                    if lease.session.is_some() { tx.send(error(Some(id),"already_connected","session already established")).await.map_err(io::Error::other)?; continue; }
                     match sessions.resume(target,session_token,connection,tx.clone(),connection_stop.clone(),config.disconnected_session_ttl).await {
                         Err(e) => tx.send(error(Some(id),"session_denied",e)).await.map_err(io::Error::other)?,
                         Ok(handles) => {
-                            session_id=Some(target);
+                            lease.session=Some(target);
                             tx.send(json!({"type":"session_resumed","command_id":id,"session_id":target,"requests":handles.len()})).await.map_err(io::Error::other)?;
                             tx.send(sessions.snapshots(target)).await.map_err(io::Error::other)?;
                             for handle in handles { tx.send(request_frame(&handle.snapshot(),target)).await.map_err(io::Error::other)?; }
@@ -971,7 +1053,7 @@ async fn client(
                 }
                 GameCommand::Ping {} => { tx.send(json!({"type":"pong","command_id":id})).await.map_err(io::Error::other)?; }
                 command => {
-                    let Some(session) = session_id else { tx.send(error(Some(id),"hello_required","establish or resume game session first")).await.map_err(io::Error::other)?; continue; };
+                    let Some(session) = lease.session else { tx.send(error(Some(id),"hello_required","establish or resume game session first")).await.map_err(io::Error::other)?; continue; };
                     // Core serializes ownership transfer and command side-effects for one session.
                     // The gate spans owner validation, replay lookup, dispatch and receipt commit.
                     let gate = sessions.command_gate(session).ok_or_else(|| io::Error::other("session not found"))?;
@@ -1396,12 +1478,15 @@ async fn client(
     for token in beat_jobs.lock().expect("beat jobs poisoned").values() {
         token.cancel();
     }
-    connection_stop.cancel();
-    if let Some(session) = session_id {
-        sessions.clear(session, connection);
-    }
+    lease.clear();
     drop(tx);
-    let _ = writer.await;
+    // Normal protocol closure drains queued terminal frames, but never waits
+    // indefinitely for a non-reading peer or for detached producer clones.
+    finish.cancel();
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer).await.is_err() {
+        connection_stop.cancel();
+        let _ = writer.await;
+    }
     result
 }
 
@@ -1492,6 +1577,42 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 #[cfg(test)]
 mod ownership_linearization_tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn revoked_connection_interrupts_backpressured_writer() {
+        let (writer, mut reader) = tokio::io::duplex(8);
+        let (tx, rx) = mpsc::channel(2);
+        let listener = CancellationToken::new();
+        let connection = listener.child_token();
+        let task = tokio::spawn(write_connection(writer, rx, connection.clone(), CancellationToken::new()));
+        tx.send(json!({"payload": "x".repeat(4096)})).await.unwrap();
+        let mut bytes = [0; 8];
+        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut bytes)).await.unwrap().unwrap();
+        connection.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+        assert!(!listener.is_cancelled());
+        assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn terminal_frame_drains_even_with_other_producers_alive() {
+        let (writer, mut reader) = tokio::io::duplex(1024);
+        let (tx, rx) = mpsc::channel(2);
+        let connection = CancellationToken::new();
+        let finish = CancellationToken::new();
+        let frame = json!({"type": "terminal"});
+        tx.send(frame.clone()).await.unwrap();
+        let task = tokio::spawn(write_connection(writer, rx, connection.clone(), finish.clone()));
+        finish.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), frame);
+        assert!(tx.is_closed());
+        assert!(connection.is_cancelled());
+    }
+
 
     #[tokio::test]
     async fn interrupted_read_preserves_partial_command() {
@@ -1504,6 +1625,36 @@ mod ownership_linearization_tests {
         writer.write_all(b" command\nnext\n").await.unwrap();
         assert_eq!(read_bounded_line(&mut reader, &mut line, 64).await.unwrap().as_deref(), Some("partial command"));
         assert_eq!(read_bounded_line(&mut reader, &mut line, 64).await.unwrap().as_deref(), Some("next"));
+    }
+
+    #[tokio::test]
+    async fn connection_observation_tracks_owner_transitions_not_stale_cleanup() {
+        let sessions = Sessions::default();
+        let mut updates = sessions.1.subscribe();
+        let first = Uuid::new_v4();
+        let next = Uuid::new_v4();
+        let ttl = Duration::from_secs(60);
+        let (old_tx, _old_rx) = mpsc::channel(4);
+        let (id, token) = sessions.create(first, old_tx, CancellationToken::new(), 2, ttl).unwrap();
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        let (new_tx, _new_rx) = mpsc::channel(4);
+        sessions.resume(id, token, next, new_tx, CancellationToken::new(), ttl).await.unwrap();
+        assert!(!updates.has_changed().unwrap());
+        sessions.clear(id, first);
+        assert!(!updates.has_changed().unwrap());
+        sessions.clear(id, next);
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        let (reconnect_tx, _reconnect_rx) = mpsc::channel(4);
+        sessions.resume(id, token, first, reconnect_tx, CancellationToken::new(), ttl).await.unwrap();
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        sessions.disconnect_all();
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        sessions.disconnect_all();
+        assert!(!updates.has_changed().unwrap());
     }
 
     #[tokio::test]

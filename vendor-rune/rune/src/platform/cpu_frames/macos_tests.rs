@@ -25,6 +25,7 @@ struct RecordingSink {
     uploads: Vec<RecordedUpload>,
     scales: Vec<f64>,
     anchors: Vec<ResizeAnchor>,
+    alphas: Vec<bool>,
     teardowns: Arc<AtomicUsize>,
     present_ok: bool,
 }
@@ -37,6 +38,7 @@ impl RecordingSink {
                 uploads: Vec::new(),
                 scales: Vec::new(),
                 anchors: Vec::new(),
+                alphas: Vec::new(),
                 teardowns: teardowns.clone(),
                 present_ok: true,
             },
@@ -52,6 +54,10 @@ impl LayerSink for RecordingSink {
 
     fn set_anchor(&mut self, anchor: ResizeAnchor) {
         self.anchors.push(anchor);
+    }
+
+    fn set_alpha(&mut self, alpha: bool) {
+        self.alphas.push(alpha);
     }
 
     fn present(&mut self, upload: FrameUpload<'_>) -> bool {
@@ -265,22 +271,48 @@ fn macos_frames_paint_with_cpu_painter_across_resize_and_degraded_blur() {
     assert_eq!(teardowns.load(Ordering::Relaxed), 1);
 }
 
+#[test]
+fn mac_frames_set_alpha_switches_sink_and_bitmap_info() {
+    let (sink, _teardowns) = RecordingSink::new();
+    let mut frames = MacFrames::with_sink(sink, false, 1.0, ResizeAnchor::TopLeft);
+    assert!(!frames.has_alpha());
+    assert!(!frames.set_alpha(false));
+    assert!(frames.set_alpha(true));
+    assert!(frames.has_alpha());
+    assert_eq!(frames.sink().alphas, vec![true]);
+
+    let canvas = frames.begin((8, 4)).expect("8x4");
+    canvas.bytes.fill(0x80);
+    assert!(frames.present(Put::All));
+    assert!(frames.sink().uploads.last().unwrap().alpha);
+    assert_eq!(frames.sink().uploads.last().unwrap().bitmap_info, bitmap_info_bits(true));
+
+    assert!(frames.set_alpha(false));
+    assert!(!frames.has_alpha());
+    assert_eq!(frames.sink().alphas, vec![true, false]);
+    assert!(frames.present(Put::All));
+    assert!(!frames.sink().uploads.last().unwrap().alpha);
+    assert_eq!(frames.sink().uploads.last().unwrap().bitmap_info, bitmap_info_bits(false));
+}
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 #[test]
 fn macos_core_animation_sink_presents_cgimage_resizes_and_cleans_up_without_metal() {
-    use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_foundation::NSString;
+    use rune_objc::{
+        AnyObject, BOOL, CGPoint, CGRect, CGSize, NSString, Retained, YES, from_objc_bool,
+        lookup_class, msg_send,
+    };
 
     // SAFETY: off-screen CALayer used on this thread only; does not touch Metal.
-    let root: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CALayer").unwrap(), new] };
+    let root: Retained<AnyObject> = unsafe {
+        let raw: *mut AnyObject = msg_send![lookup_class(c"CALayer").unwrap(), new];
+        Retained::from_retained(raw).unwrap()
+    };
     // SAFETY: `root` is a live CALayer.
     unsafe {
-        let _: () = msg_send![&*root, setGeometryFlipped: Bool::YES];
-        let _: () = msg_send![&*root, setBounds: CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(32.0, 16.0))];
+        let (): () = msg_send![&*root, setGeometryFlipped: YES];
+        let (): () = msg_send![&*root, setBounds: CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(32.0, 16.0))];
     }
 
     let mut frames = super::Frames::for_root_layer_test(
@@ -303,11 +335,14 @@ fn macos_core_animation_sink_presents_cgimage_resizes_and_cleans_up_without_meta
         assert!(!contents.is_null(), "CGImage assigned to CALayer.contents");
         let scale: f64 = msg_send![layer, contentsScale];
         assert_eq!(scale, 2.0);
-        let gravity: Retained<NSString> = msg_send![layer, contentsGravity];
-        assert_eq!(gravity.to_string(), "bottomLeft");
-        let opaque: Bool = msg_send![layer, isOpaque];
-        assert!(opaque.as_bool());
-        let superlayer: *const AnyObject = msg_send![layer, superlayer];
+        let gravity: *const AnyObject = msg_send![layer, contentsGravity];
+        assert!(!gravity.is_null());
+        assert_eq!(NSString::read_ptr(gravity), "bottomLeft");
+        let opaque: BOOL = msg_send![layer, isOpaque];
+        assert!(from_objc_bool(opaque));
+        let z: f64 = msg_send![layer, zPosition];
+        assert_eq!(z, crate::system_material::CONTENT_LAYER_Z_POSITION);
+        let superlayer: *mut AnyObject = msg_send![layer, superlayer];
         assert_eq!(superlayer, Retained::as_ptr(&root));
     }
 
@@ -323,15 +358,18 @@ fn macos_core_animation_sink_presents_cgimage_resizes_and_cleans_up_without_meta
     assert!(frames.present(Put::All));
 
     // SAFETY: `frames.sink().layer()` is a live CALayer; retaining keeps it readable after `drop(frames)`.
-    let sublayer_ptr: Retained<AnyObject> = unsafe { Retained::retain(frames.sink().layer() as *const AnyObject as *mut AnyObject).unwrap() };
+    let sublayer_ptr: Retained<AnyObject> = unsafe {
+        Retained::retain_raw(std::ptr::from_ref(frames.sink().layer()).cast_mut()).unwrap()
+    };
     // SAFETY: `sublayer_ptr` is a live retained CALayer.
     unsafe {
         let frame: CGRect = msg_send![&*sublayer_ptr, frame];
         assert_eq!(frame.size, CGSize::new(40.0, 20.0));
         let scale: f64 = msg_send![&*sublayer_ptr, contentsScale];
         assert_eq!(scale, 1.0);
-        let gravity: Retained<NSString> = msg_send![&*sublayer_ptr, contentsGravity];
-        assert_eq!(gravity.to_string(), "topRight");
+        let gravity: *const AnyObject = msg_send![&*sublayer_ptr, contentsGravity];
+        assert!(!gravity.is_null());
+        assert_eq!(NSString::read_ptr(gravity), "topRight");
     }
 
     // Dropping clears contents and detaches from superlayer.

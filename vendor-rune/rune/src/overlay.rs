@@ -22,150 +22,167 @@
 //!   one is made without `WS_EX_NOACTIVATE`, so a click or `request_keys` activates it.
 //! - With `release_gpu_when_hidden`, hidden means destroyed on Windows and macOS too.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::cell::RefCell;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::rc::Rc;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::dpi::LogicalSize;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::event::{StartCause, WindowEvent};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::event_loop::ActiveEventLoop;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::window::{Window, WindowId, WindowLevel};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use crate::el::El;
 use crate::el::{Align, Tx};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::frame::clock::FrameClock;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::render::{Gpu, Renderer};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use crate::runtime::Cx;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::runtime::RuntimeCore;
 use crate::runtime::Waker;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::time::Instant;
 #[cfg(target_os = "windows")]
-use crate::window::slot::{Slot, Take};
-#[cfg(not(target_arch = "wasm32"))]
+use crate::window::slot::{Slot, SlotWake, Take};
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::window::{AnyHost, WakeEvent};
 use crate::{DisplayTarget, OverlayInput, OverlayPlacement, OverlaySupport};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::{KeyPolicy, OverlayOptions};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/after_hidden.rs"]
 mod after_hidden;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/after_presented.rs"]
 mod after_presented;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/any_host.rs"]
 mod any_host;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/app.rs"]
 mod app;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/backdrop.rs"]
 mod backdrop;
-#[cfg(not(target_arch = "wasm32"))]
+#[path = "overlay/committed.rs"]
+mod committed;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/cpu.rs"]
 mod cpu;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/draw/mod.rs"]
 mod draw;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[path = "overlay/file_dialog.rs"]
+mod file_dialog;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/frame.rs"]
 mod frame;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/geometry.rs"]
 mod geometry;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/gpu_loss.rs"]
 mod gpu_loss;
 mod handle;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+    any(
+        feature = "tooling",
+        feature = "devtools",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test
+    )
+))]
 #[cfg_attr(
-    not(any(feature = "tooling", debug_assertions)),
+    not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
     allow(dead_code, unused_imports)
 )]
 #[path = "overlay/headless.rs"]
 pub(crate) mod headless;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/init.rs"]
 mod init;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/input/mod.rs"]
 mod input;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) mod keys;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/layer_configure.rs"]
 mod layer_configure;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/lifetime.rs"]
 mod lifetime;
 pub(crate) mod options;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/placement.rs"]
 mod placement;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/pointer_inject.rs"]
 mod pointer_inject;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod presence;
 mod requests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod retire_tests;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) mod runtime_hooks;
 pub(crate) mod sizing;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/surface.rs"]
 pub(crate) mod surface;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/toplevel.rs"]
 mod toplevel;
 pub(crate) mod wayland_layer;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/xwayland.rs"]
 pub(crate) mod xwayland;
 
 #[cfg(test)]
-use crate::compose::{Compositor, Frame};
+use crate::app::AppSpec;
 #[cfg(test)]
-use crate::tooling::AppSpec;
-#[cfg(not(target_arch = "wasm32"))]
+use crate::compose::{Compositor, Frame};
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::window::retire::Retire;
 #[cfg(test)]
 use app::Overlay;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use app::OverlayApp;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use app::{
     AppOverlayDefaults, OverlayBuilder, OverlayDefaults, OverlayHost, make_pending_overlay,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use frame::{OverlayRenderArgs, idle_after, render_frame};
+pub use committed::CommittedOutcome;
 pub use handle::OverlayHandle;
 #[allow(unused_imports)]
 pub(crate) use handle::{Shared, SharedCore};
 pub use options::OverlaySpec;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use placement::{monitor, position};
-#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use placement::{monitor_at, pointer_in_work_area};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use presence::{Presence, Release};
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(unused_imports))]
+#[cfg_attr(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", test)), allow(unused_imports))]
 pub(crate) use requests::{AfterPresented, KeyRequest, Requests, Visibility};
 
 /// The screen edge an overlay sits on.
@@ -202,9 +219,12 @@ pub(crate) struct Placement {
 }
 
 /// An overlay before the event loop runs: the shell gives it a wake-up and the GPU pool.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) trait PendingOverlay: AnyHost {
     fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate);
+    fn set_virtual_file_dialogs(&mut self, enabled: bool);
+    #[cfg(target_os = "windows")]
+    fn set_slot_wake_ticketed(&mut self, wake: SlotWake);
     fn connect(
         &mut self,
         wake: Waker,
@@ -219,10 +239,11 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn inherit_trackpad_momentum(&mut self, on: bool);
     fn inherit_in_window_popup_menus(&mut self, enabled: bool);
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects);
+    fn inherit_prewarm_shaders(&mut self, specs: &[crate::ShaderSpec]);
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>);
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn opens_at_launch(&self) -> bool;
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn into_overlay_host(self: Box<Self>) -> OverlayHost;
     #[cfg(test)]
     fn font_smoothing(&self) -> crate::FontSmoothing;
@@ -237,10 +258,42 @@ pub(crate) trait PendingOverlay: AnyHost {
     #[cfg(test)]
     fn in_window_popup_menus(&self) -> bool;
     #[cfg(test)]
+    fn prewarm_shaders(&self) -> &[crate::ShaderSpec];
+    #[cfg(test)]
     fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>>;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl OverlayHost {
+    /// This overlay's key (`OverlaySpec::name`).
+    #[inline]
+    #[cfg_attr(
+        not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn name(&self) -> &'static str {
+        self.core.name
+    }
+
+    /// Permanently rejects an unstarted headless overlay (for example on a duplicate key).
+    #[cfg_attr(
+        not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn reject_headless(mut self, reason: String) {
+        *crate::sync::lock_unpoisoned(&self.core.shared.failure) = Some(reason);
+        self.core.set_availability(Availability::Unavailable);
+        self.core.closed = true;
+        self.core.close_tokens();
+        self.core.drop_injected_pointers();
+        self.app.close_updates();
+        self.app.close_after_hidden();
+        let _closed = self.app.close_after_presented();
+        self.core.close_after_committed(&mut *self.app);
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 enum Backing {
     Window(Arc<Window>),
     #[cfg(all(
@@ -251,11 +304,11 @@ enum Backing {
     /// Wayland without layer-shell: an X11 window on XWayland, for overlays that take no input
     /// or whose host opted in to pointer input there. Without that either, a Wayland toplevel
     /// (`Window`, `toplevel.rs`).
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     Xwayland(Box<crate::platform::x11::xwayland::XwaylandSurface>),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Backing {
     fn window(&self) -> Option<&Arc<Window>> {
         match self {
@@ -265,17 +318,17 @@ impl Backing {
                 not(any(target_os = "macos", target_os = "ios", target_os = "android"))
             ))]
             Backing::Layer(_) => None,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Backing::Xwayland(_) => None,
         }
     }
 }
 
 /// A shown overlay. The wgpu surface drops before what it draws into.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 struct Live {
     /// The OS accessibility adapter for this surface.
-    a11y: Option<crate::a11y::Adapter>,
+    a11y: Option<crate::a11y_host::Adapter>,
     /// Per-surface Wayland behind-window blur controller; drops strictly before `backing`.
     #[cfg(all(
         unix,
@@ -301,10 +354,10 @@ struct Live {
     pacing: Option<crate::platform::display_link::DisplayLink>,
     /// `El::system_material` views behind the Metal layer.
     #[cfg(target_os = "macos")]
-    materials: crate::system_material::macos::Materials,
+    materials: crate::window::shell_hooks::MacosMaterials,
     /// Hosted `El::native_view` containers above the Metal layer.
     #[cfg(target_os = "macos")]
-    native_views: crate::native_view::macos::NativeViews,
+    native_views: crate::window::shell_hooks::MacosNativeViews,
     /// Fn presses, which winit doesn't send, while the overlay wants modifier keys.
     #[cfg(target_os = "macos")]
     fn_key: Option<crate::input::fn_key::FnKey>,
@@ -316,10 +369,13 @@ struct Live {
     hidden_drawable: crate::window::HiddenDrawable,
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-    materials: crate::system_material::windows::Materials,
+    materials: crate::window::shell_hooks::WindowsMaterials,
     /// Hosted `El::native_view` child `HWND` containers above the overlay's surface.
     #[cfg(target_os = "windows")]
-    native_views: crate::native_view::windows::NativeViews,
+    native_views: crate::window::shell_hooks::WindowsNativeViews,
+    /// Opt-in Win11 `DCompositionWaitForCompositorClock` pacer; drops before `surface`.
+    #[cfg(target_os = "windows")]
+    compositor_pace: crate::window::CompositorPace,
     /// Whether the swap chain can take the next frame, and the wait when it can't
     /// (`window::slot`). Before the surface so an outstanding wait goes first.
     #[cfg(target_os = "windows")]
@@ -334,8 +390,8 @@ struct Live {
     ))]
     poll_pace: crate::window::poll_pace::PollPace,
     alpha: Option<crate::render::surface_alpha::AlphaSurface>,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    surface: rune_gpu::Surface<'static>,
+    config: rune_gpu::SurfaceConfiguration,
     /// Rune-owned DirectComposition visual hosting the overlay's DX12 swap chain when
     /// `windows-system-material` is enabled. Declared after `surface` and before `backing` so the
     /// swap chain drops before the visual detaches and the HWND destroys.
@@ -350,13 +406,14 @@ struct Live {
 }
 
 /// All non-generic state of an overlay host, compiled once.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::overlay) struct OverlayCore {
     on_created: Option<Box<dyn FnMut(crate::OverlayCreated)>>,
     pending_input: Option<OverlayInput>,
     presence: Presence,
     animate_reveal: bool, // `OverlaySpec::animate_reveal`
     options: OverlayOptions,
+    pub(in crate::overlay) pointer_edge: crate::PointerEdgePolicy,
     canvas_size: (f32, f32),
     name: &'static str,
     at: Placement,
@@ -375,21 +432,28 @@ pub(in crate::overlay) struct OverlayCore {
     #[cfg(target_os = "windows")]
     backdrop_tracker: crate::platform::win32::backdrop::BackdropTracker,
     shared: Arc<SharedCore>,
-    clipboard: crate::clipboard::Client,
+    clipboard: runtime_hooks::shell_presenters::ClipboardSlot,
     frame_capture: crate::frame::capture::CaptureClient,
     pub(in crate::overlay) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
-    popup: crate::popup_menu::Presenter,
+    popup: runtime_hooks::shell_presenters::PopupMenuSlot,
+    pub(in crate::overlay) file_dialog: runtime_hooks::shell_presenters::FileDialogSlot,
+    /// `OverlaySpec::suspend_during_file_dialog` or the last `set_suspend_during_file_dialog`.
+    pub(in crate::overlay) suspend_during_file_dialog: bool,
+    /// Whether this overlay is currently temporarily hidden while a file dialog is open.
+    pub(in crate::overlay) dialog_suspend: file_dialog::DialogSuspend,
+    /// Last reconciled app-wide file-dialog activity state from the event loop.
+    pub(in crate::overlay) dialogs_active: bool,
     /// The non-activating panel holding winit's view (macOS), kept with the window. Declared
     /// before the window so the view goes back to it first.
     #[cfg(target_os = "macos")]
     panel: Option<crate::platform::macos::Panel>,
     #[cfg(target_os = "windows")]
     native: Option<crate::platform::win32::OverlayWindow>,
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     x11: Option<crate::platform::x11::overlay::InputWindow>,
     /// Registers an X11 overlay window for `DragItem::within_app` muting and origin-close drag
     /// cancellation (`platform::x11::drag_source::WindowGuard`). Held for its `Drop` impl.
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     #[allow(dead_code)]
     x11_drag_window: Option<crate::platform::x11::drag_source::WindowGuard>,
     /// File drags gathered from winit `HoveredFile` / `DroppedFile` events or native drop steps.
@@ -413,6 +477,7 @@ pub(in crate::overlay) struct OverlayCore {
     gpu: Option<Arc<Gpu>>,
     gpu_pool: Rc<RefCell<Weak<Gpu>>>,
     rest: crate::window::Rest,
+    pub(in crate::overlay) rest_after: Duration,
     retire: Retire,
     dark: bool,
     dirty: bool,
@@ -436,20 +501,31 @@ pub(in crate::overlay) struct OverlayCore {
     hidden_pace: crate::window::HiddenPace,
     /// Coalescing gate for this overlay's `WakeEvent::App` lane when connected to the event loop.
     app_woken: Option<crate::window::WakeGate>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     frame_wake: Option<Waker>,
     /// Windows: asks the loop for the frame whose swap chain has room (`WakeEvent::FrameSlot`).
     #[cfg(target_os = "windows")]
-    slot_wake: Option<Waker>,
+    slot_wake: Option<SlotWake>,
     meter: crate::frame::surface_stats::SurfaceMeter,
     /// The display `refollow_pointer` last found the pointer on, away from the overlay's.
     refollow_away: Option<winit::monitor::MonitorHandle>,
+    /// Originally resolved monitor pinned while shown under `follow_pointer == false` so
+    /// `AllowOverflow` extending >50% onto an adjacent monitor cannot cause
+    /// `window.current_monitor()` to drift onto that monitor.
+    #[cfg(not(target_os = "macos"))]
+    pinned_monitor: Option<winit::monitor::MonitorHandle>,
+    /// Most recent physical desktop pointer sample observed during continuous pointer tracking,
+    /// reused by live `ContentSizing::Fit*` resizes to re-clamp without waiting for another move.
+    #[cfg_attr(not(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+    last_pointer: Option<(i32, i32)>,
     /// Whether placement requests or a user window drag owns this overlay's position.
     position_owner: input::PositionOwner,
     /// Interleaving ownership between native OS pointer events and `OverlayHandle::send_pointer`.
     pointer_owner: pointer_inject::PointerOwnership,
     /// The effect pipelines this overlay's renderer compiles ahead of their first use.
     prewarm_effects: crate::PrewarmEffects,
+    /// Custom element shaders this overlay's renderer compiles ahead of their first use.
+    pub(in crate::overlay) prewarm_shaders: Vec<crate::ShaderSpec>,
     /// The terminal GPU-loss latch shared with the owning `App` under `GpuLossPolicy::Terminal`,
     /// this overlay's wake hook on it, and whether a frame's `SurfaceTexture` is alive.
     terminal_loss: crate::render::loss_latch::TerminalLoss,
@@ -459,15 +535,19 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) wide_color: bool,
     /// `OverlaySpec::wide_color_blend`, read when the surface is made.
     pub(in crate::overlay) wide_color_blend: crate::WideColorBlend,
+    /// `OverlaySpec::wide_color_depth`, read when the surface is made.
+    pub(in crate::overlay) wide_color_depth: crate::WideColorDepth,
     /// `OverlaySpec::vsync`, read when the surface is made.
     pub(in crate::overlay) vsync: bool,
+    /// `OverlaySpec::present_mode`, read when the surface is made.
+    pub(in crate::overlay) present_mode: Option<rune_gpu::PresentMode>,
     /// `OverlaySpec::keyboard_dispatch`.
     pub(in crate::overlay) keyboard_dispatch: crate::KeyboardDispatch,
     /// `OverlaySpec::pointer_dispatch`.
     pub(in crate::overlay) pointer_dispatch: crate::PointerDispatch,
     pub(in crate::overlay) frame_hold: crate::window::FrameHoldState,
     /// `OverlaySpec::on_materials`, called before each present.
-    on_materials: Option<crate::system_material::OnMaterials>,
+    on_materials: Option<crate::window::shell_hooks::OnMaterials>,
     /// `OverlaySpec::renderer` (defaults to `RendererKind::Gpu`).
     pub(in crate::overlay) requested_renderer: crate::RendererKind,
     /// Windows: latched once if layered CPU setup fails so the overlay falls back to GPU once.
@@ -506,6 +586,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) after_hidden: after_hidden::AfterHiddenState,
     /// In-flight one-shot `Tx::after_presented` / `OverlayHandle::after_presented` batches.
     pub(in crate::overlay) after_presented: crate::frame::after_presented::AfterPresentedTracker,
+    /// In-flight one-shot `OverlayHandle::after_committed` batches.
+    pub(in crate::overlay) after_committed: committed::AfterCommittedState,
     /// In-flight non-blocking `OverlayHandle::activation_token` requests.
     pub(in crate::overlay) activation_tokens: requests::ActivationTokens,
     /// Wayland layer-shell outside-press catcher namespace from `OverlaySpec::outside`.
@@ -566,7 +648,15 @@ pub(in crate::overlay) struct OverlayCore {
     #[cfg(test)]
     layer_frame_pending: bool,
     #[cfg(test)]
+    pub(in crate::overlay) test_presented_once: bool,
+    #[cfg(test)]
+    pub(in crate::overlay) test_present_mode: Option<rune_gpu::PresentMode>,
+    #[cfg(test)]
+    pub(in crate::overlay) test_layer_can_present: Option<bool>,
+    #[cfg(test)]
     test_window_backing: bool,
+    #[cfg(test)]
+    test_window_drag_fail: bool,
     #[cfg(test)]
     test_window_drags: u32,
     #[cfg(test)]
@@ -617,6 +707,10 @@ mod reveal_tests;
 #[cfg(test)]
 #[path = "overlay/wake_tests.rs"]
 mod wake_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "overlay/follow_pointer_tests.rs"]
+mod follow_pointer_tests;
 
 /// A Windows overlay's alpha (255 opaque) at `now`, fading out linearly over `length` until `end`.
 #[cfg(any(target_os = "windows", test))]

@@ -2,15 +2,17 @@
 //! `window.appearance`, `window.foreground`, `record.start`, `record.stop`, `quit`) for
 //! `--inspect-socket`.
 
-use serde_json::{Map, Value, json};
+use std::time::Duration;
+
+use rune_json::{Value, json};
 
 use crate::runtime::RuntimeCore;
 use crate::tooling::PreferPrefs;
 
 use super::MAX_CLOCK_ADVANCE_S;
 use super::protocol::{
-    ClockMode, Method, WaitCondition, parse_optional_bool, parse_optional_timeout,
-    parse_optional_window,
+    ClockMode, Method, WaitCondition, parse_optional_allow_keys, parse_optional_bool,
+    parse_optional_timeout, parse_optional_window,
 };
 use super::recording::{
     DEFAULT_RECORD_FPS, DEFAULT_RECORD_MAX_BYTES, DEFAULT_RECORD_MAX_DURATION_S,
@@ -66,7 +68,7 @@ pub(crate) enum WindowAppearanceScheme {
 }
 
 impl WindowAppearanceScheme {
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
     pub(crate) const fn to_color_scheme(self) -> crate::ColorScheme {
         match self {
             Self::Light => crate::ColorScheme::Light,
@@ -85,6 +87,57 @@ pub(crate) struct AppearancePatch {
     pub(crate) text_scale: Option<f32>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct FindMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) query: FindQuery,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct WaitMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) condition: WaitCondition,
+    pub(crate) timeout: Duration,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct ClockMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) mode: Option<ClockMode>,
+    pub(crate) advance: Option<f64>,
+    pub(crate) await_frame: bool,
+    pub(crate) timeout: Duration,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct WindowResizeMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) await_frame: bool,
+    pub(crate) timeout: Duration,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct WindowAppearanceMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) patch: AppearancePatch,
+    pub(crate) await_frame: bool,
+    pub(crate) timeout: Duration,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct RecordStartMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) config: RecordConfig,
+}
+
 impl AppearancePatch {
     pub(crate) fn is_empty(&self) -> bool {
         self.scheme.is_none()
@@ -95,12 +148,14 @@ impl AppearancePatch {
     }
 }
 
+/// `path` is `suffix` or ends in `/{suffix}`, checked without formatting a probe string.
 fn path_matches_suffix(path: &str, suffix: &str) -> bool {
-    path == suffix || path.ends_with(&format!("/{suffix}"))
+    path == suffix || path.strip_suffix(suffix).is_some_and(|head| head.ends_with('/'))
 }
 
+/// `path` is `ancestor` or starts with `{ancestor}/`, checked without formatting a probe string.
 fn path_within_ancestor(path: &str, ancestor: &str) -> bool {
-    path == ancestor || path.starts_with(&format!("{ancestor}/"))
+    path == ancestor || path.strip_prefix(ancestor).is_some_and(|tail| tail.starts_with('/'))
 }
 
 fn r2(v: f32) -> f64 {
@@ -108,7 +163,7 @@ fn r2(v: f32) -> f64 {
 }
 
 /// Evaluates `query` against `rt`'s live non-exiting element tree without leaking secure fields.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) fn eval_find(
     rt: &RuntimeCore,
     query: &FindQuery,
@@ -172,7 +227,7 @@ pub(crate) fn eval_find(
         let el = &elements[idx];
         let secure = rt.element_is_secure(&el.path);
         let mut entry = json!({
-            "path": el.path,
+            "path": &el.path,
             "role": el.role,
             "rect": el.rect.map(r2),
             "focusable": el.focusable,
@@ -225,7 +280,7 @@ pub(crate) fn eval_find(
 }
 
 fn parse_optional_nonempty_str(
-    params: &Map<String, Value>,
+    params: &Value,
     field: &str,
     method: &str,
 ) -> Result<Option<String>, String> {
@@ -236,7 +291,7 @@ fn parse_optional_nonempty_str(
     }
 }
 
-pub(crate) fn parse_find(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_find(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let role = parse_optional_nonempty_str(&params, "role", "find")?;
     let key = parse_optional_nonempty_str(&params, "key", "find")?;
@@ -278,10 +333,10 @@ pub(crate) fn parse_find(mut params: Map<String, Value>) -> Result<Method, Strin
                 .into(),
         );
     }
-    Ok(Method::Find { window, query })
+    Ok(Method::Find(Box::new(FindMethod { window, query })))
 }
 
-pub(crate) fn parse_window_resize(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_window_resize(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let await_frame = parse_optional_bool(&params, "awaitFrame", true)?;
     let timeout = parse_optional_timeout(&params)?;
@@ -299,16 +354,16 @@ pub(crate) fn parse_window_resize(mut params: Map<String, Value>) -> Result<Meth
     };
     let width = parse_dim("width")?;
     let height = parse_dim("height")?;
-    Ok(Method::WindowResize {
+    Ok(Method::WindowResize(Box::new(WindowResizeMethod {
         window,
         width,
         height,
         await_frame,
         timeout,
-    })
+    })))
 }
 
-pub(crate) fn parse_window_appearance(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_window_appearance(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let await_frame = parse_optional_bool(&params, "awaitFrame", true)?;
     let timeout = parse_optional_timeout(&params)?;
@@ -368,21 +423,21 @@ pub(crate) fn parse_window_appearance(mut params: Map<String, Value>) -> Result<
                 .into(),
         );
     }
-    Ok(Method::WindowAppearance {
+    Ok(Method::WindowAppearance(Box::new(WindowAppearanceMethod {
         window,
         patch,
         await_frame,
         timeout,
-    })
+    })))
 }
 
-pub(crate) fn parse_window_foreground(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_window_foreground(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let confirm = parse_optional_bool(&params, "confirm", false)?;
     Ok(Method::WindowForeground { window, confirm })
 }
 
-pub(crate) fn parse_record_start(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_record_start(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let raw_path = params
         .get("path")
@@ -435,7 +490,7 @@ pub(crate) fn parse_record_start(mut params: Map<String, Value>) -> Result<Metho
             })?,
     };
     let seekable = parse_optional_bool(&params, "seekable", false)?;
-    Ok(Method::RecordStart {
+    Ok(Method::RecordStart(Box::new(RecordStartMethod {
         window,
         config: RecordConfig {
             path,
@@ -446,20 +501,20 @@ pub(crate) fn parse_record_start(mut params: Map<String, Value>) -> Result<Metho
             max_bytes,
             seekable,
         },
-    })
+    })))
 }
 
-pub(crate) fn parse_record_stop(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_record_stop(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     Ok(Method::RecordStop { window })
 }
 
-pub(crate) fn parse_quit(params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_quit(params: Value) -> Result<Method, String> {
     let confirm = parse_optional_bool(&params, "confirm", false)?;
     Ok(Method::Quit { confirm })
 }
 
-pub(crate) fn parse_wait(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_wait(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let timeout = parse_optional_timeout(&params)?;
     let key = match params.get("key") {
@@ -484,14 +539,14 @@ pub(crate) fn parse_wait(mut params: Map<String, Value>) -> Result<Method, Strin
     if condition.is_empty() {
         return Err("wait requires at least one condition: \"key\", \"text\", \"idle\": true, or \"frame\"".into());
     }
-    Ok(Method::Wait {
+    Ok(Method::Wait(Box::new(WaitMethod {
         window,
         condition,
         timeout,
-    })
+    })))
 }
 
-pub(crate) fn parse_clock(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_clock(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let await_frame = parse_optional_bool(&params, "awaitFrame", true)?;
     let timeout = parse_optional_timeout(&params)?;
@@ -519,11 +574,109 @@ pub(crate) fn parse_clock(mut params: Map<String, Value>) -> Result<Method, Stri
     if mode == Some(ClockMode::Wall) && advance.is_some() {
         return Err("clock cannot combine \"mode\": \"wall\" with \"advance\"".into());
     }
-    Ok(Method::Clock {
+    Ok(Method::Clock(Box::new(ClockMethod {
         window,
         mode,
         advance,
         await_frame,
         timeout,
+    })))
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct A11yAuditMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) options: crate::a11y::A11yAuditOptions,
+}
+
+fn parse_audit_rules(params: &Value, field: &str) -> Result<Vec<crate::a11y::A11yAuditRule>, String> {
+    let Some(val) = params.get(field) else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(format!("a11y.audit \"{field}\" must be an array of rule names"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(format!("a11y.audit \"{field}\" entries must be rule name strings"));
+        };
+        let rule = crate::a11y::A11yAuditRule::parse(s).ok_or_else(|| {
+            format!("a11y.audit unknown rule {s:?} in \"{field}\"")
+        })?;
+        out.push(rule);
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_a11y_audit(mut params: Value) -> Result<Method, String> {
+    let window = parse_optional_window(&mut params)?;
+    let mut options = crate::a11y::A11yAuditOptions::new();
+    if parse_optional_bool(&params, "contrast", false)? {
+        options = options.with_contrast(true);
+    }
+    if let Some(v) = params.get("minTargetSize")
+        && !v.is_null()
+    {
+        let pt = v
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0 && *n <= f64::from(MAX_RESIZE_DIMENSION))
+            .ok_or_else(|| {
+                "a11y.audit \"minTargetSize\" must be a finite non-negative number".to_owned()
+            })?;
+        options = options.min_target_size(pt as f32);
+    }
+    for rule in parse_audit_rules(&params, "enable")? {
+        options = options.enable(rule);
+    }
+    for rule in parse_audit_rules(&params, "disable")? {
+        options = options.disable(rule);
+    }
+    for key in parse_optional_allow_keys(&params)? {
+        options = options.allow_key(key);
+    }
+    Ok(Method::A11yAudit(Box::new(A11yAuditMethod { window, options })))
+}
+
+/// Evaluates `a11y.audit` against `rt`, redacting `detail` on secure nodes under
+/// `PrivacyPolicy::Strict`.
+#[cfg_attr(
+    any(
+        target_arch = "wasm32",
+        not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))
+    ),
+    allow(dead_code)
+)]
+pub(crate) fn eval_a11y_audit(
+    rt: &RuntimeCore,
+    options: &crate::a11y::A11yAuditOptions,
+    window: &str,
+    frame: u64,
+    idle: bool,
+) -> Value {
+    let revision = rt.commit_generation();
+    let issues = rt.a11y_audit_redacted(options, true);
+    let items: Vec<Value> = issues
+        .into_iter()
+        .map(|issue| {
+            json!({
+                "key": issue.key,
+                "role": issue.role,
+                "rule": issue.rule.as_str(),
+                "detail": issue.detail,
+            })
+        })
+        .collect();
+    json!({
+        "frame": frame,
+        "revision": revision,
+        "window": window,
+        "idle": idle,
+        "count": items.len(),
+        "issues": items,
     })
 }

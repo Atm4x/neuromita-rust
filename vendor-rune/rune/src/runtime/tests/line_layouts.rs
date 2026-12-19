@@ -34,7 +34,7 @@ fn mono() -> TextStyle {
 
 #[test]
 fn el_line_layouts_normalizes_trims_and_preserves_struct_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     let plain = text("hello");
@@ -136,7 +136,7 @@ fn text_input_paint_caret_hit_test_and_a11y_match_per_line_offsets() {
     let runs: Vec<_> = tree
         .nodes
         .iter()
-        .filter(|(_, n)| n.role() == accesskit::Role::TextRun)
+        .filter(|(_, n)| n.role() == rune_a11y::Role::TextRun)
         .map(|(_, n)| (n.value().unwrap_or_default().to_owned(), n.bounds().unwrap()))
         .collect();
     let heading_run = runs.iter().find(|(v, _)| v.starts_with("##")).expect("heading run");

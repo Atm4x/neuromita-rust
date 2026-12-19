@@ -3,40 +3,41 @@
 #![forbid(unsafe_code)]
 
 /// Required byte alignment for WebGPU and Metal indirect buffer offsets.
-pub(crate) const INDIRECT_OFFSET_ALIGNMENT: wgpu::BufferAddress = 4;
+pub(crate) const INDIRECT_OFFSET_ALIGNMENT: crate::types::BufferAddress = 4;
 
 /// Required byte alignment for `ComputePass::dispatch_workgroups_indirect` offsets in WebGPU and
 /// Metal.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const DISPATCH_OFFSET_ALIGNMENT: wgpu::BufferAddress = INDIRECT_OFFSET_ALIGNMENT;
+pub(crate) const DISPATCH_OFFSET_ALIGNMENT: crate::types::BufferAddress = INDIRECT_OFFSET_ALIGNMENT;
 
-/// Byte size of `wgpu::wgt::DispatchIndirectArgs` (`[u32; 3]`, matching Metal's
+/// Byte size of `crate::types::wgt::DispatchIndirectArgs` (`[u32; 3]`, matching Metal's
 /// `MTLDispatchThreadgroupsIndirectArguments`).
-pub(crate) const DISPATCH_ARGS_SIZE: wgpu::BufferAddress =
-    std::mem::size_of::<wgpu::wgt::DispatchIndirectArgs>() as wgpu::BufferAddress;
+pub(crate) const DISPATCH_ARGS_SIZE: crate::types::BufferAddress =
+    std::mem::size_of::<crate::types::wgt::DispatchIndirectArgs>() as crate::types::BufferAddress;
 
-/// Byte size of `wgpu::wgt::DrawIndirectArgs` (`[u32; 4]`, matching Metal's
+/// Byte size of `crate::types::wgt::DrawIndirectArgs` (`[u32; 4]`, matching Metal's
 /// `MTLDrawPrimitivesIndirectArguments`).
-pub(crate) const DRAW_ARGS_SIZE: wgpu::BufferAddress =
-    std::mem::size_of::<wgpu::wgt::DrawIndirectArgs>() as wgpu::BufferAddress;
+pub(crate) const DRAW_ARGS_SIZE: crate::types::BufferAddress =
+    std::mem::size_of::<crate::types::wgt::DrawIndirectArgs>() as crate::types::BufferAddress;
 
-/// Byte size of `wgpu::wgt::DrawIndexedIndirectArgs` (`u32, u32, u32, i32, u32`, matching Metal's
+/// Byte size of `crate::types::wgt::DrawIndexedIndirectArgs` (`u32, u32, u32, i32, u32`, matching Metal's
 /// `MTLDrawIndexedPrimitivesIndirectArguments`).
-pub(crate) const DRAW_INDEXED_ARGS_SIZE: wgpu::BufferAddress =
-    std::mem::size_of::<wgpu::wgt::DrawIndexedIndirectArgs>() as wgpu::BufferAddress;
+pub(crate) const DRAW_INDEXED_ARGS_SIZE: crate::types::BufferAddress =
+    std::mem::size_of::<crate::types::wgt::DrawIndexedIndirectArgs>() as crate::types::BufferAddress;
 
 /// Distinguishes non-indexed and indexed indirect render draw argument layouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum IndirectDrawKind {
-    /// `wgpu::wgt::DrawIndirectArgs` (16 bytes).
+    /// `crate::types::wgt::DrawIndirectArgs` (16 bytes).
     Draw,
-    /// `wgpu::wgt::DrawIndexedIndirectArgs` (20 bytes).
+    /// `crate::types::wgt::DrawIndexedIndirectArgs` (20 bytes).
     DrawIndexed,
 }
 
 impl IndirectDrawKind {
     /// Byte stride between consecutive argument records for this draw kind.
-    pub(crate) const fn stride(self) -> wgpu::BufferAddress {
+    pub(crate) const fn stride(self) -> crate::types::BufferAddress {
         match self {
             Self::Draw => DRAW_ARGS_SIZE,
             Self::DrawIndexed => DRAW_INDEXED_ARGS_SIZE,
@@ -51,37 +52,43 @@ impl IndirectDrawKind {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn indirect_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 fn validate_range(
     call_name: &str,
     struct_name: &str,
-    usage: wgpu::BufferUsages,
-    offset: wgpu::BufferAddress,
-    total_bytes: wgpu::BufferAddress,
-    buffer_size: wgpu::BufferAddress,
+    usage: crate::types::BufferUsages,
+    offset: crate::types::BufferAddress,
+    total_bytes: crate::types::BufferAddress,
+    buffer_size: crate::types::BufferAddress,
 ) -> Result<usize, String> {
-    if !usage.contains(wgpu::BufferUsages::INDIRECT) {
-        return Err(format!("{call_name} buffer is missing BufferUsages::INDIRECT"));
+    if !usage.contains(crate::types::BufferUsages::INDIRECT) {
+        return Err(indirect_err(format_args!("{call_name} buffer is missing BufferUsages::INDIRECT")));
     }
     if !offset.is_multiple_of(INDIRECT_OFFSET_ALIGNMENT) {
-        return Err(format!(
+        return Err(indirect_err(format_args!(
             "{call_name} offset {offset} must be a multiple of {INDIRECT_OFFSET_ALIGNMENT} bytes"
-        ));
+        )));
     }
     let end = offset.checked_add(total_bytes).ok_or_else(|| {
-        format!("{call_name} offset {offset} overflows {total_bytes}-byte {struct_name}")
+        indirect_err(format_args!("{call_name} offset {offset} overflows {total_bytes}-byte {struct_name}"))
     })?;
     if end > buffer_size {
-        return Err(format!(
+        return Err(indirect_err(format_args!(
             "{call_name} range {offset}..{end} exceeds buffer size {buffer_size}"
-        ));
+        )));
     }
     if usize::try_from(end).is_err() {
-        return Err(format!(
+        return Err(indirect_err(format_args!(
             "{call_name} range {offset}..{end} exceeds platform pointer width"
-        ));
+        )));
     }
     usize::try_from(offset).map_err(|_| {
-        format!("{call_name} offset {offset} exceeds platform pointer width")
+        indirect_err(format_args!("{call_name} offset {offset} exceeds platform pointer width"))
     })
 }
 
@@ -90,9 +97,9 @@ fn validate_range(
 ///
 /// Returns the validated byte offset as `usize` or a WebGPU-aligned validation error message.
 pub(crate) fn validate_dispatch(
-    usage: wgpu::BufferUsages,
-    offset: wgpu::BufferAddress,
-    buffer_size: wgpu::BufferAddress,
+    usage: crate::types::BufferUsages,
+    offset: crate::types::BufferAddress,
+    buffer_size: crate::types::BufferAddress,
 ) -> Result<usize, String> {
     validate_range(
         "dispatch_workgroups_indirect",
@@ -113,14 +120,14 @@ pub(crate) fn validate_dispatch(
 pub(crate) fn validate_draw(
     call_name: &str,
     kind: IndirectDrawKind,
-    usage: wgpu::BufferUsages,
-    offset: wgpu::BufferAddress,
+    usage: crate::types::BufferUsages,
+    offset: crate::types::BufferAddress,
     count: u32,
-    buffer_size: wgpu::BufferAddress,
+    buffer_size: crate::types::BufferAddress,
 ) -> Result<usize, String> {
     let stride = kind.stride();
     let total = stride.checked_mul(u64::from(count)).ok_or_else(|| {
-        format!("{call_name} count {count} overflows {stride}-byte {}", kind.struct_name())
+        indirect_err(format_args!("{call_name} count {count} overflows {stride}-byte {}", kind.struct_name()))
     })?;
     validate_range(call_name, kind.struct_name(), usage, offset, total, buffer_size)
 }

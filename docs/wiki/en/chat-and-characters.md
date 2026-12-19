@@ -1,8 +1,8 @@
-# Chat, Characters, and Prompt Flow
+# Chat, Characters, and Prompt Flow <!-- section:intro -->
 
 [Wiki Home](./index.md)
 
-## Text Generation and Provider Setup
+## Text Generation and Provider Setup <!-- section:provider -->
 
 The app supports several ways to generate text responses:
 
@@ -13,7 +13,7 @@ The app supports several ways to generate text responses:
 
 Users typically configure this in [API settings](app:settings/api), then chat from the main interface. If the preset list is empty, click the **"Click to create a preset"** prompt (or the **+** button next to it) to add your first one.
 
-## What a Character Controls
+## What a Character Controls <!-- section:character -->
 
 A character is more than a name. It usually defines:
 
@@ -23,14 +23,14 @@ A character is more than a name. It usually defines:
 - optional voice identity
 - optional special logic, commands, or structured outputs
 
-## Prompt and Character-Related Areas in Settings
+## Prompt and Character-Related Areas in Settings <!-- section:settings -->
 
 - [API settings](app:settings/api): provider, endpoint, key, model, preset selection
 - [Character settings](app:settings/characters): active profile, character-specific logic, prompt assets
 - [Model interaction settings](app:settings/models): response behavior, waiting, and related controls
 - [Language settings](app:settings/language): interface language
 
-## Chat Features
+## Chat Features <!-- section:features -->
 
 From the user side, the chat UI supports:
 
@@ -44,7 +44,7 @@ From the user side, the chat UI supports:
 - optional image bubbles
 - optional request and response context inspection
 
-## Message Context and History
+## Message Context and History <!-- section:history -->
 
 Every chat turn can involve more than visible text:
 
@@ -56,11 +56,11 @@ Every chat turn can involve more than visible text:
 
 That is why the context viewer exists: it shows what the model actually saw and what it returned.
 
-## Character and Game Connection Behavior
+## Character and Game Connection Behavior <!-- section:game-link -->
 
 Depending on configuration, the app can act as a standalone chat system or as a bridge between the player, the AI character, and the game/mod runtime.
 
-## Related Pages
+## Related Pages <!-- section:related -->
 
 - Onboarding: [Getting Started](./getting-started.md)
 - Voice and capture features: [Voice, Microphone, Camera, and Screen Features](./voice-microphone-camera-and-screen.md)

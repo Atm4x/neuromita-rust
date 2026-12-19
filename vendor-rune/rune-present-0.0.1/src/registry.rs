@@ -2,17 +2,24 @@
 //! tracking ([`TargetRegistry`]) shared by [`crate::CommittedScene`] and
 //! [`crate::PresentedFrameRing`].
 
-use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
+
+use rune_core::fx::FxHashMap;
 
 use super::query::HitRejectReason;
 use super::types::{HitRegion, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
 
-/// Deduplicates resource fence slices into a compact sorted `Vec`.
-pub(crate) fn dedup_fences(fences: &[ResourceFence]) -> Vec<ResourceFence> {
+/// Deduplicates resource fence slices into a sorted `Arc<[ResourceFence]>`, reusing the incoming
+/// allocation with zero copies when already empty or strictly ascending.
+pub(crate) fn dedup_fences(fences: Arc<[ResourceFence]>) -> Arc<[ResourceFence]> {
+    if fences.is_empty() || fences.windows(2).all(|w| w[0] < w[1]) {
+        return fences;
+    }
     let mut out = fences.to_vec();
-    out.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
     out.dedup();
-    out
+    Arc::from(out)
 }
 
 /// Reference-counted resource lifetime tracker shared across committed layers and retained
@@ -33,20 +40,14 @@ impl FenceTracker {
 
     pub fn unpin_many(&mut self, fences: &[ResourceFence], released: &mut Vec<ResourceFence>) {
         for &fence in fences {
-            let remove = match self.counts.get_mut(&fence) {
-                Some(count) => {
-                    if *count <= 1 {
-                        true
-                    } else {
-                        *count -= 1;
-                        false
-                    }
+            // One probe per fence: decrement in place or remove through the same entry.
+            if let Entry::Occupied(mut count) = self.counts.entry(fence) {
+                if *count.get() <= 1 {
+                    count.remove();
+                    released.push(fence);
+                } else {
+                    *count.get_mut() -= 1;
                 }
-                None => false,
-            };
-            if remove {
-                self.counts.remove(&fence);
-                released.push(fence);
             }
         }
         if self.counts.is_empty() && self.counts.capacity() > 64 {
@@ -58,7 +59,7 @@ impl FenceTracker {
         for (fence, _) in self.counts.drain() {
             released.push(fence);
         }
-        released.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(released, |a, b| a < b);
         released.dedup();
         if self.counts.capacity() > 64 {
             self.counts.shrink_to(16);

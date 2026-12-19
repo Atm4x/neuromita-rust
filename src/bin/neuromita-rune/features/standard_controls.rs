@@ -1,0 +1,95 @@
+//! Field-level settings intents, shared by Settings and Sandbox.
+use neuromita::{presentation::StandardSettingsEdit, settings::{AppSettings, MinigameSettings, SettingsArea, StructuredDisplayMode}};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinigameField { Enabled, Unity, Chess, SeaBattle }
+impl MinigameField {
+    pub fn checked(self, value: &MinigameSettings) -> bool {
+        match self { Self::Enabled => value.enabled, Self::Unity => value.allow_with_unity, Self::Chess => value.chess, Self::SeaBattle => value.sea_battle }
+    }
+    pub fn available(self, value: &MinigameSettings) -> bool { self == Self::Enabled || value.enabled }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlEdit {
+    Minigame { field: MinigameField, observed: bool },
+    IgnoreRequests { observed: bool },
+    GameLink { observed: bool },
+    Screen { observed: bool },
+    Webcam { observed: bool },
+    Asr { observed: bool },
+    GameVoice { observed: bool },
+    GameCamera { enabled: bool, on_demand: bool },
+    Visibility { area: SettingsArea, observed: bool },
+    HidePrivate { observed: bool },
+    ChatVoice { observed: bool },
+    ChatTimestamps { observed: bool },
+    ChatSystem { observed: bool },
+    Structured { observed: StructuredDisplayMode, desired: StructuredDisplayMode },
+}
+pub enum Candidate {
+    Standard(StandardSettingsEdit), VoiceInGame(bool), VoiceInChat(bool), AsrEnabled(bool),
+    Visibility(SettingsArea, bool), HidePrivate(bool), Structured(StructuredDisplayMode),
+}
+impl ControlEdit {
+    pub fn candidate(self, current: &AppSettings) -> Option<Candidate> {
+        let edit = match self {
+            Self::Minigame { field, observed } => {
+                let mut next = current.minigames;
+                if !field.available(&next) || field.checked(&next) != observed { return None; }
+                match field {
+                    MinigameField::Enabled => next.enabled = !observed,
+                    MinigameField::Unity => next.allow_with_unity = !observed,
+                    MinigameField::Chess => next.chess = !observed,
+                    MinigameField::SeaBattle => next.sea_battle = !observed,
+                }
+                StandardSettingsEdit::Minigames(next)
+            }
+            Self::IgnoreRequests { observed } => {
+                let mut next = current.game_link;
+                if next.ignore_requests != observed { return None; }
+                next.ignore_requests = !observed;
+                StandardSettingsEdit::GameLink(next)
+            }
+            Self::GameLink { observed } => {
+                let mut next = current.game_link;
+                if next.enabled != observed { return None; }
+                next.enabled = !observed;
+                StandardSettingsEdit::GameLink(next)
+            }
+            Self::Screen { observed } | Self::Webcam { observed } => {
+                let mut next = current.capture.clone();
+                let field = if matches!(self, Self::Webcam { .. }) { &mut next.webcam_allowed } else { &mut next.screen_allowed };
+                if *field != observed { return None; }
+                *field = !observed;
+                StandardSettingsEdit::Capture(next)
+            }
+            Self::Asr { observed } => return (current.speech.asr.enabled == observed).then_some(Candidate::AsrEnabled(!observed)),
+            Self::GameVoice { observed } => return (current.voice.in_game == observed).then_some(Candidate::VoiceInGame(!observed)),
+            Self::Visibility { area, observed } => return (current.interface.visibility.is_visible(area) == observed).then_some(Candidate::Visibility(area, !observed)),
+            Self::HidePrivate { observed } => return (current.interface.hide_private == observed).then_some(Candidate::HidePrivate(!observed)),
+            Self::ChatVoice { observed } => return (current.voice.in_launcher == observed).then_some(Candidate::VoiceInChat(!observed)),
+            Self::Structured { observed, desired } => return (current.interface.structured_display == observed && observed != desired).then_some(Candidate::Structured(desired)),
+            Self::ChatTimestamps { observed } => {
+                let mut next = current.interface.chat_presentation;
+                if next.show_timestamps != observed { return None; }
+                next.show_timestamps = !observed;
+                StandardSettingsEdit::ChatPresentation(next)
+            }
+            Self::ChatSystem { observed } => {
+                let mut next = current.interface.chat_presentation;
+                if next.show_system_messages != observed { return None; }
+                next.show_system_messages = !observed;
+                StandardSettingsEdit::ChatPresentation(next)
+            }
+            Self::GameCamera { enabled, on_demand } => {
+                let mut next = current.capture.clone();
+                if (next.game_camera.enabled, next.game_camera.on_demand) != (enabled, on_demand) { return None; }
+                let desired = !(enabled && on_demand);
+                next.game_camera.enabled = desired;
+                next.game_camera.on_demand = desired;
+                StandardSettingsEdit::Capture(next)
+            }
+        };
+        Some(Candidate::Standard(edit))
+    }
+}

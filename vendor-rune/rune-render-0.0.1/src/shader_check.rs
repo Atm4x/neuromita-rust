@@ -34,8 +34,10 @@ pub fn pop_scope_answer(scopes: crate::host::WebScopes, wake: &WakeSlot) -> Answ
     let to = answer.clone();
     let wake = wake.clone();
     scopes.pop(move |error| {
-        *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-        if let Some(wake) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let prev = to.lock().unwrap_or_else(|e| e.into_inner()).replace(error);
+        drop(prev);
+        let wake = wake.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(wake) = wake {
             wake();
         }
     });
@@ -84,29 +86,31 @@ impl From<ShaderError> for String {
 /// Classifies the first captured wgpu error scope result, prioritizing out-of-memory over
 /// internal or validation shader rejections.
 pub fn classify_scope_error(
-    memory: Option<wgpu::Error>,
-    internal: Option<wgpu::Error>,
-    validation: Option<wgpu::Error>,
+    memory: Option<rune_gpu::Error>,
+    internal: Option<rune_gpu::Error>,
+    validation: Option<rune_gpu::Error>,
 ) -> Option<ShaderError> {
     if let Some(error) = memory {
-        return Some(ShaderError {
-            kind: ShaderErrorKind::OutOfMemory,
-            message: format!("the GPU ran out of memory building Rune's shader: {error}"),
-        });
+        return Some(scope_error(ShaderErrorKind::OutOfMemory, "ran out of memory building", &error));
     }
     if let Some(error) = internal.or(validation) {
         let kind = match error {
-            wgpu::Error::OutOfMemory { .. } => ShaderErrorKind::OutOfMemory,
-            wgpu::Error::Internal { .. } | wgpu::Error::Validation { .. } => {
+            rune_gpu::Error::OutOfMemory { .. } => ShaderErrorKind::OutOfMemory,
+            rune_gpu::Error::Internal { .. } | rune_gpu::Error::Validation { .. } => {
                 ShaderErrorKind::Rejected
             }
         };
-        return Some(ShaderError {
-            kind,
-            message: format!("the GPU rejected Rune's shader: {error}"),
-        });
+        return Some(scope_error(kind, "rejected", &error));
     }
     None
+}
+
+/// The [`ShaderError`] for a captured scope `error` ("the GPU {what} Rune's shader: {error}"):
+/// the cold, outlined formatter of [`classify_scope_error`], which only failed builds reach.
+#[cold]
+#[inline(never)]
+fn scope_error(kind: ShaderErrorKind, what: &str, error: &rune_gpu::Error) -> ShaderError {
+    ShaderError { kind, message: format!("the GPU {what} Rune's shader: {error}") }
 }
 
 /// Runs `build` inside synchronous error scopes (validation, out-of-memory, internal) on native
@@ -115,7 +119,7 @@ pub fn classify_scope_error(
 /// `GPUInternalError`, so the outer JS error scopes (`platform::web::health::Scopes`) check the
 /// build asynchronously instead.
 pub fn checked_sync<T>(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     build: impl FnOnce() -> T,
 ) -> Result<T, ShaderError> {
     #[cfg(target_arch = "wasm32")]

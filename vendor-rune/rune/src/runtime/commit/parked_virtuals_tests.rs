@@ -880,7 +880,7 @@ fn virtuals_and_scene_gauges_track_active_parked_and_rest_bytes() {
         if s.tab == 0 {
             col().key("root").size(400.0, 300.0).child(
                 col().key("scroll").size(400.0, 300.0).scroll(ScrollSpec { stick_bottom: false }).child(
-                    col().key("rows").w_full().virtual_rows(
+                    col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
                         s.rows,
                         24.0,
                         |_: &App, i| Cow::Owned(format!("row-key-payload-{i:05}")),
@@ -909,7 +909,7 @@ fn virtuals_and_scene_gauges_track_active_parked_and_rest_bytes() {
     assert_eq!(Rc::strong_count(v.sticky_headers.as_ref().expect("sticky headers")), 1);
     let unshared_bytes = v.estimated_bytes();
     let shared_hold = v.sticky_headers.clone();
-    assert_eq!(v.estimated_bytes() + 64 * size_of::<usize>(), unshared_bytes, "shared sticky_headers omitted");
+    assert_eq!(v.estimated_bytes() + 64 * size_of::<(usize, u8)>(), unshared_bytes, "shared sticky_headers omitted");
     drop(shared_hold);
     assert_eq!(v.estimated_bytes(), unshared_bytes, "unshared sticky_headers counted once");
     if procwatch::gauges_enabled() {

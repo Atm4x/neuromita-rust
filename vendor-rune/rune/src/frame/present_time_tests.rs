@@ -7,8 +7,8 @@ impl Source for Fake {
     fn take(&self, out: &mut Vec<Presented>) { out.append(&mut self.0.lock().unwrap()); }
 }
 
-fn written(out: &[u8]) -> Vec<serde_json::Value> {
-    String::from_utf8_lossy(out).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+fn written(out: &[u8]) -> Vec<rune_json::Value> {
+    String::from_utf8_lossy(out).lines().map(|l| rune_json::parse_owned(l).unwrap()).collect()
 }
 
 #[test]
@@ -29,7 +29,7 @@ fn lines_wait_for_their_present_time_and_keep_their_order() {
     presents.push(r#"{"t":4"#.into(), Some(3), true, &mut out);
     let lines = written(&out);
     assert_eq!(lines.len(), 3, "frames 1–3 complete in order: {lines:?}");
-    assert_eq!(lines[0]["present_ms"], 25.0);
+    assert_eq!(lines[0]["present_ms"].as_f64(), Some(25.0));
     assert!(lines[0].get("present_dt_ms").is_none(), "the first present has no interval");
     assert_eq!(lines[1]["present_ms"], 33.333);
     assert_eq!(lines[1]["present_dt_ms"], 8.333);
@@ -64,7 +64,7 @@ fn idle_gaps_and_lost_presents_do_not_count_as_intervals() {
 /// Frames `(seq, continuous, present ms)` around a gap; `None` present: never reported.
 /// Returns the last line, which presented 508 ms in, right after the frame before it.
 #[allow(clippy::type_complexity)]
-fn after_gap(frames: &[(Option<u64>, bool, Option<Option<u64>>)]) -> serde_json::Value {
+fn after_gap(frames: &[(Option<u64>, bool, Option<Option<u64>>)]) -> rune_json::Value {
     let start = crate::time::now();
     let fake = Arc::new(Fake::default());
     let mut presents = Presents::new(fake.clone(), start);
@@ -102,7 +102,7 @@ fn a_present_that_never_came_breaks_the_interval() {
     let last = after_gap(&[(Some(1), true, None)]);
     assert!(last.get("present_dt_ms").is_none(), "{last}");
     // The interval still spans two presented frames drawn back to back.
-    assert_eq!(after_gap(&[(Some(1), true, Some(Some(500)))])["present_dt_ms"], 8.0);
+    assert_eq!(after_gap(&[(Some(1), true, Some(Some(500)))])["present_dt_ms"].as_f64(), Some(8.0));
 }
 
 const HEADER: &str = r#"{"type":"header","launch":"rune","width":480,"height":120,"hz":120.0,"scale":2,"clock":"wall"}"#;
@@ -121,7 +121,7 @@ fn summary_counts_bunched_and_missed_intervals_and_lag() {
         (58.0, Some(66.7), Some(8.4)),
     ];
     for (k, (target, present, dt)) in frames.into_iter().enumerate() {
-        let mut line = serde_json::json!({ "t": k, "n": 1, "target_ms": target });
+        let mut line = rune_json::json!({ "t": k, "n": 1, "target_ms": target });
         line["present_ms"] = present.into();
         if let Some(dt) = dt { line["present_dt_ms"] = dt.into(); }
         trace.push(line.to_string());
@@ -174,51 +174,88 @@ fn spread_uses_nearest_rank() {
 #[test]
 #[allow(unsafe_code)]
 fn kvo_observed_layer_hook_in_both_orders() {
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::{NSObject, NSString};
+    use std::ffi::CStr;
 
-    let key = NSString::from_str("probe");
-    let observer = NSObject::new();
+    use rune_objc::foundation::{NSKeyValueObservingOptions, NSObject};
+    use rune_objc::runtime::{Class, class_getName, object_getClass};
+    use rune_objc::{AnyObject, NSString, Retained, autoreleasepool};
 
-    // Order 1: LayerHook first, then KVO observes, hook drops, observer comes off, re-hook reuses class.
-    // SAFETY: live `NSObject` instances; KVO selectors match Foundation.
-    unsafe {
-        let below: Retained<AnyObject> = msg_send![class!(NSObject), new];
+    let isa_of = |obj: &NSObject| -> *const Class {
+        // SAFETY: `obj` is a live `NSObject`; `object_getClass` reads the real `isa` pointer
+        // rather than `-[NSObject class]`, which KVO (`NSKVONotifying_*`) overrides.
+        unsafe { object_getClass(obj.as_objc_ptr()) }
+    };
+    let class_name = |cls: *const Class| -> &'static [u8] {
+        // SAFETY: `cls` is a non-null registered Objective-C class returned by `object_getClass`.
+        unsafe { CStr::from_ptr(class_getName(cls)).to_bytes() }
+    };
+    let to_any = |obj: &Retained<NSObject>| -> Retained<AnyObject> {
+        // SAFETY: `NSObject` is an Objective-C object; `cast` preserves the `+1` retain count.
+        unsafe { obj.clone().cast::<AnyObject>() }
+    };
+
+    autoreleasepool(|| {
+        let key = NSString::from_str("probe");
+        let observer = NSObject::new();
+
+        // Order 1: LayerHook first, then KVO observes, hook drops, observer comes off, re-hook reuses class.
+        let below = NSObject::new();
         let log = Arc::new(metal::Log::untraced());
-        let hook = metal::LayerHook::hook_instance(below.clone(), log.clone()).expect("hook plain object");
-        let hooked_class = below.class();
-        assert!(hooked_class.name().to_bytes().starts_with(b"RunePresentTimed_"));
+        let hook =
+            metal::LayerHook::hook_instance(to_any(&below), log.clone()).expect("hook plain object");
+        let hooked_class = isa_of(&below);
+        assert!(class_name(hooked_class).starts_with(b"RunePresentTimed_"));
 
-        let _: () = msg_send![&*below, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
-        let kvo_class = below.class();
-        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
+        // SAFETY: live `NSObject` instances; observer is removed before either drops.
+        unsafe {
+            below.add_observer_for_key_path(
+                observer.as_any_object(),
+                &key,
+                NSKeyValueObservingOptions::empty(),
+                std::ptr::null_mut(),
+            );
+        }
+        let kvo_class = isa_of(&below);
+        assert!(class_name(kvo_class).starts_with(b"NSKVONotifying_"));
 
         drop(hook);
-        assert!(std::ptr::eq(below.class(), kvo_class), "dropping hook while KVO is on top leaves KVO intact");
-        let _: () = msg_send![&*below, removeObserver: &*observer, forKeyPath: &*key];
+        assert!(
+            std::ptr::eq(isa_of(&below), kvo_class),
+            "dropping hook while KVO is on top leaves KVO intact"
+        );
+        // SAFETY: `observer` was registered on `below` for `key` immediately above.
+        unsafe { below.remove_observer_for_key_path(observer.as_any_object(), &key) };
 
         // After KVO restores our leftover class, re-hooking reuses it rather than stacking a second one.
-        let again = metal::LayerHook::hook_instance(below.clone(), log).expect("re-hook leftover class");
-        assert!(std::ptr::eq(below.class(), hooked_class));
+        let again =
+            metal::LayerHook::hook_instance(to_any(&below), log).expect("re-hook leftover class");
+        assert!(std::ptr::eq(isa_of(&below), hooked_class));
         drop(again);
-        assert!(!below.class().name().to_bytes().starts_with(b"RunePresentTimed_"));
-    }
+        assert!(!class_name(isa_of(&below)).starts_with(b"RunePresentTimed_"));
 
-    // Order 2: KVO observes first, then LayerHook skips it, then observer comes off.
-    // SAFETY: live `NSObject` instances; KVO selectors match Foundation.
-    unsafe {
-        let above: Retained<AnyObject> = msg_send![class!(NSObject), new];
-        let _: () = msg_send![&*above, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
-        let kvo_class = above.class();
-        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
+        // Order 2: KVO observes first, then LayerHook skips it, then observer comes off.
+        let above = NSObject::new();
+        // SAFETY: live `NSObject` instances; observer is removed before either drops.
+        unsafe {
+            above.add_observer_for_key_path(
+                observer.as_any_object(),
+                &key,
+                NSKeyValueObservingOptions::empty(),
+                std::ptr::null_mut(),
+            );
+        }
+        let kvo_class = isa_of(&above);
+        assert!(class_name(kvo_class).starts_with(b"NSKVONotifying_"));
 
         let log = Arc::new(metal::Log::untraced());
-        assert!(metal::LayerHook::hook_instance(above.clone(), log).is_none(), "skip already KVO-observed object");
-        assert!(std::ptr::eq(above.class(), kvo_class), "KVO's class must stay on top");
-        let _: () = msg_send![&*above, removeObserver: &*observer, forKeyPath: &*key];
-    }
+        assert!(
+            metal::LayerHook::hook_instance(to_any(&above), log).is_none(),
+            "skip already KVO-observed object"
+        );
+        assert!(std::ptr::eq(isa_of(&above), kvo_class), "KVO's class must stay on top");
+        // SAFETY: `observer` was registered on `above` for `key` immediately above.
+        unsafe { above.remove_observer_for_key_path(observer.as_any_object(), &key) };
+    });
 }
 
 #[test]
@@ -385,4 +422,116 @@ fn metal_log_zero_present_time_advances_landed_and_wakes_shadow_without_pollutin
     assert!(!log.record_presented_with(3, 0.0, || (now, 100.0)));
     assert_eq!(log.landed(), 3);
     assert_eq!(log.on_screen(), 2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metal_log_tracks_scanout_cadence_and_gated_completed_present_times() {
+    let _marks = crate::marks::test_scope();
+    let log = metal_log::Log::untraced();
+    log.set_expected_period(Duration::from_millis(16));
+    let now = crate::time::now();
+
+    // Gate off: monotonic scanout counters update, but observation ring stays silent.
+    log.record_obs_submitted(1, 10, Some(now + Duration::from_millis(10)));
+    assert!(!log.record_presented_with(1, 100.010, || (now, 100.0)));
+    let mut delivered = Vec::new();
+    log.drain_obs_presented(|pt| delivered.push(pt));
+    assert!(delivered.is_empty());
+
+    // Enable gated observation: correlate drawable seqs to frame seqs and compute dt + target lag.
+    log.set_obs_active(true);
+    let target2 = now + Duration::from_millis(26);
+    let target3 = now + Duration::from_millis(42);
+    let target4 = now + Duration::from_millis(58);
+    log.record_obs_submitted(2, 20, Some(target2));
+    log.record_obs_submitted(3, 21, Some(target3));
+    log.record_obs_submitted(4, 22, Some(target4));
+    log.record_obs_submitted(5, 23, None);
+
+    // Drawable 2 lands 1 ms late (dt = 17 ms from drawable 1 -> normal).
+    assert!(!log.record_presented_with(2, 100.027, || (now, 100.0)));
+    // Drawable 3 bunches 1 ms after drawable 2 (< 2 ms -> bunched_under_2ms).
+    assert!(!log.record_presented_with(3, 100.028, || (now, 100.0)));
+    // Drawable 4 lands 32 ms after drawable 3 (> 1.5 * 16 ms = 24 ms -> missed_over_1p5x).
+    assert!(!log.record_presented_with(4, 100.060, || (now, 100.0)));
+    // Drawable 5 skipped by Metal (presentedTime == 0.0 -> metal_skipped_drawables).
+    assert!(!log.record_presented_with(5, 0.0, || (now, 100.0)));
+
+    log.drain_obs_presented(|pt| delivered.push(pt));
+    assert_eq!(delivered.len(), 3);
+    assert_eq!(delivered[0].seq, 20);
+    assert_eq!(delivered[0].present_dt_us, None);
+    assert_eq!(delivered[0].target_lag_us, Some(1_000));
+    assert_eq!(delivered[1].seq, 21);
+    assert_eq!(delivered[1].present_dt_us, Some(1_000));
+    assert_eq!(delivered[1].target_lag_us, Some(-14_000));
+    assert_eq!(delivered[2].seq, 22);
+    assert_eq!(delivered[2].present_dt_us, Some(32_000));
+    assert_eq!(delivered[2].target_lag_us, Some(2_000));
+
+    // Early completion arriving before record_obs_submitted is retained and delivered once registered.
+    assert!(!log.record_presented_with(6, 100.076, || (now, 100.0)));
+    delivered.clear();
+    log.drain_obs_presented(|pt| delivered.push(pt));
+    assert!(delivered.is_empty(), "early completion must wait for registration");
+    log.record_obs_submitted(6, 24, Some(now + Duration::from_millis(75)));
+    log.drain_obs_presented(|pt| delivered.push(pt));
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].seq, 24);
+    assert_eq!(delivered[0].target_lag_us, Some(1_000));
+
+    let sc = log.scanout_snapshot();
+    assert_eq!(sc.presented, 5);
+    assert_eq!(sc.bunched_under_2ms, 1);
+    assert_eq!(sc.missed_over_1p5x, 1);
+    assert_eq!(sc.metal_skipped_drawables, 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metal_log_poll_up_to_retains_unregistered_completions_for_next_drain() {
+    let _marks = crate::marks::test_scope();
+    let log = metal_log::Log::new(false, true);
+    let now = crate::time::now();
+
+    // Interleaved worker completions (including an out-of-order seq 3 arriving before seq 1 and 2).
+    assert!(!log.record_presented_with(3, 100.375, || (now, 100.0)));
+    assert!(!log.record_presented_with(1, 100.125, || (now, 100.0)));
+    assert!(!log.record_presented_with(2, 100.250, || (now, 100.0)));
+
+    // Below all buffered seqs: nothing drained, clock not called, watch flag still updated.
+    let mut out = Vec::new();
+    let mut clock_calls = 0usize;
+    log.poll_and_watch_up_to_with(&mut out, true, 0, || {
+        clock_calls += 1;
+        (now, 100.0)
+    });
+    assert!(out.is_empty());
+    assert_eq!(clock_calls, 0);
+    assert!(log.callback_watching());
+
+    // Drain up to registered seq 1: keeps 2 and 3 buffered for later passes.
+    log.poll_and_watch_up_to_with(&mut out, true, 1, || (now, 100.0));
+    assert_eq!(out, vec![(1, Some(now + Duration::from_millis(125)))]);
+    out.clear();
+
+    // Register seq 2 and drain: keeps 3 buffered.
+    log.poll_and_watch_up_to_with(&mut out, true, 2, || (now, 100.0));
+    assert_eq!(out, vec![(2, Some(now + Duration::from_millis(250)))]);
+    out.clear();
+
+    // Register seq 3 and drain with watch=false: delivers 3 and clears watch.
+    log.poll_and_watch_up_to_with(&mut out, false, 3, || (now, 100.0));
+    assert_eq!(out, vec![(3, Some(now + Duration::from_millis(375)))]);
+    assert!(!log.callback_watching());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_wake_main_signals_shared_source_from_any_thread() {
+    super::metal::wake_main();
+    std::thread::spawn(super::metal::wake_main)
+        .join()
+        .expect("wake_main from worker thread must not panic");
 }

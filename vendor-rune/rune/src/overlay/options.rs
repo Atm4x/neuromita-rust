@@ -1,12 +1,17 @@
 //! Placement and input policy for native overlays. Coordinates inside a display are points.
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+use crate::window::shell_hooks::OnMaterials;
 use crate::{Align, Cx, El, ScreenEdge};
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+type OnMaterials = Box<dyn FnMut(crate::app::shell_hooks::MaterialFrame<'_>)>;
 
 #[path = "configured.rs"]
 mod configured;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum DisplayIdInner {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     Monitor {
         handle: winit::monitor::MonitorHandle,
         native: Option<NativeDisplayId>,
@@ -39,7 +44,7 @@ impl NativeDisplayId {
     }
 
     #[inline]
-    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions, test))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
     pub(crate) const fn virtual_id(self) -> i64 {
         match self {
             Self::MacOS(n) | Self::X11Crtc(n) | Self::X11Output(n) | Self::Wayland(n) => n as i64,
@@ -69,7 +74,9 @@ impl DisplayId {
     pub const fn raw(&self) -> Option<u64> {
         match &self.0 {
             DisplayIdInner::Synthetic(id) => Some(*id),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             DisplayIdInner::Monitor { native: Some(native), .. } => Some((*native).raw_u64()),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             DisplayIdInner::Monitor { native: None, .. } => None,
         }
     }
@@ -79,14 +86,16 @@ impl DisplayId {
     #[inline]
     pub const fn native_id(&self) -> Option<NativeDisplayId> {
         match &self.0 {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             DisplayIdInner::Monitor { native, .. } => *native,
             DisplayIdInner::Synthetic(_) => None,
         }
     }
 
     /// The live winit monitor handle, when this [`DisplayId`] came from an OS monitor.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[inline]
-    #[cfg_attr(any(target_os = "ios", target_os = "android", target_arch = "wasm32"), allow(dead_code))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn monitor(&self) -> Option<&winit::monitor::MonitorHandle> {
         match &self.0 {
             DisplayIdInner::Monitor { handle, .. } => Some(handle),
@@ -96,10 +105,11 @@ impl DisplayId {
 
     /// The raw identifier when this [`DisplayId`] was constructed via [`DisplayId::from_raw`].
     #[inline]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) const fn synthetic_id(&self) -> Option<u64> {
         match &self.0 {
             DisplayIdInner::Synthetic(id) => Some(*id),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             DisplayIdInner::Monitor { .. } => None,
         }
     }
@@ -107,20 +117,22 @@ impl DisplayId {
     /// Numeric display ID for headless virtual-desktop matching (`VirtualDisplay::id`): matches
     /// either a synthetic ID or a live monitor's native ID.
     #[inline]
-    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions, test))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android", not(any(feature = "tooling", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
     pub(crate) fn virtual_id(&self) -> Option<i64> {
         match &self.0 {
             DisplayIdInner::Synthetic(id) => i64::try_from(*id).ok(),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             DisplayIdInner::Monitor { native, .. } => (*native).map(NativeDisplayId::virtual_id),
         }
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn from_monitor(monitor: winit::monitor::MonitorHandle, _wayland: bool) -> Self {
         #[cfg(target_os = "macos")]
         let native = { use winit::platform::macos::MonitorHandleExtMacOS; Some(NativeDisplayId::MacOS(monitor.native_id())) };
         #[cfg(target_os = "windows")]
         let native = { use winit::platform::windows::MonitorHandleExtWindows; Some(NativeDisplayId::Windows(monitor.hmonitor())) };
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         let native = Some(if _wayland {
             use winit::platform::wayland::MonitorHandleExtWayland;
             NativeDisplayId::Wayland(monitor.native_id())
@@ -129,7 +141,7 @@ impl DisplayId {
             NativeDisplayId::X11Crtc(monitor.native_id())
         });
         // Without the `x11` feature every Linux/BSD monitor is a Wayland output.
-        #[cfg(wayland_only)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
         let native = { use winit::platform::wayland::MonitorHandleExtWayland; Some(NativeDisplayId::Wayland(monitor.native_id())) };
         #[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
         let native = None;
@@ -177,6 +189,87 @@ pub enum OverlayPlacement {
     /// pointer position observed on any Rune window or layer-shell surface on that output; when
     /// no pointer position is known on the selected display, centers on the display.
     AtPointer { offset: (f32, f32) },
+    /// Continuously tracks the pointer's logical position on the resolved display while shown,
+    /// shifted by `offset` (`(dx, dy)` in logical points) and clamped inside the display's
+    /// logical bounds (or work area on Windows).
+    ///
+    /// Unlike [`Self::AtPointer`], which places the overlay once when shown or re-placed,
+    /// `FollowPointer` repositions the overlay on every pointer movement without rebuilding or
+    /// redrawing the view, including when [`OverlayInput::None`] is active. Pairing it with
+    /// [`DisplayTarget::UnderPointer`] and `OverlayOptions::follow_pointer == true` also migrates
+    /// and rescales the overlay onto the new display when the cursor crosses monitors; otherwise,
+    /// moving onto another monitor pins the overlay smoothly against the nearest edge of its
+    /// display instead of centering (centering occurs only when no pointer position is known).
+    ///
+    /// On platforms without global pointer tracking (Wayland, web), degrades to [`Self::AtPointer`]
+    /// placement semantics; headless runs re-resolve against the virtual desktop pointer while
+    /// visible. One-shot `WindowHandle::place` / `AppHandle::place` treats `FollowPointer` like
+    /// `AtPointer`.
+    FollowPointer { offset: (f32, f32) },
+}
+
+impl OverlayPlacement {
+    /// Whether this placement continuously tracks the pointer while the overlay is shown.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) const fn is_follow_pointer(self) -> bool {
+        matches!(self, Self::FollowPointer { .. })
+    }
+
+    /// Pointer offset `(dx, dy)` for pointer-anchored placements (`AtPointer` or `FollowPointer`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) const fn pointer_offset(self) -> Option<(f32, f32)> {
+        match self {
+            Self::AtPointer { offset } | Self::FollowPointer { offset } => Some(offset),
+            Self::Edge { .. } | Self::Rect { .. } | Self::FullScreen => None,
+        }
+    }
+}
+
+/// How a pointer-anchored overlay ([`OverlayPlacement::FollowPointer`] or
+/// [`OverlayPlacement::AtPointer`]) behaves when its preferred offset position crosses a display
+/// edge.
+///
+/// Configured via [`OverlaySpec::pointer_edge`] and updated live via
+/// [`OverlayHandle::set_pointer_edge`](crate::OverlayHandle::set_pointer_edge). Ignored by
+/// non-pointer placements (`Edge`, `Rect`, `FullScreen`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PointerEdgePolicy {
+    /// Keep the entire overlay inside the display's usable bounds (work area on Windows), sliding
+    /// it inward along any overflowing axis (the default).
+    #[default]
+    Clamp,
+    /// Try the preferred side (`pointer + offset`) on each axis independently; if that overflows
+    /// the display's usable bounds (work area on Windows), mirror that axis to the opposite side
+    /// (`pointer - offset - size`), falling back to clamping when neither side fits.
+    Flip,
+    /// Preserve exact 1:1 `pointer + offset` alignment right up to all four display edges
+    /// (including over the Windows taskbar) so the overlay may partially extend past the monitor
+    /// boundary. Clamps the pointer coordinate itself to the display's bounds so overlays pinned
+    /// to a fixed display do not drift onto adjacent monitors.
+    AllowOverflow,
+}
+
+impl PointerEdgePolicy {
+    #[inline]
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            Self::Clamp => 0,
+            Self::Flip => 1,
+            Self::AllowOverflow => 2,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Flip,
+            2 => Self::AllowOverflow,
+            _ => Self::Clamp,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -364,13 +457,19 @@ pub struct OverlaySpec<T: 'static> {
     pub(crate) frame_latency: Option<u32>,
     pub(crate) wide_color: bool,
     pub(crate) wide_color_blend: crate::WideColorBlend,
+    pub(crate) wide_color_depth: crate::WideColorDepth,
     pub(crate) vsync: bool,
+    pub(crate) present_mode: Option<rune_gpu::PresentMode>,
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
     pub(crate) pointer_dispatch: crate::PointerDispatch,
-    pub(crate) on_materials: Option<crate::system_material::OnMaterials>,
+    pub(crate) on_materials: Option<OnMaterials>,
     pub(crate) animate_reveal: bool,
+    pub(crate) suspend_during_file_dialog: bool,
     pub(crate) release_after: Option<std::time::Duration>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) rest_after: std::time::Duration,
     pub(crate) renderer: crate::RendererKind,
+    pub(crate) pointer_edge: PointerEdgePolicy,
     pub(crate) sizing: crate::ContentSizing,
     pub(crate) min_size: Option<(f32, f32)>,
     pub(crate) max_size: Option<(f32, f32)>,
@@ -381,6 +480,8 @@ pub struct OverlaySpec<T: 'static> {
     pub(crate) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut crate::Tx)>,
     pub(crate) wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig,
     pub(crate) wayland_surface: WaylandSurface,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) prewarm_shaders: Option<Vec<crate::ShaderSpec>>,
     pub(crate) scenes: &'static [(&'static str, fn(&mut T))],
 }
 
@@ -518,59 +619,115 @@ impl OverlayCapabilities {
     }
 }
 
-/// Clamps an overlay of logical `size` anchored at `pointer` + `offset` inside logical `area`.
-/// Falls back to centering inside `area` when `pointer` is absent or non-finite.
-pub(crate) fn clamp_at_pointer(size: (f32, f32), offset: (f32, f32), pointer: Option<(f32, f32)>, area: (f32, f32)) -> (f32, f32) {
-    let w = if size.0.is_finite() { size.0.max(1.0) } else { 1.0 };
-    let h = if size.1.is_finite() { size.1.max(1.0) } else { 1.0 };
-    let aw = if area.0.is_finite() && area.0 > 0.0 { area.0 } else { 0.0 };
-    let ah = if area.1.is_finite() && area.1 > 0.0 { area.1 } else { 0.0 };
+#[inline]
+pub(crate) fn sanitize_dim(v: f32) -> f32 {
+    if v.is_finite() { v.max(1.0) } else { 1.0 }
+}
+
+#[inline]
+pub(crate) fn sanitize_coord(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
+pub(crate) fn clamp_f32(v: f64) -> f32 {
+    if v.is_finite() { v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32 } else { 0.0 }
+}
+
+#[inline]
+fn place_axis(p: f32, d: f32, len: f32, area_len: f32, max_pos: f32, policy: PointerEdgePolicy) -> f32 {
+    let hi = f64::from(sanitize_coord(max_pos).max(0.0));
+    let area = f64::from(sanitize_coord(area_len).max(0.0));
+    let len = f64::from(sanitize_dim(len));
+    let (p, d) = (f64::from(sanitize_coord(p)), f64::from(sanitize_coord(d)));
+    match policy {
+        PointerEdgePolicy::Clamp => (p + d).clamp(0.0, hi) as f32,
+        PointerEdgePolicy::Flip => {
+            let primary = p + d;
+            if primary >= 0.0 && primary + len <= area {
+                primary as f32
+            } else {
+                let flipped = p - d - len;
+                if flipped >= 0.0 && flipped + len <= area {
+                    flipped as f32
+                } else {
+                    primary.clamp(0.0, hi) as f32
+                }
+            }
+        }
+        PointerEdgePolicy::AllowOverflow => clamp_f32(p.clamp(0.0, area) + d),
+    }
+}
+
+/// Places an overlay of logical `size` anchored at `pointer` + `offset` inside logical `area`
+/// according to `policy`. Falls back to centering inside `area` when `pointer` is absent or
+/// non-finite.
+pub(crate) fn place_at_pointer(
+    size: (f32, f32),
+    offset: (f32, f32),
+    pointer: Option<(f32, f32)>,
+    area: (f32, f32),
+    policy: PointerEdgePolicy,
+) -> (f32, f32) {
+    let (w, h) = (sanitize_dim(size.0), sanitize_dim(size.1));
+    let (aw, ah) = (sanitize_coord(area.0).max(0.0), sanitize_coord(area.1).max(0.0));
     let max_x = (aw - w).max(0.0);
     let max_y = (ah - h).max(0.0);
     match pointer {
         Some((px, py)) if px.is_finite() && py.is_finite() => {
-            let dx = if offset.0.is_finite() { offset.0 } else { 0.0 };
-            let dy = if offset.1.is_finite() { offset.1 } else { 0.0 };
-            ((px + dx).clamp(0.0, max_x), (py + dy).clamp(0.0, max_y))
+            let (dx, dy) = (sanitize_coord(offset.0), sanitize_coord(offset.1));
+            (
+                place_axis(px, dx, w, aw, max_x, policy),
+                place_axis(py, dy, h, ah, max_y, policy),
+            )
         }
         _ => (max_x / 2.0, max_y / 2.0),
     }
 }
 
 /// Bounds in logical points, local to a display, using `pointer` (in the same local logical space)
-/// for `OverlayPlacement::AtPointer`.
-pub(crate) fn local_rect_with_pointer(at: crate::overlay::Placement, placement: Option<OverlayPlacement>, area: (f32, f32), pointer: Option<(f32, f32)>) -> [f32; 4] {
+/// and `policy` for `OverlayPlacement::AtPointer` / `OverlayPlacement::FollowPointer`.
+pub(crate) fn local_rect_with_pointer_policy(
+    at: crate::overlay::Placement,
+    placement: Option<OverlayPlacement>,
+    area: (f32, f32),
+    pointer: Option<(f32, f32)>,
+    policy: PointerEdgePolicy,
+) -> [f32; 4] {
+    let area = (sanitize_coord(area.0).max(0.0), sanitize_coord(area.1).max(0.0));
+    let (w, h) = (sanitize_dim(at.size.0), sanitize_dim(at.size.1));
     let (edge, margin, align, inset) = match placement {
-        Some(OverlayPlacement::FullScreen) => return [0.0, 0.0, area.0, area.1],
-        Some(OverlayPlacement::Rect { x, y, width, height }) => return [x, y, width.max(1.0), height.max(1.0)],
-        Some(OverlayPlacement::AtPointer { offset }) => {
-            let (w, h) = (at.size.0.max(1.0), at.size.1.max(1.0));
-            let (x, y) = clamp_at_pointer((w, h), offset, pointer, area);
+        Some(OverlayPlacement::FullScreen) => return [0.0, 0.0, area.0.max(1.0), area.1.max(1.0)],
+        Some(OverlayPlacement::Rect { x, y, width, height }) => {
+            return [sanitize_coord(x), sanitize_coord(y), sanitize_dim(width), sanitize_dim(height)];
+        }
+        Some(OverlayPlacement::AtPointer { offset } | OverlayPlacement::FollowPointer { offset }) => {
+            let (x, y) = place_at_pointer((w, h), offset, pointer, area, policy);
             return [x, y, w, h];
         }
         Some(OverlayPlacement::Edge { edge, margin, align, inset }) => (edge, margin, align, inset),
         None => (at.edge, at.margin, at.align, at.inset),
     };
-    let (w, h) = (at.size.0.max(1.0), at.size.1.max(1.0));
-    let (x, y) = match edge {
-        ScreenEdge::Top => (
-            match align { Align::Start => inset, Align::Center => (area.0 - w) / 2.0, Align::End => area.0 - w - inset },
-            margin,
-        ),
-        ScreenEdge::Bottom => (
-            match align { Align::Start => inset, Align::Center => (area.0 - w) / 2.0, Align::End => area.0 - w - inset },
-            area.1 - h - margin,
-        ),
-        ScreenEdge::Left => (
-            margin,
-            match align { Align::Start => inset, Align::Center => (area.1 - h) / 2.0, Align::End => area.1 - h - inset },
-        ),
-        ScreenEdge::Right => (
-            area.0 - w - margin,
-            match align { Align::Start => inset, Align::Center => (area.1 - h) / 2.0, Align::End => area.1 - h - inset },
-        ),
+    let (margin, inset) = (f64::from(sanitize_coord(margin)), f64::from(sanitize_coord(inset)));
+    let (aw, ah, wf, hf) = (f64::from(area.0), f64::from(area.1), f64::from(w), f64::from(h));
+    let axis = |span: f64, len: f64| match align {
+        Align::Start => inset,
+        Align::Center => (span - len) / 2.0,
+        Align::End => span - len - inset,
     };
-    [x, y, w, h]
+    let (x, y) = match edge {
+        ScreenEdge::Top => (axis(aw, wf), margin),
+        ScreenEdge::Bottom => (axis(aw, wf), ah - hf - margin),
+        ScreenEdge::Left => (margin, axis(ah, hf)),
+        ScreenEdge::Right => (aw - wf - margin, axis(ah, hf)),
+    };
+    [clamp_f32(x), clamp_f32(y), w, h]
+}
+
+/// Bounds in logical points, local to a display, using `pointer` (in the same local logical space)
+/// for `OverlayPlacement::AtPointer` / `OverlayPlacement::FollowPointer` with `PointerEdgePolicy::Clamp`.
+pub(crate) fn local_rect_with_pointer(at: crate::overlay::Placement, placement: Option<OverlayPlacement>, area: (f32, f32), pointer: Option<(f32, f32)>) -> [f32; 4] {
+    local_rect_with_pointer_policy(at, placement, area, pointer, PointerEdgePolicy::Clamp)
 }
 
 /// Bounds in logical points, local to a display. Also shared by native placement tests.
@@ -579,11 +736,10 @@ pub(crate) fn local_rect(at: crate::overlay::Placement, placement: Option<Overla
     local_rect_with_pointer(at, placement, area, None)
 }
 
-pub(crate) fn contains(rect: [f32; 4], x: f32, y: f32) -> bool {
-    x >= rect[0] && y >= rect[1] && x < rect[2] && y < rect[3]
-}
+pub(crate) use rune_el::runtime_pods::overlay::contains;
 
 /// Bounds and pointer share one native coordinate space. Never rescale desktop origins.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn choose_display(bounds: &[[f64; 4]], primary: Option<usize>, requested: Option<usize>, pointer: Option<(f64, f64)>) -> Option<usize> {
     requested.filter(|i| *i < bounds.len()).or_else(|| pointer.and_then(|(x, y)| {
         bounds.iter().position(|r| x >= r[0] && y >= r[1] && x < r[2] && y < r[3])
@@ -595,13 +751,42 @@ pub(crate) fn choose_display(bounds: &[[f64; 4]], primary: Option<usize>, reques
 /// same space.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn scale_under(frame: [f64; 4], displays: &[([f64; 4], f64)]) -> Option<f64> {
-    let overlap = |d: [f64; 4]| {
-        let w = (frame[0] + frame[2]).min(d[0] + d[2]) - frame[0].max(d[0]);
-        let h = (frame[1] + frame[3]).min(d[1] + d[3]) - frame[1].max(d[1]);
-        w.max(0.0) * h.max(0.0)
+    let valid = |r: [f64; 4]| r.into_iter().all(f64::is_finite) && r[2] > 0.0 && r[3] > 0.0;
+    if !valid(frame) {
+        return None;
+    }
+    // Dekker's FastTwoSum on opposite-sign finite f64 inputs (cannot overflow) avoids both
+    // `a0 + aw` overflow near `f64::MAX` and catastrophic cancellation like `[-1e20, 1e20]`.
+    let fast_two_sum = |a: f64, b: f64| {
+        let (x, y) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+        let s = x + y;
+        (s, y - (s - x))
     };
-    displays.iter().map(|&(d, scale)| (overlap(d), scale)).filter(|(area, _)| *area > 0.0)
-        .max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, scale)| scale)
+    let span = |a0: f64, aw: f64, b0: f64, bw: f64| {
+        let (lo, lw, hi, hw) = if a0 <= b0 { (a0, aw, b0, bw) } else { (b0, bw, a0, aw) };
+        let rem = if lo >= 0.0 {
+            let (d, e) = fast_two_sum(hi, -lo);
+            (lw - d) - e
+        } else {
+            let (s, e) = fast_two_sum(lo, lw);
+            (s - hi) + e
+        };
+        rem.clamp(0.0, hw)
+    };
+    displays
+        .iter()
+        .filter(|&&(d, scale)| valid(d) && scale.is_finite() && scale > 0.0)
+        .filter_map(|&(d, scale)| {
+            let (w, h) = (span(frame[0], frame[2], d[0], d[2]), span(frame[1], frame[3], d[1], d[3]));
+            if !(w > 0.0 && h > 0.0) {
+                return None;
+            }
+            let area = w * h;
+            let key = if area <= 0.0 { (0u8, w.ln() + h.ln()) } else if area.is_finite() { (1, area) } else { (2, w.ln() + h.ln()) };
+            Some((key, scale))
+        })
+        .max_by(|a, b| a.0.0.cmp(&b.0.0).then_with(|| a.0.1.total_cmp(&b.0.1)))
+        .map(|(_, scale)| scale)
 }
 
 #[cfg(test)]

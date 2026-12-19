@@ -36,15 +36,17 @@ impl NavStep {
         if len == 0 {
             return None;
         }
+        let last = len - 1;
+        let cur = at.map(|r| r.min(last));
         Some(match self {
-            NavStep::Up if wrap => (at.unwrap_or(0) as isize - 1).rem_euclid(len as isize) as usize,
-            NavStep::Down if wrap => (at.unwrap_or(0) + 1) % len,
-            NavStep::Up => at.map_or(len - 1, |r| r.saturating_sub(1)),
-            NavStep::Down => at.map_or(0, |r| (r + 1).min(len - 1)),
+            NavStep::Up if wrap => cur.unwrap_or(0).checked_sub(1).unwrap_or(last),
+            NavStep::Down if wrap => cur.unwrap_or(0).checked_add(1).map_or(0, |n| n % len),
+            NavStep::Up => cur.map_or(last, |r| r.saturating_sub(1)),
+            NavStep::Down => cur.map_or(0, |r| r.saturating_add(1).min(last)),
             NavStep::Home => 0,
-            NavStep::End => len - 1,
-            NavStep::PageUp(page) => at.map_or(0, |r| r.saturating_sub(page)),
-            NavStep::PageDown(page) => at.map_or(0, |r| r.saturating_add(page).min(len - 1)),
+            NavStep::End => last,
+            NavStep::PageUp(page) => cur.map_or(0, |r| r.saturating_sub(page)),
+            NavStep::PageDown(page) => cur.map_or(0, |r| r.saturating_add(page).min(last)),
         })
     }
 }
@@ -158,22 +160,39 @@ impl TypeAhead {
     /// Adds `text`, typed at `now`, to the prefix: a key more than `TYPE_PAUSE` after the last
     /// starts a new name. Returns the lowercased prefix to jump to.
     pub fn step(&mut self, text: &str, now: f64) -> String {
-        let paused = match self {
-            TypeAhead::Typing { at, .. } => now - *at > TYPE_PAUSE,
-            TypeAhead::Idle => true,
-        };
-        let mut prefix = match self {
-            TypeAhead::Typing { prefix, .. } if !paused => std::mem::take(prefix),
-            _ => String::new(),
-        };
-        prefix.push_str(&text.to_lowercase());
-        *self = TypeAhead::Typing { prefix: prefix.clone(), at: now };
-        prefix
+        let stamped = if now.is_finite() { now } else { 0.0 };
+        match self {
+            TypeAhead::Typing { prefix, at } => {
+                if !now.is_finite() || !at.is_finite() || now < *at || now - *at > TYPE_PAUSE {
+                    prefix.clear();
+                }
+                *at = stamped;
+                push_lowercase(prefix, text);
+                prefix.clone()
+            }
+            TypeAhead::Idle => {
+                let mut prefix = String::with_capacity(text.len());
+                push_lowercase(&mut prefix, text);
+                *self = TypeAhead::Typing { prefix: prefix.clone(), at: stamped };
+                prefix
+            }
+        }
     }
 
     /// Resets any accumulated prefix back to [`TypeAhead::Idle`].
     pub fn reset(&mut self) {
         *self = TypeAhead::Idle;
+    }
+}
+
+/// Appends `text` lowercased to `prefix`, folding ASCII in place without a temporary.
+fn push_lowercase(prefix: &mut String, text: &str) {
+    if text.is_ascii() {
+        let at = prefix.len();
+        prefix.push_str(text);
+        prefix[at..].make_ascii_lowercase();
+    } else {
+        prefix.push_str(&text.to_lowercase());
     }
 }
 
@@ -193,19 +212,34 @@ pub fn type_select<'a>(
     let needle = if cycle { &prefix[..first.len_utf8()] } else { prefix };
     // A longer name keeps matching the row it's on; a repeated letter moves on.
     let start = match at {
-        Some(r) if cycle => r + 1,
-        Some(r) => r,
+        Some(r) if cycle => {
+            let rem = r % len;
+            if rem + 1 == len { 0 } else { rem + 1 }
+        }
+        Some(r) => r % len,
         None => 0,
     };
+    let tail = len - start;
     // ASCII folds byte for byte, so a scan never lowercases a label; only a non-ASCII pair does.
-    (0..len).map(|k| (start + k) % len).find(|&r| {
+    (0..len).map(|k| if k < tail { start + k } else { k - tail }).find(|&r| {
         let l = label_at(r);
         if l.is_ascii() && needle.is_ascii() {
             l.len() >= needle.len() && l.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
         } else {
-            l.to_lowercase().starts_with(needle)
+            lowercase_starts_with(l, needle)
         }
     })
+}
+
+/// `label.to_lowercase().starts_with(needle)` without lowering a copy of `label`: chars fold
+/// one at a time and the scan stops at the first mismatch. Only `Σ` lowers by context (a final
+/// `ς`), so a label holding it takes the allocating [`str::to_lowercase`] path.
+pub(crate) fn lowercase_starts_with(label: &str, needle: &str) -> bool {
+    if label.contains('Σ') {
+        return label.to_lowercase().starts_with(needle);
+    }
+    let mut folded = label.chars().flat_map(char::to_lowercase);
+    needle.chars().all(|n| folded.next() == Some(n))
 }
 
 #[cfg(test)]
@@ -305,5 +339,42 @@ mod tests {
         assert_eq!(type_select(&p, Some(2), rows.len(), |i| rows[i]), None);
         let p = ta.step("b", 2.0);
         assert_eq!(type_select(&p, Some(2), rows.len(), |i| rows[i]), Some(1));
+    }
+
+    #[test]
+    fn nav_step_type_ahead_and_type_select_guard_extreme_inputs() {
+        assert_eq!(NavStep::Up.target(Some(usize::MAX), 5, false), Some(3));
+        assert_eq!(NavStep::Up.target(Some(usize::MAX), 5, true), Some(3));
+        assert_eq!(NavStep::Down.target(Some(usize::MAX), 5, false), Some(4));
+        assert_eq!(NavStep::Down.target(Some(usize::MAX), 5, true), Some(0));
+        assert_eq!(NavStep::PageUp(2).target(Some(99), 5, false), Some(2));
+        assert_eq!(NavStep::PageDown(usize::MAX).target(Some(usize::MAX), 5, false), Some(4));
+        assert_eq!(NavStep::Up.target(Some(0), usize::MAX, true), Some(usize::MAX - 1));
+        assert_eq!(NavStep::Up.target(Some(usize::MAX), usize::MAX, true), Some(usize::MAX - 2));
+        assert_eq!(NavStep::Down.target(Some(usize::MAX), usize::MAX, true), Some(0));
+        assert_eq!(NavStep::Down.target(Some(usize::MAX), usize::MAX, false), Some(usize::MAX - 1));
+        assert_eq!(NavStep::Down.target(None, 5, true), Some(1));
+        assert_eq!(NavStep::Down.target(None, 1, true), Some(0));
+        assert_eq!(NavStep::Up.target(None, usize::MAX, true), Some(usize::MAX - 1));
+        assert_eq!(NavStep::Home.target(Some(usize::MAX), usize::MAX, false), Some(0));
+        assert_eq!(NavStep::End.target(Some(0), usize::MAX, false), Some(usize::MAX - 1));
+
+        let mut ta = TypeAhead::default();
+        assert_eq!(ta.step("a", f64::NAN), "a");
+        assert_eq!(ta, TypeAhead::Typing { prefix: "a".into(), at: 0.0 });
+        assert_eq!(ta.step("b", 0.5), "ab");
+        assert_eq!(ta.step("c", 0.4), "c");
+        assert_eq!(ta.step("d", f64::INFINITY), "d");
+        assert_eq!(ta, TypeAhead::Typing { prefix: "d".into(), at: 0.0 });
+        let mut stale = TypeAhead::Typing { prefix: "xy".into(), at: f64::NEG_INFINITY };
+        assert_eq!(stale.step("z", 1.0), "z");
+        assert_eq!(stale, TypeAhead::Typing { prefix: "z".into(), at: 1.0 });
+
+        let rows = ["alpha", "beta", "gamma"];
+        assert_eq!(type_select("b", Some(usize::MAX), rows.len(), |i| rows[i]), Some(1));
+        assert_eq!(type_select("ga", Some(usize::MAX), rows.len(), |i| rows[i]), Some(2));
+        assert_eq!(type_select("a", Some(usize::MAX), usize::MAX, |_| "alpha"), Some(1));
+        assert_eq!(type_select("a", Some(usize::MAX - 1), usize::MAX, |_| "alpha"), Some(0));
+        assert_eq!(type_select("al", Some(usize::MAX), usize::MAX, |_| "alpha"), Some(0));
     }
 }

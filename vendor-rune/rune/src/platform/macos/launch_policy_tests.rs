@@ -98,20 +98,51 @@ fn defaults_to_plain_launch_for_both_bundles_and_bare_executables() {
 }
 
 #[test]
-fn defaults_to_post_launch_window_creation_for_all_apps() {
-    // Standard `applicationDidFinishLaunching:` order is the default for regular and accessory apps.
-    assert!(!should_init_before_finish_launching(false, false, false));
+fn promotes_foreground_for_activating_launches_even_when_unbundled_or_plain() {
+    // Plain launch keeps off-thread warm-up disabled by default, while activating non-accessory
+    // launches (both bundled .app and unbundled binaries) promote main-thread foreground QoS.
+    assert!(!should_parallel_launch(true, false, false));
+    assert!(!should_parallel_launch_for(true, false, false, true));
+    assert!(should_promote_foreground(true, true));
+    assert!(should_promote_foreground(false, true));
+
+    // Inactive and accessory launches never promote foreground scheduling.
+    assert!(!should_promote_foreground(true, false));
+    assert!(!should_promote_foreground(false, false));
+}
+
+#[test]
+fn early_init_defaults_on_for_unbundled_and_stays_post_launch_for_bundled() {
+    // Unbundled binaries initialize in `applicationWillFinishLaunching:` by default so Frame 0
+    // overlaps `-[NSApplication finishLaunching]`, while accessory and `RUNE_WINDOW_AFTER_LAUNCH`
+    // stay on post-launch order.
+    assert!(should_init_before_finish_launching_for(false, false, false, false));
+    assert!(should_init_before_finish_launching_for(false, false, false, true));
+    assert!(!should_init_before_finish_launching_for(false, true, false, false));
+    assert!(!should_init_before_finish_launching_for(false, true, false, true));
+    assert!(!should_init_before_finish_launching_for(false, false, true, false));
+    assert!(!should_init_before_finish_launching_for(false, false, true, true));
+    assert!(!should_init_before_finish_launching_for(false, true, true, false));
+    assert!(!should_init_before_finish_launching_for(false, true, true, true));
+
+    // Bundled `.app` apps keep macOS 27 post-launch ordering by default; `RUNE_WINDOW_BEFORE_LAUNCH`
+    // opts non-accessory bundled apps into early init unless `RUNE_WINDOW_AFTER_LAUNCH` is also set.
+    assert!(!should_init_before_finish_launching_for(true, false, false, false));
+    assert!(should_init_before_finish_launching_for(true, false, false, true));
+    assert!(!should_init_before_finish_launching_for(true, true, false, false));
+    assert!(!should_init_before_finish_launching_for(true, true, false, true));
+    assert!(!should_init_before_finish_launching_for(true, false, true, false));
+    assert!(!should_init_before_finish_launching_for(true, false, true, true));
+    assert!(!should_init_before_finish_launching_for(true, true, true, false));
+    assert!(!should_init_before_finish_launching_for(true, true, true, true));
+
+    // Wrapper follows the current process's bundle status (unit-test binaries are unbundled).
+    let expected_default =
+        !std::env::current_exe().ok().is_some_and(|exe| bundle_of(&exe).is_some());
+    assert_eq!(should_init_before_finish_launching(false, false, false), expected_default);
     assert!(!should_init_before_finish_launching(true, false, false));
-
-    // `RUNE_WINDOW_BEFORE_LAUNCH` opts non-accessory apps back into early init.
     assert!(should_init_before_finish_launching(false, false, true));
-    assert!(!should_init_before_finish_launching(true, false, true));
-
-    // `RUNE_WINDOW_AFTER_LAUNCH` always keeps post-launch order.
-    assert!(!should_init_before_finish_launching(false, true, false));
     assert!(!should_init_before_finish_launching(false, true, true));
-    assert!(!should_init_before_finish_launching(true, true, false));
-    assert!(!should_init_before_finish_launching(true, true, true));
 }
 
 #[test]
@@ -161,118 +192,149 @@ fn launch_activation_matrix_for_open_inactive_accessory_and_env() {
 }
 
 #[test]
-fn vendored_winit_macos_inactive_launch_skips_activation_and_patch_is_synced() {
-    let app_state = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit/src/platform_impl/macos/app_state.rs"
-    ))
-    .expect("read vendor/winit macOS app_state.rs");
-    let did_finish_start = app_state
-        .find("fn did_finish_launching")
-        .expect("did_finish_launching in vendor/winit macOS app_state.rs");
-    let did_finish_end = app_state[did_finish_start..]
-        .find("fn will_terminate")
-        .map(|off| did_finish_start + off)
-        .expect("end of did_finish_launching");
-    let did_finish = &app_state[did_finish_start..did_finish_end];
+fn launch_role_state_defers_demotion_while_active_unfocused_and_demotes_at_idle_rest() {
+    let idle = LaunchActivity::default();
 
+    // Active launch keeps foreground role and never demotes.
+    let mut state = LaunchRoleState::Unraised;
+    assert!(!state.is_pending());
+    assert!(step_launch_role(&mut state, LaunchRoleEvent::Promoted).is_empty());
+    assert_eq!(state, LaunchRoleState::Raised);
+    assert!(state.is_pending());
+    let eff: Vec<_> = step_launch_role(&mut state, LaunchRoleEvent::LaunchFinished)
+        .into_iter()
+        .collect();
+    assert_eq!(eff, vec![LaunchRoleEffect::ArmPostLaunchCheck]);
+    assert_eq!(state, LaunchRoleState::Checking);
+    // Duplicate LaunchFinished does not re-arm the check timer.
+    assert!(step_launch_role(&mut state, LaunchRoleEvent::LaunchFinished).is_empty());
     assert!(
-        did_finish.contains("if self.ivars().activate_ignoring_other_apps {"),
-        "did_finish_launching must gate launch activation on activate_ignoring_other_apps",
+        step_launch_role(
+            &mut state,
+            LaunchRoleEvent::PostLaunchCheck { is_active: true, activity: idle },
+        )
+        .is_empty()
     );
-    assert!(
-        !did_finish.contains("app.activateIgnoringOtherApps(self.ivars().activate_ignoring_other_apps)"),
-        "did_finish_launching must not call activateIgnoringOtherApps(false) unconditionally",
-    );
-    let gate_pos = did_finish
-        .find("if self.ivars().activate_ignoring_other_apps {")
-        .unwrap();
-    let hack_pos = did_finish.find("window_activation_hack(&app);").unwrap();
-    let act_pos = did_finish.find("app.activateIgnoringOtherApps(true);").unwrap();
-    assert!(
-        gate_pos < hack_pos && hack_pos < act_pos,
-        "both window_activation_hack and activateIgnoringOtherApps(true) must sit inside the activate_ignoring_other_apps guard",
-    );
+    assert_eq!(state, LaunchRoleState::KeptForeground);
+    assert!(!state.is_pending());
 
-    let platform_macos = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit/src/platform/macos.rs"
-    ))
-    .expect("read vendor/winit platform/macos.rs");
+    // Static or windowless inactive launch with no active windows demotes at PostLaunchCheck.
+    let mut static_bg = LaunchRoleState::Unraised;
+    step_launch_role(&mut static_bg, LaunchRoleEvent::Promoted);
+    step_launch_role(&mut static_bg, LaunchRoleEvent::LaunchFinished);
+    // Pre-grace IdleRest while Checking waits for PostLaunchCheck so AppKit finishes activation.
     assert!(
-        platform_macos.contains("skips both") && platform_macos.contains("window_activation_hack"),
-        "with_activate_ignoring_other_apps doc must document skipping launch activation when false",
+        step_launch_role(
+            &mut static_bg,
+            LaunchRoleEvent::IdleRest { is_active: false, activity: idle },
+        )
+        .is_empty()
     );
+    assert_eq!(static_bg, LaunchRoleState::Checking);
+    let eff: Vec<_> = step_launch_role(
+        &mut static_bg,
+        LaunchRoleEvent::PostLaunchCheck { is_active: false, activity: idle },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(eff, vec![LaunchRoleEffect::Demote]);
+    assert_eq!(static_bg, LaunchRoleState::Demoted);
+    assert!(!static_bg.is_pending());
 
-    let patch = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit.patch"
-    ))
-    .expect("read vendor/winit.patch");
-    for needle in [
-        "+        if self.ivars().activate_ignoring_other_apps {",
-        "+            window_activation_hack(&app);",
-        "+            app.activateIgnoringOtherApps(true);",
-        "-        app.activateIgnoringOtherApps(self.ivars().activate_ignoring_other_apps);",
-    ] {
+    // Active windows and `RUNE_PERF=1` each defer demotion past PostLaunchCheck until IdleRest.
+    let active_cases = [
+        LaunchActivity { has_active_windows: true, ..idle },
+        LaunchActivity { perf_probe: true, ..idle },
+    ];
+    for active_work in active_cases {
+        assert!(active_work.keeps_foreground_qos());
+        let mut s = LaunchRoleState::Unraised;
+        step_launch_role(&mut s, LaunchRoleEvent::Promoted);
+        step_launch_role(&mut s, LaunchRoleEvent::LaunchFinished);
         assert!(
-            patch.contains(needle),
-            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves the macOS inactive-launch fix",
+            step_launch_role(
+                &mut s,
+                LaunchRoleEvent::PostLaunchCheck { is_active: false, activity: active_work },
+            )
+            .is_empty(),
+            "active unfocused work {active_work:?} must defer demotion instead of dropping to E-cores"
+        );
+        assert_eq!(s, LaunchRoleState::DeferredUntilRest);
+        assert!(s.is_pending());
+
+        // IdleRest on one window while another window stays active or RUNE_PERF=1 is set keeps
+        // DeferredUntilRest without demoting.
+        assert!(
+            step_launch_role(
+                &mut s,
+                LaunchRoleEvent::IdleRest { is_active: false, activity: active_work },
+            )
+            .is_empty()
+        );
+        assert_eq!(s, LaunchRoleState::DeferredUntilRest);
+
+        // Once the last active window rests/closes while inactive, demote once.
+        let eff: Vec<_> = step_launch_role(
+            &mut s,
+            LaunchRoleEvent::IdleRest { is_active: false, activity: idle },
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(eff, vec![LaunchRoleEffect::Demote]);
+        assert_eq!(s, LaunchRoleState::Demoted);
+        assert!(!s.is_pending());
+
+        // Subsequent IdleRest events are idempotent no-ops.
+        assert!(
+            step_launch_role(
+                &mut s,
+                LaunchRoleEvent::IdleRest { is_active: false, activity: idle },
+            )
+            .is_empty()
         );
     }
+
+    // Becoming active while DeferredUntilRest hands ownership to AppKit without demoting.
+    let mut activated = LaunchRoleState::Unraised;
+    step_launch_role(&mut activated, LaunchRoleEvent::Promoted);
+    step_launch_role(&mut activated, LaunchRoleEvent::LaunchFinished);
+    step_launch_role(
+        &mut activated,
+        LaunchRoleEvent::PostLaunchCheck {
+            is_active: false,
+            activity: LaunchActivity { has_active_windows: true, ..idle },
+        },
+    );
+    assert_eq!(activated, LaunchRoleState::DeferredUntilRest);
+    assert!(
+        step_launch_role(
+            &mut activated,
+            LaunchRoleEvent::IdleRest { is_active: true, activity: idle },
+        )
+        .is_empty()
+    );
+    assert_eq!(activated, LaunchRoleState::KeptForeground);
+    assert!(!activated.is_pending());
+
+    // Unraised state ignores LaunchFinished / IdleRest.
+    let mut unraised = LaunchRoleState::Unraised;
+    assert!(step_launch_role(&mut unraised, LaunchRoleEvent::LaunchFinished).is_empty());
+    assert!(
+        step_launch_role(
+            &mut unraised,
+            LaunchRoleEvent::IdleRest { is_active: false, activity: idle },
+        )
+        .is_empty()
+    );
+    assert_eq!(unraised, LaunchRoleState::Unraised);
 }
 
 #[test]
-fn vendored_winit_macos_view_defers_input_context_and_patch_is_synced() {
-    let view = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit/src/platform_impl/macos/view.rs"
-    ))
-    .expect("read vendor/winit macOS view.rs")
-    .replace("\r\n", "\n");
-
-    assert!(
-        view.contains("#[method_id(inputContext)]"),
-        "WinitView must override -[NSView inputContext] so AppKit does not eagerly create NSTextInputContext at window creation",
-    );
-    assert!(
-        view.contains(".should_expose(self.ivars().ime_allowed.get(), has_marked_text)"),
-        "WinitView::inputContext must gate [super inputContext] on ime_allowed / marked text",
-    );
-    assert!(
-        !view.contains("self.inputContext().expect(\"input context\")"),
-        "WinitView must not panic when inputContext returns None while IME is disallowed",
-    );
-    assert!(
-        view.contains("if self.is_ime_enabled() {\n                let mut prev_input_source"),
-        "WinitView::key_down must only query current_input_source while IME is enabled",
-    );
-    assert!(
-        view.contains("let Some(window) = NSView::window(self)"),
-        "WinitView::is_active_first_responder must check the live hosting NSView::window so adopted NSPanels work too",
-    );
-    assert!(
-        view.contains("InputContextAction::Activate")
-            && view.contains("InputContextAction::DeactivateIfCurrent")
-            && view.contains("input_context.activate()")
-            && view.contains("input_context.deactivate()"),
-        "WinitView::set_ime_allowed must lazily activate and deactivate NSTextInputContext",
-    );
-
-    let patch = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit.patch"
-    ))
-    .expect("read vendor/winit.patch");
-    for needle in [
-        "+        #[method_id(inputContext)]",
-        "+            if self.is_ime_enabled() {",
-        "+        let Some(window) = NSView::window(self) else {",
-        "+pub(crate) struct LazyInputContext {",
-    ] {
-        assert!(
-            patch.contains(needle),
-            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves lazy NSTextInputContext",
-        );
-    }
+fn perf_probe_enabled_matches_explicit_one_only() {
+    assert!(perf_probe_enabled(Some("1")));
+    assert!(perf_probe_enabled(Some(" 1 ")));
+    assert!(!perf_probe_enabled(None));
+    assert!(!perf_probe_enabled(Some("")));
+    assert!(!perf_probe_enabled(Some("0")));
+    assert!(!perf_probe_enabled(Some("true")));
 }

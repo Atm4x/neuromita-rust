@@ -6,7 +6,7 @@ use super::{
     DYNAMIC_ICONS_GAUGE, DynamicIconCache, DynamicIconError, DynamicIconLimits, IconCacheKey,
     IconSource, OwnedIcon,
 };
-use crate::{Icon, IconKind, TextSystem, icon_coverage, icon_coverage_source};
+use crate::{Icon, IconKind, OwnedIconCoverage, TextSystem, icon_coverage, icon_coverage_owned, icon_coverage_owned_scaled, icon_coverage_source};
 
 const CHECK_BODY: &str =
     r#"<path d="M3 8l3 3 7-7" stroke="currentColor" stroke-width="2" fill="none"/>"#;
@@ -276,7 +276,7 @@ fn text_system_dynamic_icons_skip_disk_mask_cache_and_bound_derived_caches() {
     assert_eq!(text.icon_kind_source(&src), IconKind::Mono);
     assert!(text.icon_quad_source(&src, 16, [0.0, 0.0]).is_some());
     assert!(
-        !text.masks.has_icon_key(dyn_key),
+        !text.raster.masks.has_icon_key(dyn_key),
         "dynamic icons must not pollute the cross-launch startup mask cache"
     );
 
@@ -284,7 +284,7 @@ fn text_system_dynamic_icons_skip_disk_mask_cache_and_bound_derived_caches() {
     assert!(text.remove_dynamic_icon(id).is_some());
     assert!(text.dynamic_icon(id).is_none());
     assert!(!text.atlas.has_icon_key(dyn_key));
-    assert!(!text.color_icons.has_dynamic_kind(owned.id()));
+    assert!(!text.raster.color_icons.has_dynamic_kind(owned.id()));
 
     // Independent OwnedIcons with identical markup still receive distinct monotonic cache keys.
     let first = OwnedIcon::from_parts("dup", 16.0, CHECK_BODY);
@@ -316,7 +316,7 @@ fn text_system_dynamic_icons_skip_disk_mask_cache_and_bound_derived_caches() {
         }
     }
     text.begin_frame();
-    assert!(text.color_icons.dynamic_kind_count() <= 1024);
+    assert!(text.raster.color_icons.dynamic_kind_count() <= 1024);
 
     #[cfg(feature = "svg")]
     {
@@ -374,4 +374,14 @@ fn cross_cache_ids_do_not_collide_and_zero_nan_view_bits_canonicalize() {
         .register_parts("nan", nan2, CHECK_BODY)
         .expect("dedup nan2");
     assert_eq!(n1, n2);
+}
+
+#[test]
+fn owned_icon_coverage_works_without_text_system_init() {
+    let owned = OwnedIcon::from_parts("standalone-check", 16.0, CHECK_BODY);
+    let expected = icon_coverage(&STATIC_CHECK, 16);
+    assert_eq!(owned.coverage(16), expected);
+    assert_eq!(owned.coverage_scaled(16, 1.0), expected);
+    assert_eq!(icon_coverage_owned(&owned, 16), expected);
+    assert_eq!(icon_coverage_owned_scaled(&owned, 16, 1.0), expected);
 }

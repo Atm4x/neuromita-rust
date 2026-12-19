@@ -10,22 +10,20 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{
+use crate::reminder_contract::{
     clock::Clock,
     model::{
         CreateReminder, CreateTimer, DeliveryFailure, DeliveryId, DeliveryOutcome,
         DeliverySettlement, DeliveryState, DueSpec, FiredOccurrence, NextOccurrence,
         ReminderChange, ReminderConfig, ReminderError, ReminderId, ReminderKind, ReminderRecord,
-        ReminderRequest, ReminderToolCommand, ReminderToolReply, ReminderView, RemindersSnapshot,
+        ReminderToolCommand, ReminderToolReply, ReminderView, RemindersSnapshot,
         RepeatRule, UpdateReminder,
     },
-    projection::ReminderProjection,
-    time::{LocalTimePolicy, TimeZoneId, UtcInstant},
-    tool::{parse_friendly_due, parse_structured_due},
+    time::{TimeZoneId, UtcInstant},
 };
 use crate::{
-    character::CharacterId,
-    identity::EventId,
+    identity::{CharacterId, EventId},
+    timeline::reminder::{self, ReminderProjection, resolve_tool},
     request::{
         CancelReason, ChatApiState, ReactRequest, RequestHandle, RequestOutcome, RequestSnapshot,
         RequestSource, RequestState, SubmitError,
@@ -526,7 +524,7 @@ impl ReminderService {
                     next,
                 };
                 let key = format!("reminder-fire:{}:{occurrence}", record.id);
-                let draft = super::fired_draft(&fired_fact, now)?;
+                let draft = reminder::fired_draft(&fired_fact, now)?;
                 match timeline.append_reminder_facts(selection, &key, vec![draft]) {
                     Ok(_) => fired += 1,
                     Err(error) => {
@@ -829,7 +827,7 @@ impl ReminderService {
                     error: error.to_owned(),
                     next_attempt,
                 };
-                let draft = super::failure_draft(&failure, now)?;
+                let draft = reminder::failure_draft(&failure, now)?;
                 Ok((
                     format!("reminder-failure:{}:{generation}:{attempt}", fired.0),
                     draft,
@@ -873,7 +871,7 @@ impl ReminderService {
                     reason: reason.clone(),
                     settled_at: now,
                 };
-                let draft = super::settlement_draft(&settlement, now)?;
+                let draft = reminder::settlement_draft(&settlement, now)?;
                 Ok((
                     format!("reminder-settlement:{}:{generation}", fired.0),
                     draft,
@@ -982,7 +980,7 @@ impl ReminderService {
             now,
         )?;
         let change = ReminderChange::Scheduled(record.clone());
-        let draft = super::change_draft(&change, None, now)?;
+        let draft = reminder::change_draft(&change, None, now)?;
         let key = format!("reminder-create:{}", record.id);
         timeline
             .append_reminder_facts(selection, &key, vec![draft])
@@ -1019,7 +1017,7 @@ impl ReminderService {
             .map(|record| record.schedule_revision);
         let record = projection.apply_update(input, &settings.timezone, now)?;
         let change = ReminderChange::Updated(record.clone());
-        let draft = super::change_draft(&change, None, now)?;
+        let draft = reminder::change_draft(&change, None, now)?;
         let key = format!("reminder-update:{}:{}", record.id, record.revision);
         timeline
             .append_reminder_facts(selection, &key, vec![draft])
@@ -1055,7 +1053,7 @@ impl ReminderService {
             number: record.number,
             character,
         };
-        let draft = super::change_draft(&change, None, now)?;
+        let draft = reminder::change_draft(&change, None, now)?;
         let key = format!("reminder-delete:{}", record.id);
         timeline
             .append_reminder_facts(selection, &key, vec![draft])
@@ -1119,13 +1117,13 @@ impl ReminderService {
                     });
                 }
                 let generation = projection.retry_count(delivery.0) + 1;
-                let retry = super::model::DeliveryRetry {
+                let retry = crate::reminder_contract::DeliveryRetry {
                     fired_event_id: delivery.0,
                     character,
                     generation,
                     at: now,
                 };
-                let draft = super::retry_draft(&retry, now)?;
+                let draft = reminder::retry_draft(&retry, now)?;
                 Ok((
                     format!("reminder-retry:{}:{generation}", delivery.0.0),
                     draft,
@@ -1161,9 +1159,9 @@ impl ReminderService {
         );
         let mut drafts = Vec::new();
         for change in &changes {
-            drafts.push(super::change_draft(change, None, now)?);
+            drafts.push(reminder::change_draft(change, None, now)?);
         }
-        drafts.push(super::tool_result_draft(character, &reply.text, None, now)?);
+        drafts.push(reminder::tool_result_draft(character, &reply.text, None, now)?);
         // Every tool invocation is its own operation; the key must not depend
         // on clock granularity, otherwise two calls in one instant collide.
         let key = format!("reminder-tool:{}", uuid::Uuid::new_v4());
@@ -1177,236 +1175,6 @@ impl ReminderService {
 /// Resolve a batch of typed reminder requests against a staged projection.
 /// The whole batch is all-or-nothing: if one operation is invalid, no record
 /// mutation is returned and only a diagnostic is produced.
-pub(crate) fn resolve_requests(
-    projection: &mut ReminderProjection,
-    character: CharacterId,
-    requests: &[ReminderRequest],
-    now: UtcInstant,
-    zone: &TimeZoneId,
-    policy: LocalTimePolicy,
-) -> Result<(Vec<ReminderChange>, Option<String>), ReminderError> {
-    let mut staged = projection.clone();
-    let mut changes = Vec::new();
-    let mut diagnostic = None;
-    for request in requests {
-        if let ReminderRequest::Tool(command) = request {
-            let reply = resolve_tool(
-                &mut staged,
-                character,
-                command.clone(),
-                now,
-                zone,
-                policy,
-                &mut changes,
-            );
-            if !reply.ok {
-                // A tool error is a canonical, visible result. It carries no
-                // record mutation and does not invalidate the whole reply.
-                return Ok((Vec::new(), Some(reply.text)));
-            }
-            diagnostic = Some(reply.text);
-            continue;
-        }
-        apply_request(
-            &mut staged,
-            character,
-            request,
-            now,
-            zone,
-            policy,
-            &mut changes,
-        )?;
-    }
-    *projection = staged;
-    Ok((changes, diagnostic))
-}
-
-fn apply_request(
-    projection: &mut ReminderProjection,
-    character: CharacterId,
-    request: &ReminderRequest,
-    now: UtcInstant,
-    zone: &TimeZoneId,
-    policy: LocalTimePolicy,
-    changes: &mut Vec<ReminderChange>,
-) -> Result<(), ReminderError> {
-    match request {
-        ReminderRequest::StructuredAdd { due_iso, text } => {
-            let due = parse_structured_due(due_iso, zone)?;
-            let record = projection.apply_create(
-                character,
-                ReminderKind::Reminder,
-                text.clone(),
-                due,
-                RepeatRule::Once,
-                policy,
-                zone,
-                now,
-            )?;
-            changes.push(ReminderChange::Scheduled(record));
-        }
-        ReminderRequest::StructuredTimer {
-            delay_seconds,
-            instruction,
-        } => {
-            let delay = duration_of(*delay_seconds)?;
-            let record = projection.apply_create(
-                character,
-                ReminderKind::Timer,
-                instruction.clone(),
-                DueSpec::after(delay)?,
-                RepeatRule::Once,
-                policy,
-                zone,
-                now,
-            )?;
-            changes.push(ReminderChange::Scheduled(record));
-        }
-        ReminderRequest::StructuredDelete { number } => {
-            let record = projection.apply_delete(character, *number)?;
-            changes.push(ReminderChange::Deleted {
-                id: record.id,
-                number: record.number,
-                character,
-            });
-        }
-        ReminderRequest::Tool(_) => {
-            return Err(ReminderError::Invalid(
-                "tool requests are resolved by the batch resolver".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn resolve_tool(
-    projection: &mut ReminderProjection,
-    character: CharacterId,
-    command: ReminderToolCommand,
-    now: UtcInstant,
-    zone: &TimeZoneId,
-    policy: LocalTimePolicy,
-    changes: &mut Vec<ReminderChange>,
-) -> ReminderToolReply {
-    let outcome = match command {
-        ReminderToolCommand::List => return ReminderToolReply::ok(format_list(projection)),
-        ReminderToolCommand::Add { text, due, repeat } => {
-            parse_friendly_due(&due, now, zone, policy)
-                .and_then(|due| {
-                    projection.apply_create(
-                        character,
-                        ReminderKind::Reminder,
-                        text,
-                        due,
-                        repeat.unwrap_or(RepeatRule::Once),
-                        policy,
-                        zone,
-                        now,
-                    )
-                })
-                .map(|record| {
-                    let number = record.number;
-                    changes.push(ReminderChange::Scheduled(record));
-                    format!("Создано напоминание #{number}")
-                })
-        }
-        ReminderToolCommand::Timer {
-            instruction,
-            delay_seconds,
-        } => duration_of(delay_seconds)
-            .and_then(|delay| {
-                projection.apply_create(
-                    character,
-                    ReminderKind::Timer,
-                    instruction,
-                    DueSpec::after(delay)?,
-                    RepeatRule::Once,
-                    policy,
-                    zone,
-                    now,
-                )
-            })
-            .map(|record| {
-                let number = record.number;
-                changes.push(ReminderChange::Scheduled(record));
-                format!("Запущен таймер #{number}")
-            }),
-        ReminderToolCommand::Delete { number } => {
-            projection.apply_delete(character, number).map(|record| {
-                let number = record.number;
-                changes.push(ReminderChange::Deleted {
-                    id: record.id,
-                    number,
-                    character,
-                });
-                format!("Удалено напоминание #{number}")
-            })
-        }
-        ReminderToolCommand::Update {
-            number,
-            text,
-            due,
-            repeat,
-        } => {
-            let due = match due {
-                Some(due) => match parse_friendly_due(&due, now, zone, policy) {
-                    Ok(due) => Some(due),
-                    Err(error) => return ReminderToolReply::error(error.to_string()),
-                },
-                None => None,
-            };
-            let mut input = UpdateReminder::new(character, number);
-            if let Some(text) = text {
-                input = input.text(text);
-            }
-            if let Some(due) = due {
-                input = input.due(due);
-            }
-            if let Some(repeat) = repeat {
-                input = input.repeat(repeat);
-            }
-            projection.apply_update(input, zone, now).map(|record| {
-                let number = record.number;
-                changes.push(ReminderChange::Updated(record));
-                format!("Обновлено напоминание #{number}")
-            })
-        }
-    };
-    match outcome {
-        Ok(text) => ReminderToolReply::ok(text),
-        Err(error) => ReminderToolReply::error(error.to_string()),
-    }
-}
-
-fn format_list(projection: &ReminderProjection) -> String {
-    let views = projection.reminder_views();
-    if views.is_empty() {
-        return "Нет активных напоминаний.".into();
-    }
-    let mut lines = vec![format!("Активные напоминания: {}", views.len())];
-    for view in views {
-        let state = match view.delivery.as_ref().map(|delivery| delivery.state) {
-            Some(DeliveryState::Blocked) => " [доставка заблокирована, нужен повтор]",
-            Some(DeliveryState::Retrying) => " [повтор доставки]",
-            Some(DeliveryState::Cancelled) => " [доставка отменена]",
-            Some(DeliveryState::Superseded) => " [доставка устарела]",
-            _ => "",
-        };
-        lines.push(format!("{}{state}", view.summary()));
-    }
-    lines.join("\n")
-}
-
-fn duration_of(seconds: f64) -> Result<Duration, ReminderError> {
-    if !seconds.is_finite() || seconds <= 0.0 {
-        return Err(ReminderError::Invalid(
-            "delay must be a positive finite number".into(),
-        ));
-    }
-    Duration::try_from_secs_f64(seconds)
-        .map_err(|_| ReminderError::Invalid("delay is outside the supported range".into()))
-}
-
 /// The next occurrence is the first one strictly after `now`; missed
 /// occurrences are coalesced instead of fired as a burst.
 fn next_occurrence(
@@ -1509,7 +1277,7 @@ fn day_offset(steps: u64, days: u32) -> Result<u32, ReminderError> {
         .ok_or_else(|| ReminderError::Invalid("repeat is out of range".into()))
 }
 
-fn backoff(policy: crate::reminders::DeliveryPolicy, attempt: u32) -> Duration {
+fn backoff(policy: crate::reminder_contract::DeliveryPolicy, attempt: u32) -> Duration {
     let factor = 1u32 << attempt.saturating_sub(1).min(16);
     policy
         .transport_retry_initial
@@ -1559,7 +1327,7 @@ mod recurrence_tests {
                 "calendar recurrence".into(),
                 DueSpec::local(LocalDateTime::parse(local).unwrap(), zone.clone()),
                 repeat,
-                LocalTimePolicy::LENIENT,
+                crate::reminder_contract::LocalTimePolicy::LENIENT,
                 &zone,
                 UtcInstant::parse_rfc3339("2026-01-01T00:00:00Z").unwrap(),
             )

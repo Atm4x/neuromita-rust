@@ -1,9 +1,9 @@
-//! Rewind: an opt-in recorder of the last minute of what a window presented, and a scrubber to
+//! Rewind: an opt-in recorder of the last 30 seconds of what a window presented, and a scrubber to
 //! step back through it and hand a stretch to someone.
 //!
 //! Attach a [`Rewind`] with [`Tx::record_rewind`](crate::Tx::record_rewind) and every presented
 //! frame records the rect and opacity of each keyed or trace-named element that changed, delta
-//! encoded, in a ring that keeps the last 60 seconds (or less, within a byte budget). Nothing is
+//! encoded, in a ring that keeps the last 30 seconds (or less, within a physical byte budget). Nothing is
 //! attached by default, and then a frame does nothing more than check for it.
 //!
 //! [`Rewind::freeze`] pauses recording and hands back a [`Clip`]: any frame's elements, what
@@ -32,14 +32,22 @@
 //! # ;
 //! ```
 
-mod bundle;
+#![forbid(unsafe_code)]
+
+use rune_el::rewind::bundle;
 pub mod capture;
-mod clip;
+use rune_el::rewind::clip;
 pub mod replay;
 mod scrub;
-mod tape;
+use rune_el::rewind::tape;
 mod track;
 
+#[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
+mod fast_tests;
+#[cfg(test)]
+mod ring_tests;
 #[cfg(test)]
 mod tests;
 
@@ -47,92 +55,7 @@ pub use bundle::Bundle;
 pub use clip::{Change, Clip, Shot};
 pub use scrub::{Keyed, Scrub, Sent};
 
-pub(crate) use tape::quantize;
+pub(crate) use tape::{Q, StableKey, quantize};
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// A recorder handle: cheap to clone, shared by the app and the window it's attached to.
-#[derive(Clone)]
-pub struct Rewind {
-    tape: Arc<Mutex<tape::Tape>>,
-}
-
-impl Default for Rewind {
-    fn default() -> Self { Self::new() }
-}
-
-impl std::fmt::Debug for Rewind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Rewind").field("frames", &self.frames()).field("bytes", &self.bytes()).finish()
-    }
-}
-
-impl Rewind {
-    /// Keeps the last 60 seconds, within 24 MB.
-    pub fn new() -> Self {
-        Rewind { tape: Arc::new(Mutex::new(tape::Tape::new(60.0, 24 << 20))) }
-    }
-
-    /// Keeps the last 60 seconds within 24 MB, suppressing dynamic keys, paths, and secure
-    /// element names at ingestion time (only compile-time `El::trace_name` labels are stored).
-    pub fn new_privacy_safe() -> Self {
-        Self::new().privacy_safe(true)
-    }
-
-    /// When enabled, dynamic keys, paths, and secure element names are never stored in the ring.
-    pub fn privacy_safe(self, enabled: bool) -> Self {
-        self.lock().privacy_safe = enabled;
-        self
-    }
-
-    /// Whether ingestion-time dynamic-name suppression is enabled.
-    pub fn is_privacy_safe(&self) -> bool {
-        self.lock().privacy_safe
-    }
-
-    /// Copies out a non-pausing snapshot clip of what the recording currently holds.
-    pub(crate) fn snapshot_clip(&self) -> Clip {
-        let tape = self.lock();
-        Clip::from_tape(&tape)
-    }
-
-    /// Keep the last `seconds` (at least one frame is always kept).
-    pub fn seconds(self, seconds: f64) -> Self {
-        self.lock().window = seconds.max(0.0);
-        self
-    }
-
-    /// Drop the oldest frames once the recording holds more than `bytes`.
-    pub fn max_bytes(self, bytes: usize) -> Self {
-        self.lock().max_bytes = bytes;
-        self
-    }
-
-    /// Pauses recording and copies out what it holds. [`Rewind::resume`] carries on.
-    pub fn freeze(&self) -> Arc<Clip> {
-        let mut tape = self.lock();
-        tape.paused = true;
-        Arc::new(Clip::from_tape(&tape))
-    }
-
-    /// Records again after [`Rewind::freeze`], from where it left off.
-    pub fn resume(&self) {
-        self.lock().paused = false;
-    }
-
-    pub fn is_paused(&self) -> bool { self.lock().paused }
-
-    /// Frames held.
-    pub fn frames(&self) -> usize { self.lock().frames.len() }
-
-    /// Bytes the recording holds, roughly.
-    pub fn bytes(&self) -> usize { self.lock().bytes() }
-
-    /// A window at rest (`window::rest`): what the recording no longer refers to goes.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn rest(&self) { self.lock().rest(); }
-
-    pub(crate) fn lock(&self) -> MutexGuard<'_, tape::Tape> {
-        self.tape.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
+pub use rune_el::rewind::Rewind;

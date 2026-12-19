@@ -1,6 +1,6 @@
 use super::*;
 use crate::el::{col, el, row};
-use crate::input::host_events::{WheelInput, line_delta_is_notch, wheel_core};
+use crate::input::host_events::{CompactOptF32, WheelInput, line_delta_is_notch, wheel_core};
 use crate::platform::layer_shell_machine::pointer as ls_pointer;
 use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, ScrollPos, ScrollSource, ScrollSpec, WheelEvent};
 use std::cell::RefCell;
@@ -154,7 +154,7 @@ fn linux_discrete_wheel_notches_glide_and_respect_reduced_motion() {
     let notch = line_delta_is_notch(delta, false, true);
     assert!(notch, "whole Linux LineDelta must be classified as a notch");
     wheel_core(rt.core_mut(), WheelInput {
-        dx: 0.0, dy: -120.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: Mods::default(),
+        dx: 0.0, dy: -120.0, ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0), unrouted_dy: None, page: false, mods: Mods::default(),
         phase: GesturePhase::Moved, cancelled: false, precise: false, notch, pinch: true,
     });
     assert!(rt.frame(DT), "first frame after notch starts glide");
@@ -183,7 +183,7 @@ fn linux_discrete_wheel_notches_glide_and_respect_reduced_motion() {
     // Reduced motion jumps the full notch distance immediately.
     rt.set_system_reduced_motion(true);
     wheel_core(rt.core_mut(), WheelInput {
-        dx: 0.0, dy: -120.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: Mods::default(),
+        dx: 0.0, dy: -120.0, ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0), unrouted_dy: None, page: false, mods: Mods::default(),
         phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true,
     });
     assert!(!rt.frame(DT), "reduced motion must not animate wheel glide");
@@ -377,7 +377,7 @@ fn coasting_interrupts_immediately_on_next_trackpad_pointer_wheel_or_touch() {
     let at_click = scroll_offset(&rt, "list").0;
     rt.pointer_down(150.0, 150.0);
     rt.pointer_up(150.0, 150.0);
-    assert!(!rt.frame(DT), "pointer press must stop coasting immediately");
+    assert!(settle(&mut rt, 10) <= 8, "pointer press halts coast and eases sub-pixel settle");
     assert!((scroll_offset(&rt, "list").0 - at_click).abs() < 1e-6);
 
     // 2. Next trackpad Began catches coast without jumping, and Ended releases cleanly.
@@ -388,14 +388,14 @@ fn coasting_interrupts_immediately_on_next_trackpad_pointer_wheel_or_touch() {
     assert!(!rt.frame(DT), "Began must catch and hold coasting");
     assert!((scroll_offset(&rt, "list").0 - at_catch).abs() < 1e-6);
     rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Ended).precise(true));
-    assert!(!rt.frame(DT));
+    assert!(settle(&mut rt, 10) <= 8);
 
     // 3. Mouse wheel notch mid-coast cancels coast and hands off cleanly to WheelCurve.
     let mut rt = trackpad_rt();
     start_coast(&mut rt);
     let before_notch = scroll_offset(&rt, "list").0;
     wheel_core(rt.core_mut(), WheelInput {
-        dx: 0.0, dy: -120.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: Mods::default(),
+        dx: 0.0, dy: -120.0, ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0), unrouted_dy: None, page: false, mods: Mods::default(),
         phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true,
     });
     settle(&mut rt, 40);
@@ -816,7 +816,8 @@ fn tx_set_trackpad_momentum_toggles_at_runtime_and_halts_in_flight_bounce_or_coa
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
-    use crate::runtime::{SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+    use crate::app::shared_runtime::{SharedWindowDefaults, shared_runtime_for_spec};
+    use crate::runtime::SharedState;
     use crate::window::{TypedWindowApp, WindowApp};
 
     let waker: crate::Waker = std::sync::Arc::new(|| {});
@@ -835,7 +836,7 @@ fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
     let win_off = TypedWindowApp::from_app(app_off, waker.clone());
     assert!(!win_off.rt().trackpad_momentum());
     let shared_off = SharedState::new(());
-    shared_off.set_defaults(defaults_off);
+    shared_off.set_defaults_any(Box::new(defaults_off));
     let shared_rt_off = shared_runtime_for_spec(
         &crate::SharedWindowSpec::new("secondary", "Secondary", (300.0, 300.0), list_view),
         shared_off,
@@ -855,7 +856,7 @@ fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
     let win_on = TypedWindowApp::from_app(app_on, waker.clone());
     assert!(win_on.rt().trackpad_momentum());
     let shared_on = SharedState::new(());
-    shared_on.set_defaults(defaults_on);
+    shared_on.set_defaults_any(Box::new(defaults_on));
     let shared_rt_on = shared_runtime_for_spec(
         &crate::SharedWindowSpec::new("secondary", "Secondary", (300.0, 300.0), list_view),
         shared_on,
@@ -866,4 +867,110 @@ fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
         true,
     );
     assert!(shared_rt_on.core.trackpad_momentum());
+}
+
+#[test]
+fn trackpad_and_horizontal_scroll_prearm_passthrough_retained_scrollport() {
+    use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
+
+    fn vertical_passthrough_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..32usize).map(|i| {
+            el().key(format!("row-{i}"))
+                .size(180.0, 28.0)
+                .fill(crate::Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(91))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 960.0), 0.0));
+        el().w_full().h_full().fill(crate::Color { r: 0.08, g: 0.1, b: 0.14, a: 1.0 }).child(
+            col()
+                .key("list")
+                .absolute(10.0, 10.0)
+                .size(200.0, 160.0)
+                .scroll(ScrollSpec::default())
+                .children(rows)
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new((), vertical_passthrough_view, (240.0, 190.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.set_trackpad_momentum(true);
+    settle(&mut rt, 16);
+
+    // Put the retained scrollport into stationary pass-through (`has_presenter() == true`,
+    // `has_active_retained_layers() == false`), matching hidden/fading overlay scrollbars.
+    {
+        let bridge = rt.core_mut().paint.present.as_deref_mut().expect("present bridge");
+        bridge.contents.clear();
+        bridge.clear_lazy_pose_arm();
+    }
+    assert!(!rt.core().paint.has_active_retained_layers());
+    assert!(rt.core().paint.has_presenter());
+
+    rt.wheel_event(
+        WheelEvent::new(0.0, -24.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Began)
+            .precise(true),
+    );
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| b.wants_lazy_pose_arm()),
+        "trackpad scroll on a stationary passthrough scrollport must request lazy pose arming"
+    );
+
+    // Next frame captures and arms `PoseOnly`, so follow-up trackpad deltas stay on `PoseOnly`.
+    let _ = rt.frame(DT);
+    let _ = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("pre-armed trackpad scrollport must arm PoseOnly");
+    rt.wheel_event(
+        WheelEvent::new(0.0, -20.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Moved)
+            .precise(true),
+    );
+    assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
+    rt.present_shutdown();
+
+    // Horizontal wheel on a stationary passthrough scrollport requests lazy pose arming too.
+    fn horizontal_passthrough_view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(92))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::horizontal(0.0, 960.0), 0.0));
+        el().w_full().h_full().fill(crate::Color { r: 0.08, g: 0.1, b: 0.14, a: 1.0 }).child(
+            row()
+                .key("hlist")
+                .absolute(10.0, 10.0)
+                .size(200.0, 160.0)
+                .scroll_x()
+                .child(
+                    el().key("wide")
+                        .size(960.0, 140.0)
+                        .fill(crate::Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 }),
+                )
+                .retained_layer(spec),
+        )
+    }
+
+    let mut hrt = Runtime::new((), horizontal_passthrough_view, (240.0, 190.0), Env::new(true, 1.0));
+    hrt.set_system_reduced_motion(false);
+    settle(&mut hrt, 16);
+    {
+        let bridge = hrt.core_mut().paint.present.as_deref_mut().expect("present bridge");
+        bridge.contents.clear();
+        bridge.clear_lazy_pose_arm();
+    }
+    hrt.wheel_xy(100.0, 100.0, -24.0, 0.0);
+    assert!(
+        hrt.core()
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| b.wants_lazy_pose_arm()),
+        "horizontal scroll on a stationary passthrough scrollport must request lazy pose arming"
+    );
+    hrt.present_shutdown();
 }

@@ -1,44 +1,20 @@
 use std::sync::Arc;
 
-use crate::reminders::{MAX_TEXT_BYTES, ReminderRequest, ReminderToolCommand, parse_repeat};
-use crate::turn::object_or_json_string;
-pub use crate::turn::{ResponseSegment, SegmentIntent};
+use crate::reminder_contract::{MAX_TEXT_BYTES, ReminderRequest, ReminderToolCommand, parse_repeat};
+use crate::generation_contract::object_or_json_string;
+pub use crate::generation_contract::{ResponseSegment, SegmentIntent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{GenerationError, ResponseEffect};
 use crate::games::ModelGameAction;
-pub use crate::timeline::domain::CharacterWorkingState as WorkingState;
-use crate::timeline::domain::{CharacterStateDelta, MemoryCommand, MemoryId, MemoryPriority};
+pub use crate::character_state::CharacterWorkingState as WorkingState;
+use crate::{character_state::CharacterStateDelta, memory::{MemoryCommand, MemoryId, MemoryPriority}};
 use uuid::Uuid;
 
 pub const RESPONSE_PROTOCOL_VERSION: u32 = 3;
 
-/// Selected by the request owner before converting model-proposed memory writes.
-/// The manual editor and prompt seeding do not use this policy.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ModelMemoryAddPolicy {
-    #[default]
-    Ordinary,
-    Lexical {
-        threshold_per_mille: u16,
-    },
-}
-
-impl ModelMemoryAddPolicy {
-    pub(crate) fn validate(self) -> Result<(), GenerationError> {
-        if let Self::Lexical {
-            threshold_per_mille,
-        } = self
-            && !(500..=1000).contains(&threshold_per_mille)
-        {
-            return Err(GenerationError::Response(
-                "model memory dedup threshold must be 500..1000 per mille".into(),
-            ));
-        }
-        Ok(())
-    }
-}
+pub use crate::generation_contract::ModelMemoryAddPolicy;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -89,7 +65,26 @@ impl StructuredResponse {
     }
 
     pub fn parse(raw: &str) -> Result<Self, GenerationError> {
-        let result: Self = serde_json::from_str(raw).map_err(|error| {
+        let raw = raw.trim();
+        let body = raw.split_once('\n').and_then(|(header, rest)| {
+            let tag = header.trim_end().strip_prefix("```")?;
+            if !tag.is_empty() && !tag.eq_ignore_ascii_case("json") {
+                return None;
+            }
+            let (body, end) = rest.rsplit_once('\n')?;
+            (end.trim() == "```").then_some(body)
+        }).unwrap_or(raw);
+        let result: Self = serde_json::from_str(body).map_err(|error| {
+            let format = match body.trim_start().chars().next() {
+                None => "empty",
+                Some('`') => "markdown",
+                Some('<') => "markup",
+                Some('{') => "object",
+                _ => "non-object",
+            };
+            tracing::warn!(target: "neuromita::diagnostics::generation",
+                format, category = ?error.classify(), line = error.line(), column = error.column(),
+                "invalid structured response v3");
             GenerationError::Response(format!("invalid structured response v3: {error}"))
         })?;
         result.validate()?;
@@ -536,6 +531,27 @@ pub(crate) fn gemini_message_schema() -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn accepts_one_complete_json_fence_and_keeps_schema_validation() {
+        let body = r#"{"segments":[{"text":"ok","emotions":["smile"]}],"attitude_change":0.5,"boredom_change":-0.2,"stress_change":0}"#;
+        for tag in ["json", "JSON", ""] {
+            let fenced = format!("```{tag}\r\n{body}\r\n```\n");
+            let parsed = StructuredResponse::parse(&fenced).unwrap();
+            assert_eq!(parsed.full_text().as_ref(), "ok");
+            assert_eq!(parsed.segments[0].emotions, ["smile"]);
+            assert_eq!(parsed.attitude_change, 0.5);
+        }
+        for invalid in [
+            format!("prefix\n```json\n{body}\n```"),
+            format!("```json\n{body}\n```\nsuffix"),
+            format!("```json\n{body}"),
+            format!("```json\n{body}\n```\n```json\n{body}\n```"),
+            "```json\n{\"unexpected\":true}\n```".to_owned(),
+        ] {
+            assert!(StructuredResponse::parse(&invalid).is_err());
+        }
+    }
 
     #[test]
     fn parse_python_v3_text_and_preserve_order() {

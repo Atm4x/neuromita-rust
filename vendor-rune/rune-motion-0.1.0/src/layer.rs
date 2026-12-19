@@ -19,13 +19,16 @@ pub struct Eps {
 }
 
 impl Eps {
-    /// Builds settle thresholds from a positive finite position epsilon, deriving the velocity
-    /// threshold as `pos * 10.0` (capped at `f32::MAX` so extreme thresholds stay finite),
-    /// matching [`PropClass::eps`](crate::PropClass::eps) and
-    /// [`Spring::settling_duration_from`](crate::Spring::settling_duration_from).
+    /// Builds a position-only settle threshold from a positive finite position epsilon.
+    ///
+    /// Velocity is set to `f32::INFINITY` so `Layer::settle_after` and `Layer::decay` settle
+    /// as soon as the remaining future position envelope stays within `pos`, without waiting for
+    /// a coupled `10 * pos` speed tail. [`PropClass::eps`](crate::PropClass::eps) and
+    /// [`Spring::settling_duration_from`](crate::Spring::settling_duration_from) keep their
+    /// explicit position + velocity thresholds unchanged.
     #[inline]
     pub(crate) fn from_pos(pos: f32) -> Eps {
-        Eps { pos, vel: (pos * 10.0).min(f32::MAX) }
+        Eps { pos, vel: f32::INFINITY }
     }
 }
 
@@ -76,7 +79,7 @@ pub(crate) fn proportional_tween(
     x: f32,
     target: f32,
 ) -> (f32, f32) {
-    if duration <= 0.0 || duration.is_nan() {
+    if !duration.is_finite() || duration <= 0.0 {
         return (0.0, target);
     }
     if in_flight {
@@ -130,11 +133,14 @@ impl Layer {
 
     /// A spring layer that never ends; for one-off sampling where no settle bound is needed.
     pub fn spring_unbounded(s: Spring, t0: f64, offset: f32, v0: f32) -> Layer {
-        if offset == 0.0 && v0 == 0.0 {
+        if !t0.is_finite() || !offset.is_finite() || !v0.is_finite() || (offset == 0.0 && v0 == 0.0) {
             return Layer::REST;
         }
         let omega = s.omega();
         let zeta = s.zeta();
+        if !omega.is_finite() || omega <= 0.0 || !zeta.is_finite() || zeta <= 0.0 {
+            return Layer::REST;
+        }
         let a = offset;
         let (kind, c) = if (zeta - 1.0).abs() < 1e-4 {
             let b = v0 + omega * a;
@@ -145,28 +151,45 @@ impl Layer {
             let b = (v0 + sigma * a) / wd;
             (Kind::Under, [a, b, b * wd - sigma * a, -a * wd - sigma * b, sigma, wd])
         } else {
-            let root = (zeta * zeta - 1.0).sqrt();
-            let r1 = -omega * (zeta - root);
-            let r2 = -omega * (zeta + root);
-            let c1 = (v0 - r2 * a) / (r1 - r2);
-            (Kind::Over, [c1, a - c1, r1, r2, 0.0, 0.0])
+            // Rationalized roots in f64 avoid catastrophic cancellation in `zeta - sqrt(zeta^2 - 1)`
+            // when `zeta` is large (e.g., `bounce = -0.9999`), keeping `r2 < r1 < 0`.
+            let w = f64::from(omega);
+            let z = f64::from(zeta);
+            let sum = z + (z * z - 1.0).sqrt();
+            let r1 = -w / sum;
+            let r2 = -w * sum;
+            let inv_diff = 1.0 / (r1 - r2);
+            let c1 = (f64::from(v0) - r2 * f64::from(a)) * inv_diff;
+            let c2 = (r1 * f64::from(a) - f64::from(v0)) * inv_diff;
+            (Kind::Over, [c1 as f32, c2 as f32, r1 as f32, r2 as f32, 0.0, 0.0])
         };
+        if !c.iter().all(|v| v.is_finite()) {
+            return Layer::REST;
+        }
         Layer { t0, end: f64::INFINITY, c, kind, easing: Easing::Linear }
     }
 
     /// `velocity` is the motion carried in from before the tween; it fades out by the end.
     pub fn tween(duration: f32, easing: Easing, t0: f64, offset: f32, velocity: f32) -> Layer {
-        if duration <= 0.0 || duration.is_nan() || (offset == 0.0 && velocity == 0.0) {
+        if !t0.is_finite()
+            || !duration.is_finite()
+            || duration <= 0.0
+            || !offset.is_finite()
+            || !velocity.is_finite()
+            || (offset == 0.0 && velocity == 0.0)
+        {
             return Layer::REST;
         }
-        let inv = 1.0 / duration;
-        if !inv.is_finite() {
+        let dur = f64::from(duration).min(MAX_SETTLE);
+        let dur_f32 = dur as f32;
+        let inv = 1.0 / dur_f32;
+        if inv <= 0.0 || !inv.is_finite() {
             return Layer::REST;
         }
         Layer {
             t0,
-            end: t0 + duration as f64,
-            c: [offset, duration, inv, velocity, 0.0, 0.0],
+            end: t0 + dur,
+            c: [offset, dur_f32, inv, velocity, 0.0, 0.0],
             kind: Kind::Tween,
             easing,
         }
@@ -175,28 +198,47 @@ impl Layer {
     /// Exponential decay with rate `k` (1/s). The lane's target is the projected rest point
     /// `x + v/k`, and the offset starts at `−v/k`.
     pub fn decay(k: f32, t0: f64, v0: f32, eps: Eps) -> Layer {
-        if v0 == 0.0 {
+        if !t0.is_finite() || !k.is_finite() || k <= 0.0 || !v0.is_finite() || v0 == 0.0 {
             return Layer::REST;
         }
         let a = -v0 / k;
+        if !a.is_finite() {
+            return Layer::REST;
+        }
         let mut layer = Layer { t0, end: 0.0, c: [a, k, 0.0, 0.0, 0.0, 0.0], kind: Kind::Decay, easing: Easing::Linear };
-        let tp = ((a.abs() / eps.pos) as f64).ln();
-        let tv = ((v0.abs() / eps.vel) as f64).ln();
-        layer.end = t0 + (tp.max(tv) / k as f64).clamp(0.0, MAX_SETTLE);
+        let mut tau = (f64::from(a.abs()) / f64::from(eps.pos)).ln();
+        if eps.vel.is_finite() {
+            tau = tau.max((f64::from(v0.abs()) / f64::from(eps.vel)).ln());
+        }
+        let t = tau / f64::from(k);
+        layer.end = t0 + if t.is_nan() { MAX_SETTLE } else { t.clamp(0.0, MAX_SETTLE) };
         layer
     }
 
     /// Cubic Hermite from `(offset, v0)` to `(0, v1)` over `duration`: C¹ keyframe splines.
     pub fn hermite(duration: f32, t0: f64, offset: f32, v0: f32, v1: f32) -> Layer {
-        if duration <= 0.0 {
+        if !t0.is_finite()
+            || !duration.is_finite()
+            || duration <= 0.0
+            || !offset.is_finite()
+            || !v0.is_finite()
+            || !v1.is_finite()
+            || (offset == 0.0 && v0 == 0.0 && v1 == 0.0)
+        {
             return Layer::REST;
         }
-        let d = duration;
-        let a = offset;
-        let b = v0;
-        let cc = (-3.0 * a - (2.0 * b + v1) * d) / (d * d);
-        let dd = (2.0 * a + (v1 + b) * d) / (d * d * d);
-        Layer { t0, end: t0 + d as f64, c: [a, b, cc, dd, d, 0.0], kind: Kind::Poly, easing: Easing::Linear }
+        let d = f64::from(duration).min(MAX_SETTLE);
+        let a = f64::from(offset);
+        let b = f64::from(v0);
+        let v1d = f64::from(v1);
+        let d2 = d * d;
+        let cc = ((-3.0 * a - (2.0 * b + v1d) * d) / d2) as f32;
+        let dd = ((2.0 * a + (v1d + b) * d) / (d2 * d)) as f32;
+        let df = d as f32;
+        if !(cc.is_finite() && dd.is_finite() && (2.0 * cc).is_finite() && (3.0 * dd).is_finite() && df > 0.0) {
+            return Layer::REST;
+        }
+        Layer { t0, end: t0 + d, c: [offset, v0, cc, dd, df, 0.0], kind: Kind::Poly, easing: Easing::Linear }
     }
 
     /// `(offset, velocity)` at absolute time `now`. Physics layers return exactly `(0, 0)` once
@@ -214,20 +256,34 @@ impl Layer {
         match self.kind {
             Kind::Under => {
                 let e = exp(-c[4] * tau);
+                if e == 0.0 {
+                    return (0.0, 0.0);
+                }
                 let (s, co) = sin_cos(c[5] * tau);
                 (e * (c[0] * co + c[1] * s), e * (c[2] * co + c[3] * s))
             }
             Kind::Critical => {
                 let e = exp(-c[4] * tau);
+                if e == 0.0 {
+                    return (0.0, 0.0);
+                }
+                if tau == 0.0 {
+                    return (c[0], c[2]);
+                }
                 ((c[0] + c[1] * tau) * e, (c[2] + c[3] * tau) * e)
             }
             Kind::Over => {
                 let e1 = exp(c[2] * tau);
                 let e2 = exp(c[3] * tau);
-                (c[0] * e1 + c[1] * e2, c[0] * c[2] * e1 + c[1] * c[3] * e2)
+                let (p1, v1) = if e1 == 0.0 { (0.0, 0.0) } else { (c[0] * e1, c[0] * c[2] * e1) };
+                let (p2, v2) = if e2 == 0.0 { (0.0, 0.0) } else { (c[1] * e2, c[1] * c[3] * e2) };
+                (p1 + p2, v1 + v2)
             }
             Kind::Decay => {
                 let e = exp(-c[1] * tau);
+                if e == 0.0 {
+                    return (0.0, 0.0);
+                }
                 (c[0] * e, -c[1] * c[0] * e)
             }
             Kind::Tween => {
@@ -248,17 +304,21 @@ impl Layer {
         }
     }
 
-    /// Seconds after `t0` until both |offset| ≤ eps.pos and |velocity| ≤ eps.vel for good.
+    /// Seconds after `t0` until the remaining future `|offset| ≤ eps.pos` (and, when `eps.vel`
+    /// is finite, remaining future `|velocity| ≤ eps.vel`) for good.
     fn settle_after(&self, eps: Eps) -> f64 {
         let c = self.c.map(f64::from);
-        let (ep, ev) = (eps.pos as f64, eps.vel as f64);
+        let (ep, ev) = (f64::from(eps.pos), f64::from(eps.vel));
+        let check_vel = ev.is_finite();
         let t = match self.kind {
             Kind::Under => {
                 // Envelopes: |offset| ≤ hypot(A, B) e^{−στ}, |v| ≤ hypot(C, D) e^{−στ}.
                 let sigma = c[4];
-                let tp = (c[0].hypot(c[1]) / ep).ln();
-                let tv = (c[2].hypot(c[3]) / ev).ln();
-                tp.max(tv) / sigma
+                let mut tau = (c[0].hypot(c[1]) / ep).ln();
+                if check_vel {
+                    tau = tau.max((c[2].hypot(c[3]) / ev).ln());
+                }
+                tau / sigma
             }
             Kind::Critical => {
                 // Each of offset and velocity is (a + bτ) e^{−ωτ}: its remaining maximum is at τ or
@@ -269,19 +329,35 @@ impl Layer {
                     let ext = if b == 0.0 { -1.0 } else { 1.0 / omega - a / b };
                     at(t).max(if ext > t { at(ext) } else { 0.0 })
                 };
-                let ok = |t: f64| tail(c[0], c[1], t) <= ep && tail(c[2], c[3], t) <= ev;
+                let ok = |t: f64| tail(c[0], c[1], t) <= ep && (!check_vel || tail(c[2], c[3], t) <= ev);
                 bisect(ok, 1.0 / omega)
             }
             Kind::Over => {
-                let env = |t: f64| c[0].abs() * (c[2] * t).exp() + c[1].abs() * (c[3] * t).exp();
-                let envv = |t: f64| {
-                    (c[0] * c[2]).abs() * (c[2] * t).exp() + (c[1] * c[3]).abs() * (c[3] * t).exp()
+                // Each of offset and velocity is a e^{r1 τ} + b e^{r2 τ} with r2 < r1 < 0: at most
+                // one stationary point, so the remaining maximum is at τ or at that extremum.
+                let (r1, r2) = (c[2], c[3]);
+                let tail = |a: f64, b: f64, t: f64| {
+                    let at = |t: f64| (a * (r1 * t).exp() + b * (r2 * t).exp()).abs();
+                    let mut peak = at(t);
+                    if a != 0.0 && b != 0.0 && r1 < 0.0 && r2 < r1 {
+                        let ratio = -(b * r2) / (a * r1);
+                        if ratio > 0.0 && ratio.is_finite() {
+                            let ext = ratio.ln() / (r1 - r2);
+                            if ext > t {
+                                peak = peak.max(at(ext));
+                            }
+                        }
+                    }
+                    peak
                 };
-                bisect(|t| env(t) <= ep && envv(t) <= ev, -1.0 / c[2])
+                let ok = |t: f64| {
+                    tail(c[0], c[1], t) <= ep && (!check_vel || tail(c[0] * r1, c[1] * r2, t) <= ev)
+                };
+                bisect(ok, -1.0 / r1)
             }
             _ => 0.0,
         };
-        if t.is_finite() { t.clamp(0.0, MAX_SETTLE) } else { MAX_SETTLE }
+        if t.is_nan() { MAX_SETTLE } else { t.clamp(0.0, MAX_SETTLE) }
     }
 }
 

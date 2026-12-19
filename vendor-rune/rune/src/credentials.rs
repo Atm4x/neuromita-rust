@@ -2,10 +2,11 @@
 //! a refresh token.
 //!
 //! [`Credentials::system`] is the store the platform keeps for the person: the Keychain on macOS
-//! and iOS (generic passwords), Credential Manager on Windows (generic credentials) and the
+//! and iOS (generic passwords), Credential Manager on Windows (generic credentials), Android
+//! Keystore (AES-256-GCM key with app-private `SharedPreferences` blobs) on Android, and the
 //! Secret Service over D-Bus on Linux (GNOME Keyring, KWallet; needs Rune's `dbus` feature).
-//! The web and Android have no store and return [`CredentialError::Unsupported`], so an app can
-//! fall back to asking each launch.
+//! The web has no store and returns [`CredentialError::Unsupported`], so an app can fall back to
+//! asking each launch.
 //!
 //! A credential is keyed by a service name (a URL or a reverse-DNS name such as
 //! `com.example.notes.api`) and holds an account name and a secret as bytes. The service-only
@@ -35,7 +36,7 @@
 //! Headless work never touches the person's store: [`Credentials::system`] hands it one
 //! in-memory store shared by the process, so a scripted run, an agent session or a test can
 //! write and read without a prompt and leaves nothing behind. That is the case once the process
-//! has a headless run (`--snap`, `--script`, `--tree`, `--html`; [`crate::tooling::headless_run`]
+//! has a headless run (`--snap`, `--script`, `--tree`, `--html`; [`headless_run`](fn@crate::app::headless_run)
 //! or [`crate::is_headless`]), once it has built an app with `App::headless_runtime`, and under
 //! `RUNE_CREDENTIALS=memory`. Windows, overlays and an app's own [`Runtime::new`](crate::Runtime::new)
 //! (for thumbnails or an export, say) keep the platform's store. So a test that drives a
@@ -47,21 +48,22 @@
 //! own API or the D-Bus connection make are outside Rune's reach.
 //!
 //! Verification status: the Windows backend has been exercised against the real Credential
-//! Manager through an opt-in ignored test. The macOS/iOS Keychain and Linux Secret Service
-//! backends have been compiled and unit-tested behind internal seams, without live calls to a
-//! real Keychain or Secret Service daemon.
+//! Manager through an opt-in ignored test. The macOS/iOS Keychain, Android Keystore, and Linux
+//! Secret Service backends have been compiled and unit-tested behind internal seams, without live
+//! calls to a real Keychain, Android Keystore, or Secret Service daemon.
 
 use std::collections::BTreeMap;
 use std::fmt;
-#[cfg(not(test))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 #[cfg(test)]
 mod account_tests;
+#[cfg(any(test, target_os = "android"))]
+pub(crate) mod android;
+#[cfg(test)]
+mod android_tests;
 #[cfg(any(test, target_vendor = "apple"))]
 mod apple;
 #[cfg(test)]
@@ -86,8 +88,7 @@ pub enum CredentialError {
     /// store's length limit), or the secret is larger than the store keeps (Credential Manager
     /// keeps 2,560 bytes).
     Invalid,
-    /// This platform has no credential store (the web, Android, Linux without the `dbus`
-    /// feature).
+    /// This platform has no credential store (the web, Linux without the `dbus` feature).
     Unsupported,
     /// The person declined a prompt, or the store stayed locked.
     Denied,
@@ -232,8 +233,8 @@ impl Credentials {
     /// [`delete_account`](Self::delete_account) consistently for a multi-account service rather
     /// than mixing them with service-only [`read`](Self::read) / [`write`](Self::write) /
     /// [`delete`](Self::delete): Windows Credential Manager stores exact-account entries under
-    /// a separate composite `TargetName`, whereas Apple Keychain, Linux Secret Service and
-    /// in-memory stores share the underlying `(service, account)` items.
+    /// a separate composite `TargetName`, whereas Apple Keychain, Android Keystore, Linux Secret
+    /// Service and in-memory stores share the underlying `(service, account)` items.
     pub fn write_account(
         &self,
         service: &str,
@@ -295,88 +296,17 @@ impl Credentials {
     }
 }
 
-#[cfg(not(test))]
-static HEADLESS_RUNTIME: AtomicBool = AtomicBool::new(false);
-// Per test thread, so tests that start headless runs don't change what other tests see.
-#[cfg(test)]
-thread_local!(static HEADLESS_RUNTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-// Thread-local scope for fallible `try_run*` headless runs across all builds (including
-// integration tests and downstream `cargo test`, where `cfg!(test)` inside `rune` is false).
-thread_local!(static SCOPED_HEADLESS_RUNTIME: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
-// Count of active `HeadlessRuntimeGuard` instances across all threads so worker threads calling
-// standalone `open_path` / `reveal_path` during a scoped `try_run*` stay suppressed without
-// weakening thread-local `headless_runtime_noted()` isolation.
-static ACTIVE_SCOPED_HEADLESS: AtomicUsize = AtomicUsize::new(0);
-
-/// Scopes headless runtime and headless audio flags to the current thread, restoring both on drop
-/// (including during unwind) without latching the process-wide atomics.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
-#[must_use = "hold the guard for the duration of the scoped headless run"]
-pub(crate) struct HeadlessRuntimeGuard {
-    prev_runtime: Option<bool>,
-    prev_audio: Option<bool>,
-}
-
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
-impl HeadlessRuntimeGuard {
-    pub(crate) fn enter() -> Self {
-        let prev_runtime = SCOPED_HEADLESS_RUNTIME.with(|slot| slot.replace(Some(true)));
-        let prev_audio = crate::audio::swap_headless_audio_for_thread(Some(true));
-        ACTIVE_SCOPED_HEADLESS.fetch_add(1, Ordering::Relaxed);
-        Self { prev_runtime, prev_audio }
-    }
-}
-
-impl Drop for HeadlessRuntimeGuard {
-    fn drop(&mut self) {
-        crate::audio::set_headless_audio_for_thread(self.prev_audio);
-        SCOPED_HEADLESS_RUNTIME.with(|slot| slot.set(self.prev_runtime));
-        ACTIVE_SCOPED_HEADLESS.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-/// Called by Rune's headless entry points (a scripted or snapshot run, the HTML export,
-/// `App::headless_runtime`) before the app's state is made: from then on
-/// [`Credentials::system`] is the in-memory store. Never called for a window, an overlay or an
-/// app's own `Runtime::new`.
-pub(crate) fn note_headless_runtime() {
-    if SCOPED_HEADLESS_RUNTIME.with(std::cell::Cell::get) == Some(true) {
-        return;
-    }
-    #[cfg(not(test))]
-    {
-        HEADLESS_RUNTIME.store(true, Ordering::Relaxed);
-        crate::audio::set_headless_audio(true);
-    }
-    #[cfg(test)]
-    {
-        HEADLESS_RUNTIME.with(|h| h.set(true));
-        crate::audio::set_headless_audio_for_thread(Some(true));
-    }
-}
-
-/// Whether [`note_headless_runtime`] ran (or a scoped headless run is active on this thread).
-pub(crate) fn headless_runtime_noted() -> bool {
-    if let Some(scoped) = SCOPED_HEADLESS_RUNTIME.with(std::cell::Cell::get) {
-        return scoped;
-    }
-    #[cfg(not(test))]
-    { HEADLESS_RUNTIME.load(Ordering::Relaxed) }
-    #[cfg(test)]
-    { HEADLESS_RUNTIME.with(std::cell::Cell::get) }
-}
-
-/// Whether any thread currently holds a [`HeadlessRuntimeGuard`] (scoped headless `try_run*`).
-pub(crate) fn any_scoped_headless_active() -> bool {
-    ACTIVE_SCOPED_HEADLESS.load(Ordering::Relaxed) > 0
-}
+#[allow(unused_imports)]
+pub(crate) use crate::app::headless_run::{
+    HeadlessRuntimeGuard, any_scoped_headless_active, headless_runtime_noted, note_headless_runtime,
+};
 
 fn headless() -> bool {
     cfg!(test)
         || headless_runtime_noted()
         || rune_core::env::var(MEMORY_ENV).is_some_and(|v| v == "memory")
-        || crate::tooling::headless_run().is_some()
-        || crate::is_headless()
+        || crate::app::headless_run().is_some()
+        || crate::app::is_headless()
 }
 
 fn check(name: &str) -> Result<(), CredentialError> {
@@ -389,6 +319,8 @@ fn lock(map: &Memory) -> std::sync::MutexGuard<'_, BTreeMap<String, BTreeMap<Str
     map.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(target_os = "android")]
+use android as system;
 #[cfg(target_vendor = "apple")]
 use apple as system;
 #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -396,7 +328,12 @@ use secret_service as system;
 #[cfg(target_os = "windows")]
 use windows as system;
 
-#[cfg(not(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", feature = "dbus"))))]
+#[cfg(not(any(
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "windows",
+    all(target_os = "linux", feature = "dbus"),
+)))]
 mod system {
     use super::{Credential, CredentialError};
 

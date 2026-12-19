@@ -201,7 +201,7 @@ fn a_titlebar_inset_change_rebuilds_the_view() {
     let mut rt = Runtime::new((), view, (300.0, 40.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert_eq!(x(&rt), 0.0, "no traffic lights by default");
-    rt.set_titlebar_inset(crate::Chrome::DEFAULT.titlebar_inset());
+    rt.set_titlebar_inset(crate::app::Chrome::DEFAULT.titlebar_inset());
     rt.frame(0.1);
     rt.frame(5.0);
     assert_eq!(x(&rt), 67.0, "AppKit's default lights end at 7 + 2 × 23 + 14");
@@ -209,7 +209,7 @@ fn a_titlebar_inset_change_rebuilds_the_view() {
     rt.frame(5.1);
     rt.frame(10.0);
     assert_eq!(x(&rt), 0.0, "full screen hides them");
-    let titled = crate::Chrome { full_size_content: false, ..crate::Chrome::DEFAULT };
+    let titled = crate::app::Chrome { full_size_content: false, ..crate::app::Chrome::DEFAULT };
     assert_eq!(titled.titlebar_inset(), 0.0);
 }
 
@@ -430,7 +430,7 @@ fn full_screen_transition_and_failed_revert_keep_inset_and_memo_in_sync() {
         (300.0, 40.0),
         Env::new(true, 1.0),
     );
-    let inset = crate::Chrome::DEFAULT.titlebar_inset();
+    let inset = crate::app::Chrome::DEFAULT.titlebar_inset();
     rt.set_titlebar_inset(inset);
     rt.frame(0.0);
     assert_eq!(rt.presented("inset").unwrap().0[2], inset);
@@ -646,4 +646,53 @@ fn tx_window_maximized_follows_confirmed_state_across_update_poll_and_handlers()
     rt.pointer_up(30.0, 20.0);
     rt.frame(5.0 / 60.0);
     assert!(!rt.state.view && !rt.state.press);
+}
+
+#[test]
+fn has_native_menubar_rebuilds_view_and_memos_on_change() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct State {
+        builds: Rc<Cell<usize>>,
+        memo_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        let native = cx.has_native_menubar();
+        let m = s.memo_builds.clone();
+        crate::col()
+            .child(el().key(if native { "native-bar" } else { "fallback-bar" }).size(40.0, 20.0))
+            .child(crate::memo("bar-memo", 0u64, move || {
+                m.set(m.get() + 1);
+                el().key("memo-inner").size(20.0, 10.0)
+            }))
+    }
+
+    let builds = Rc::new(Cell::new(0usize));
+    let memo_builds = Rc::new(Cell::new(0usize));
+    let mut rt = Runtime::new(
+        State { builds: builds.clone(), memo_builds: memo_builds.clone() },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("fallback-bar").is_some(), "headless defaults to no native menubar");
+    assert_eq!(memo_builds.get(), 1);
+
+    rt.set_has_native_menubar(false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(builds.get(), 1, "setting the same value does not dirty the view");
+
+    rt.set_has_native_menubar(true);
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("native-bar").is_some());
+    assert_eq!(memo_builds.get(), 2, "memo rebuilds when has_native_menubar changes");
+
+    rt.set_has_native_menubar(false);
+    rt.frame(3.0 / 60.0);
+    assert!(rt.find("fallback-bar").is_some());
+    assert_eq!(memo_builds.get(), 3);
 }

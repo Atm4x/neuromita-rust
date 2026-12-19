@@ -2,8 +2,9 @@ use crate::machine::Attempt;
 use crate::{Color, SystemAccent, TouchPhase};
 
 use super::machine::{
-    self, Effect, Event, KEEP_LINK_WAKE_THRESHOLD_SECS, LinkState, State, Surface,
+    self, Effect, Event, LinkState, State, Surface, keep_link_wake_threshold_secs,
 };
+use super::pacing::DEFAULT_REFRESH_PERIOD_SECS;
 use super::touch::{
     UI_TOUCH_PHASE_BEGAN, UI_TOUCH_PHASE_ENDED, UI_TOUCH_PHASE_MOVED, UI_TOUCH_PHASE_STATIONARY,
 };
@@ -34,7 +35,12 @@ fn attach_starts_display_link_and_idle_frame_stops_it_for_zero_cpu_rest() {
             Effect::SetReduceMotion(false),
             Effect::SetIncreasedContrast(false),
             Effect::SetReducedTransparency(false),
+            Effect::SetBoldText(false),
+            Effect::SetButtonShapes(false),
+            Effect::SetDifferentiateWithoutColor(false),
+            Effect::SetInvertColors(false),
             Effect::SetTextScale(1.0),
+            Effect::SetLargeContentViewerEnabled(false),
             Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
             Effect::SetKeyboardInset(0.0),
             Effect::SetVisible(true),
@@ -45,23 +51,23 @@ fn attach_starts_display_link_and_idle_frame_stops_it_for_zero_cpu_rest() {
     assert_eq!(s.link, LinkState::Running);
 
     assert_eq!(
-        collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(12.008) }),
+        collect(&mut s, Event::display_link_tick(Some(12.008))),
         vec![Effect::DrawFrame { target_timestamp: Some(12.008) }]
     );
     assert_eq!(
-        collect(&mut s, Event::DisplayLinkTick { target_timestamp: None }),
+        collect(&mut s, Event::display_link_tick(None)),
         vec![Effect::DrawFrame { target_timestamp: None }]
     );
 
     // While animating, display link stays running with no redundant StartDisplayLink.
     assert!(
-        collect(&mut s, Event::FrameDone { animating: true, wake_after_secs: None }).is_empty()
+        collect(&mut s, Event::frame_done(true, None)).is_empty()
     );
     assert_eq!(s.link, LinkState::Running);
 
     // Once settled, display link pauses immediately for 0% CPU at rest.
     assert_eq!(
-        collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }),
+        collect(&mut s, Event::frame_done(false, None)),
         vec![Effect::StopDisplayLink]
     );
     assert_eq!(s.link, LinkState::Stopped);
@@ -117,7 +123,7 @@ fn background_stops_display_link_cancels_touches_trims_memory_and_foreground_res
     assert_eq!(s.link, LinkState::Stopped);
 
     // A stray display-link tick, wake, or scroll-to-top while backgrounded must never draw or start the link.
-    assert!(collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(1.516) }).is_empty());
+    assert!(collect(&mut s, Event::display_link_tick(Some(1.516))).is_empty());
     assert!(collect(&mut s, Event::Wake).is_empty());
     assert!(collect(&mut s, Event::ScrollToTop).is_empty());
     assert_eq!(s.link, LinkState::Stopped);
@@ -169,7 +175,7 @@ fn memory_warning_trims_caches_in_foreground_and_background_without_starting_bac
             safe_area: [0.0; 4],
         },
     );
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
 
     assert_eq!(
         collect(&mut s, Event::MemoryWarning),
@@ -202,7 +208,9 @@ fn tint_reduce_motion_and_dynamic_type_persist_before_attach_and_deduplicate_aft
     assert!(collect(&mut s, Event::TintChanged(purple)).is_empty());
     assert!(collect(&mut s, Event::ReduceMotionChanged(true)).is_empty());
     assert!(collect(&mut s, Event::IncreasedContrastChanged(true)).is_empty());
-    assert!(collect(&mut s, Event::ReducedTransparencyChanged(true)).is_empty());
+    for ev in [Event::ReducedTransparencyChanged(true), Event::BoldTextChanged(true), Event::ButtonShapesChanged(true), Event::DifferentiateWithoutColorChanged(true), Event::InvertColorsChanged(true)] {
+        assert!(collect(&mut s, ev).is_empty());
+    }
     assert!(collect(&mut s, Event::TextScaleChanged(1.5)).is_empty());
 
     let fx = collect(
@@ -217,17 +225,21 @@ fn tint_reduce_motion_and_dynamic_type_persist_before_attach_and_deduplicate_aft
     assert!(fx.contains(&Effect::SetAccent(purple)));
     assert!(fx.contains(&Effect::SetReduceMotion(true)));
     assert!(fx.contains(&Effect::SetIncreasedContrast(true)));
-    assert!(fx.contains(&Effect::SetReducedTransparency(true)));
+    for eff in [Effect::SetReducedTransparency(true), Effect::SetBoldText(true), Effect::SetButtonShapes(true), Effect::SetDifferentiateWithoutColor(true), Effect::SetInvertColors(true)] {
+        assert!(fx.contains(&eff));
+    }
     assert!(fx.contains(&Effect::SetTextScale(1.5)));
 
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
     assert_eq!(s.link, LinkState::Stopped);
 
     // Repeating identical values is a no-op.
     assert!(collect(&mut s, Event::TintChanged(purple)).is_empty());
     assert!(collect(&mut s, Event::ReduceMotionChanged(true)).is_empty());
     assert!(collect(&mut s, Event::IncreasedContrastChanged(true)).is_empty());
-    assert!(collect(&mut s, Event::ReducedTransparencyChanged(true)).is_empty());
+    for ev in [Event::ReducedTransparencyChanged(true), Event::BoldTextChanged(true), Event::ButtonShapesChanged(true), Event::DifferentiateWithoutColorChanged(true), Event::InvertColorsChanged(true)] {
+        assert!(collect(&mut s, ev).is_empty());
+    }
     assert!(collect(&mut s, Event::TextScaleChanged(1.5)).is_empty());
 
     // Changing any preference updates and wakes the display link.
@@ -235,25 +247,30 @@ fn tint_reduce_motion_and_dynamic_type_persist_before_attach_and_deduplicate_aft
         collect(&mut s, Event::ReduceMotionChanged(false)),
         vec![Effect::SetReduceMotion(false), Effect::StartDisplayLink]
     );
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
 
     assert_eq!(
         collect(&mut s, Event::IncreasedContrastChanged(false)),
         vec![Effect::SetIncreasedContrast(false), Effect::StartDisplayLink]
     );
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
 
     assert_eq!(
         collect(&mut s, Event::ReducedTransparencyChanged(false)),
         vec![Effect::SetReducedTransparency(false), Effect::StartDisplayLink]
     );
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
+
+    for (ev, eff) in [(Event::BoldTextChanged(false), Effect::SetBoldText(false)), (Event::ButtonShapesChanged(false), Effect::SetButtonShapes(false)), (Event::DifferentiateWithoutColorChanged(false), Effect::SetDifferentiateWithoutColor(false)), (Event::InvertColorsChanged(false), Effect::SetInvertColors(false))] {
+        assert_eq!(collect(&mut s, ev), vec![eff, Effect::StartDisplayLink]);
+        assert!(collect(&mut s, Event::frame_done(false, None)).contains(&Effect::StopDisplayLink));
+    }
 
     assert_eq!(
         collect(&mut s, Event::TextScaleChanged(2.0)),
         vec![Effect::SetTextScale(2.0), Effect::StartDisplayLink]
     );
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
 
     assert_eq!(
         collect(&mut s, Event::TintChanged(SystemAccent::DEFAULT)),
@@ -294,13 +311,7 @@ fn timed_wake_uses_attempt_token_and_ignores_stale_timers() {
         },
     );
 
-    let fx = collect(
-        &mut s,
-        Event::FrameDone {
-            animating: false,
-            wake_after_secs: Some(0.5),
-        },
-    );
+    let fx = collect(&mut s, Event::frame_done(false, Some(0.5)));
     assert_eq!(s.link, LinkState::Stopped);
     let attempt1 = match fx.as_slice() {
         [Effect::StopDisplayLink, Effect::ScheduleWakeAfter { attempt, secs }] => {
@@ -313,7 +324,7 @@ fn timed_wake_uses_attempt_token_and_ignores_stale_timers() {
     // An immediate wake supersedes the timer.
     assert_eq!(collect(&mut s, Event::Wake), vec![Effect::StartDisplayLink]);
     assert_eq!(
-        collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }),
+        collect(&mut s, Event::frame_done(false, None)),
         vec![Effect::StopDisplayLink]
     );
 
@@ -322,20 +333,14 @@ fn timed_wake_uses_attempt_token_and_ignores_stale_timers() {
     assert_eq!(s.link, LinkState::Stopped);
 
     // A fresh timer fires when its matching attempt arrives.
-    let fx2 = collect(
-        &mut s,
-        Event::FrameDone {
-            animating: false,
-            wake_after_secs: Some(0.25),
-        },
-    );
+    let fx2 = collect(&mut s, Event::frame_done(false, Some(0.25)));
     let attempt2 = match fx2.as_slice() {
         [Effect::ScheduleWakeAfter { attempt, .. }] => *attempt,
         other => panic!("unexpected effects: {other:?}"),
     };
     assert_ne!(attempt1, attempt2);
     assert!(collect(&mut s, Event::WakeTimer(Attempt(9999))).is_empty());
-    assert_eq!(collect(&mut s, Event::WakeTimer(attempt2)), vec![Effect::StartDisplayLink]);
+    assert_eq!(collect(&mut s, Event::WakeTimer(attempt2)), vec![Effect::DrawFrame { target_timestamp: None }]);
 }
 
 #[test]
@@ -371,7 +376,12 @@ fn zero_bounds_on_attach_defers_surface_until_layout_subviews() {
             Effect::SetReduceMotion(false),
             Effect::SetIncreasedContrast(false),
             Effect::SetReducedTransparency(false),
+            Effect::SetBoldText(false),
+            Effect::SetButtonShapes(false),
+            Effect::SetDifferentiateWithoutColor(false),
+            Effect::SetInvertColors(false),
             Effect::SetTextScale(1.0),
+            Effect::SetLargeContentViewerEnabled(false),
             Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
             Effect::SetKeyboardInset(0.0),
             Effect::SetVisible(true),
@@ -382,7 +392,7 @@ fn zero_bounds_on_attach_defers_surface_until_layout_subviews() {
     assert!(s.can_draw());
 
     // Rotation changes viewport and triggers ResizeSurface.
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
     let rot = collect(
         &mut s,
         Event::LayoutChanged {
@@ -399,7 +409,7 @@ fn zero_bounds_on_attach_defers_surface_until_layout_subviews() {
     );
 
     // Identical layout does not emit a redundant resize or wake when settled.
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
     assert!(
         collect(
             &mut s,
@@ -424,7 +434,7 @@ fn safe_area_keyboard_and_dark_mode_deduplicate_and_wake_on_change() {
             safe_area: [47.0, 0.0, 34.0, 0.0],
         },
     );
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
 
     // Unchanged values are no-ops.
     assert!(collect(&mut s, Event::SafeAreaChanged([47.0, 0.0, 34.0, 0.0])).is_empty());
@@ -439,14 +449,14 @@ fn safe_area_keyboard_and_dark_mode_deduplicate_and_wake_on_change() {
             Effect::StartDisplayLink,
         ]
     );
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
 
     // Changing keyboard inset updates and wakes.
     assert_eq!(
         collect(&mut s, Event::KeyboardInsetChanged(310.0)),
         vec![Effect::SetKeyboardInset(310.0), Effect::StartDisplayLink]
     );
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
 
     // Trait collection flip to light updates dark mode and wakes.
     assert_eq!(
@@ -467,7 +477,7 @@ fn touch_forwarding_skips_stationary_and_wakes_idle_link() {
             safe_area: [0.0; 4],
         },
     );
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
     assert_eq!(s.link, LinkState::Stopped);
 
     // Stationary phase is ignored and keeps the display link asleep.
@@ -601,7 +611,7 @@ fn window_detach_terminate_and_destroy_tear_down_cleanly_and_become_terminal() {
     assert!(collect(&mut s, Event::Wake).is_empty());
     assert!(collect(&mut s, Event::Foregrounded).is_empty());
     assert!(collect(&mut s, Event::MemoryWarning).is_empty());
-    assert!(collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(9.0) }).is_empty());
+    assert!(collect(&mut s, Event::display_link_tick(Some(9.0))).is_empty());
 }
 
 #[test]
@@ -617,13 +627,7 @@ fn wake_timer_attempts_use_seq_and_ignore_superseded_timers() {
         },
     );
     assert_eq!(
-        collect(
-            &mut s,
-            Event::FrameDone {
-                animating: false,
-                wake_after_secs: Some(0.25),
-            }
-        ),
+        collect(&mut s, Event::frame_done(false, Some(0.25))),
         vec![
             Effect::StopDisplayLink,
             Effect::ScheduleWakeAfter {
@@ -634,13 +638,7 @@ fn wake_timer_attempts_use_seq_and_ignore_superseded_timers() {
     );
     assert_eq!(collect(&mut s, Event::Wake), vec![Effect::StartDisplayLink]);
     assert_eq!(
-        collect(
-            &mut s,
-            Event::FrameDone {
-                animating: false,
-                wake_after_secs: Some(0.5),
-            }
-        ),
+        collect(&mut s, Event::frame_done(false, Some(0.5))),
         vec![
             Effect::StopDisplayLink,
             Effect::ScheduleWakeAfter {
@@ -649,11 +647,11 @@ fn wake_timer_attempts_use_seq_and_ignore_superseded_timers() {
             },
         ]
     );
-    // Superseded `Attempt(1)` is ignored; current `Attempt(2)` restarts the display link.
+    // Superseded `Attempt(1)` is ignored; current `Attempt(2)` draws immediately.
     assert!(collect(&mut s, Event::WakeTimer(Attempt(1))).is_empty());
     assert_eq!(
         collect(&mut s, Event::WakeTimer(Attempt(2))),
-        vec![Effect::StartDisplayLink]
+        vec![Effect::DrawFrame { target_timestamp: None }]
     );
 }
 
@@ -692,7 +690,12 @@ fn window_reattach_replays_every_environment_preference_including_keyboard_inset
             Effect::SetReduceMotion(false),
             Effect::SetIncreasedContrast(false),
             Effect::SetReducedTransparency(false),
+            Effect::SetBoldText(false),
+            Effect::SetButtonShapes(false),
+            Effect::SetDifferentiateWithoutColor(false),
+            Effect::SetInvertColors(false),
             Effect::SetTextScale(1.0),
+            Effect::SetLargeContentViewerEnabled(false),
             Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
             Effect::SetKeyboardInset(301.0),
         ]
@@ -717,33 +720,18 @@ fn short_wake_keeps_display_link_running_without_stop_or_timer() {
     // Consecutive 120 Hz poll-driven wakes (~8 ms ahead) keep CADisplayLink running smoothly.
     for tick in [1.008, 1.016, 1.025] {
         assert_eq!(
-            collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(tick) }),
+            collect(&mut s, Event::display_link_tick(Some(tick))),
             vec![Effect::DrawFrame { target_timestamp: Some(tick) }]
         );
-        assert!(
-            collect(
-                &mut s,
-                Event::FrameDone {
-                    animating: false,
-                    wake_after_secs: Some(0.008),
-                },
-            )
-            .is_empty()
-        );
+        assert!(collect(&mut s, Event::frame_done(false, Some(0.008))).is_empty());
         assert_eq!(s.link, LinkState::Running);
         assert_eq!(s.wake_timer, None);
     }
 
     // Zero, negative, 60 Hz, and exact-threshold delays all keep the link running.
-    for delay in [-0.001, 0.0, 1.0 / 60.0, KEEP_LINK_WAKE_THRESHOLD_SECS] {
+    for delay in [-0.001, 0.0, 1.0 / 60.0, keep_link_wake_threshold_secs(DEFAULT_REFRESH_PERIOD_SECS)] {
         assert!(
-            collect(
-                &mut s,
-                Event::FrameDone {
-                    animating: false,
-                    wake_after_secs: Some(delay),
-                },
-            )
+            collect(&mut s, Event::frame_done(false, Some(delay)))
             .is_empty(),
             "delay {delay} should keep display link running"
         );
@@ -753,7 +741,7 @@ fn short_wake_keeps_display_link_running_without_stop_or_timer() {
 
     // Once motion ends with no wake, the display link stops immediately.
     assert_eq!(
-        collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }),
+        collect(&mut s, Event::frame_done(false, None)),
         vec![Effect::StopDisplayLink]
     );
     assert_eq!(s.link, LinkState::Stopped);
@@ -761,7 +749,7 @@ fn short_wake_keeps_display_link_running_without_stop_or_timer() {
 
 #[test]
 fn wake_above_threshold_stops_display_link_and_schedules_timer() {
-    for delay in [KEEP_LINK_WAKE_THRESHOLD_SECS + 0.001, 0.5] {
+    for delay in [keep_link_wake_threshold_secs(DEFAULT_REFRESH_PERIOD_SECS) + 0.001, 0.5] {
         let mut s = State::default();
         let _attached = collect(
             &mut s,
@@ -772,13 +760,7 @@ fn wake_above_threshold_stops_display_link_and_schedules_timer() {
                 safe_area: [0.0; 4],
             },
         );
-        let fx = collect(
-            &mut s,
-            Event::FrameDone {
-                animating: false,
-                wake_after_secs: Some(delay),
-            },
-        );
+        let fx = collect(&mut s, Event::frame_done(false, Some(delay)));
         assert_eq!(s.link, LinkState::Stopped);
         assert_eq!(
             fx,
@@ -806,13 +788,7 @@ fn short_wake_from_stopped_link_starts_link_and_supersedes_prior_timer() {
             safe_area: [0.0; 4],
         },
     );
-    let stopped = collect(
-        &mut s,
-        Event::FrameDone {
-            animating: false,
-            wake_after_secs: Some(0.5),
-        },
-    );
+    let stopped = collect(&mut s, Event::frame_done(false, Some(0.5)));
     let old_attempt = match stopped.as_slice() {
         [Effect::StopDisplayLink, Effect::ScheduleWakeAfter { attempt, .. }] => *attempt,
         other => panic!("unexpected effects: {other:?}"),
@@ -821,13 +797,7 @@ fn short_wake_from_stopped_link_starts_link_and_supersedes_prior_timer() {
 
     // An imminent wake while stopped restarts the link immediately and drops the older timer.
     assert_eq!(
-        collect(
-            &mut s,
-            Event::FrameDone {
-                animating: false,
-                wake_after_secs: Some(0.008),
-            },
-        ),
+        collect(&mut s, Event::frame_done(false, Some(0.008))),
         vec![Effect::StartDisplayLink]
     );
     assert_eq!(s.link, LinkState::Running);
@@ -835,7 +805,7 @@ fn short_wake_from_stopped_link_starts_link_and_supersedes_prior_timer() {
 
     // Settling again leaves the superseded timer ignored.
     assert_eq!(
-        collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }),
+        collect(&mut s, Event::frame_done(false, None)),
         vec![Effect::StopDisplayLink]
     );
     assert!(collect(&mut s, Event::WakeTimer(old_attempt)).is_empty());
@@ -857,13 +827,7 @@ fn non_finite_wake_and_idle_frame_stop_link_and_clear_timer() {
 
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert_eq!(
-            collect(
-                &mut s,
-                Event::FrameDone {
-                    animating: false,
-                    wake_after_secs: Some(bad),
-                },
-            ),
+            collect(&mut s, Event::frame_done(false, Some(bad))),
             vec![Effect::StopDisplayLink],
             "non-finite wake {bad:?} must stop display link without scheduling a timer"
         );
@@ -873,19 +837,13 @@ fn non_finite_wake_and_idle_frame_stop_link_and_clear_timer() {
     }
 
     // A settled FrameDone with no wake clears any still-armed wake timer.
-    let armed = collect(
-        &mut s,
-        Event::FrameDone {
-            animating: false,
-            wake_after_secs: Some(0.5),
-        },
-    );
+    let armed = collect(&mut s, Event::frame_done(false, Some(0.5)));
     let stale = match armed.as_slice() {
         [Effect::StopDisplayLink, Effect::ScheduleWakeAfter { attempt, .. }] => *attempt,
         other => panic!("unexpected effects: {other:?}"),
     };
     assert!(
-        collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }).is_empty()
+        collect(&mut s, Event::frame_done(false, None)).is_empty()
     );
     assert_eq!(s.wake_timer, None);
     assert!(collect(&mut s, Event::WakeTimer(stale)).is_empty());
@@ -904,16 +862,7 @@ fn background_while_short_wake_keeps_link_running_preserves_pending_wake() {
             safe_area: [0.0; 4],
         },
     );
-    assert!(
-        collect(
-            &mut s,
-            Event::FrameDone {
-                animating: false,
-                wake_after_secs: Some(0.008),
-            },
-        )
-        .is_empty()
-    );
+    assert!(collect(&mut s, Event::frame_done(false, Some(0.008))).is_empty());
     assert_eq!(s.link, LinkState::Running);
 
     let bg = collect(&mut s, Event::Backgrounded);
@@ -958,7 +907,7 @@ fn display_features_deduplicate_sanitize_wake_and_replay_on_attach() {
     assert!(attached.contains(&Effect::SetDisplayFeatures(vec![fold])));
 
     // Stop display link to confirm subsequent change wakes it.
-    let idle = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let idle = collect(&mut s, Event::frame_done(false, None));
     assert!(idle.contains(&Effect::StopDisplayLink));
     assert_eq!(s.link, LinkState::Stopped);
 

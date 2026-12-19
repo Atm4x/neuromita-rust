@@ -94,7 +94,7 @@ impl MediaStream {
     }
 
     /// The whole stream.
-    #[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media", feature = "ogg-audio"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))), allow(dead_code))]
+    #[cfg_attr(not(any(all(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")), feature = "ogg-audio"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))), allow(dead_code))]
     pub(crate) fn read_to_end(&self) -> io::Result<Vec<u8>> {
         let len = self.len();
         let mut out = vec![0u8; usize::try_from(len).map_err(|_| io::Error::other("media stream is too long"))?];
@@ -110,7 +110,7 @@ impl MediaStream {
         Ok(out)
     }
 
-    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
+    #[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))), allow(dead_code))]
     pub(crate) fn byte_stream(&self) -> &Arc<dyn ByteStream> {
         &self.stream
     }
@@ -172,8 +172,14 @@ impl ByteStream for MemoryStream {
     }
 }
 
-fn normalize_ext(ext: String) -> String {
-    ext.trim().trim_start_matches('.').to_ascii_lowercase()
+fn normalize_ext(mut ext: String) -> String {
+    let trimmed = ext.trim().trim_start_matches('.');
+    if trimmed.len() == ext.len() {
+        ext.make_ascii_lowercase();
+        ext
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
 }
 
 /// Where media comes from. Strings containing `://` are URLs; anything else is a file path.
@@ -265,11 +271,16 @@ impl MediaRequest {
     }
     /// An audio clip, as [`Player::audio`].
     pub fn audio(self) -> Player {
-        Player::create(MediaSource::Url(self.url), Kind::Audio, self.headers)
+        Player::create(MediaSource::Url(self.url), Kind::Audio, self.headers, false)
     }
     /// A video, muted, as [`Player::url`].
     pub fn video(self) -> Player {
-        Player::create(MediaSource::Url(self.url), Kind::Video, self.headers)
+        Player::create(MediaSource::Url(self.url), Kind::Video, self.headers, false)
+    }
+    /// A video-only player (no audio track opened or routed), permanently muted, as
+    /// [`Player::video_only`].
+    pub fn video_only(self) -> Player {
+        Player::create(MediaSource::Url(self.url), Kind::Video, self.headers, true)
     }
     /// Starts a [`ThumbnailRequest`] for this URL, carrying the configured request headers.
     ///

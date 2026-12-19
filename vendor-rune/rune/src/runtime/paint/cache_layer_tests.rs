@@ -653,3 +653,286 @@ fn cached_material_clipped_out_with_shadow_is_not_listed_on_paint_or_elide_and_r
     assert!(rt.system_materials().is_empty(), "elide pass must drop cached material once it leaves the clip");
     assert!(rt.paint.windows_material_draws().is_empty());
 }
+
+/// A loop reduced motion holds, dropped by an element inside `El::cache()`, comes to rest in the
+/// cached picture too: the commit's frame paints it at rest, and the cache keeps that raster.
+/// Each frame's raster is marked resident, as a renderer does.
+#[test]
+fn a_held_loop_dropped_inside_a_cache_rests_in_the_cached_picture() {
+    use rune_motion::LoopSpec;
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    type S = (u8, bool);
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.reduced_motion(true);
+        let mut held = crate::el().key("held").absolute(10.0, 10.0).size(20.0, 8.0).fill(RED);
+        if s.1 {
+            held = if s.0 == 0 { held.looping(LoopSpec::scale(1.0, 0.0, 0.5, 1.0)) } else { held.looping(LoopSpec::slide(1.4, [0.0, 0.0], [2.0, 0.0])) };
+        }
+        let working = crate::el().key("working").absolute(170.0, 100.0).size(8.0, 8.0).fill(Color::WHITE).a11y_hidden()
+            .looping(LoopSpec::cycle(crate::Cycle { period: 1.0, phase: 0.0, stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)], still: 0.5, fps: 30.0 }).essential(true));
+        crate::el().size(200.0, 120.0)
+            .child(crate::el().key("cache").size(160.0, 80.0).cache().child(held)
+                .child(crate::el().absolute(100.0, 10.0).size(20.0, 20.0).fill(Color::WHITE)))
+            .child(working)
+    }
+    // The red bar as paint last emitted it: `None` on a frame the cache reused its raster.
+    fn bar(rt: &Runtime<S>) -> Option<[f32; 4]> {
+        rt.instances.iter().find(|q| q.params[1] == KIND_RECT && q.fill[0] > 0.9 && q.fill[1] < 0.1 && q.fill[3] > 0.9).map(|q| q.rect)
+    }
+    fn frame(rt: &mut Runtime<S>, dt: f64) -> Option<[f32; 4]> {
+        rt.frame(dt);
+        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
+        if let Some(sig) = rt.paint.node_caches.get(&id).map(|c| c.signature) {
+            rt.text.atlas.resident_caches.insert(id.0, sig);
+        }
+        bar(rt)
+    }
+    for kind in 0..2u8 {
+        let mut rested = Runtime::new((kind, false), view, (200.0, 120.0), Env::new(true, 1.0));
+        let rest = frame(&mut rested, 0.0).expect("the bar paints");
+
+        let mut rt = Runtime::new((kind, true), view, (200.0, 120.0), Env::new(true, 1.0));
+        let held = frame(&mut rt, 0.0).expect("the bar paints");
+        assert_ne!(held, rest, "kind {kind}: the held pose is not the resting one");
+        assert_eq!(frame(&mut rt, 1.0 / 60.0), None, "kind {kind}: held still, the cache reuses its raster");
+
+        rt.update(|s, _| s.1 = false);
+        // The raster shows the bar as paint last emitted it.
+        let mut shown = held;
+        let mut painted = 0;
+        for _ in 0..60 {
+            if let Some(now) = frame(&mut rt, 1.0 / 60.0) {
+                shown = now;
+                painted += 1;
+            }
+        }
+        assert!(painted >= 1, "kind {kind}: the commit's frame repaints the cache");
+        assert_eq!(shown, rest, "kind {kind}: the cached picture ends at the resting pose");
+        assert_eq!(frame(&mut rt, 1.0 / 60.0), None, "kind {kind}: rested, the cache reuses its raster again");
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+    }
+}
+
+#[test]
+fn folded_opaque_clip_fade_layer_shifts_backdrop_filter_draw_index_and_preserves_trailing_sibling() {
+    use crate::render::{
+        BACKDROP_FILTER_PARAM, KIND_BACKDROP_BLUR, KIND_LAYER, KIND_LAYER_END, pack_u64_f32,
+    };
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        // The opaque middle node inside `clip_fade` has a sub-cull fill (`0.0001 <= 0.0005`), so
+        // `check_soft_fade_isolate_cold` opens an opaque isolating `Kind::Layer` with zero own
+        // emitted primitives around its lone `backdrop_blur` child, which `end_layer` then folds.
+        crate::el()
+            .size(200.0, 120.0)
+            .child(crate::el().absolute(0.0, 0.0).size(200.0, 120.0).fill(Color::WHITE))
+            .child(
+                crate::el()
+                    .absolute(0.0, 70.0)
+                    .size(40.0, 40.0)
+                    .backdrop_blur(crate::BackdropBlur::new(4.0).saturate(0.4)),
+            )
+            .child(
+                crate::el().absolute(0.0, 0.0).size(100.0, 60.0).clip_fade(12.0, 0.0, 12.0, 0.0).child(
+                    crate::el().absolute(0.0, 0.0).size(60.0, 40.0).fill(Color::WHITE.alpha(0.0001)).child(
+                        crate::el()
+                            .absolute(0.0, 0.0)
+                            .size(60.0, 40.0)
+                            .backdrop_blur(crate::BackdropBlur::new(8.0).saturate(1.5)),
+                    ),
+                ),
+            )
+            .child(
+                // Unfiltered trailing blur occupies the folded blur's pre-fold index (`3`), ahead
+                // of the filtered trailing blur (`4`), keeping the leading filtered sibling (`1`).
+                crate::el()
+                    .absolute(120.0, 70.0)
+                    .size(40.0, 40.0)
+                    .backdrop_blur(crate::BackdropBlur::new(5.0)),
+            )
+            .child(
+                crate::el()
+                    .absolute(120.0, 0.0)
+                    .size(60.0, 40.0)
+                    .backdrop_blur(crate::BackdropBlur::new(6.0).brightness(1.2)),
+            )
+    }
+    let mut rt = Runtime::new((), view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.instances.len(),
+        5,
+        "bg + 3 filtered + 1 unfiltered backdrop blurs with no leftover folded layer markers",
+    );
+    assert!(
+        !rt.instances.iter().any(|i| i.params[1] == KIND_LAYER || i.params[1] == KIND_LAYER_END),
+        "opaque single-child clip_fade layer must fold",
+    );
+    assert_ne!(rt.instances[2].fade, [0; 4], "folded backdrop blur must inherit the clip_fade ramp");
+    let unfiltered = rt.instances[3];
+    assert_eq!(unfiltered.params[1], KIND_BACKDROP_BLUR, "unfiltered trailing blur must emit Kind::BackdropBlur");
+    assert_eq!(unfiltered.params[2], 0.0, "unfiltered trailing blur must not carry filter tag");
+    assert_eq!(unfiltered.uv, [0.0; 4], "unfiltered trailing blur must not carry a filter hash");
+    assert_eq!(unfiltered.rect, [120.0, 70.0, 40.0, 40.0]);
+    let filters = rt.backdrop_filters();
+    assert_eq!(filters.len(), 3);
+    assert_eq!([filters[0].instance, filters[1].instance, filters[2].instance], [1, 2, 4]);
+    assert!(!filters.iter().any(|d| d.instance == 3), "unfiltered blur must have no entry in backdrop_filters");
+    assert_ne!(filters[0].state_hash, filters[1].state_hash);
+    assert_ne!(filters[1].state_hash, filters[2].state_hash);
+    assert_ne!(filters[0].state_hash, filters[2].state_hash);
+    for (idx, draw) in filters.iter().enumerate() {
+        let inst = rt.instances[draw.instance as usize];
+        assert_eq!(inst.params[1], KIND_BACKDROP_BLUR, "filter {idx} must point at Kind::BackdropBlur");
+        assert_eq!(inst.params[2], BACKDROP_FILTER_PARAM, "filter {idx} must carry filter tag");
+        assert_eq!(inst.uv, pack_u64_f32(draw.state_hash), "filter {idx} hash must match instance uv");
+    }
+    assert_eq!(rt.instances[1].rect, [0.0, 70.0, 40.0, 40.0]);
+    assert_eq!(rt.instances[2].rect, [0.0, 0.0, 60.0, 40.0]);
+    assert_eq!(rt.instances[4].rect, [120.0, 0.0, 60.0, 40.0]);
+}
+
+#[test]
+fn isolated_walk_layer_fold_preserves_live_backdrop_filters() {
+    use crate::render::{BACKDROP_FILTER_PARAM, KIND_BACKDROP_BLUR, pack_u64_f32};
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::el()
+            .size(200.0, 160.0)
+            .child(crate::el().absolute(0.0, 0.0).size(200.0, 160.0).fill(Color::WHITE))
+            .child(
+                crate::el()
+                    .absolute(0.0, 0.0)
+                    .size(60.0, 40.0)
+                    .backdrop_blur(crate::BackdropBlur::new(8.0).saturate(1.5)),
+            )
+            .child(
+                crate::col()
+                    .key("iso-fold")
+                    .absolute(0.0, 50.0)
+                    .size(40.0, 40.0)
+                    .opacity(0.5)
+                    .child(crate::el().size(40.0, 40.0).fill(Color::BLACK)),
+            )
+    }
+    let mut rt = Runtime::new((), view, (200.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let live_before = rt.backdrop_filters().to_vec();
+    assert_eq!(live_before.len(), 1);
+    assert_eq!(live_before[0].instance, 1);
+
+    let capture = rt.core_mut().prepare_subtree_capture("iso-fold").expect("subtree capture");
+    assert_eq!(capture.instances.len(), 1, "isolated single-child opacity layer must fold at index 0");
+    assert!(capture.backdrop_filters.is_empty());
+    assert_eq!(rt.backdrop_filters(), live_before.as_slice());
+    let inst = rt.instances[rt.backdrop_filters()[0].instance as usize];
+    assert_eq!(inst.params[1], KIND_BACKDROP_BLUR);
+    assert_eq!(inst.params[2], BACKDROP_FILTER_PARAM);
+    assert_eq!(inst.uv, pack_u64_f32(live_before[0].state_hash));
+}
+
+#[test]
+fn resident_cache_commit_truncation_prunes_inner_mask_drop_shadow_and_shader_draws_while_keeping_outer_and_siblings() {
+    use crate::render::{
+        KIND_LAYER, KIND_LAYER_END, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_SHADER_PARAM,
+        pack_u64_f32,
+    };
+    fn make_shader() -> crate::ElementShader {
+        const PASS_WGSL: &str =
+            "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }";
+        crate::ElementShader::new(crate::ShaderSpec::new(PASS_WGSL))
+    }
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::el()
+            .size(300.0, 200.0)
+            .child(
+                crate::el().absolute(0.0, 0.0).size(30.0, 20.0).fill(Color::WHITE)
+                    .mask_linear(0.0, [(0.0, 0.0), (1.0, 1.0)]),
+            )
+            .child(
+                crate::el().absolute(34.0, 0.0).size(30.0, 20.0).fill(Color::WHITE)
+                    .drop_shadow(0.0, 4.0, 8.0, Color::BLACK),
+            )
+            .child(
+                crate::el().absolute(68.0, 0.0).size(30.0, 20.0).fill(Color::WHITE)
+                    .shader(make_shader()),
+            )
+            .child(
+                crate::el().absolute(0.0, 30.0).size(140.0, 80.0)
+                    .mask_linear(0.0, [(0.0, 0.0), (1.0, 1.0)])
+                    .drop_shadow(0.0, 4.0, 8.0, Color::BLACK)
+                    .shader(make_shader())
+                    .child(
+                        crate::el().key("cache").absolute(4.0, 4.0).size(120.0, 60.0).cache()
+                            .child(
+                                crate::el().absolute(0.0, 0.0).size(30.0, 20.0).fill(Color::WHITE)
+                                    .mask_linear(0.0, [(0.0, 0.0), (1.0, 1.0)]),
+                            )
+                            .child(
+                                crate::el().absolute(34.0, 0.0).size(30.0, 20.0).fill(Color::WHITE)
+                                    .drop_shadow(0.0, 4.0, 8.0, Color::BLACK),
+                            )
+                            .child(
+                                crate::el().absolute(68.0, 0.0).size(30.0, 20.0).fill(Color::WHITE)
+                                    .shader(make_shader()),
+                            ),
+                    ),
+            )
+            .child(crate::el().key("empty-cache").absolute(150.0, 30.0).size(20.0, 20.0).cache())
+            .child(
+                crate::el().absolute(0.0, 120.0).size(30.0, 20.0).fill(Color::WHITE)
+                    .mask_linear(0.0, [(0.0, 0.0), (1.0, 1.0)]),
+            )
+            .child(
+                crate::el().absolute(34.0, 120.0).size(30.0, 20.0).fill(Color::WHITE)
+                    .drop_shadow(0.0, 4.0, 8.0, Color::BLACK),
+            )
+            .child(
+                crate::el().absolute(68.0, 120.0).size(30.0, 20.0).fill(Color::WHITE)
+                    .shader(make_shader()),
+            )
+    }
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.layer_masks().len(), 4);
+    assert_eq!(rt.layer_drop_shadows().len(), 4);
+    assert_eq!(rt.element_shaders().len(), 4);
+
+    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
+    let empty_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("empty-cache")).unwrap().id;
+    assert!(!rt.paint.node_caches.contains_key(&empty_id));
+    let sig = {
+        let entry = rt.paint.node_caches.get_mut(&cache_id).expect("cache entry");
+        entry.glyphs = 123_456;
+        entry.signature
+    };
+    rt.text.atlas.resident_caches.insert(cache_id.0, sig);
+
+    // Bump `commit_gen` so `NodeCache::open` runs `RasterPass::Paint` instead of `Elide`,
+    // repaints the identical subtree, matches `resident_caches`, and truncates `start + 1..`.
+    rt.commit.set_commit_gen(rt.commit.commit_gen() + 1);
+    rt.build();
+
+    let entry = rt.paint.node_caches.get(&cache_id).expect("cache entry retained");
+    assert_eq!(entry.glyphs, 0, "expected RasterPass::Paint (sentinel cleared), not Elide");
+    assert_eq!(entry.signature, sig);
+    let cache_start = rt
+        .instances
+        .iter()
+        .position(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0 && i.radii == pack_u64_f32(cache_id.0))
+        .expect("sealed cache marker");
+    assert_eq!(rt.instances[cache_start + 1].params[1], KIND_LAYER_END, "resident body must truncate");
+
+    let check = |label: &str, items: Vec<(u32, u64)>, param: f32| {
+        assert_eq!(items.len(), 3, "{label}: inner draw pruned, leading + outer + trailing kept");
+        assert!(items[0].0 < cache_start as u32 && items[1].0 < cache_start as u32, "{label}: prefix kept");
+        assert!(items[2].0 > cache_start as u32 + 1, "{label}: trailing sibling kept past truncated cache");
+        for (idx, (at, hash)) in items.into_iter().enumerate() {
+            let inst = rt.instances[at as usize];
+            assert_eq!(inst.params[1], KIND_LAYER, "{label}[{idx}] must target Kind::Layer");
+            assert_eq!(inst.params[3], param, "{label}[{idx}] must target matching effect tag");
+            assert_eq!(inst.uv, pack_u64_f32(hash), "{label}[{idx}] state_hash must match marker uv");
+        }
+    };
+    check("masks", rt.layer_masks().iter().map(|d| (d.layer_instance, d.state_hash)).collect(), LAYER_MASK_PARAM);
+    check("drop_shadows", rt.layer_drop_shadows().iter().map(|d| (d.layer_instance, d.state_hash)).collect(), LAYER_DROP_SHADOW_PARAM);
+    check("shaders", rt.element_shaders().iter().map(|d| (d.layer_instance, d.state_hash)).collect(), LAYER_SHADER_PARAM);
+}

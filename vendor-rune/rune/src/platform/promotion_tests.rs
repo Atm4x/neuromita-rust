@@ -1,14 +1,15 @@
 use std::time::Duration;
 
 use super::{
-    CaLinkState, FrameRateRange, HIGH_REFRESH_THRESHOLD_HZ, MAX_PROMOTION_HZ, PROMOTION_MIN_HZ,
-    PromotionEffect, PromotionEvent, PromotionState, ca_period_ns, compute_promotion_range,
-    effective_refresh_hz, hz_period_ns, media_target_time, media_tick_age, resolve_ca_target_secs,
+    CaLinkState, FrameRateRange, HIGH_REFRESH_THRESHOLD_HZ, MAX_PROMOTION_HZ, MIN_CAPPED_HZ,
+    PROMOTION_MIN_HZ, PromotionEffect, PromotionEvent, PromotionState, SUB_60_THRESHOLD_HZ,
+    ca_period_ns, compute_promotion_range, effective_refresh_hz, hz_period_ns, is_sub_60_cap,
+    media_target_time, media_tick_age, promotion_hint_range, resolve_ca_target_secs,
     resolved_frame_rate_range, step,
 };
 use crate::machine::Effects;
 use crate::platform::display_link_machine::{
-    DisplayLinkCore, LOW_POWER_FRAME, STEERED_IDLE, ThermalState,
+    DisplayLinkCore, LOW_POWER_FRAME, Opportunity, PacingSkip, STEERED_IDLE, ThermalState,
 };
 
 fn range(min: f32, max: f32, pref: f32) -> FrameRateRange {
@@ -22,6 +23,25 @@ fn assert_valid_range(r: FrameRateRange) {
     assert!(r.preferred <= r.maximum, "preferred {} > maximum {}", r.preferred, r.maximum);
 }
 
+fn assert_valid_capped_range(r: FrameRateRange, ceiling_hz: f64) {
+    assert!(r.minimum.is_finite() && r.maximum.is_finite() && r.preferred.is_finite());
+    assert!(r.minimum >= MIN_CAPPED_HZ, "expected minimum >= 1 Hz, got {}", r.minimum);
+    assert!(r.minimum <= r.preferred, "minimum {} > preferred {}", r.minimum, r.preferred);
+    assert!(r.preferred <= r.maximum, "preferred {} > maximum {}", r.preferred, r.maximum);
+    assert!(r.maximum <= ceiling_hz as f32, "maximum {} > ceiling {}", r.maximum, ceiling_hz as f32);
+}
+
+fn desired_from_core(
+    core: &DisplayLinkCore,
+    hw_period: Duration,
+    screen_max_hz: Option<f64>,
+    now: crate::time::Instant,
+) -> Option<FrameRateRange> {
+    let cap_period = core.cap_period_at(now);
+    let hz = effective_refresh_hz(hw_period, cap_period, screen_max_hz);
+    compute_promotion_range(hz, core.paced(), is_sub_60_cap(cap_period))
+}
+
 #[test]
 fn frame_rate_range_matches_ca_frame_rate_range_layout() {
     assert_eq!(std::mem::size_of::<FrameRateRange>(), 12);
@@ -33,40 +53,60 @@ fn sixty_hz_and_lower_return_none() {
     let low_power_hz = 1.0 / LOW_POWER_FRAME.as_secs_f64();
     assert!(low_power_hz > 60.0, "integer ns truncation puts LOW_POWER_FRAME slightly above 60.0");
     for hz in [24.0, 30.0, 48.0, 50.0, 59.94, 60.0, low_power_hz, 60.1, 60.25, HIGH_REFRESH_THRESHOLD_HZ] {
-        assert_eq!(compute_promotion_range(hz, true), None, "active {hz} Hz must not request ProMotion");
-        assert_eq!(compute_promotion_range(hz, false), None, "idle {hz} Hz must not request ProMotion");
+        assert_eq!(
+            compute_promotion_range(hz, true, false),
+            None,
+            "uncapped active {hz} Hz must use FrameRateRange::DEFAULT"
+        );
+        assert_eq!(
+            compute_promotion_range(hz, false, false),
+            None,
+            "idle {hz} Hz must not request ProMotion"
+        );
+    }
+    // Even with capped=true, the 60 Hz band [59.5, 60.5] returns None (DEFAULT).
+    for hz in [SUB_60_THRESHOLD_HZ, 59.94, 60.0, low_power_hz, HIGH_REFRESH_THRESHOLD_HZ] {
+        assert_eq!(
+            compute_promotion_range(hz, true, true),
+            None,
+            "60 Hz cap band ({hz} Hz) must stay on FrameRateRange::DEFAULT"
+        );
     }
 }
 
 #[test]
 fn promotion_120_hz_active_and_idle() {
-    assert_eq!(compute_promotion_range(120.0, true), Some(range(80.0, 120.0, 120.0)));
-    assert_eq!(compute_promotion_range(120.0, false), None);
+    assert_eq!(compute_promotion_range(120.0, true, false), Some(range(80.0, 120.0, 120.0)));
+    assert_eq!(compute_promotion_range(120.0, false, false), None);
 
-    // Integer-nanosecond truncation from `1_000_000_000 / 120` (~120.0000048 Hz) and 2x NTSC
-    // (119.88 Hz) both round cleanly to 120 Hz.
+    // Integer-nanosecond truncation from `1_000_000_000 / 120` (~120.0000048 Hz) rounds down to
+    // 120 Hz, while 2x NTSC (119.88 Hz) stays <= 119.88 Hz without rounding above refresh_hz.
     let ns_120_hz = 1.0 / Duration::from_nanos(1_000_000_000 / 120).as_secs_f64();
-    assert_eq!(compute_promotion_range(ns_120_hz, true), Some(range(80.0, 120.0, 120.0)));
-    assert_eq!(compute_promotion_range(119.88, true), Some(range(80.0, 120.0, 120.0)));
+    assert_eq!(compute_promotion_range(ns_120_hz, true, false), Some(range(80.0, 120.0, 120.0)));
+    let ntsc_120 = compute_promotion_range(119.88, true, false).expect("119.88 Hz ProMotion");
+    assert_valid_range(ntsc_120);
+    assert!(ntsc_120.maximum <= 119.88_f32);
+    assert_eq!(ntsc_120, range(80.0, 119.88, 119.88));
 }
 
 #[test]
 fn high_refresh_144_240_and_intermediate_rates() {
-    assert_eq!(compute_promotion_range(144.0, true), Some(range(80.0, 144.0, 144.0)));
-    assert_eq!(compute_promotion_range(144.0, false), None);
-    assert_eq!(compute_promotion_range(240.0, true), Some(range(80.0, 240.0, 240.0)));
-    assert_eq!(compute_promotion_range(240.0, false), None);
-    assert_eq!(compute_promotion_range(360.0, true), Some(range(80.0, 360.0, 360.0)));
-    assert_eq!(compute_promotion_range(90.0, true), Some(range(80.0, 90.0, 90.0)));
-    assert_eq!(compute_promotion_range(100.0, true), Some(range(80.0, 100.0, 100.0)));
-    assert_eq!(compute_promotion_range(80.0, true), Some(range(80.0, 80.0, 80.0)));
+    assert_eq!(compute_promotion_range(144.0, true, false), Some(range(80.0, 144.0, 144.0)));
+    assert_eq!(compute_promotion_range(144.0, false, false), None);
+    assert_eq!(compute_promotion_range(240.0, true, false), Some(range(80.0, 240.0, 240.0)));
+    assert_eq!(compute_promotion_range(240.0, false, false), None);
+    assert_eq!(compute_promotion_range(360.0, true, false), Some(range(80.0, 360.0, 360.0)));
+    assert_eq!(compute_promotion_range(90.0, true, false), Some(range(80.0, 90.0, 90.0)));
+    assert_eq!(compute_promotion_range(100.0, true, false), Some(range(80.0, 100.0, 100.0)));
+    assert_eq!(compute_promotion_range(80.0, true, false), Some(range(80.0, 80.0, 80.0)));
 
-    // Panels between 60.5 Hz and 80 Hz clamp minimum down to maximum so ordering stays valid.
+    // Panels between 60.5 Hz and 80 Hz clamp minimum down to maximum and never exceed refresh_hz.
     for hz in [60.6, 72.0, 75.0] {
-        let got = compute_promotion_range(hz, true).expect("above threshold");
+        let got = compute_promotion_range(hz, true, false).expect("above threshold");
         assert_valid_range(got);
-        let expected = hz.round() as f32;
+        let expected = hz.round().min(hz) as f32;
         assert_eq!(got, range(expected, expected, expected));
+        assert!(got.maximum <= hz as f32);
         assert!(got.minimum < PROMOTION_MIN_HZ);
     }
 }
@@ -79,17 +119,24 @@ fn non_finite_zero_negative_and_extreme_rates_are_handled_safely() {
         -1.0,
         -60.0,
         -120.0,
-        f64::MIN_POSITIVE,
         f64::NAN,
         f64::INFINITY,
         f64::NEG_INFINITY,
     ] {
-        assert_eq!(compute_promotion_range(bad, true), None, "expected None for {bad:?}");
-        assert_eq!(compute_promotion_range(bad, false), None, "expected None for idle {bad:?}");
+        for capped in [false, true] {
+            assert_eq!(compute_promotion_range(bad, true, capped), None, "expected None for {bad:?}");
+            assert_eq!(compute_promotion_range(bad, false, capped), None, "expected None for idle {bad:?}");
+        }
+    }
+    // Sub-1 Hz rates return None rather than clamping upward above the requested cap.
+    for sub_1hz in [f64::MIN_POSITIVE, 0.25, 0.5, 0.99] {
+        assert_eq!(compute_promotion_range(sub_1hz, true, false), None);
+        assert_eq!(compute_promotion_range(sub_1hz, true, true), None);
+        assert_eq!(compute_promotion_range(sub_1hz, false, true), None);
     }
 
     for huge in [1200.0, 1e9, f64::MAX] {
-        let got = compute_promotion_range(huge, true).expect("clamped finite ceiling");
+        let got = compute_promotion_range(huge, true, false).expect("clamped finite ceiling");
         assert_valid_range(got);
         assert_eq!(got, range(80.0, MAX_PROMOTION_HZ as f32, MAX_PROMOTION_HZ as f32));
     }
@@ -104,37 +151,37 @@ fn effective_refresh_hz_respects_low_power_mode_screen_ceiling_and_caps() {
 
     // Low Power Mode caps 120 Hz ProMotion down to 60 Hz even when NSScreen still reports 120 Hz.
     let lpm_hz = effective_refresh_hz(p120, Some(LOW_POWER_FRAME), Some(120.0));
-    assert_eq!(compute_promotion_range(lpm_hz, true), None);
+    assert_eq!(compute_promotion_range(lpm_hz, true, true), None);
 
     // ProMotion temporarily dipping its CVDisplayLink period to 60 Hz still uses NSScreen's 120 Hz
     // ceiling when uncapped, so it can vote to ramp back up.
     let dipped_hz = effective_refresh_hz(p60, None, Some(120.0));
-    assert_eq!(compute_promotion_range(dipped_hz, true), Some(range(80.0, 120.0, 120.0)));
+    assert_eq!(compute_promotion_range(dipped_hz, true, false), Some(range(80.0, 120.0, 120.0)));
 
     // Same dipped period WITH Low Power Mode ON must still stay suppressed.
     let dipped_lpm_hz = effective_refresh_hz(p60, Some(LOW_POWER_FRAME), Some(120.0));
-    assert_eq!(compute_promotion_range(dipped_lpm_hz, true), None);
+    assert_eq!(compute_promotion_range(dipped_lpm_hz, true, true), None);
 
     // Moving from a 120 Hz screen to a 60 Hz external monitor drops the vote immediately before
     // CVDisplayLink delivers a new period.
     let moved_to_60 = effective_refresh_hz(p120, None, Some(60.0));
-    assert_eq!(compute_promotion_range(moved_to_60, true), None);
+    assert_eq!(compute_promotion_range(moved_to_60, true, false), None);
 
     // Without NSScreen.maximumFramesPerSecond (or with invalid values), fall back to hw_period.
     for invalid in [None, Some(0.0), Some(-120.0), Some(f64::NAN), Some(f64::INFINITY)] {
         let hz = effective_refresh_hz(p120, None, invalid);
-        assert_eq!(compute_promotion_range(hz, true), Some(range(80.0, 120.0, 120.0)));
+        assert_eq!(compute_promotion_range(hz, true, false), Some(range(80.0, 120.0, 120.0)));
     }
     assert_eq!(effective_refresh_hz(Duration::ZERO, None, None), 0.0);
 
-    // Opt-in caps below 120 Hz clamp the voted range cleanly.
+    // Opt-in caps below 120 Hz clamp the voted range cleanly (including hardware sub-60 Hz).
     let capped_90 = effective_refresh_hz(p120, Some(p90), Some(120.0));
-    assert_eq!(compute_promotion_range(capped_90, true), Some(range(80.0, 90.0, 90.0)));
+    assert_eq!(compute_promotion_range(capped_90, true, true), Some(range(80.0, 90.0, 90.0)));
     let capped_30 = effective_refresh_hz(p120, Some(p30), Some(120.0));
-    assert_eq!(compute_promotion_range(capped_30, true), None);
+    assert_eq!(compute_promotion_range(capped_30, true, true), Some(range(15.0, 30.0, 30.0)));
     // A 90 Hz cap never inflates a 60 Hz monitor above 60 Hz.
     let cap_above_panel = effective_refresh_hz(p60, Some(p90), Some(60.0));
-    assert_eq!(compute_promotion_range(cap_above_panel, true), None);
+    assert_eq!(compute_promotion_range(cap_above_panel, true, true), None);
 }
 
 #[test]
@@ -143,59 +190,162 @@ fn display_link_core_cap_period_integrates_power_thermal_and_steering() {
     let p30 = Duration::from_nanos(1_000_000_000 / 30);
     let t0 = crate::time::now();
     let mut core = DisplayLinkCore::new(p120);
+    let _ = core.start();
 
     // Uncapped ambient window on 120 Hz (e.g. terminal stream / benchmark without live input)
     // still requests 120 Hz ProMotion.
     assert_eq!(core.cap_period_at(t0), None);
-    assert_eq!(
-        compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(t0), Some(120.0)), true),
-        Some(range(80.0, 120.0, 120.0)),
-    );
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), t0), Some(range(80.0, 120.0, 120.0)));
 
-    // Low Power Mode suppresses ProMotion even during live user input.
+    // Low Power Mode drops ProMotion to DEFAULT even during live user input.
     core.note_input(t0);
     core.set_capped(true);
-    assert_eq!(
-        compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(t0), Some(120.0)), true),
-        None,
-    );
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), t0), None);
     core.set_capped(false);
 
-    // Thermal::Fair allows 120 Hz while steered, suppresses once idle steering expires.
+    // Thermal::Fair allows 120 Hz while steered, drops to DEFAULT (60 Hz) once idle steering expires.
     core.set_thermal(ThermalState::Fair);
-    assert_eq!(
-        compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(t0), Some(120.0)), true),
-        Some(range(80.0, 120.0, 120.0)),
-    );
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), t0), Some(range(80.0, 120.0, 120.0)));
     let after_idle = t0 + STEERED_IDLE + Duration::from_millis(1);
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), after_idle), None);
+
+    // Thermal::Serious caps steered to 60 Hz (DEFAULT) and unsteered to hardware 30 Hz.
+    core.note_input(after_idle);
+    core.set_thermal(ThermalState::Serious);
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), after_idle), None);
+    let after_serious_idle = after_idle + STEERED_IDLE + Duration::from_millis(1);
     assert_eq!(
-        compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(after_idle), Some(120.0)), true),
-        None,
+        desired_from_core(&core, p120, Some(120.0), after_serious_idle),
+        Some(range(15.0, 30.0, 30.0)),
     );
 
-    // Thermal::Serious and Critical suppress even when steered.
-    core.note_input(after_idle);
-    for thermal in [ThermalState::Serious, ThermalState::Critical] {
-        core.set_thermal(thermal);
-        assert_eq!(
-            compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(after_idle), Some(120.0)), true),
-            None,
-        );
-    }
+    // Thermal::Critical caps steered to hardware 30 Hz and unsteered to hardware 20 Hz.
+    core.note_input(after_serious_idle);
+    core.set_thermal(ThermalState::Critical);
+    assert_eq!(
+        desired_from_core(&core, p120, Some(120.0), after_serious_idle),
+        Some(range(15.0, 30.0, 30.0)),
+    );
+    let after_crit_idle = after_serious_idle + STEERED_IDLE + Duration::from_millis(1);
+    assert_eq!(
+        desired_from_core(&core, p120, Some(120.0), after_crit_idle),
+        Some(range(10.0, 20.0, 20.0)),
+    );
     core.set_thermal(ThermalState::Nominal);
 
-    // Opt-in unfocused cap engages immediately on focus loss and yields to live pointer input.
+    // Opt-in unfocused 30 Hz cap votes hardware 30 Hz on focus loss and yields to live pointer input.
     core.set_unfocused_period(Some(p30));
     core.set_focused(false);
     assert_eq!(
-        compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(after_idle), Some(120.0)), true),
-        None,
+        desired_from_core(&core, p120, Some(120.0), after_crit_idle),
+        Some(range(15.0, 30.0, 30.0)),
     );
-    core.note_input(after_idle);
+    core.note_input(after_crit_idle);
     assert_eq!(
-        compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(after_idle), Some(120.0)), true),
+        desired_from_core(&core, p120, Some(120.0), after_crit_idle),
         Some(range(80.0, 120.0, 120.0)),
     );
+
+    // Coasting and Stopped immediately drop all ProMotion and hardware rate votes (`paced() == false`).
+    let _ = core.coast();
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), after_crit_idle), None);
+    let _ = core.stop();
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), after_crit_idle), None);
+}
+
+#[test]
+fn sub_60_capped_ranges_pace_in_hardware_on_60hz_and_120hz_with_target_gap_net() {
+    let p60 = Duration::from_nanos(1_000_000_000 / 60);
+    let p120 = Duration::from_nanos(1_000_000_000 / 120);
+    let p30 = Duration::from_nanos(1_000_000_000 / 30);
+    let t0 = crate::time::now();
+
+    for (panel_hz, hw_period) in [(60.0, p60), (120.0, p120)] {
+        let mut core = DisplayLinkCore::new(hw_period);
+        // Stopped (idle) never votes a range.
+        assert_eq!(desired_from_core(&core, hw_period, Some(panel_hz), t0), None);
+
+        let _ = core.start();
+        // Uncapped active: 60 Hz uses DEFAULT (None), 120 Hz votes ProMotion.
+        let expected_uncapped = if panel_hz > HIGH_REFRESH_THRESHOLD_HZ {
+            Some(range(80.0, 120.0, 120.0))
+        } else {
+            None
+        };
+        assert_eq!(desired_from_core(&core, hw_period, Some(panel_hz), t0), expected_uncapped);
+
+        // 30 Hz ambient_fps cap votes bounded 30 Hz on BOTH 60 Hz and 120 Hz.
+        core.set_ambient_period(Some(p30));
+        let r30 = desired_from_core(&core, hw_period, Some(panel_hz), t0).expect("30 Hz cap");
+        assert_valid_capped_range(r30, 30.0);
+        assert_eq!(r30, range(15.0, 30.0, 30.0));
+
+        // 20 Hz critical thermal cap votes bounded 20 Hz on BOTH 60 Hz and 120 Hz.
+        core.set_ambient_period(None);
+        core.set_thermal(ThermalState::Critical);
+        let r20 = desired_from_core(&core, hw_period, Some(panel_hz), t0).expect("20 Hz cap");
+        assert_valid_capped_range(r20, 20.0);
+        assert_eq!(r20, range(10.0, 20.0, 20.0));
+
+        // Coasting drops the vote immediately even while a cap or 120 Hz panel is configured.
+        let _ = core.coast();
+        assert_eq!(desired_from_core(&core, hw_period, Some(panel_hz), t0), None);
+    }
+
+    // Clamp contract across valid capped rates: 1.0 <= min <= preferred <= max <= refresh_hz.
+    for hz in [1.0, 10.0, 15.0, 20.0, 24.0, 29.97, 30.0, 48.0, 59.4] {
+        let got = compute_promotion_range(hz, true, true).expect("sub-60 capped range");
+        assert_valid_capped_range(got, hz);
+        assert_eq!(compute_promotion_range(hz, false, true), None);
+    }
+    assert_eq!(compute_promotion_range(0.5, true, true), None);
+
+    // Regression: when screen_max_hz is None and hw_period briefly observed 33.33 ms (30 Hz) from
+    // a prior unsteered cap, lifting to a 60 Hz steered cap (Thermal::Serious / LPM) must yield
+    // DEFAULT (None) rather than trapping CADisplayLink at 30 Hz.
+    let mut no_screen = DisplayLinkCore::new(p30);
+    let _ = no_screen.start();
+    no_screen.set_thermal(ThermalState::Serious);
+    assert_eq!(desired_from_core(&no_screen, p30, None, t0), Some(range(15.0, 30.0, 30.0)));
+    no_screen.note_input(t0);
+    assert!(!is_sub_60_cap(no_screen.cap_period_at(t0)));
+    assert_eq!(desired_from_core(&no_screen, p30, None, t0), None);
+    // 48/50 Hz displays under a 60 Hz cap also stay on DEFAULT (no spurious sub-60 Hz vote).
+    for panel in [48.0, 50.0] {
+        let hz = effective_refresh_hz(p60, Some(LOW_POWER_FRAME), Some(panel));
+        assert_eq!(compute_promotion_range(hz, true, is_sub_60_cap(Some(LOW_POWER_FRAME))), None);
+    }
+
+    // Sidecar PromotionHint filters sub-60 Hz ranges to None (never creating a CADisplayLink on
+    // 60 Hz displays, and pausing an active 120 Hz hint when dropping to a 30 Hz cap).
+    let r30 = Some(range(15.0, 30.0, 30.0));
+    let r120 = range(80.0, 120.0, 120.0);
+    assert_eq!(promotion_hint_range(r30), None);
+    assert_eq!(promotion_hint_range(Some(r120)), Some(r120));
+    let mut hint = PromotionState::default();
+    assert_eq!(step(&mut hint, PromotionEvent::Sync(promotion_hint_range(r30))), Effects::none());
+    assert_eq!(hint, PromotionState::Uninitialized);
+    let _ = step(&mut hint, PromotionEvent::Sync(promotion_hint_range(Some(r120))));
+    let _ = step(&mut hint, PromotionEvent::Attached { range: r120 });
+    assert_eq!(
+        step(&mut hint, PromotionEvent::Sync(promotion_hint_range(r30))),
+        Effects::one(PromotionEffect::SetPaused(true)),
+    );
+
+    // Software TargetGap guard stays intact if QuartzCore delivers 60 Hz ticks under a 30 Hz cap.
+    let mut core = DisplayLinkCore::new(p60);
+    core.set_ambient_period(Some(p30));
+    let _ = core.start();
+    let (opp0, skip0) = core.claim_with_skip(Some(t0 + p60), false, t0);
+    assert_eq!(opp0, Opportunity::Tick(t0 + p60));
+    assert_eq!(skip0, None);
+    core.presented(t0 + Duration::from_millis(1));
+    let (opp1, skip1) = core.claim_with_skip(Some(t0 + p60 * 2), false, t0 + p60);
+    assert_eq!(opp1, Opportunity::Wait);
+    assert_eq!(skip1, Some(PacingSkip::TargetGap));
+    let (opp2, skip2) = core.claim_with_skip(Some(t0 + p60 * 3), false, t0 + p60 * 2);
+    assert_eq!(opp2, Opportunity::Tick(t0 + p60 * 3));
+    assert_eq!(skip2, None);
 }
 
 #[test]
@@ -273,9 +423,9 @@ fn promotion_state_machine_deduplicates_transitions_and_honors_unsupported() {
 
 #[test]
 fn promotion_native_source_uses_linked_common_modes_and_runtime_guards() {
-    let src = include_str!("promotion.rs");
+    let src = concat!(include_str!("promotion.rs"), include_str!("promotion/native.rs"));
     assert!(
-        src.contains("static NSRunLoopCommonModes: &'static NSString;"),
+        src.contains("static NSRunLoopCommonModes: *const AnyObject;"),
         "promotion.rs must link Foundation's NSRunLoopCommonModes extern static"
     );
     assert!(
@@ -291,7 +441,7 @@ fn promotion_native_source_uses_linked_common_modes_and_runtime_guards() {
         assert!(!src.contains(forbidden), "promotion.rs must not contain {forbidden}");
     }
     assert!(
-        src.contains("respondsToSelector(sel!(displayLinkWithTarget:selector:))"),
+        src.contains("responds_to_selector(sel!(displayLinkWithTarget:selector:))"),
         "macOS < 14 requires runtime respondsToSelector: guard on NSView"
     );
     assert!(
@@ -361,7 +511,7 @@ fn ca_link_state_deduplicates_range_pause_and_invalidate() {
     let mut state = CaLinkState::new(true);
     assert!(state.is_paused());
     assert!(!state.is_invalidated());
-    assert_eq!(state.applied_range(), FrameRateRange::DEFAULT);
+    assert_eq!(state.applied_range(), Some(FrameRateRange::DEFAULT));
 
     // 60 Hz panel / uncapped default emits zero preferredFrameRateRange writes.
     assert_eq!(state.set_desired_range(None), None);
@@ -441,7 +591,7 @@ fn media_target_time_and_tick_age_conversion() {
 
 #[test]
 fn unified_ca_display_link_source_guards() {
-    let promo_src = include_str!("promotion.rs");
+    let promo_src = concat!(include_str!("promotion.rs"), include_str!("promotion/native.rs"));
     let link_src = concat!(
         include_str!("display_link/mod.rs"),
         include_str!("display_link/backend.rs"),
@@ -468,11 +618,13 @@ fn unified_ca_display_link_source_guards() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_promotion_target_and_encoding_smoke() {
-    use objc2::encode::{Encode, Encoding};
-    assert_eq!(
-        FrameRateRange::ENCODING,
-        Encoding::Struct("CAFrameRateRange", &[f32::ENCODING, f32::ENCODING, f32::ENCODING]),
-    );
+    use std::mem::{align_of, offset_of, size_of};
+    use rune_objc::quartz_core::CAFrameRateRange;
+    assert_eq!(size_of::<FrameRateRange>(), size_of::<CAFrameRateRange>());
+    assert_eq!(align_of::<FrameRateRange>(), align_of::<CAFrameRateRange>());
+    assert_eq!(offset_of!(FrameRateRange, minimum), offset_of!(CAFrameRateRange, minimum));
+    assert_eq!(offset_of!(FrameRateRange, maximum), offset_of!(CAFrameRateRange, maximum));
+    assert_eq!(offset_of!(FrameRateRange, preferred), offset_of!(CAFrameRateRange, preferred));
     assert!(super::native::smoke_test_target());
     let mut hint = super::PromotionHint::default();
     hint.sync(None);
@@ -493,26 +645,71 @@ fn hz_period_ns_handles_valid_and_invalid_refresh_rates() {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod test_mocks {
+    use std::ffi::CStr;
     use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::{mem, ptr};
 
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, NSObject, Sel};
-    use objc2::{AnyThread, ClassType, DefinedClass, define_class, msg_send, sel};
-    use objc2_app_kit::NSView;
+    use rune_objc::{
+        AnyObject, BOOL, Class, ClassBuilder, Imp, Retained, Sel, class, from_objc_bool,
+        ivar_ptr_mut, msg_send, msg_send_super, register_once, sel,
+    };
 
     use super::FrameRateRange;
+
+    const IVAR: &CStr = c"_rune_mock_ivars";
+    const SET_PAUSED_ENC: &CStr = if cfg!(target_arch = "aarch64") { c"v@:B" } else { c"v@:c" };
 
     /// Thread-safe class-level check for `-[NSView displayLinkWithTarget:selector:]` (macOS 14+).
     pub(super) fn ns_view_instances_respond_to_display_link() -> bool {
         // SAFETY: `+instancesRespondToSelector:` is a thread-safe `NSObject` class method.
+        from_objc_bool(unsafe { msg_send![class!(NSView), instancesRespondToSelector: sel!(displayLinkWithTarget:selector:)] })
+    }
+
+    unsafe fn ivars_ref<'a, T>(this: *mut AnyObject) -> &'a T {
+        // SAFETY: `this` is a live mock instance with initialized `IVAR` pointing to a boxed `T`.
+        unsafe { &*(*ivar_ptr_mut::<*mut T>(this, IVAR).expect("mock ivar")) }
+    }
+
+    unsafe extern "C-unwind" fn dealloc_ivars<T>(this: *mut AnyObject, _cmd: Sel) {
+        // SAFETY: `this` is deallocating with no live callers; `IVAR` is null or a `Box::into_raw`
+        // pointer from `alloc_with_ivars`.
         unsafe {
-            msg_send![
-                NSView::class(),
-                instancesRespondToSelector: sel!(displayLinkWithTarget:selector:)
-            ]
+            if let Some(slot) = ivar_ptr_mut::<*mut T>(this, IVAR) {
+                let raw = ptr::replace(slot, ptr::null_mut());
+                if !raw.is_null() {
+                    drop(Box::from_raw(raw));
+                }
+            }
+            let (): () = msg_send_super![this, class!(NSObject), dealloc];
         }
     }
+
+    fn alloc_with_ivars<T>(cls: &'static Class, value: T) -> Retained<AnyObject> {
+        // SAFETY: `cls` is a registered `NSObject` subclass; `alloc` zero-initializes `IVAR`.
+        let raw: *mut AnyObject = unsafe {
+            let alloc: *mut AnyObject = msg_send![cls, alloc];
+            msg_send![alloc, init]
+        };
+        // SAFETY: `raw` is `+1` retained per the `init` method family.
+        let obj = unsafe { Retained::from_retained(raw) }.expect("mock alloc/init returned nil");
+        let boxed = Box::into_raw(Box::new(value));
+        // SAFETY: `obj` owns the unshared `IVAR` slot until returned.
+        unsafe { ptr::write(ivar_ptr_mut::<*mut T>(obj.as_ptr(), IVAR).expect("mock ivar"), boxed); }
+        obj
+    }
+
+    fn add_boxed_ivar<T>(b: &mut ClassBuilder) {
+        // SAFETY: `^v` encodes a raw pointer; `dealloc_ivars<T>` matches `void (*)(id, SEL)`.
+        unsafe {
+            assert!(b.add_ivar::<*mut T>(IVAR, c"^v"));
+            let imp = mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel), Imp>(dealloc_ivars::<T>);
+            assert!(b.add_method(sel!(dealloc), imp, c"v@:"));
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) enum MockOp { Paused(bool), Range(FrameRateRange) }
 
     #[derive(Default)]
     pub(super) struct MockLinkRecorder {
@@ -521,6 +718,7 @@ mod test_mocks {
         pub(super) duration_bits: AtomicU64,
         pub(super) paused_writes: Mutex<Vec<bool>>,
         pub(super) range_writes: Mutex<Vec<FrameRateRange>>,
+        pub(super) ops: Mutex<Vec<MockOp>>,
         pub(super) invalidations: AtomicUsize,
         retained_target: AtomicPtr<AnyObject>,
     }
@@ -532,137 +730,119 @@ mod test_mocks {
             self.duration_bits.store(duration.to_bits(), Ordering::SeqCst);
         }
 
-        pub(super) fn target_ptr(&self) -> *mut AnyObject {
-            self.retained_target.load(Ordering::SeqCst)
-        }
-
+        pub(super) fn target_ptr(&self) -> *mut AnyObject { self.retained_target.load(Ordering::SeqCst) }
         fn release_target(&self) {
-            let ptr = self.retained_target.swap(std::ptr::null_mut(), Ordering::SeqCst);
-            if !ptr.is_null() {
-                // SAFETY: `ptr` was stored from `Retained::into_raw` when retained.
-                drop(unsafe { Retained::from_raw(ptr) });
-            }
+            let raw = self.retained_target.swap(ptr::null_mut(), Ordering::SeqCst);
+            // SAFETY: `raw` is null or was stored from `Retained::into_raw` when retained.
+            drop(unsafe { Retained::from_retained(raw) });
         }
     }
+    impl Drop for MockLinkRecorder { fn drop(&mut self) { self.release_target(); } }
 
-    impl Drop for MockLinkRecorder {
-        fn drop(&mut self) {
-            self.release_target();
-        }
+    type MockLinkIvars = Arc<MockLinkRecorder>;
+    static MOCK_LINK_CLS: OnceLock<&'static Class> = OnceLock::new();
+    pub(super) struct MockDisplayLink;
+
+    unsafe fn link_rec<'a>(this: *mut AnyObject) -> &'a MockLinkRecorder {
+        // SAFETY: `this` is a live `RuneTestMockCaDisplayLink`.
+        unsafe { ivars_ref::<MockLinkIvars>(this) }
     }
-
-    pub(super) struct MockLinkIvars {
-        rec: Arc<MockLinkRecorder>,
+    unsafe extern "C-unwind" fn link_ts(this: *mut AnyObject, _: Sel) -> f64 {
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        f64::from_bits(unsafe { link_rec(this) }.timestamp_bits.load(Ordering::SeqCst))
     }
-
-    define_class!(
-        /// Thread-safe mock `CADisplayLink` exercising real Objective-C `CAFrameRateRange`,
-        /// `CFTimeInterval`, `paused`, strong target retain, and `invalidate` semantics.
-        #[unsafe(super(NSObject))]
-        #[name = "RuneTestMockCaDisplayLink"]
-        #[ivars = MockLinkIvars]
-        pub(super) struct MockDisplayLink;
-
-        impl MockDisplayLink {
-            #[unsafe(method(timestamp))]
-            fn timestamp(&self) -> f64 {
-                f64::from_bits(self.ivars().rec.timestamp_bits.load(Ordering::SeqCst))
-            }
-
-            #[unsafe(method(targetTimestamp))]
-            fn target_timestamp(&self) -> f64 {
-                f64::from_bits(self.ivars().rec.target_timestamp_bits.load(Ordering::SeqCst))
-            }
-
-            #[unsafe(method(duration))]
-            fn duration(&self) -> f64 {
-                f64::from_bits(self.ivars().rec.duration_bits.load(Ordering::SeqCst))
-            }
-
-            #[unsafe(method(setPaused:))]
-            fn set_paused(&self, paused: bool) {
-                crate::sync::lock_unpoisoned(&self.ivars().rec.paused_writes).push(paused);
-            }
-
-            #[unsafe(method(setPreferredFrameRateRange:))]
-            fn set_preferred_frame_rate_range(&self, range: FrameRateRange) {
-                crate::sync::lock_unpoisoned(&self.ivars().rec.range_writes).push(range);
-            }
-
-            #[unsafe(method(invalidate))]
-            fn invalidate(&self) {
-                self.ivars().rec.invalidations.fetch_add(1, Ordering::SeqCst);
-                self.ivars().rec.release_target();
-            }
-        }
-    );
+    unsafe extern "C-unwind" fn link_target_ts(this: *mut AnyObject, _: Sel) -> f64 {
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        f64::from_bits(unsafe { link_rec(this) }.target_timestamp_bits.load(Ordering::SeqCst))
+    }
+    unsafe extern "C-unwind" fn link_dur(this: *mut AnyObject, _: Sel) -> f64 {
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        f64::from_bits(unsafe { link_rec(this) }.duration_bits.load(Ordering::SeqCst))
+    }
+    unsafe extern "C-unwind" fn link_set_paused(this: *mut AnyObject, _: Sel, paused: BOOL) {
+        let paused = from_objc_bool(paused);
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        let rec = unsafe { link_rec(this) };
+        crate::sync::lock_unpoisoned(&rec.paused_writes).push(paused);
+        crate::sync::lock_unpoisoned(&rec.ops).push(MockOp::Paused(paused));
+    }
+    unsafe extern "C-unwind" fn link_set_range(this: *mut AnyObject, _: Sel, range: FrameRateRange) {
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        let rec = unsafe { link_rec(this) };
+        crate::sync::lock_unpoisoned(&rec.range_writes).push(range);
+        crate::sync::lock_unpoisoned(&rec.ops).push(MockOp::Range(range));
+    }
+    unsafe extern "C-unwind" fn link_invalidate(this: *mut AnyObject, _: Sel) {
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        let rec = unsafe { link_rec(this) };
+        rec.invalidations.fetch_add(1, Ordering::SeqCst);
+        rec.release_target();
+    }
 
     impl MockDisplayLink {
-        pub(super) fn new(rec: Arc<MockLinkRecorder>) -> Retained<Self> {
-            let this = Self::alloc().set_ivars(MockLinkIvars { rec });
-            // SAFETY: `NSObject`'s `-init` initializes a freshly allocated instance.
-            unsafe { msg_send![super(this), init] }
+        pub(super) fn new(rec: Arc<MockLinkRecorder>) -> Retained<AnyObject> {
+            let cls = register_once(&MOCK_LINK_CLS, class!(NSObject), c"RuneTestMockCaDisplayLink", |b| {
+                add_boxed_ivar::<MockLinkIvars>(b);
+                // SAFETY: each function pointer and encoding matches the corresponding `CADisplayLink` selector.
+                unsafe {
+                    assert!(b.add_method(sel!(timestamp), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> f64, Imp>(link_ts), c"d@:"));
+                    assert!(b.add_method(sel!(targetTimestamp), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> f64, Imp>(link_target_ts), c"d@:"));
+                    assert!(b.add_method(sel!(duration), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> f64, Imp>(link_dur), c"d@:"));
+                    assert!(b.add_method(sel!(setPaused:), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, BOOL), Imp>(link_set_paused), SET_PAUSED_ENC));
+                    assert!(b.add_method(sel!(setPreferredFrameRateRange:), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, FrameRateRange), Imp>(link_set_range), c"v@:{CAFrameRateRange=fff}"));
+                    assert!(b.add_method(sel!(invalidate), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel), Imp>(link_invalidate), c"v@:"));
+                }
+            });
+            alloc_with_ivars(cls, rec)
         }
     }
 
-    pub(super) struct MockViewIvars {
-        rec: Arc<MockLinkRecorder>,
-        return_nil: bool,
-    }
+    struct MockViewIvars { rec: Arc<MockLinkRecorder>, return_nil: bool }
+    static MOCK_VIEW_CLS: OnceLock<&'static Class> = OnceLock::new();
+    pub(super) struct MockViewSupported;
 
-    define_class!(
-        /// Mock view implementing macOS 14+ `-[NSView displayLinkWithTarget:selector:]`.
-        #[unsafe(super(NSObject))]
-        #[name = "RuneTestMockSupportedView"]
-        #[ivars = MockViewIvars]
-        pub(super) struct MockViewSupported;
-
-        impl MockViewSupported {
-            #[unsafe(method(displayLinkWithTarget:selector:))]
-            fn display_link(&self, target: *mut AnyObject, _sel: Sel) -> *mut AnyObject {
-                if self.ivars().return_nil {
-                    return std::ptr::null_mut();
+    unsafe extern "C-unwind" fn view_display_link(this: *mut AnyObject, _: Sel, target: *mut AnyObject, _sel: Sel) -> *mut AnyObject {
+        // SAFETY: `this` is a live `RuneTestMockSupportedView`.
+        let ivars = unsafe { ivars_ref::<MockViewIvars>(this) };
+        if ivars.return_nil { return ptr::null_mut(); }
+        let link = MockDisplayLink::new(Arc::clone(&ivars.rec));
+        if !target.is_null() {
+            // SAFETY: `target` is a live ObjC object passed by caller; simulate strong retain.
+            if let Some(retained) = unsafe { Retained::retain_raw(target) } {
+                let prev = ivars.rec.retained_target.swap(retained.into_raw(), Ordering::SeqCst);
+                if !prev.is_null() {
+                    // SAFETY: `prev` came from `Retained::into_raw`.
+                    drop(unsafe { Retained::from_retained(prev) });
                 }
-                let link = MockDisplayLink::new(Arc::clone(&self.ivars().rec));
-                if !target.is_null() {
-                    // SAFETY: `target` is a live ObjC object passed by caller; simulate
-                    // `CADisplayLink`'s strong retain on its target until `invalidate`.
-                    if let Some(retained) = unsafe { Retained::retain(target) } {
-                        let prev = self
-                            .ivars()
-                            .rec
-                            .retained_target
-                            .swap(Retained::into_raw(retained), Ordering::SeqCst);
-                        if !prev.is_null() {
-                            // SAFETY: `prev` came from `Retained::into_raw`.
-                            drop(unsafe { Retained::from_raw(prev) });
-                        }
-                    }
-                }
-                Retained::autorelease_return(link).cast::<AnyObject>()
             }
         }
-    );
+        link.autorelease()
+    }
 
     impl MockViewSupported {
-        pub(super) fn new(rec: Arc<MockLinkRecorder>, return_nil: bool) -> Retained<Self> {
-            let this = Self::alloc().set_ivars(MockViewIvars { rec, return_nil });
-            // SAFETY: `NSObject`'s `-init` initializes a freshly allocated instance.
-            unsafe { msg_send![super(this), init] }
+        pub(super) fn new(rec: Arc<MockLinkRecorder>, return_nil: bool) -> Retained<AnyObject> {
+            let cls = register_once(&MOCK_VIEW_CLS, class!(NSObject), c"RuneTestMockSupportedView", |b| {
+                add_boxed_ivar::<MockViewIvars>(b);
+                // SAFETY: matches `id (*)(id, SEL, id, SEL)` (`displayLinkWithTarget:selector:`).
+                unsafe {
+                    let imp = mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Sel) -> *mut AnyObject, Imp>(view_display_link);
+                    assert!(b.add_method(sel!(displayLinkWithTarget:selector:), imp, c"@@:@:"));
+                }
+            });
+            alloc_with_ivars(cls, MockViewIvars { rec, return_nil })
         }
     }
 
-    define_class!(
-        /// Mock view lacking `displayLinkWithTarget:selector:` (simulates macOS 12–13).
-        #[unsafe(super(NSObject))]
-        #[name = "RuneTestMockUnsupportedView"]
-        pub(super) struct MockViewUnsupported;
-    );
+    static MOCK_UNSUPPORTED_CLS: OnceLock<&'static Class> = OnceLock::new();
+    pub(super) struct MockViewUnsupported;
 
     impl MockViewUnsupported {
-        pub(super) fn new() -> Retained<Self> {
-            // SAFETY: `MockViewUnsupported` inherits directly from `NSObject` with no ivars.
-            unsafe { msg_send![Self::class(), new] }
+        pub(super) fn new() -> Retained<AnyObject> {
+            let cls = register_once(&MOCK_UNSUPPORTED_CLS, class!(NSObject), c"RuneTestMockUnsupportedView", |_| {});
+            // SAFETY: stateless `NSObject` subclass; `+new` returns a `+1` retained instance.
+            let raw: *mut AnyObject = unsafe { msg_send![cls, new] };
+            // SAFETY: `raw` is `+1` retained per the `new` method family.
+            unsafe { Retained::from_retained(raw) }.expect("mock unsupported view +new returned nil")
         }
     }
 }
@@ -682,26 +862,17 @@ fn macos_ca_display_link_availability_and_fallback_detection() {
     let media_now = super::current_media_time();
     assert!(media_now.is_finite() && media_now > 0.0, "CACurrentMediaTime must be positive");
 
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-
     // macOS 12-13 simulation: view without displayLinkWithTarget:selector: returns None -> CV fallback.
     let unsupported = MockViewUnsupported::new();
     // SAFETY: `unsupported` is a live NSObject subclass instance owned by this test.
-    let attached = unsafe {
-        let obj: &AnyObject = &*Retained::as_ptr(&unsupported).cast::<AnyObject>();
-        super::CaDisplayLink::attach_to_object(obj, None, 0, |_, _, _| {})
-    };
+    let attached = unsafe { super::CaDisplayLink::attach_to_object(&unsupported, None, 0, |_, _, _| {}) };
     assert!(attached.is_none(), "unsupported NSView must return None for CVDisplayLink fallback");
 
     // View whose displayLinkWithTarget:selector: returns nil also falls back cleanly to CVDisplayLink.
     let rec = Arc::new(MockLinkRecorder::default());
     let nil_view = MockViewSupported::new(rec, true);
     // SAFETY: `nil_view` is a live NSObject subclass instance owned by this test.
-    let attached_nil = unsafe {
-        let obj: &AnyObject = &*Retained::as_ptr(&nil_view).cast::<AnyObject>();
-        super::CaDisplayLink::attach_to_object(obj, None, 0, |_, _, _| {})
-    };
+    let attached_nil = unsafe { super::CaDisplayLink::attach_to_object(&nil_view, None, 0, |_, _, _| {}) };
     assert!(attached_nil.is_none(), "nil CADisplayLink must return None for CVDisplayLink fallback");
 }
 
@@ -711,15 +882,13 @@ fn macos_ca_display_link_availability_and_fallback_detection() {
 fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
-    use objc2::msg_send;
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::AnyObject;
-    use test_mocks::{MockLinkRecorder, MockViewSupported};
+    use rune_objc::{AnyObject, Retained, autoreleasepool, msg_send};
+    use test_mocks::{MockLinkRecorder, MockOp, MockViewSupported};
 
     let drop_probe = Arc::new(());
     let r120 = range(80.0, 120.0, 120.0);
 
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         let rec = Arc::new(MockLinkRecorder::default());
         let view = MockViewSupported::new(Arc::clone(&rec), false);
         let ticks = Arc::new(Mutex::new(Vec::<(f64, f64, f64)>::new()));
@@ -728,8 +897,7 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
 
         // SAFETY: `view` is a live mock NSObject responding to `displayLinkWithTarget:selector:`.
         let mut ca = unsafe {
-            let obj: &AnyObject = &*Retained::as_ptr(&view).cast::<AnyObject>();
-            super::CaDisplayLink::attach_to_object(obj, None, 0, move |ts, target, dur| {
+            super::CaDisplayLink::attach_to_object(&view, None, 0, move |ts, target, dur| {
                 let _keep = &probe_cb;
                 crate::sync::lock_unpoisoned(&ticks_cb).push((ts, target, dur));
             })
@@ -756,11 +924,27 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
         ca.fire_test_tick();
         assert_eq!(*crate::sync::lock_unpoisoned(&ticks), vec![(200.0, 200.0 + p120, p120)]);
 
-        // Low Power Mode / 60 Hz cap resets CAFrameRateRange to DEFAULT while staying unpaused.
+        // Live range mutation pause-brackets (Paused(true) -> Range -> Paused(false)); repeats no-op.
         ca.set_desired_range(None);
+        ca.set_desired_range(None);
+        assert_eq!(*crate::sync::lock_unpoisoned(&rec.range_writes), vec![r120, FrameRateRange::DEFAULT]);
+        assert_eq!(
+            *crate::sync::lock_unpoisoned(&rec.ops),
+            vec![
+                MockOp::Paused(true), MockOp::Range(r120), MockOp::Paused(false),
+                MockOp::Paused(true), MockOp::Range(FrameRateRange::DEFAULT), MockOp::Paused(false),
+            ],
+        );
+
+        // Pausing while holding a ProMotion range invalidates cache so unpause re-emits it without
+        // pause-bracketing the paused write.
+        ca.set_desired_range(Some(r120));
+        ca.set_paused(true);
+        ca.set_desired_range(Some(r120));
+        ca.set_paused(false);
         assert_eq!(
             *crate::sync::lock_unpoisoned(&rec.range_writes),
-            vec![r120, FrameRateRange::DEFAULT],
+            vec![r120, FrameRateRange::DEFAULT, r120, r120],
         );
 
         // Retain the target temporarily to verify post-invalidate callbacks are disarmed.
@@ -768,7 +952,7 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
         assert!(!target_ptr.is_null(), "mock CADisplayLink strongly retains target while live");
         // SAFETY: `target_ptr` is strongly retained by `rec` right now.
         let lingering: Retained<AnyObject> =
-            unsafe { Retained::retain(target_ptr) }.expect("retain target");
+            unsafe { Retained::retain_raw(target_ptr) }.expect("retain target");
 
         // Invalidate detaches once, releases mock link's strong retain, and suppresses later ops.
         ca.invalidate();
@@ -779,10 +963,13 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
         ca.set_paused(true);
         ca.set_paused(false);
         ca.set_desired_range(Some(r120));
-        assert_eq!(*crate::sync::lock_unpoisoned(&rec.paused_writes), vec![true, false]);
+        assert_eq!(
+            *crate::sync::lock_unpoisoned(&rec.paused_writes),
+            vec![true, false, true, false, true, false, true, false],
+        );
         assert_eq!(
             *crate::sync::lock_unpoisoned(&rec.range_writes),
-            vec![r120, FrameRateRange::DEFAULT],
+            vec![r120, FrameRateRange::DEFAULT, r120, r120],
         );
 
         // Even a stray callback delivered after invalidate is ignored cleanly.

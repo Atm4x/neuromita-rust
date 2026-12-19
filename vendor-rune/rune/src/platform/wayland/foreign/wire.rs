@@ -5,43 +5,41 @@
 //! blocks after the display's single initial bind.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 use raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
-    WaylandWindowHandle,
+    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
-use wayland_backend::client::{Backend, ObjectId};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-use wayland_protocols::xdg::foreign::zv2::client::zxdg_exported_v2::{self, ZxdgExportedV2};
-use wayland_protocols::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
+use rune_core::fx::FxHashMap;
+use rune_wayland::backend::{Backend, ObjectId};
+use rune_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_registry::WlRegistry;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_wayland::xdg::foreign::zv2::client::zxdg_exported_v2::{self, ZxdgExportedV2};
+use rune_wayland::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
 use winit::window::Window;
 
 use super::{Effect, Event, State, step};
 use crate::platform::wayland::drain_queue;
 use crate::platform::wayland::drop::watch::destroy_globals;
-#[cfg(test)]
-use crate::platform::wayland::transient::wire::{has_slot, is_slot_dead};
 use crate::platform::wayland::transient::wire::{
-    ForeignQueue, ForeignSlot, mark_slot_dead, noop_wayland_dispatch, take_tls_map,
+    ForeignQueue, ForeignSlot, noop_wayland_dispatch,
 };
 
 thread_local! {
     /// One shared `zxdg_exporter_v2` slot per `wl_display` pointer on the UI thread.
-    static CONTROLLERS: RefCell<HashMap<usize, ForeignSlot<DisplayExporter>>> = RefCell::new(HashMap::new());
+    static CONTROLLERS: RefCell<FxHashMap<usize, ForeignSlot<DisplayExporter>>> = RefCell::new(FxHashMap::default());
     /// Each Wayland window's export, by its `wl_surface` pointer, on the UI thread.
-    static EXPORTS: RefCell<HashMap<usize, Export>> = RefCell::new(HashMap::new());
+    static EXPORTS: RefCell<FxHashMap<usize, Export>> = RefCell::new(FxHashMap::default());
     /// The focused window's surface, whose handle a dialog's parent names.
     static FOCUSED: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 #[derive(Default)]
 struct QueueState {
-    handles: HashMap<ObjectId, String>,
+    handles: FxHashMap<ObjectId, String>,
 }
 
 noop_wayland_dispatch!(QueueState => (WlRegistry, GlobalListContents), (ZxdgExporterV2, ()));
@@ -131,12 +129,14 @@ impl Export {
         let display_ptr = display.display.as_ptr() as usize;
         let bound = CONTROLLERS.with(|controllers| {
             let mut controllers = controllers.borrow_mut();
-            if !controllers.contains_key(&display_ptr)
-                && let Some(slot) = DisplayExporter::open(display.display.as_ptr().cast())
-            {
-                controllers.insert(display_ptr, slot);
-            }
-            let Some(ForeignSlot::Live(controller)) = controllers.get(&display_ptr) else {
+            let slot = match controllers.entry(display_ptr) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let slot = DisplayExporter::open(display.display.as_ptr().cast())?;
+                    entry.insert(slot)
+                }
+            };
+            let ForeignSlot::Live(controller) = slot else {
                 return None;
             };
             if !controller.fq.check_alive() { return None; }
@@ -171,7 +171,7 @@ impl Export {
         }
         CONTROLLERS.with(|controllers| {
             let mut controllers = controllers.borrow_mut();
-            let destroy_prev = |controllers: &mut HashMap<usize, ForeignSlot<DisplayExporter>>,
+            let destroy_prev = |controllers: &mut FxHashMap<usize, ForeignSlot<DisplayExporter>>,
                                 display_ptr: usize, dead: bool, prev: Option<ZxdgExportedV2>, flush: bool| {
                 if let Some(exported) = prev {
                     if let Some(ForeignSlot::Live(c)) = controllers.get_mut(&display_ptr) {
@@ -236,6 +236,17 @@ impl Drop for Export {
     }
 }
 
+fn register_teardown() {
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Foreign,
+        mark_display_dead,
+    );
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Foreign,
+        shutdown,
+    );
+}
+
 pub(in crate::platform::wayland) fn window_focus_raw(
     display: RawDisplayHandle,
     window: RawWindowHandle,
@@ -247,6 +258,7 @@ pub(in crate::platform::wayland) fn window_focus_raw(
         FOCUSED.with(|f| if f.get() == Some(key) { f.set(None) });
         return;
     }
+    register_teardown();
     FOCUSED.with(|f| f.set(Some(key)));
     EXPORTS.with(|exports| {
         let mut exports = exports.borrow_mut();
@@ -260,7 +272,8 @@ fn window_hidden_raw(window: RawWindowHandle) {
     let RawWindowHandle::Wayland(handle) = window else { return };
     let key = handle.surface.as_ptr() as usize;
     FOCUSED.with(|f| if f.get() == Some(key) { f.set(None) });
-    if let Some(mut export) = EXPORTS.with(|exports| exports.borrow_mut().remove(&key)) {
+    let removed = EXPORTS.with(|exports| exports.borrow_mut().remove(&key));
+    if let Some(mut export) = removed {
         export.step(Event::Hidden);
     }
 }
@@ -268,15 +281,25 @@ fn window_hidden_raw(window: RawWindowHandle) {
 /// A Wayland window gained or lost focus: a focused one exports, once, and names the parent.
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
 pub(crate) fn window_focus(window: &Window, focused: bool) {
-    let (Ok(display), Ok(handle)) = (window.display_handle(), window.window_handle()) else { return };
-    window_focus_raw(display.as_raw(), handle.as_raw(), focused);
+    use winit::platform::wayland::WindowExtWayland;
+    let (Some(display), Some(surface)) =
+        (window.wayland_display_ptr(), window.wayland_surface_ptr())
+    else {
+        return;
+    };
+    window_focus_raw(
+        RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display)),
+        RawWindowHandle::Wayland(WaylandWindowHandle::new(surface)),
+        focused,
+    );
 }
 
 /// A Wayland window is hiding or closing: its export goes with it.
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
 pub(crate) fn window_hidden(window: &Window) {
-    let Ok(handle) = window.window_handle() else { return };
-    window_hidden_raw(handle.as_raw());
+    use winit::platform::wayland::WindowExtWayland;
+    let Some(surface) = window.wayland_surface_ptr() else { return };
+    window_hidden_raw(RawWindowHandle::Wayland(WaylandWindowHandle::new(surface)));
 }
 
 /// The focused window's handle, for a portal dialog's `parent_window`.
@@ -290,25 +313,48 @@ pub(crate) fn parent() -> Option<String> {
 /// `libwayland-client` teardown after a fatal display error or once winit has closed `wl_display`.
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
 pub(crate) fn mark_display_dead(display_ptr: usize) {
-    mark_slot_dead(&CONTROLLERS, display_ptr, |c| c.fq.mark_dead());
+    CONTROLLERS
+        .try_with(|c| {
+            let Ok(c) = c.try_borrow() else { return };
+            if let Some(ForeignSlot::Live(ctrl)) = c.get(&display_ptr) {
+                ctrl.fq.mark_dead();
+            }
+        })
+        .ok();
 }
 
 /// Drops every export and shared exporter strictly before winit closes `wl_display`.
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
 pub(crate) fn shutdown() {
     FOCUSED.try_with(|f| f.set(None)).ok();
-    drop(take_tls_map(&EXPORTS));
-    drop(take_tls_map(&CONTROLLERS));
+    drop(
+        EXPORTS
+            .try_with(|cell| {
+                cell.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default()
+            })
+            .unwrap_or_default(),
+    );
+    drop(
+        CONTROLLERS
+            .try_with(|cell| {
+                cell.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default()
+            })
+            .unwrap_or_default(),
+    );
 }
 
 #[cfg(test)]
 pub(crate) fn has_controller(display_ptr: usize) -> bool {
-    has_slot(&CONTROLLERS, display_ptr)
+    CONTROLLERS.try_with(|c| c.borrow().contains_key(&display_ptr)).unwrap_or(false)
 }
 
 #[cfg(test)]
 pub(crate) fn is_display_dead(display_ptr: usize) -> bool {
-    is_slot_dead(&CONTROLLERS, display_ptr, |c| c.fq.is_dead())
+    CONTROLLERS
+        .try_with(|c| {
+            matches!(c.borrow().get(&display_ptr), Some(ForeignSlot::Live(ctrl)) if ctrl.fq.is_dead())
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use tokio::sync::watch;
 use crate::{
     character::CharacterId,
     remote_voice::{
-        RemoteVoiceAdmin, RemoteVoiceAdminSnapshot, RemoteVoiceCatalogAction, RemoteVoiceConfig,
+        RemoteVoiceAdmin, RemoteVoiceAdminSnapshot, RemoteVoiceCatalogAction, RemoteVoiceConfig, RemoteVoiceConfiguration,
         RemoteVoiceError, RemoteVoicePreset, RemoteVoicePresetPatch,
     },
 };
@@ -32,6 +32,10 @@ impl RemoteVoicePresenter {
         self.owner.config()
     }
 
+    pub fn configuration_snapshot(&self) -> RemoteVoiceConfiguration {
+        self.owner.configuration_snapshot()
+    }
+
     pub fn change(
         &self,
         action: RemoteVoiceCatalogAction,
@@ -42,6 +46,10 @@ impl RemoteVoicePresenter {
 
     pub fn cancel(&self) -> RemoteVoiceAdminSnapshot {
         self.owner.cancel()
+    }
+
+    pub fn cancel_at_revision(&self, expected_revision: u64) -> Result<RemoteVoiceAdminSnapshot, RemoteVoiceError> {
+        self.owner.cancel_at_revision(Some(expected_revision))
     }
 
     pub fn preview(

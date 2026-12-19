@@ -25,6 +25,7 @@ license = "MIT"
 
 [features]
 default = []
+node-graph = []
 serde = ["dep:serde"]
 
 [lib]
@@ -33,6 +34,11 @@ path = "src/lib.rs"
 
 [dependencies.rune]
 path = '..\rune'
+features = [
+    "text-edit",
+    "text-full",
+    "virtual-list",
+]
 default-features = false
 
 [dependencies.serde]
@@ -42,6 +48,7 @@ optional = true
 
 [dev-dependencies.rune]
 path = '..\rune'
+features = ["split"]
 default-features = true
 
 [dev-dependencies.serde_json]
@@ -82,3 +89,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

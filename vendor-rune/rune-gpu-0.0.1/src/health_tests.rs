@@ -1,4 +1,7 @@
-use super::{ErrorLog, Note, cached_instance, with_error_scopes_using};
+use super::{
+    ErrorLog, Note, PollFailed, cached_instance, cached_instance_unlocked, poll_using,
+    with_error_scopes_using,
+};
 #[cfg(target_os = "windows")]
 use super::instance_is_current;
 
@@ -27,9 +30,9 @@ fn different_errors_are_logged_until_the_limit() {
 fn error_scopes_are_pushed_and_popped_in_strict_reverse_order_without_short_circuit() {
     use std::cell::RefCell;
 
-    let stack = RefCell::new(Vec::<(u32, wgpu::ErrorFilter)>::new());
-    let pushed = RefCell::new(Vec::<wgpu::ErrorFilter>::new());
-    let popped = RefCell::new(Vec::<wgpu::ErrorFilter>::new());
+    let stack = RefCell::new(Vec::<(u32, crate::ErrorFilter)>::new());
+    let pushed = RefCell::new(Vec::<crate::ErrorFilter>::new());
+    let popped = RefCell::new(Vec::<crate::ErrorFilter>::new());
     let next_id = RefCell::new(0u32);
 
     let (value, errors) = with_error_scopes_using(
@@ -65,22 +68,22 @@ fn error_scopes_are_pushed_and_popped_in_strict_reverse_order_without_short_circ
     assert_eq!(
         *pushed.borrow(),
         [
-            wgpu::ErrorFilter::Validation,
-            wgpu::ErrorFilter::OutOfMemory,
-            wgpu::ErrorFilter::Internal,
+            crate::ErrorFilter::Validation,
+            crate::ErrorFilter::OutOfMemory,
+            crate::ErrorFilter::Internal,
         ]
     );
     assert_eq!(
         *popped.borrow(),
         [
-            wgpu::ErrorFilter::Internal,
-            wgpu::ErrorFilter::OutOfMemory,
-            wgpu::ErrorFilter::Validation,
+            crate::ErrorFilter::Internal,
+            crate::ErrorFilter::OutOfMemory,
+            crate::ErrorFilter::Validation,
         ]
     );
-    assert_eq!(errors.internal, Some(wgpu::ErrorFilter::Internal));
-    assert_eq!(errors.memory, Some(wgpu::ErrorFilter::OutOfMemory));
-    assert_eq!(errors.validation, Some(wgpu::ErrorFilter::Validation));
+    assert_eq!(errors.internal, Some(crate::ErrorFilter::Internal));
+    assert_eq!(errors.memory, Some(crate::ErrorFilter::OutOfMemory));
+    assert_eq!(errors.validation, Some(crate::ErrorFilter::Validation));
 }
 
 #[test]
@@ -123,12 +126,359 @@ fn cached_instance_reuses_current_and_replaces_stale_in_place() {
     assert_eq!(next_id.get(), 3);
 }
 
+#[test]
+fn cached_instance_unlocked_releases_lock_across_create_reentry_and_drop() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    type Cache = Mutex<Vec<(u8, bool, Tracked)>>;
+
+    struct TrackedInner {
+        id: u32,
+        cache: Arc<Cache>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedInner {
+        fn drop(&mut self) {
+            assert!(
+                self.cache.try_lock().is_ok(),
+                "instance {} must not be dropped while the cache mutex is held",
+                self.id,
+            );
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Clone)]
+    struct Tracked(Arc<TrackedInner>);
+
+    impl Tracked {
+        fn id(&self) -> u32 {
+            self.0.id
+        }
+    }
+
+    let cache: Arc<Cache> = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let make = |id: u32| {
+        Tracked(Arc::new(TrackedInner {
+            id,
+            cache: Arc::clone(&cache),
+            drops: Arc::clone(&drops),
+        }))
+    };
+
+    // 1. Cold miss: cache mutex must be unlocked during `create`.
+    let first = cached_instance_unlocked(
+        &cache,
+        1,
+        false,
+        |_| true,
+        0,
+        || 0,
+        || {
+            assert!(
+                cache.try_lock().is_ok(),
+                "cache mutex must be released before calling create",
+            );
+            (make(1), false)
+        },
+    );
+    assert_eq!(first.id(), 1);
+    assert_eq!(cache.lock().unwrap().len(), 1);
+
+    // 2. Cache hit reuses the existing entry without invoking create or current_gen.
+    let reused = cached_instance_unlocked(
+        &cache,
+        1,
+        false,
+        |_| true,
+        0,
+        || panic!("current_gen must not run on a cache hit"),
+        || panic!("create must not run on a cache hit"),
+    );
+    assert_eq!(reused.id(), 1);
+    drop(reused);
+
+    // 3. Re-entrant lookup/insert during `create` (e.g. from a `log` subscriber) must not
+    //    deadlock; the outer call reuses the winner and drops its redundant instance unlocked.
+    let raced = cached_instance_unlocked(
+        &cache,
+        2,
+        false,
+        |_| true,
+        0,
+        || 0,
+        || {
+            let inner = cached_instance_unlocked(
+                &cache,
+                2,
+                false,
+                |_| true,
+                0,
+                || 0,
+                || (make(2), false),
+            );
+            assert_eq!(inner.id(), 2);
+            (make(3), false)
+        },
+    );
+    assert_eq!(raced.id(), 2, "outer caller must share the already-cached current instance");
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        1,
+        "redundant fresh instance 3 must be dropped outside the cache lock",
+    );
+    assert_eq!(cache.lock().unwrap().len(), 2);
+    drop(raced);
+
+    // 4. Stale replacement updates in place and drops the retired stale entry outside the lock.
+    drop(first);
+    let refreshed = cached_instance_unlocked(
+        &cache,
+        1,
+        false,
+        |entry| entry.id() != 1,
+        0,
+        || 0,
+        || {
+            assert!(cache.try_lock().is_ok(), "cache mutex must stay unlocked on stale refresh");
+            (make(4), false)
+        },
+    );
+    assert_eq!(refreshed.id(), 4);
+    assert_eq!(cache.lock().unwrap().len(), 2, "stale entry must be replaced in place");
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        2,
+        "retired stale instance 1 must be dropped outside the cache lock",
+    );
+    drop(refreshed);
+
+    // 5. Generation mismatch checked inside the insertion lock skips caching.
+    let uncached = cached_instance_unlocked(
+        &cache,
+        3,
+        false,
+        |_| true,
+        1,
+        || {
+            assert!(
+                cache.try_lock().is_err(),
+                "current_gen must be evaluated while the insertion mutex is held",
+            );
+            2
+        },
+        || (make(5), false),
+    );
+    assert_eq!(uncached.id(), 5);
+    assert_eq!(cache.lock().unwrap().len(), 2);
+    drop(uncached);
+    assert_eq!(drops.load(Ordering::Relaxed), 3);
+
+    // Drain outside Drop so `cache` is unlocked when the last cached instances drop.
+    let drained: Vec<_> = cache.lock().unwrap().drain(..).collect();
+    drop(drained);
+    assert_eq!(drops.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn cached_instance_unlocked_skips_insert_when_generation_advances_during_create() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    };
+
+    type Cache = Mutex<Vec<((u8, u64), bool, Tracked)>>;
+
+    struct TrackedInner {
+        id: u32,
+        cache: Arc<Cache>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedInner {
+        fn drop(&mut self) {
+            assert!(
+                self.cache.try_lock().is_ok(),
+                "instance {} must not be dropped while the cache mutex is held",
+                self.id,
+            );
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Clone)]
+    struct Tracked(Arc<TrackedInner>);
+
+    let cache: Arc<Cache> = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let generation = Arc::new(AtomicU64::new(1));
+    let checked_under_lock = Arc::new(AtomicBool::new(false));
+    let make = |id: u32| {
+        Tracked(Arc::new(TrackedInner {
+            id,
+            cache: Arc::clone(&cache),
+            drops: Arc::clone(&drops),
+        }))
+    };
+
+    // Pre-populate an unrelated display-bound entry from generation 1 so the teardown path
+    // inside `create` also exercises evicting and dropping instances strictly unlocked.
+    cache.lock().unwrap().push(((2, 1), false, make(9)));
+
+    let expected_gen = generation.load(Ordering::Acquire);
+    let stale = cached_instance_unlocked(
+        &cache,
+        (1, expected_gen),
+        false,
+        |_| true,
+        expected_gen,
+        || {
+            assert!(
+                cache.try_lock().is_err(),
+                "current_gen must be evaluated strictly inside the insertion mutex",
+            );
+            checked_under_lock.store(true, Ordering::Release);
+            generation.load(Ordering::Acquire)
+        },
+        || {
+            // Simulate Linux display-handle teardown advancing the generation and draining
+            // display-bound entries while `wgpu::Instance::new` runs unlocked.
+            generation.fetch_add(1, Ordering::AcqRel);
+            let evicted = {
+                let mut guard = cache.lock().unwrap();
+                let mut evicted = Vec::new();
+                let mut i = 0;
+                while i < guard.len() {
+                    if guard[i].0.1 != 0 {
+                        evicted.push(guard.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                evicted
+            };
+            drop(evicted);
+            (make(10), false)
+        },
+    );
+
+    assert!(
+        checked_under_lock.load(Ordering::Acquire),
+        "current_gen must run under the insertion lock before caching",
+    );
+    assert_eq!(stale.0.id, 10);
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        1,
+        "evicted entry 9 must have been dropped strictly outside the cache mutex",
+    );
+    assert!(
+        cache.lock().unwrap().is_empty(),
+        "stale instance created before generation advanced must not be inserted into the cache",
+    );
+    drop(stale);
+    assert_eq!(drops.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn poll_reports_loss_observed_before_or_during_poll() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Already lost before polling: return `Lost` without invoking `device.poll`.
+    let calls = AtomicUsize::new(0);
+    let pre_lost = poll_using(
+        || true,
+        || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(crate::PollStatus::QueueEmpty)
+        },
+    );
+    assert!(matches!(pre_lost, Err(PollFailed::Lost)));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // Loss recorded during `device.poll` (for example a Metal command-buffer hang or deferred
+    // `destroy()`): backend returns `Ok(_)`, yet `health::poll` must return `Lost`.
+    let lost = AtomicBool::new(false);
+    let mid_lost_ok = poll_using(
+        || lost.load(Ordering::Relaxed),
+        || {
+            lost.store(true, Ordering::Relaxed);
+            Ok(crate::PollStatus::WaitSucceeded)
+        },
+    );
+    assert!(matches!(mid_lost_ok, Err(PollFailed::Lost)));
+
+    // Loss recorded alongside a backend `PollError` (such as `Timeout`) also maps to `Lost`.
+    let lost = AtomicBool::new(false);
+    let mid_lost_err = poll_using(
+        || lost.load(Ordering::Relaxed),
+        || {
+            lost.store(true, Ordering::Relaxed);
+            Err(crate::PollError::Timeout)
+        },
+    );
+    assert!(matches!(mid_lost_err, Err(PollFailed::Lost)));
+
+    // Healthy device preserves both `Ok(status)` and `Err(PollError)`.
+    assert!(matches!(
+        poll_using(|| false, || Ok(crate::PollStatus::QueueEmpty)),
+        Ok(crate::PollStatus::QueueEmpty),
+    ));
+    assert!(matches!(
+        poll_using(|| false, || Err(crate::PollError::Timeout)),
+        Err(PollFailed::Wait(crate::PollError::Timeout)),
+    ));
+}
+
+#[cfg(all(feature = "test-gpu-noop", not(target_arch = "wasm32")))]
+#[test]
+fn removed_and_poll_report_loss_after_destroy_on_noop_device() {
+    use super::{poll, removed};
+
+    let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+    desc.backends = crate::Backends::NOOP;
+    desc.backend_options.noop.enable = true;
+    let instance = crate::Instance::new(desc);
+    let adapter = rune_core::task::block_on(
+        instance.request_adapter(&crate::RequestAdapterOptions::default()),
+    )
+    .expect("noop adapter");
+    let (device, _queue) =
+        rune_core::task::block_on(adapter.request_device(&crate::DeviceDescriptor::default()))
+            .expect("noop device");
+
+    assert!(!removed(&device));
+    assert!(matches!(
+        poll(&device, crate::PollType::Poll),
+        Ok(crate::PollStatus::QueueEmpty),
+    ));
+
+    // `destroy()` defers `is_lost()` until `poll()`; the first poll completes that transition and
+    // returns `Ok(_)` from the noop backend, which `health::poll` must report as `Lost`.
+    device.destroy();
+    assert!(!removed(&device), "destroy defers is_lost() until poll");
+    assert!(matches!(
+        poll(&device, crate::PollType::wait_indefinitely()),
+        Err(PollFailed::Lost),
+    ));
+    assert!(removed(&device));
+    assert!(matches!(
+        poll(&device, crate::PollType::Poll),
+        Err(PollFailed::Lost)
+    ));
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn dxgi_instance_is_current_reports_true_for_fresh_dx12_instance() {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::DX12;
-    let instance = wgpu::Instance::new(desc);
+    let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+    desc.backends = crate::Backends::DX12;
+    let instance = crate::Instance::new(desc);
     assert!(
         instance_is_current(&instance),
         "a freshly created DX12 instance must have a current DXGI factory"

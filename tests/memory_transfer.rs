@@ -456,3 +456,36 @@ async fn checksum_v2_detects_semantic_tampering_and_legacy_v1_remains_importable
     );
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn presenter_transfer_uses_same_owner_and_cannot_rebind_after_restart() {
+    let _single = APPLICATION.lock().await;
+    let app = ApplicationLifecycle::start(config()).await.unwrap();
+    let memory = app.presenter().memory.clone();
+    let source = CharacterApi::get(CharacterId::Crazy).unwrap();
+    source.edit_memories(source.memories().await.unwrap(), vec![MemoryCommand::Add {
+        priority: MemoryPriority::High,
+        content: "instance-bound transfer".into(),
+    }]).await.unwrap();
+    let bytes = memory.export(CharacterId::Crazy).await.unwrap();
+    assert_eq!(bytes, MemoryTransferApi::export(CharacterId::Crazy).await.unwrap());
+    let preview = MemoryTransferApi::preview_import(CharacterId::Kind, &bytes).await.unwrap();
+    let stop = CancellationToken::new();
+    assert!(matches!(memory.apply_import(CharacterId::Crazy, preview.clone(), true, &stop).await,
+        Err(MemoryTransferApiError::ForeignPreview)));
+    assert!(matches!(memory.apply_import(CharacterId::Kind, preview.clone(), false, &stop).await,
+        Err(MemoryTransferApiError::Transfer(MemoryTransferError::ConfirmationRequired))));
+    let result = memory.apply_import(CharacterId::Kind, preview, true, &stop).await.unwrap();
+    assert_eq!(result.snapshot.records(), source.memories().await.unwrap().records());
+    assert_eq!(result.snapshot.records(), CharacterApi::get(CharacterId::Kind).unwrap().memories().await.unwrap().records());
+    let stale = memory.preview_import(CharacterId::Kind, &bytes).await.unwrap();
+    app.shutdown().await.unwrap();
+
+    let next = ApplicationLifecycle::start(config()).await.unwrap();
+    assert!(matches!(memory.export(CharacterId::Crazy).await, Err(MemoryTransferApiError::Unavailable)));
+    assert!(matches!(memory.apply_import(CharacterId::Kind, stale, true, &stop).await,
+        Err(MemoryTransferApiError::Unavailable)));
+    assert!(CharacterApi::get(CharacterId::Kind).unwrap().memories().await.unwrap().records().is_empty());
+    assert!(next.presenter().memory.export(CharacterId::Kind).await.is_ok());
+    next.shutdown().await.unwrap();
+}

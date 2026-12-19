@@ -21,12 +21,13 @@ pub enum PresentedOutcome {
     /// Windows DXGI frame statistics), or `None` when presentation was confirmed without a
     /// scanout clock (Wayland `wl_surface.frame` fallback, X11, CPU renderers, web, or headless).
     Presented(Option<Instant>),
-    /// The frame was skipped by macOS Metal (`presentedTime == 0`), or the overlay or window
-    /// hid, closed, or lost its surface or GPU device before the frame could present.
+    /// All tracked in-flight drawables for the batch were skipped by macOS Metal
+    /// (`presentedTime == 0`), or the overlay or window hid, closed, replaced its surface, or
+    /// lost its GPU device before the frame could present.
     ///
-    /// On Wayland, a `wp_presentation_feedback.discarded` caused by a superseding commit while
-    /// the surface stays shown (such as an input-region update before repaint) keeps the callback
-    /// pending on the superseding commit rather than reporting `Discarded`.
+    /// On Wayland (`wp_presentation_feedback.discarded`) and macOS Metal (`presentedTime == 0`),
+    /// a discard caused by a superseding commit on the same live, shown surface carries the
+    /// callback forward onto the superseding commit rather than reporting `Discarded`.
     Discarded,
 }
 
@@ -141,6 +142,19 @@ pub trait PresentSource: Send + Sync {
     /// future completions should wake the UI thread (`watch`).
     fn poll_and_watch(&self, out: &mut Vec<(u64, Option<Instant>)>, watch: bool);
 
+    /// Like [`poll_and_watch`](Self::poll_and_watch), draining only entries with
+    /// `drawable_seq <= max_drawable_seq` and leaving newer completions buffered for a later
+    /// drain pass. Defaults to [`poll_and_watch`](Self::poll_and_watch).
+    fn poll_and_watch_up_to(
+        &self,
+        out: &mut Vec<(u64, Option<Instant>)>,
+        watch: bool,
+        max_drawable_seq: u64,
+    ) {
+        let _ = max_drawable_seq;
+        self.poll_and_watch(out, watch);
+    }
+
     /// Updates whether future completions should wake the UI thread (`watch`).
     fn set_watch(&self, watch: bool);
 }
@@ -213,19 +227,24 @@ struct Tracker {
 /// management.
 #[cfg(any(test, not(target_arch = "wasm32")))]
 #[derive(Default)]
-pub struct FramePresentReports(Option<Tracker>);
+pub struct FramePresentReports(Option<Box<Tracker>>);
+
+#[cfg(all(target_pointer_width = "64", any(test, not(target_arch = "wasm32"))))]
+const _: () = assert!(core::mem::size_of::<FramePresentReports>() == 8);
 
 #[cfg(any(test, not(target_arch = "wasm32")))]
 impl FramePresentReports {
     pub fn new(hook: Option<OnFramePresented>, window: Option<&str>) -> Self {
-        Self(hook.map(|hook| Tracker {
-            hook,
-            window: window.map(Rc::from),
-            source: None,
-            pending: VecDeque::new(),
-            scratch: Vec::new(),
-            ready: Vec::new(),
-            watch: WatchState::Idle,
+        Self(hook.map(|hook| {
+            Box::new(Tracker {
+                hook,
+                window: window.map(Rc::from),
+                source: None,
+                pending: VecDeque::new(),
+                scratch: Vec::new(),
+                ready: Vec::new(),
+                watch: WatchState::Idle,
+            })
         }))
     }
 
@@ -280,7 +299,7 @@ impl FramePresentReports {
     /// Records a `Drawn` frame's `(drawable_seq, frame_seq)` correlation for a UI-thread
     /// presentation tracker (Windows DXGI or Linux Wayland `wp_presentation`).
     #[cfg_attr(
-        any(target_os = "macos", target_os = "ios", target_os = "android"),
+        any(target_os = "ios", target_os = "android"),
         allow(dead_code)
     )]
     pub fn push_pending(&mut self, drawable_seq: u64, frame_seq: u64) {
@@ -347,9 +366,35 @@ impl FramePresentReports {
         self.drain_with(|_, _| {});
     }
 
+    /// Highest pending `drawable_seq` currently registered in this tracker, if any.
+    pub fn max_pending_drawable_seq(&self) -> Option<u64> {
+        self.0
+            .as_ref()
+            .and_then(|t| t.pending.iter().map(|p| p.drawable_seq).max())
+    }
+
     /// Like [`drain`](Self::drain), also forwarding each raw `(drawable_seq, presented_at)`
     /// completion read from the attached `PresentSource` to `on_completion`.
-    pub fn drain_with(&mut self, mut on_completion: impl FnMut(u64, Option<Instant>)) {
+    pub fn drain_with(&mut self, on_completion: impl FnMut(u64, Option<Instant>)) {
+        self.drain_inner(None, on_completion);
+    }
+
+    /// Like [`drain_with`](Self::drain_with), draining only completions with
+    /// `drawable_seq <= max_drawable_seq` so newer concurrent submissions remain buffered until
+    /// their `(drawable_seq, frame_seq)` correlation is registered.
+    pub fn drain_up_to_with(
+        &mut self,
+        max_drawable_seq: u64,
+        on_completion: impl FnMut(u64, Option<Instant>),
+    ) {
+        self.drain_inner(Some(max_drawable_seq), on_completion);
+    }
+
+    fn drain_inner(
+        &mut self,
+        max_drawable_seq: Option<u64>,
+        mut on_completion: impl FnMut(u64, Option<Instant>),
+    ) {
         let Some(t) = self.0.as_mut() else { return };
         if t.pending.is_empty() {
             return;
@@ -359,7 +404,10 @@ impl FramePresentReports {
         };
         let _ = step_watch(&mut t.watch, WatchEvent::Pending);
         t.scratch.clear();
-        source.poll_and_watch(&mut t.scratch, true);
+        match max_drawable_seq {
+            Some(max_seq) => source.poll_and_watch_up_to(&mut t.scratch, true, max_seq),
+            None => source.poll_and_watch(&mut t.scratch, true),
+        }
         for (drawable_seq, presented_at) in t.scratch.drain(..) {
             on_completion(drawable_seq, presented_at);
             if let Some(p) = t

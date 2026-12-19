@@ -16,7 +16,7 @@ use tokio::{sync::{mpsc, watch}, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ai_runtime::speech::{AsrStreamInput, AsrStreamingCapability, Transcript},
+    ai_contract::speech::{AsrStreamInput, AsrStreamingCapability, Transcript},
     character::CharacterId,
     interaction::UserInput,
     request::{
@@ -40,7 +40,7 @@ pub enum SpeechSessionError {
     #[error("ASR failed: {0}")]
     Asr(String),
     #[error("ASR failed: {0}")]
-    AsrTransport(crate::ai_runtime::native_model::NativeModelError),
+    AsrTransport(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("conversation failed: {0}")]
     Conversation(String),
     #[error("speech dispatch channel was closed")]
@@ -49,6 +49,12 @@ pub enum SpeechSessionError {
     QueueFull,
     #[error("speech task failed: {0}")]
     Task(String),
+}
+
+impl SpeechSessionError {
+    pub(crate) fn asr_transport(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::AsrTransport(Box::new(error))
+    }
 }
 
 pub type SpeechFuture<'a, T> =
@@ -109,15 +115,6 @@ pub struct ChatReplyTarget {
 }
 
 impl ChatReplyTarget {
-    pub fn capture(
-        character: CharacterId,
-        source: RequestSource,
-    ) -> Result<Self, SpeechSessionError> {
-        let bindings = crate::runtime::current()
-            .map_err(|_| SpeechSessionError::Conversation("application unavailable".into()))?;
-        Ok(Self::bound(Arc::clone(&bindings.chat), character, source))
-    }
-
     pub(crate) fn bound(
         api: Arc<ChatApiState>,
         character: CharacterId,
@@ -367,6 +364,8 @@ fn append_turn_text(prefix: &mut Transcript, next: Transcript) {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum AsrCaptureHealth { Recovering, Healthy, Unavailable }
 
+pub(crate) const STREAM_RECOVERY_ATTEMPT_LIMIT: u8 = 1;
+
 #[derive(Clone)]
 pub struct SpeechInputHandler {
     transcriber: Arc<dyn SpeechTranscriber>,
@@ -433,7 +432,7 @@ impl SpeechInputHandler {
         let active_turn = Arc::new(Mutex::new(None::<CancellationToken>));
         let worker_active_turn = Arc::clone(&active_turn);
         let worker = tokio::spawn(async move {
-            let mut restart_used = false;
+            let mut restart_attempts = 0;
             let mut pending_turn: Option<(uuid::Uuid, Transcript)> = None;
             while let Some(QueuedSegment { input, ticket, rollover }) = receive.recv().await {
                 if worker_stop.is_cancelled() {
@@ -467,11 +466,11 @@ impl SpeechInputHandler {
                             pending_turn = None;
                             worker_stream.invalidate();
                             if worker_stop.is_cancelled() { return Ok(()); }
-                            if restart_used {
+                            if restart_attempts >= STREAM_RECOVERY_ATTEMPT_LIMIT {
                                 let _ = health_tx.try_send(AsrCaptureHealth::Unavailable);
                                 continue;
                             }
-                            restart_used = true;
+                            restart_attempts += 1;
                             let _ = health_tx.try_send(AsrCaptureHealth::Recovering);
                             let recovery = tokio::select! {
                                 biased;
@@ -926,9 +925,7 @@ mod tests {
                 loop {
                     match input.recv().await {
                         Some(AsrStreamInput::Samples(_)) if first => return Err(
-                            SpeechSessionError::AsrTransport(crate::ai_runtime::native_model::NativeModelError::Timeout {
-                                operation: "stream_push", deadline: Duration::from_secs(10), stage: "receive",
-                            })),
+                            SpeechSessionError::asr_transport(std::io::Error::new(std::io::ErrorKind::TimedOut, "stream_push: receive"))),
                         Some(AsrStreamInput::Samples(_)) => {}
                         Some(AsrStreamInput::Finish) => return Ok(Transcript { text: "fresh utterance".into(), language: None }),
                         _ => return Err(SpeechSessionError::DispatchClosed),

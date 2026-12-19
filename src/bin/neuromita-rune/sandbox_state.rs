@@ -1,231 +1,172 @@
-use super::{sandbox_projection::{DraftSync, HistoryWindow}, state::{Connection, Page, State}};
+use super::{features::chat::ChangeKind, image_policy::{physical_side, static_limits}, state::{Page, State}};
 use crate::desktop_common::{
-    capture::{Action, View},
-    runtime::{ChatOrigin, Command},
+    contracts::capture::View,
+    contracts::{ChatOrigin, Command},
 };
 use neuromita::{presentation::ConversationChange, request::TimelineFence, timeline::{EventId, domain::MessageRole}};
 use rune::{AppHandle, Image, ImageCache};
 use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
-#[derive(Debug, PartialEq, Eq)]
-enum Pending {
-    Send(ChatOrigin, String),
-    File(ChatOrigin, String, String),
-    Capture(ChatOrigin, String, Uuid),
-}
-
-impl Pending {
-    fn origin(&self) -> ChatOrigin {
-        match self {
-            Self::Send(o, _) | Self::File(o, ..) | Self::Capture(o, ..) => *o,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum InspectorTab {
-    #[default]
-    Session,
-    State,
-    Debug,
-    Actions,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ChangeKind {
-    Clear,
-    Reset,
-    Hide(EventId),
-    Revise(EventId),
-}
-
-impl ChangeKind {
-    fn command(self) -> Option<ConversationChange> {
-        match self {
-            Self::Clear => Some(ConversationChange::ClearMessages),
-            Self::Reset => Some(ConversationChange::ResetContext),
-            _ => None,
-        }
-    }
-
-    fn matches(self, operation: &ConversationChange) -> bool {
-        match (self, operation) {
-            (Self::Clear, ConversationChange::ClearMessages) | (Self::Reset, ConversationChange::ResetContext) => true,
-            (Self::Hide(id), ConversationChange::HideMessage(other)) |
-            (Self::Revise(id), ConversationChange::ReviseMessage(other, _)) => id == *other,
-            _ => false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ChangePhase {
-    Preview,
-    Confirm(usize),
-    Finishing { confirm: bool, failed: bool },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ChangeFlow {
-    pub origin: ChatOrigin,
-    pub kind: ChangeKind,
-    pub phase: ChangePhase,
-}
+mod menus;
+mod message_surface;
+pub(super) use menus::{AttachmentIntent, InspectorBinding, InspectorIntent, RosterIntent};
+pub(super) use super::features::chat::disclosure::InspectorTab;
+use super::features::chat::disclosure::{Disclosure, InspectorView, RosterMenu};
 
 pub(super) struct StagedFile {
+    pub id: Uuid,
     pub path: String,
     pub preview: Option<Image>,
 }
 
+impl StagedFile {
+    pub fn new(path: String, preview: Option<Image>) -> Self { Self { id: Uuid::new_v4(), path, preview } }
+}
+
+const THUMB_CAP: u32 = 512;
+const TIMELINE_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
+const LOCAL_SOURCE_PIXELS: u64 = 8192 * 8192;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MediaScale { tile: u32, capture: u32, file: u32 }
+impl MediaScale {
+    fn new(scale: f32) -> Self {
+        Self { tile: physical_side(128.0, scale, THUMB_CAP), capture: physical_side(120.0, scale, THUMB_CAP), file: physical_side(64.0, scale, THUMB_CAP) }
+    }
+}
+
+#[derive(Default)]
+struct MediaReadiness { capture: usize, file: bool, dialog: bool }
+
 pub(super) struct SandboxUi {
-    pub inspector: InspectorTab,
-    pub inspector_open: bool,
+    inspector: Disclosure<InspectorView>,
     pub chat_at_bottom: bool,
-    pub history: HistoryWindow,
+    pub stream_region: rune::RetainedRegion,
     pub messages: super::sandbox_messages::MessageUi,
+    pub thumbnail_retry: super::sandbox_thumbnails::ThumbnailRetry,
     pub message_timezone: Option<chrono_tz::Tz>,
-    pub character_menu: bool,
-    pub roster_edit: Option<Vec<neuromita::character::CharacterId>>,
-    pub roster_pending: Option<neuromita::presentation::ChatRoster>,
-    pub scope_pending: bool,
-    pub change: Option<ChangeFlow>,
+    roster_menu: RosterMenu,
     pub diagnostics: super::sandbox_diagnostics::DiagnosticsUi,
-    pub capture: Option<View>,
-    pub attach_menu_open: bool,
-    pub capture_preview_open: bool,
+    attach_menu: Disclosure<bool>,
+    file_dialog: Option<Uuid>,
+    capture_preview: Disclosure<bool>,
     pub images: Vec<Image>,
     pub file: Option<StagedFile>,
     cache: ImageCache,
-    decoded_id: Option<Uuid>,
-    capture_pending: bool,
-    pending: Option<Pending>,
-    pub draft_sync: DraftSync,
+    waker: rune::Waker,
+    media_scale: MediaScale,
+    readiness: MediaReadiness,
 }
 
 impl Default for SandboxUi {
     fn default() -> Self {
         Self {
-            inspector: InspectorTab::Session,
-            inspector_open: false,
+            inspector: Default::default(),
             chat_at_bottom: true,
-            history: HistoryWindow::default(),
+            stream_region: Default::default(),
             messages: Default::default(),
+            thumbnail_retry: Default::default(),
             message_timezone: iana_time_zone::get_timezone().ok().and_then(|zone|zone.parse().ok()),
-            character_menu: false,
-            roster_edit:None,
-            roster_pending:None,
-            scope_pending:false,
-            change: None,
+            roster_menu: Default::default(),
             diagnostics: Default::default(),
-            capture: None,
-            attach_menu_open: false,
-            capture_preview_open: false,
+            attach_menu: Default::default(),
+            file_dialog: None,
+            capture_preview: Default::default(),
             images: Vec::new(),
             file: None,
             cache: ImageCache::new(Arc::new(|| {})),
-            decoded_id: None,
-            capture_pending: false,
-            pending: None,
-            draft_sync: DraftSync::default(),
+            waker: Arc::new(|| {}),
+            media_scale: MediaScale::new(1.0),
+            readiness: MediaReadiness::default(),
         }
     }
 }
 
 impl SandboxUi {
-    pub(super) fn decode_inspection_image(&self, bytes: Vec<u8>) -> Image {
-        self.cache.load_scaled_with_limits(bytes, 400.0, 1.0, rune::ImageLimits::new().with_max_pixels(16*1024*1024).with_max_alloc(64*1024*1024))
-    }
     pub fn install_waker(&mut self, handle: AppHandle<State>) {
-        self.cache = ImageCache::new(Arc::new(move || handle.update(|_, _| {})));
+        self.waker = Arc::new(move || handle.wake());
+        self.cache = ImageCache::new(self.waker.clone());
     }
 
-    pub fn observe_capture(&mut self, view: View, origin: Option<ChatOrigin>) {
-        if view.preview_origin.is_some() && view.preview_origin != origin {
-            return;
+    fn file_preview(&self, path: &str) -> Option<Image> {
+        neuromita::timeline::file_attachments::file_media_type(std::path::Path::new(path)).starts_with("image/")
+            .then(|| ImageCache::new(self.waker.clone()).file_scaled_with_limits(path, self.media_scale.file as f32, 1.0, static_limits(THUMB_CAP, LOCAL_SOURCE_PIXELS)))
+    }
+
+    fn refresh_capture_images(&mut self, view: Option<&View>) {
+        self.images = view.filter(|v| v.preview_id.is_some()).into_iter()
+            .flat_map(|v| v.frames.iter())
+            .map(|frame| self.cache.load_scaled_with_limits(frame.bytes(), self.media_scale.capture as f32, 1.0, static_limits(THUMB_CAP, LOCAL_SOURCE_PIXELS)))
+            .collect();
+        self.readiness.capture = self.images.iter().filter(|image| image.is_ready()).count();
+    }
+
+    fn refresh_file_preview(&mut self) {
+        if let Some(file) = &self.file {
+            let preview = self.file_preview(&file.path);
+            self.readiness.file = preview.as_ref().is_some_and(Image::is_ready);
+            self.file.as_mut().unwrap().preview = preview;
         }
-        if self.decoded_id != view.preview_id {
-            self.capture_preview_open = false;
-            self.images = view
-                .frames
-                .iter()
-                .map(|frame| self.cache.load_scaled(frame.bytes(), 240.0, 1.0))
-                .collect();
-            self.decoded_id = view.preview_id;
-        }
-        if matches!(self.pending, Some(Pending::Capture(..)))
-            && (!view.status.is_empty() || view.preview_id.is_none())
-        {
-            self.pending = None;
-        }
-        self.capture_pending = false;
-        self.capture = Some(view);
+    }
+
+    pub fn enter_media(&mut self, view: Option<&View>) {
+        self.refresh_capture_images(view);
+        self.refresh_file_preview();
+    }
+
+    pub fn leave_surface(&mut self) {
+        self.dismiss_menus();
+        self.messages.clear_dialogs();
+        self.messages.thumbnails = Default::default();
+        self.leave_media();
+        self.thumbnail_retry.reset();
+        self.diagnostics = Default::default();
+    }
+
+    pub fn leave_media(&mut self) {
+        self.images.clear();
+        if let Some(file) = &mut self.file { file.preview = None; }
+        self.readiness = MediaReadiness::default();
+    }
+
+    pub fn set_media_scale(&mut self, scale: f32, view: Option<&View>) -> bool {
+        let next = MediaScale::new(scale);
+        let old = std::mem::replace(&mut self.media_scale, next);
+        if old == next { return false; }
+        if old.tile != next.tile { self.messages.thumbnails.invalidate_decodes(); }
+        if old.capture != next.capture { self.refresh_capture_images(view); }
+        if old.file != next.file { self.refresh_file_preview(); }
+        true
+    }
+
+    pub fn poll_media_ready(&mut self) -> bool {
+        let capture = self.images.iter().filter(|image| image.is_ready()).count();
+        let file = self.file.as_ref().and_then(|file| file.preview.as_ref()).is_some_and(Image::is_ready);
+        let dialog = self.messages.image.as_ref().and_then(|slot| slot.result.as_ref()).and_then(|result| result.as_ref().ok()).is_some_and(Image::is_ready);
+        let changed = capture > self.readiness.capture || (file && !self.readiness.file) || (dialog && !self.readiness.dialog);
+        self.readiness = MediaReadiness { capture, file, dialog };
+        changed | self.messages.thumbnails.poll_ready()
+    }
+
+    pub(super) fn capture_preview_changed(&mut self, view: Option<&View>, active: bool) {
+        self.capture_preview.set(false);
+        if active { self.refresh_capture_images(view); }
     }
 
     pub fn selection_changed(&mut self) {
-        self.attach_menu_open = false;
-        self.inspector_open = false;
-        self.character_menu = false;
-        self.roster_edit=None;
-        self.roster_pending=None;
-        self.scope_pending=true;
+        self.dismiss_menus();
         self.messages.selection_changed();
-        self.change = None;
+        self.thumbnail_retry.reset();
         self.diagnostics = Default::default();
-        self.pending = None;
-        self.draft_sync.reset_selection();
         self.file = None;
-        self.capture_pending = false;
-        self.decoded_id = None;
-        self.capture_preview_open = false;
+        self.capture_preview.set(false);
         self.images.clear();
-        if self
-            .capture
-            .as_ref()
-            .is_some_and(|v| v.busy || v.preview_id.is_some())
-        {
-            self.capture = None;
-        }
+        self.readiness = MediaReadiness::default();
     }
 
     pub fn interrupted(&mut self) {
         self.selection_changed();
-        self.capture = None;
-    }
-
-    pub fn message_pending(&self) -> bool {
-        self.pending.is_some()
-    }
-    pub fn capture_busy(&self) -> bool {
-        self.capture_pending || self.capture.as_ref().is_some_and(|v| v.busy)
-    }
-    pub fn has_preview(&self) -> bool {
-        self.capture
-            .as_ref()
-            .is_some_and(|v| v.preview_id.is_some())
-    }
-    pub fn media_idle(&self) -> bool {
-        self.change.is_none() && !self.message_pending() && !self.capture_busy() && !self.has_preview()
-    }
-
-    pub fn observe_confirmation(&mut self, origin: ChatOrigin, value: Option<(ConversationChange, usize)>) {
-        let Some(flow) = self.change.as_mut().filter(|flow| flow.origin == origin) else { return; };
-        match value {
-            None => {
-                if matches!(flow.phase,ChangePhase::Finishing{confirm:true,failed:false}) && matches!(flow.kind,ChangeKind::Revise(_)) {
-                    self.messages.edit=None;
-                }
-                self.change = None;
-            }
-            Some((operation, count)) if flow.phase == ChangePhase::Preview => {
-                if flow.kind.matches(&operation) { flow.phase = ChangePhase::Confirm(count); }
-            }
-            _ => {}
-        }
-    }
-    pub fn observe_change_error(&mut self, origin: ChatOrigin) {
-        if let Some(flow)=self.change.as_mut().filter(|flow|flow.origin==origin)
-            && let ChangePhase::Finishing{failed,..}=&mut flow.phase { *failed=true; }
     }
 
     pub fn decoded(&self) -> bool {
@@ -236,113 +177,79 @@ impl SandboxUi {
                 .all(|i| i.is_ready() && i.error().is_none())
     }
 
-    pub fn ack_sent(&mut self, origin: ChatOrigin, text: &str) -> bool {
-        if !matches!(&self.pending, Some(Pending::Send(o, t) | Pending::Capture(o, t, _)) if *o == origin && t == text)
-        {
-            return false;
-        }
-        self.pending = None;
-        true
-    }
-
-    pub fn ack_file(&mut self, origin: ChatOrigin, text: &str, path: &str) -> bool {
-        if !matches!(&self.pending, Some(Pending::File(o, t, p)) if *o == origin && t == text && p == path)
-        {
-            return false;
-        }
-        self.pending = None;
-        if self.file.as_ref().is_some_and(|file|file.path==path) {
+    pub fn clear_sent_file(&mut self, id: Uuid) {
+        if self.file.as_ref().is_some_and(|file| file.id == id) {
             self.file = None;
+            self.readiness.file = false;
         }
-        true
     }
 
-    pub fn message_failed(&mut self, origin: ChatOrigin) {
-        if self.pending.as_ref().is_some_and(|p| p.origin() == origin) {
-            self.pending = None;
-        }
-    }
 }
 
 impl State {
-    pub fn sandbox_live(&self) -> bool {
-        !self.preview
-            && self.origin().is_some()
-            && !self.sandbox_ui.scope_pending
-            && self.sandbox_ui.roster_pending.is_none()
-            && matches!(self.connection, Connection::Connected(_))
+    pub(in crate::desktop) fn staged_file(&self) -> Option<&StagedFile> { self.sandbox_ui.file.as_ref() }
+    pub(in crate::desktop) fn discard_staged_file(&mut self, binding: super::state::ChatSurfaceStamp, id: Uuid) {
+        if self.chat_surface_current(binding) && self.media_idle() { self.sandbox_ui.clear_sent_file(id); }
     }
-
-    pub fn group_busy(&self)->bool { self.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.busy()) }
-    pub fn group_mode(&self)->bool { self.conversation.as_ref().is_some_and(|snapshot|snapshot.group.is_some()) }
-    pub fn chat_roster(&self)->Option<neuromita::presentation::ChatRoster> {
-        self.conversation.as_ref().map(|snapshot|snapshot.group.as_ref().map_or_else(||neuromita::presentation::ChatRoster::single(snapshot.character),|group|group.roster))
+    pub(in crate::desktop) fn capture_preview_read(&self) -> (bool, &[Image]) {
+        (self.sandbox_ui.capture_preview.view(), &self.sandbox_ui.images)
     }
-    pub fn sandbox_select_roster(&mut self, roster:neuromita::presentation::ChatRoster) {
-        if !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() || self.chat_roster()==Some(roster) {return;}
-        if let Some(origin)=self.origin() && self.dispatch(Command::SelectRoster(origin,roster)) {
-            self.sandbox_ui.roster_pending=Some(roster);
+    pub(in crate::desktop) fn capture_preview_binding(&self) -> super::features::chat::disclosure::Publication<bool> {
+        self.sandbox_ui.capture_preview.publication()
+    }
+    pub(in crate::desktop) fn capture_preview_toggle(&mut self, scope: super::state::ChatSurfaceStamp, revision: u64, id: Uuid, binding: super::features::chat::disclosure::Publication<bool>) {
+        if self.chat_surface_current(scope) && self.capture_action_revision() == revision && self.capture_view().and_then(|v| v.preview_id) == Some(id)
+            && self.sandbox_ui.capture_preview.admits(binding) {
+            self.sandbox_ui.capture_preview.set(!binding.value());
         }
     }
-
-    pub fn sandbox_finish_roster(&mut self) {
-        if !self.sandbox_ui.character_menu {return;}
-        self.sandbox_ui.character_menu=false;
-        let roster=self.sandbox_ui.roster_edit.take().and_then(|members|neuromita::presentation::ChatRoster::new(members).ok())
-            .or_else(||self.selection.map(|v|neuromita::presentation::ChatRoster::single(v.character)));
-        if let Some(roster)=roster {self.sandbox_select_roster(roster);}
+    pub(in crate::desktop) fn sandbox_at_bottom(&self) -> bool { self.sandbox_ui.chat_at_bottom }
+    pub(in crate::desktop) fn sandbox_scroll_observed(&mut self, scope: super::state::ChatSurfaceStamp, at: bool) -> bool {
+        if !self.chat_surface_current(scope) { return false; }
+        let changed = self.sandbox_ui.chat_at_bottom != at;
+        self.sandbox_ui.chat_at_bottom = at;
+        changed
     }
-
-    pub fn sandbox_change(&mut self, kind: ChangeKind) {
-        if (self.group_mode() && matches!(kind, ChangeKind::Reset)) || self.group_busy() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() || self.conversation.is_none() {
-            return;
-        }
-        let origin = self.origin().expect("live sandbox");
-        let Some(operation) = kind.command() else { return; };
-        let snapshot = self.conversation.as_ref().expect("live conversation");
-        let fence = TimelineFence { at:snapshot.at, selection:snapshot.selection };
-        if self.dispatch(Command::PreviewAt(origin, fence, operation)) {
-            self.sandbox_ui.inspector_open = false;
-            self.sandbox_ui.change = Some(ChangeFlow { origin, kind, phase: ChangePhase::Preview });
-        }
-    }
+    pub(in crate::desktop) fn sandbox_stream_region(&self) -> &rune::RetainedRegion { &self.sandbox_ui.stream_region }
 
     pub fn sandbox_open_image(&mut self, id: EventId, part: usize) {
-        if !self.sandbox_live() || self.page != Page::Sandbox { return; }
-        let Some(snapshot) = &self.conversation else { return; };
-        let Some(asset) = snapshot.messages.iter().find(|message|message.event_id==id).and_then(|message|super::sandbox_messages::image_reference(message,part)) else { return; };
+        if !self.sandbox_live() || self.mount().page() != Some(Page::Sandbox) { return; }
+        let Some(snapshot) = self.chat().conversation().snapshot() else { return; };
+        let Some(asset) = self.chat().conversation().history().message(snapshot,id).and_then(|message|super::features::chat::media::image_reference(message,part)) else { return; };
         let fence = TimelineFence { at:snapshot.at, selection:snapshot.selection };
         let origin = self.origin().expect("live sandbox");
         let ticket = Uuid::new_v4();
         if self.dispatch(Command::ReadMessageImage(origin,fence,id,part,ticket)) {
-            self.sandbox_ui.messages.image = Some(super::sandbox_messages::MessageImage { event:id, part, asset, ticket, result:None });
+            self.sandbox_ui.readiness.dialog = false;
+            self.sandbox_ui.messages.image.open(ticket, super::sandbox_messages::MessageImage { event:id, part, asset, result:None });
         }
     }
 
     pub fn sandbox_image_result(&mut self, ticket: Uuid, result: Result<Vec<u8>, String>) -> bool {
-        let fence = self.conversation.as_ref().map(|s| TimelineFence { at:s.at, selection:s.selection });
+        let fence = self.chat().conversation().snapshot().map(|s| TimelineFence { at:s.at, selection:s.selection });
         let ui = &mut self.sandbox_ui;
-        let limits = rune::ImageLimits::new().with_max_pixels(16*1024*1024).with_max_alloc(64*1024*1024);
-        if let Some(image) = ui.messages.image.as_mut().filter(|image|image.ticket==ticket) {
+        let limits = static_limits(1280, TIMELINE_SOURCE_PIXELS);
+        if let Some(image) = ui.messages.image.at_mut(ticket).filter(|image|image.result.is_none()) {
             image.result = Some(result.map(|bytes|ui.cache.load_scaled_with_limits(bytes,1280.0,1.0,limits)));
+            ui.readiness.dialog = image.result.as_ref().and_then(|result| result.as_ref().ok()).is_some_and(Image::is_ready);
             return true;
         }
-        ui.messages.thumbnails.receive(ticket,fence,||result.map(|bytes|ui.cache.load_scaled_with_limits(bytes,400.0,1.0,limits)))
+        ui.messages.thumbnails.receive(ticket,fence,||result.map(|bytes|ui.cache.load_scaled_with_limits(bytes,ui.media_scale.tile as f32,1.0,static_limits(THUMB_CAP, TIMELINE_SOURCE_PIXELS))))
     }
 
-    pub fn sandbox_thumbnail_visibility(&mut self, origin: Option<ChatOrigin>, selection: neuromita::timeline::selection::TimelineSelection, key: super::sandbox_thumbnails::ThumbnailKey, visible: bool) {
-        if self.page != Page::Sandbox || !self.sandbox_live() || self.origin() != origin { return; }
-        let Some(snapshot) = &self.conversation else { return; };
-        if snapshot.selection != selection || (visible && !key.matches(&snapshot.messages)) { return; }
+    pub fn sandbox_thumbnail_visibility(&mut self, origin: Option<ChatOrigin>, selection: neuromita::timeline::selection::TimelineSelection, key: super::features::chat::media::ThumbnailKey, visible: bool) {
+        if self.mount().page() != Some(Page::Sandbox) || !self.sandbox_live() || self.origin() != origin { return; }
+        let Some(snapshot) = self.chat().conversation().snapshot() else { return; };
+        if snapshot.selection != selection || (visible && !key.matches(self.chat().conversation().history().message(snapshot,key.event))) { return; }
         self.sandbox_ui.messages.thumbnails.visibility(key,visible);
         self.queue_thumbnail();
     }
 
     pub fn sandbox_message_edit(&mut self, id: EventId) {
-        if self.group_busy() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return; }
-        let Some(snapshot) = &self.conversation else { return; };
-        let Some(message) = snapshot.messages.iter().find(|message| snapshot.actionable_messages.contains(&id) && message.event_id == id && message.role == MessageRole::User && message.speaker.as_deref() == Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string)) else { return; };
-        self.sandbox_ui.messages.edit = Some(super::sandbox_messages::MessageEdit {
+        if self.mount().page() != Some(Page::Sandbox) || self.group_busy() || !self.sandbox_live() || !self.media_idle() || self.sandbox_ui.file.is_some() { return; }
+        let Some(snapshot) = self.chat().conversation().snapshot() else { return; };
+        let Some(message) = self.chat().conversation().history().message(snapshot,id).filter(|message|snapshot.actionable_messages.contains(&id) && message.role==MessageRole::User && message.speaker.as_deref()==Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string)) else { return; };
+        self.sandbox_ui.messages.edit.open(Uuid::new_v4(), super::sandbox_messages::MessageEdit {
             event: id,
             fence: TimelineFence { at: snapshot.at, selection: snapshot.selection },
             original: message.content.clone(),
@@ -351,42 +258,15 @@ impl State {
     }
 
     pub fn sandbox_save_message_edit(&mut self) {
-        let Some(edit) = self.sandbox_ui.messages.edit.as_ref() else { return; };
+        let Some((session,edit)) = self.sandbox_ui.messages.edit.read() else { return; };
         if edit.text.text.trim().is_empty() || edit.text.text == edit.original { return; }
-        let Some(snapshot)=&self.conversation else { return; };
-        let same_original=snapshot.selection==edit.fence.selection && snapshot.actionable_messages.contains(&edit.event) && snapshot.messages.iter().any(|m|m.event_id==edit.event && m.content==edit.original && m.fields.get("content").is_some_and(serde_json::Value::is_string));
+        let Some(snapshot)=self.chat().conversation().snapshot() else { return; };
+        let same_original=snapshot.selection==edit.fence.selection && snapshot.actionable_messages.contains(&edit.event) && self.chat().conversation().history().message(snapshot,edit.event).is_some_and(|m|m.role==MessageRole::User && m.speaker.as_deref()==Some("player") && m.content==edit.original && m.fields.get("content").is_some_and(serde_json::Value::is_string));
         if !same_original { self.error=Some("Original message changed; cancel and reopen the editor".into()); return; }
         let (id, fence, text) = (edit.event, TimelineFence{at:snapshot.at,selection:snapshot.selection}, edit.text.text.clone());
-        self.sandbox_message_change(ChangeKind::Revise(id), fence, ConversationChange::ReviseMessage(id, text));
-    }
-
-    pub fn sandbox_hide_message(&mut self, id: EventId, fence: TimelineFence) {
-        self.sandbox_message_change(ChangeKind::Hide(id), fence, ConversationChange::HideMessage(id));
-    }
-
-    fn sandbox_message_change(&mut self, kind: ChangeKind, fence: TimelineFence, operation: ConversationChange) -> bool {
-        if self.group_busy() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return false; }
-        let Some(snapshot) = &self.conversation else { return false; };
-        if snapshot.at != fence.at || snapshot.selection != fence.selection {
-            self.error = Some("Conversation changed; review the message again".into());
-            return false;
-        }
-        if matches!(kind, ChangeKind::Hide(id) | ChangeKind::Revise(id) if !snapshot.actionable_messages.contains(&id)) { return false; }
-        let origin = self.origin().expect("live sandbox");
-        if self.dispatch(Command::PreviewAt(origin, fence, operation)) {
-            self.sandbox_ui.inspector_open = false;
-            self.sandbox_ui.change = Some(ChangeFlow { origin, kind, phase: ChangePhase::Preview });
-            true
-        } else { false }
-    }
-
-    pub fn sandbox_decide_change(&mut self, confirm: bool) {
-        let Some(flow) = self.sandbox_ui.change else { return; };
-        if self.origin() != Some(flow.origin) || matches!(flow.phase,ChangePhase::Finishing{..}) ||
-            (confirm && !matches!(flow.phase, ChangePhase::Confirm(_))) { return; }
-        let cmd = if confirm { Command::Confirm(flow.origin) } else { Command::Abort(flow.origin) };
-        if self.dispatch(cmd) {
-            self.sandbox_ui.change = Some(ChangeFlow { phase: ChangePhase::Finishing{confirm,failed:false}, ..flow });
+        if self.sandbox_message_change(ChangeKind::Revise(id), fence, ConversationChange::ReviseMessage(id, text)) {
+            let ticket = self.chat().operations().change().expect("admitted revision").ticket;
+            assert!(self.sandbox_ui.messages.edit.rebind(session,ticket), "admitted editor still owned");
         }
     }
 
@@ -395,166 +275,108 @@ impl State {
         let origin = self.origin().expect("live sandbox");
         let ticket = Uuid::new_v4();
         if self.dispatch(Command::DiagnosticView(origin, ticket)) {
-            self.sandbox_ui.inspector = InspectorTab::Debug;
-            self.sandbox_ui.inspector_open = false;
+            self.sandbox_ui.set_inspector_tab(InspectorTab::Debug);
+            self.sandbox_ui.set_inspector_open(false);
             self.sandbox_ui.diagnostics.begin(ticket);
         }
     }
 
     pub fn sandbox_open_character_settings(&mut self, history: bool) {
         let Some(selection) = self.selection else { return; };
-        self.navigate(Page::Settings);
-        self.select_settings_tab(super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters));
+        if !self.navigate_settings(super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters)) { return; }
         self.character_select(selection.character);
-        if history && self.characters_ui.selected == selection.character {
+        if history && self.characters_ui.profile().selected() == selection.character {
             self.character_history(0, true);
         }
     }
 
-    pub fn can_send_draft(&self) -> bool {
-        self.sandbox_live()
-            && self.inline_speech_partial().is_none()
-            && !self.group_busy()
-            && self.sandbox_ui.media_idle()
-            && self.sandbox_ui.file.is_none()
-            && !self.sandbox_ui.draft_sync.rejected()
-            && !self.draft.text.trim().is_empty()
+    pub(super) fn can_attach(&self) -> bool {
+        self.mount().page() == Some(Page::Sandbox)
+            && self.sandbox_live() && !self.group_busy() && self.media_idle() && self.sandbox_ui.file.is_none() && self.sandbox_ui.file_dialog.is_none()
     }
 
-    pub fn submit_message(&mut self) {
-        if !self.can_send_draft() {
-            return;
-        }
-        let origin = self.origin().expect("live sandbox");
-        let text = self.draft.text.clone();
-        if self.dispatch(Command::Send(origin, text.clone())) {
-            self.sandbox_ui.attach_menu_open = false;
-            self.sandbox_ui.pending = Some(Pending::Send(origin, text));
-        }
+    pub(super) fn choose_sandbox_file(&mut self, title: String, tx: &mut rune::Tx) {
+        if !self.can_attach() { tx.live_only(); return; }
+        let Some(origin) = self.origin() else { tx.live_only(); return; };
+        let scope = self.chat_surface_stamp();
+        let ticket = Uuid::new_v4();
+        self.sandbox_ui.set_attach_menu_open(false);
+        self.sandbox_ui.file_dialog = Some(ticket);
+        tx.open_file(rune::FileDialogOptions { title, ..Default::default() }, move |s: &mut State, result, tx| {
+            if s.sandbox_ui.file_dialog != Some(ticket) { tx.live_only(); return; }
+            s.sandbox_ui.file_dialog = None;
+            if !s.chat_surface_current(scope) || !s.can_attach() { tx.live_only(); return; }
+            match result {
+                Ok(Some(path)) => s.stage_file(origin, path),
+                Ok(None) => {},
+                Err(error) => s.error = Some(error.to_string()),
+            }
+        });
     }
 
     pub fn stage_file(&mut self, origin: ChatOrigin, path: PathBuf) {
-        if self.group_busy() || self.page != Page::Sandbox
+        if self.group_busy() || self.mount().page() != Some(Page::Sandbox)
             || self.origin() != Some(origin)
             || !self.sandbox_live()
-            || !self.sandbox_ui.media_idle()
+            || !self.media_idle()
         {
             return;
         }
+        self.sandbox_ui.file_dialog = None;
         match path.into_os_string().into_string() {
             Ok(path) => {
-                let preview=neuromita::timeline::file_attachments::file_media_type(std::path::Path::new(&path)).starts_with("image/")
-                    .then(||self.sandbox_ui.cache.file(&path,64.0,1.0));
-                self.sandbox_ui.file=Some(StagedFile{path,preview});
+                let preview=self.sandbox_ui.file_preview(&path);
+                self.sandbox_ui.readiness.file = preview.as_ref().is_some_and(Image::is_ready);
+                self.sandbox_ui.file=Some(StagedFile::new(path,preview));
             },
             Err(_) => self.error = Some("File path is not valid Unicode".into()),
         }
     }
 
-    pub fn commit_file(&mut self) {
-        if self.group_busy() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.draft_sync.rejected() {
-            return;
-        }
-        let Some(path) = self.sandbox_ui.file.as_ref().map(|file|file.path.clone()) else {
-            return;
-        };
-        let origin = self.origin().expect("live sandbox");
-        let text = self.draft.text.clone();
-        if self.dispatch(Command::AttachFile(origin, text.clone(), path.clone())) {
-            self.sandbox_ui.pending = Some(Pending::File(origin, text, path));
-        }
-    }
 
-    pub fn capture_action(&mut self, action: Action) {
-        if self.group_busy() || !self.sandbox_live() || self.sandbox_ui.message_pending() || self.sandbox_ui.change.is_some() {
-            return;
-        }
-        let origin = self.origin().expect("live sandbox");
-        let Some(view) = &self.sandbox_ui.capture else {
-            return;
-        };
-        let allowed = match &action {
-            Action::Discard => self.sandbox_ui.capture_busy() || self.sandbox_ui.has_preview(),
-            Action::Commit(..) => false,
-            Action::Screen(_) if !self.settings.as_ref().is_some_and(|v| v.values.capture.screen_allowed) => false,
-            Action::SelectedCamera if !self.settings.as_ref().is_some_and(|v| v.values.capture.webcam_allowed) => false,
-            #[cfg(feature = "gui")]
-            Action::Save(_) => false,
-            _ => view.available && self.sandbox_ui.media_idle() && self.sandbox_ui.file.is_none(),
-        };
-        if allowed && self.dispatch(Command::Capture(origin, action)) {
-            self.sandbox_ui.attach_menu_open = false;
-            self.sandbox_ui.capture_pending = true;
-        }
-    }
-
-    pub fn commit_capture(&mut self, expected: Uuid) {
-        if self.group_busy() || !self.sandbox_live()
-            || self.sandbox_ui.message_pending()
-            || self.sandbox_ui.change.is_some()
-            || self.sandbox_ui.capture_busy()
-            || !self.sandbox_ui.decoded()
-            || self.sandbox_ui.draft_sync.rejected()
-        {
-            return;
-        }
-        let origin = self.origin().expect("live sandbox");
-        if !self
-            .sandbox_ui
-            .capture
-            .as_ref()
-            .is_some_and(|v| v.preview_id == Some(expected) && v.preview_origin == Some(origin))
-        {
-            return;
-        }
-        let text = self.draft.text.clone();
-        if self.dispatch(Command::Capture(
-            origin,
-            Action::Commit(expected, text.clone()),
-        )) {
-            self.sandbox_ui.pending = Some(Pending::Capture(origin, text, expected));
-            self.sandbox_ui.capture_pending = true;
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neuromita::character::CharacterId;
-    fn origin(revision: u64) -> ChatOrigin {
-        ChatOrigin {
-            character: CharacterId::Crazy,
-            selection_revision: revision,
+    #[test]
+    fn staged_preview_is_bounded_dpi_aware_and_released_without_losing_path() {
+        let path = std::env::temp_dir().join(format!("rune-staged-{}.png", Uuid::new_v4()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+        let _cleanup = Cleanup(path.clone());
+        rune::render::write_png(&path, 800, 400, &vec![255; 800 * 400 * 4]).unwrap();
+        let mut ui = SandboxUi::default();
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        ui.waker = Arc::new(move || { let _ = wake_tx.send(()); });
+        let path_text = path.to_str().unwrap().to_owned();
+        ui.file = Some(StagedFile::new(path_text.clone(), None));
+        ui.enter_media(None);
+        let first = ui.file.as_ref().unwrap().preview.as_ref().unwrap().clone();
+        assert_eq!(first.wait().unwrap(), [64, 32]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !first.is_ready() {
+            wake_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("staged preview ready notification");
         }
+        ui.readiness.file = false; // completion since last observation
+        assert!(ui.poll_media_ready());
+        assert!(!ui.poll_media_ready());
+        assert!(ui.set_media_scale(1.25, None));
+        assert_eq!(ui.file.as_ref().unwrap().preview.as_ref().unwrap().wait().unwrap(), [80, 40]);
+        assert!(!ui.set_media_scale(1.25, None));
+        ui.leave_media();
+        assert!(ui.file.as_ref().unwrap().preview.is_none());
+        assert_eq!(ui.file.as_ref().unwrap().path, path_text);
+        rune::render::write_png(&path, 400, 800, &vec![255; 400 * 800 * 4]).unwrap();
+        ui.enter_media(None);
+        assert_eq!(ui.file.as_ref().unwrap().preview.as_ref().unwrap().wait().unwrap(), [40, 80]);
+        assert_eq!(first.size(), Some([64, 32]));
+        assert!(ui.set_media_scale(100.0, None));
+        assert_eq!(ui.file.as_ref().unwrap().preview.as_ref().unwrap().wait().unwrap(), [256, 512]);
+        ui.leave_media();
+        assert!(ui.file.as_ref().unwrap().preview.is_none());
+        assert!(!ui.poll_media_ready());
     }
 
-    #[test]
-    fn attachment_ack_is_bound_to_origin_text_and_path_and_failure_preserves_file() {
-        let mut ui = SandboxUi::default();
-        ui.file = Some(StagedFile{path:"one.jpg".into(),preview:None});
-        ui.pending = Some(Pending::File(origin(7), "draft".into(), "one.jpg".into()));
-        assert!(!ui.ack_file(origin(9), "draft", "one.jpg"));
-        assert!(!ui.ack_file(origin(7), "draft", "two.jpg"));
-        assert!(!ui.ack_sent(origin(7), "draft"));
-        ui.message_failed(origin(9));
-        assert!(ui.message_pending());
-        ui.message_failed(origin(7));
-        assert_eq!(ui.file.as_ref().map(|f|f.path.as_str()), Some("one.jpg"));
-        assert!(!ui.message_pending());
-        ui.pending = Some(Pending::File(origin(7), "draft".into(), "one.jpg".into()));
-        assert!(ui.ack_file(origin(7), "draft", "one.jpg"));
-        assert!(ui.file.is_none());
-    }
-
-    #[test]
-    fn selection_change_invalidates_pending_attachments() {
-        let mut ui = SandboxUi::default();
-        ui.pending = Some(Pending::Capture(origin(1), "same".into(), Uuid::new_v4()));
-        ui.file = Some(StagedFile{path:"file.jpg".into(),preview:None});
-        ui.selection_changed();
-        assert!(!ui.ack_sent(origin(1), "same"));
-        assert!(ui.file.is_none());
-        assert!(!ui.message_pending());
-    }
 }

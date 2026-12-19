@@ -4,7 +4,7 @@
 //! All header counts and payload sizes are validated against hard upper bounds AND against
 //! `payload_len` before allocating payload buffers or decoding arrays.
 
-use serde_json::{Map, Value, json};
+use rune_json::{Value, json};
 
 use super::decode::decode_runecap_payload;
 use super::{
@@ -14,6 +14,22 @@ use super::{
     RUNECAP_HEADER_LEN, RUNECAP_MAGIC, RUNECAP_VERSION, Runecap, SemanticDelta, SemanticFlags,
     SemanticNode, SemanticSnapshot,
 };
+
+/// `(field, hard cap, minimum payload bytes per entry)` for each header count, in header order.
+const HEADER_COUNTS: [(&str, u32, usize); 4] = [
+    ("frame_count", MAX_CAPTURE_FRAMES, MIN_BYTES_PER_FRAME),
+    ("element_count", MAX_CAPTURE_ELEMENTS, MIN_BYTES_PER_ELEMENT),
+    (
+        "semantic_node_count",
+        MAX_SEMANTIC_NODES,
+        MIN_BYTES_PER_SEMANTIC_NODE,
+    ),
+    (
+        "semantic_delta_count",
+        MAX_SEMANTIC_DELTAS,
+        MIN_BYTES_PER_SEMANTIC_DELTA,
+    ),
+];
 
 fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([bytes[off], bytes[off + 1]])
@@ -46,10 +62,7 @@ pub fn read_header(bytes: &[u8], max_bytes: usize) -> Result<CaptureHeader, Capt
         return Err(CaptureError::UnknownFlags(flags & !HEADER_FLAGS_KNOWN));
     }
     let payload_len = read_u32_le(bytes, 12);
-    let frame_count = read_u32_le(bytes, 16);
-    let element_count = read_u32_le(bytes, 20);
-    let semantic_node_count = read_u32_le(bytes, 24);
-    let semantic_delta_count = read_u32_le(bytes, 28);
+    let counts = [16, 20, 24, 28].map(|off| read_u32_le(bytes, off));
     let reserved = read_u32_le(bytes, 32);
     if reserved != 0 {
         return Err(CaptureError::NonZeroReserved(reserved));
@@ -64,34 +77,18 @@ pub fn read_header(bytes: &[u8], max_bytes: usize) -> Result<CaptureHeader, Capt
         });
     }
 
-    check_count(
-        "frame_count",
+    for ((field, hard_cap, min_bytes_each), count) in HEADER_COUNTS.into_iter().zip(counts) {
+        let max = (hard_cap as usize).min(payload_len_usize / min_bytes_each.max(1));
+        if (count as usize) > max {
+            return Err(CaptureError::CountOutOfBounds { field, count, max });
+        }
+    }
+    let [
         frame_count,
-        MAX_CAPTURE_FRAMES,
-        payload_len_usize,
-        MIN_BYTES_PER_FRAME,
-    )?;
-    check_count(
-        "element_count",
         element_count,
-        MAX_CAPTURE_ELEMENTS,
-        payload_len_usize,
-        MIN_BYTES_PER_ELEMENT,
-    )?;
-    check_count(
-        "semantic_node_count",
         semantic_node_count,
-        MAX_SEMANTIC_NODES,
-        payload_len_usize,
-        MIN_BYTES_PER_SEMANTIC_NODE,
-    )?;
-    check_count(
-        "semantic_delta_count",
         semantic_delta_count,
-        MAX_SEMANTIC_DELTAS,
-        payload_len_usize,
-        MIN_BYTES_PER_SEMANTIC_DELTA,
-    )?;
+    ] = counts;
 
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&bytes[36..68]);
@@ -105,25 +102,6 @@ pub fn read_header(bytes: &[u8], max_bytes: usize) -> Result<CaptureHeader, Capt
         semantic_delta_count,
         blake3: digest,
     })
-}
-
-fn check_count(
-    field: &'static str,
-    count: u32,
-    hard_cap: u32,
-    payload_len: usize,
-    min_bytes_each: usize,
-) -> Result<(), CaptureError> {
-    let by_size = payload_len / min_bytes_each.max(1);
-    let bound = (hard_cap as usize).min(by_size);
-    if (count as usize) > bound {
-        return Err(CaptureError::CountOutOfBounds {
-            field,
-            count,
-            max: bound,
-        });
-    }
-    Ok(())
 }
 
 /// Decodes a `.runecap` bundle using [`MAX_DECODE_BYTES`] as the safety limit.
@@ -148,7 +126,7 @@ pub fn decode_runecap_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Runec
         });
     }
 
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(&bytes[0..36]);
     hasher.update(payload);
     if hasher.finalize().as_bytes() != &header.blake3 {
@@ -157,129 +135,84 @@ pub fn decode_runecap_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Runec
 
     let cap = decode_runecap_payload(payload)?;
 
-    if cap.timeline_frames.len() != header.frame_count as usize {
-        return Err(CaptureError::HeaderCountMismatch {
-            field: "frame_count",
-            header: header.frame_count,
-            actual: cap.timeline_frames.len(),
-        });
+    let counts = [
+        (header.frame_count, cap.timeline_frames.len()),
+        (header.element_count, cap.timeline_elements.len()),
+        (header.semantic_node_count, cap.semantic.nodes.len()),
+        (header.semantic_delta_count, cap.semantic_deltas.len()),
+    ];
+    for ((field, _, _), (declared, actual)) in HEADER_COUNTS.into_iter().zip(counts) {
+        if actual != declared as usize {
+            return Err(CaptureError::HeaderCountMismatch {
+                field,
+                header: declared,
+                actual,
+            });
+        }
     }
-    if cap.timeline_elements.len() != header.element_count as usize {
-        return Err(CaptureError::HeaderCountMismatch {
-            field: "element_count",
-            header: header.element_count,
-            actual: cap.timeline_elements.len(),
-        });
-    }
-    if cap.semantic.nodes.len() != header.semantic_node_count as usize {
-        return Err(CaptureError::HeaderCountMismatch {
-            field: "semantic_node_count",
-            header: header.semantic_node_count,
-            actual: cap.semantic.nodes.len(),
-        });
-    }
-    if cap.semantic_deltas.len() != header.semantic_delta_count as usize {
-        return Err(CaptureError::HeaderCountMismatch {
-            field: "semantic_delta_count",
-            header: header.semantic_delta_count,
-            actual: cap.semantic_deltas.len(),
-        });
-    }
-    if header.is_truncated() != cap.truncation.truncated {
-        return Err(CaptureError::HeaderFlagMismatch {
-            flag: "truncated",
-            header: header.is_truncated(),
-            payload: cap.truncation.truncated,
-        });
-    }
-    if header.is_privacy_strict() != cap.privacy.is_strict() {
-        return Err(CaptureError::HeaderFlagMismatch {
-            flag: "privacy_strict",
-            header: header.is_privacy_strict(),
-            payload: cap.privacy.is_strict(),
-        });
+    for (flag, declared, payload) in [
+        ("truncated", header.is_truncated(), cap.truncation.truncated),
+        (
+            "privacy_strict",
+            header.is_privacy_strict(),
+            cap.privacy.is_strict(),
+        ),
+    ] {
+        if declared != payload {
+            return Err(CaptureError::HeaderFlagMismatch {
+                flag,
+                header: declared,
+                payload,
+            });
+        }
     }
     Ok(cap)
 }
 
 /// Packs [`SemanticFlags`] booleans into the canonical v1 bitmask (`f.b`).
 pub(super) const fn semantic_flags_bits(f: &SemanticFlags) -> u32 {
-    let mut bits = 0u32;
-    if f.focusable {
-        bits |= 1 << 0;
-    }
-    if f.focused {
-        bits |= 1 << 1;
-    }
-    if f.focus_visible {
-        bits |= 1 << 2;
-    }
-    if f.inert {
-        bits |= 1 << 3;
-    }
-    if f.exiting {
-        bits |= 1 << 4;
-    }
-    if f.moving {
-        bits |= 1 << 5;
-    }
-    if f.clips {
-        bits |= 1 << 6;
-    }
-    if f.scrolling {
-        bits |= 1 << 7;
-    }
-    if f.item_selected {
-        bits |= 1 << 8;
-    }
-    if f.busy {
-        bits |= 1 << 9;
-    }
-    if f.secure {
-        bits |= 1 << 10;
-    }
-    if f.scroll_axes[0] {
-        bits |= 1 << 11;
-    }
-    if f.scroll_axes[1] {
-        bits |= 1 << 12;
-    }
-    if f.material_fallback {
-        bits |= 1 << 13;
-    }
-    if f.has_blur {
-        bits |= 1 << 14;
-    }
-    if f.has_backdrop_blur {
-        bits |= 1 << 15;
-    }
-    bits
+    (f.focusable as u32)
+        | ((f.focused as u32) << 1)
+        | ((f.focus_visible as u32) << 2)
+        | ((f.inert as u32) << 3)
+        | ((f.exiting as u32) << 4)
+        | ((f.moving as u32) << 5)
+        | ((f.clips as u32) << 6)
+        | ((f.scrolling as u32) << 7)
+        | ((f.item_selected as u32) << 8)
+        | ((f.busy as u32) << 9)
+        | ((f.secure as u32) << 10)
+        | ((f.scroll_axes[0] as u32) << 11)
+        | ((f.scroll_axes[1] as u32) << 12)
+        | ((f.material_fallback as u32) << 13)
+        | ((f.has_blur as u32) << 14)
+        | ((f.has_backdrop_blur as u32) << 15)
 }
 
 pub(crate) fn semantic_node_to_json(n: &SemanticNode) -> Value {
-    let mut obj = Map::new();
-    obj.insert("id".into(), json!(n.id));
+    let mut obj = Vec::with_capacity(7);
+    obj.push(("id".into(), json!(n.id)));
     if let Some(p) = n.parent {
-        obj.insert("p".into(), json!(p));
+        obj.push(("p".into(), json!(p)));
     }
-    obj.insert("role".into(), json!(n.role));
+    obj.push(("role".into(), json!(&n.role)));
     if let Some(name) = &n.static_name {
-        obj.insert("name".into(), json!(name));
+        obj.push(("name".into(), json!(name)));
     }
-    obj.insert("r".into(), json!(n.rect_q));
-    obj.insert("o".into(), json!(n.opacity_q));
-    obj.insert("f".into(), flags_to_json(&n.flags));
+    obj.push(("r".into(), json!(n.rect_q)));
+    obj.push(("o".into(), json!(n.opacity_q)));
+    obj.push(("f".into(), flags_to_json(&n.flags)));
     Value::Object(obj)
 }
 
 fn flags_to_json(f: &SemanticFlags) -> Value {
-    let mut obj = Map::new();
-    obj.insert("b".into(), json!(semantic_flags_bits(f)));
+    let mut obj = Vec::with_capacity(3);
+    obj.push(("b".into(), json!(semantic_flags_bits(f))));
     if let Some(exp) = f.expanded {
-        obj.insert("exp".into(), json!(exp));
+        obj.push(("exp".into(), json!(exp)));
     }
     if let Some(lvl) = f.level {
-        obj.insert("lvl".into(), json!(lvl));
+        obj.push(("lvl".into(), json!(lvl)));
     }
     Value::Object(obj)
 }
@@ -298,8 +231,8 @@ pub(crate) fn semantic_delta_to_json(d: &SemanticDelta) -> Value {
         "added": d.added.iter().map(semantic_node_to_json).collect::<Vec<_>>(),
         "updated": d.updated.iter().map(|u| json!({
             "node": semantic_node_to_json(&u.node),
-            "changedFields": u.changed_fields,
+            "changedFields": &u.changed_fields,
         })).collect::<Vec<_>>(),
-        "removed": d.removed,
+        "removed": &d.removed,
     })
 }

@@ -183,7 +183,7 @@ impl Stacks {
     /// Names the samples with `frames`. Slow: never on the UI thread.
     pub(crate) fn names(&self, frames: impl FnMut(&Raw) -> Vec<Frame>) -> Names {
         let named: Vec<Vec<Frame>> = self.raw.iter().map(frames).collect();
-        let spot = |s: &Vec<Frame>| s.iter().find(|f| f.app).or(s.first()).map(|f| f.name.clone());
+        let spot = |s: &Vec<Frame>| s.iter().find(|f| f.app).or_else(|| s.first()).map(|f| f.name.clone());
         let mut hot: Vec<(Arc<str>, u32)> = Vec::new();
         for name in named.iter().filter_map(spot) {
             match hot.iter_mut().find(|(n, _)| *n == name) {
@@ -191,7 +191,7 @@ impl Stacks {
                 None => hot.push((name, 1)),
             }
         }
-        hot.sort_by_key(|h| std::cmp::Reverse(h.1));
+        rune_core::sort::sort_by_u64_key_stable(&mut hot, |h| u64::from(!h.1));
         let top = hot.first().map(|h| h.0.clone());
         let stack = named.iter().find(|s| spot(s) == top).map(|s| s.iter().take(16).map(|f| f.name.clone()).collect()).unwrap_or_default();
         hot.truncate(3);

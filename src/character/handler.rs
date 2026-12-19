@@ -12,7 +12,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    CharacterContext, CharacterId, CharacterState, CharacterView,
+    CharacterContext, CharacterConversationView, CharacterId, CharacterState, CharacterView,
     model::{Character, GenerationFocus, ReactionCause},
 };
 use crate::{
@@ -27,13 +27,13 @@ use crate::{
         CharacterVariablesSnapshot, edit_variables_snapshot, read_variables_snapshot,
     },
     games::{
-        GameError, GameExpectation, GameId, GamePolicy, GameReceipt, GameReply, GameSlot, GameStartGate, InviteCause, PendingInvite,
+        GameError, GameExpectation, GameId, GamePolicy, GameReceipt, GameReply, GameSlot, InviteCause, PendingInvite,
         ReactionInvite, UserGameCommand, seabattle::Side as GameSide,
     },
     identity::RequestId,
     interaction::{TurnIntent, UserInput},
     memory::MemoryCommand,
-    reminders::{ReminderProjection, resolve_requests},
+    timeline::reminder::{ReminderProjection, resolve_requests, prompt_reminders_at},
     settings::{RemindersSettings, SettingsOwner},
     timeline::domain::{ActorKey, AppliedEffect, CharacterBehavior, CharacterOwner},
     timeline::{
@@ -46,13 +46,35 @@ use crate::{
     voice::AudioArtifact,
 };
 
+pub(crate) trait UnityConnectionPresence: Send + Sync {
+    fn is_connected(&self) -> bool;
+}
+
+/// Live start permissions sampled by the character owner at admission.
+#[derive(Clone)]
+pub(crate) struct GameStartGate {
+    pub(crate) settings: Arc<crate::settings::SettingsOwner>,
+    pub(crate) unity_presence: Option<Arc<dyn UnityConnectionPresence>>,
+}
+
+impl GameStartGate {
+    pub(crate) fn check(&self, game: GameId) -> Result<(), GameError> {
+        let permissions = self.settings.snapshot::<crate::settings::MinigameSettings>()
+            .map_err(|_| GameError::Unavailable)?.value;
+        let connected = self.unity_presence.as_ref().is_some_and(|presence| presence.is_connected());
+        if permissions.permits_start(game, connected) { Ok(()) }
+        else if permissions.permits_start(game, false) && connected { Err(GameError::UnityConnected) }
+        else { Err(GameError::Disabled) }
+    }
+}
+
 /// Runtime coupling that lets an accepted reply commit reminder effects and
 /// wake the owned scheduler without a second schedule authority.
 #[derive(Clone)]
 pub(crate) struct ReminderBridge {
     pub(crate) settings: Arc<SettingsOwner>,
     pub(crate) wake: Arc<Notify>,
-    pub(crate) clock: Arc<dyn crate::reminders::Clock>,
+    pub(crate) clock: Arc<dyn crate::reminder_contract::Clock>,
 }
 
 #[derive(Debug, Clone, Error)]
@@ -153,6 +175,10 @@ enum Command {
     View {
         at: ContextAnchor,
         reply: oneshot::Sender<Result<CharacterView, CharacterError>>,
+    },
+    ConversationView {
+        at: ContextAnchor,
+        reply: oneshot::Sender<Result<CharacterConversationView, CharacterError>>,
     },
     Observe {
         input: UserInput,
@@ -317,6 +343,12 @@ impl CharacterHandle {
         self.commands
             .send(Command::View { at, reply })
             .await
+            .map_err(|_| CharacterError::Unavailable)?;
+        receive.await.map_err(|_| CharacterError::Unavailable)?
+    }
+    pub(crate) async fn conversation_view(&self, at: ContextAnchor) -> Result<CharacterConversationView, CharacterError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands.send(Command::ConversationView { at, reply }).await
             .map_err(|_| CharacterError::Unavailable)?;
         receive.await.map_err(|_| CharacterError::Unavailable)?
     }
@@ -839,6 +871,12 @@ impl CharacterHandler {
                 Command::View { at, reply } => {
                     let _ = reply.send(self.view(at));
                 }
+                Command::ConversationView { at, reply } => {
+                    let result = self.timeline.lock()
+                        .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
+                        .and_then(|timeline| timeline.inspect_conversation_at(self.character.id, at).map_err(CharacterError::Internal));
+                    let _ = reply.send(result);
+                }
                 Command::Observe { input, reply } => {
                     let result = self
                         .timeline
@@ -949,7 +987,7 @@ impl CharacterHandler {
                     ContextCaptureError::StaleKnowledge => CharacterError::StaleState,
                     ContextCaptureError::Invalid(reason) => CharacterError::Internal(reason),
                 })?;
-        let anchor = captured.history.at;
+        let anchor = captured.read_version.anchor;
         let game_guard = if anchor == timeline.anchor() {
             captured.game_token
         } else {
@@ -965,7 +1003,7 @@ impl CharacterHandler {
         let memory_relations = captured.memories.relations_at(now);
         let memory_islands = captured.memories.islands_at(now);
         let reminders = match &self.reminders {
-            Some(_) => crate::reminders::projection::prompt_reminders_at(
+            Some(_) => prompt_reminders_at(
                 &timeline,
                 anchor,
                 self.character.id,
@@ -1040,7 +1078,6 @@ impl CharacterHandler {
             memories,
             memory_relations,
             memory_islands,
-            history: captured.history,
             view: captured.view,
             game: captured.game.projection(GameSide::Mita),
             reminders,
@@ -1118,8 +1155,8 @@ impl CharacterHandler {
             if let Some(delivery) = projection.delivery_by_event(cause)
                 && !matches!(
                     delivery.state,
-                    crate::reminders::DeliveryState::Pending
-                        | crate::reminders::DeliveryState::Retrying
+                    crate::reminder_contract::DeliveryState::Pending
+                        | crate::reminder_contract::DeliveryState::Retrying
                 )
             {
                 return Err(CharacterError::StaleState);
@@ -1141,7 +1178,7 @@ impl CharacterHandler {
                     effects.push(AppliedEffect::CharacterStateChanged(state));
                 }
                 ResponseEffect::ChangeCharacterVariables(changed) => {
-                    crate::character::projection::validate_character_variables(changed)
+                    crate::timeline::character_projection::validate_character_variables(changed)
                         .map_err(CharacterError::InvalidMemory)?;
                     effects.push(AppliedEffect::CharacterVariablesChanged(changed.clone()));
                 }
@@ -1318,9 +1355,7 @@ impl CharacterHandler {
         let (mut next, _) = timeline
             .game_at(self.character.id, at)
             .map_err(CharacterError::Internal)?;
-        if let GameExpectation::Exact(key) = expected
-            && next.key() != key
-        {
+        if !expected.accepts(next.position(branch)) {
             return Err(CharacterError::InvalidGame(GameError::StaleState));
         }
         let applied = next
@@ -1335,7 +1370,7 @@ impl CharacterHandler {
         let invite = applied
             .invite
             .and_then(|pending| Self::resolve_invite(pending, &events, next.last_event()));
-        let receipt = Self::game_receipt(&next, next.projection(GameSide::Player), events);
+        let receipt = Self::game_receipt(branch, &next, next.projection(GameSide::Player), events);
         Ok(GameReply { receipt, invite })
     }
 
@@ -1349,6 +1384,7 @@ impl CharacterHandler {
             .game_at(self.character.id, timeline.anchor())
             .map_err(CharacterError::Internal)?;
         Ok(Self::game_receipt(
+            timeline.selection().branch_id,
             &game,
             game.projection(GameSide::Player),
             Vec::new(),
@@ -1356,19 +1392,23 @@ impl CharacterHandler {
     }
 
     fn game_receipt(
+        branch: crate::identity::BranchId,
         slot: &GameSlot,
         view: Option<crate::games::GameProjection>,
         events: Vec<EventId>,
     ) -> GameReceipt {
+        let position = slot.position(branch);
         GameReceipt {
             game: slot
                 .active_game()
                 .unwrap_or(crate::games::GameId::SeaBattle),
-            key: slot.key(),
+            branch: position.branch,
+            key: position.key,
+            next_generation: position.next_generation,
             view,
             chess: slot.chess_projection(),
             events,
-            auto_reactions: slot.auto_reactions(),
+            auto_reactions: position.auto_reactions,
         }
     }
     fn view(&self, at: ContextAnchor) -> Result<CharacterView, CharacterError> {
@@ -1394,7 +1434,6 @@ impl CharacterHandler {
             memories: captured.memories.list(),
             memory_relations: captured.memories.relations(),
             memory_islands: captured.memories.islands(),
-            history: captured.history,
             view: captured.view,
         })
     }
@@ -2217,7 +2256,7 @@ mod turn_tests {
             .unwrap();
         assert_eq!(snapshot.anchor.through, 2);
         assert_eq!(snapshot.view.through, snapshot.anchor.through);
-        assert_eq!(snapshot.history.at, snapshot.anchor);
+        assert_eq!(snapshot.view.branch.0, snapshot.anchor.branch_id);
         assert_eq!(snapshot.view.count(), 2);
         assert!(snapshot.view.contains(&original.0.to_string()));
         assert!(snapshot.view.contains(&input_id.0.to_string()));
@@ -2227,7 +2266,7 @@ mod turn_tests {
         let old = handler.view(snapshot.anchor).unwrap();
         assert_eq!(old.view.count(), 2);
         assert_eq!(old.view.through, snapshot.anchor.through);
-        assert_eq!(old.history.at, snapshot.anchor);
+        assert_eq!(old.read_version.anchor, snapshot.anchor);
         let first = handler.timeline.lock().unwrap().anchor();
         let empty = handler
             .view(ContextAnchor {

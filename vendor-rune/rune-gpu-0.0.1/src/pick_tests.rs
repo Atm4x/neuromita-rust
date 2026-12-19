@@ -1,8 +1,8 @@
 use super::{by_display, by_name, by_pci, dev_numbers, driver_name, pci_address, pci_ids, power_rank, shows};
 use std::path::Path;
 
-fn adapter(name: &str, backend: wgpu::Backend, pci: &str) -> wgpu::AdapterInfo {
-    wgpu::AdapterInfo { name: name.into(), backend, device_pci_bus_id: pci.into(), ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, backend) }
+fn adapter(name: &str, backend: crate::Backend, pci: &str) -> crate::AdapterInfo {
+    crate::AdapterInfo { name: name.into(), backend, device_pci_bus_id: pci.into(), ..crate::AdapterInfo::new(crate::DeviceType::Other, backend) }
 }
 
 /// glibc's `makedev`.
@@ -87,10 +87,10 @@ fn compositor_device_from_links_handles_pci_soc_and_missing_targets() {
 #[test]
 fn the_compositor_device_picks_the_adapter_on_it() {
     let adapters = [
-        (adapter("AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO)", wgpu::Backend::Vulkan, "0000:0f:00.0"), true),
-        (adapter("NVIDIA GeForce RTX 5070", wgpu::Backend::Gl, "0000:01:00.0"), true),
-        (adapter("NVIDIA GeForce RTX 5070", wgpu::Backend::Vulkan, "0000:01:00.0"), true),
-        (adapter("llvmpipe", wgpu::Backend::Vulkan, ""), true),
+        (adapter("AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO)", crate::Backend::Vulkan, "0000:0f:00.0"), true),
+        (adapter("NVIDIA GeForce RTX 5070", crate::Backend::Gl, "0000:01:00.0"), true),
+        (adapter("NVIDIA GeForce RTX 5070", crate::Backend::Vulkan, "0000:01:00.0"), true),
+        (adapter("llvmpipe", crate::Backend::Vulkan, ""), true),
     ];
     assert_eq!(by_pci("0000:01:00.0", &adapters), Some(2), "Vulkan before GL");
     assert_eq!(by_pci("0000:0F:00.0", &adapters), Some(0));
@@ -101,8 +101,8 @@ fn the_compositor_device_picks_the_adapter_on_it() {
 #[test]
 fn an_adapter_that_cant_present_is_skipped() {
     let adapters = [
-        (adapter("NVIDIA GeForce RTX 5070", wgpu::Backend::Vulkan, "0000:01:00.0"), false),
-        (adapter("AMD Radeon Graphics", wgpu::Backend::Vulkan, "0000:0f:00.0"), true),
+        (adapter("NVIDIA GeForce RTX 5070", crate::Backend::Vulkan, "0000:01:00.0"), false),
+        (adapter("AMD Radeon Graphics", crate::Backend::Vulkan, "0000:0f:00.0"), true),
     ];
     assert_eq!(by_pci("0000:01:00.0", &adapters), None);
     assert_eq!(by_name("nvidia", &adapters), None);
@@ -122,9 +122,9 @@ fn only_the_compositors_gpu_shows_once_it_named_one() {
 
 #[test]
 fn low_power_order_puts_integrated_first_and_software_last() {
-    use wgpu::DeviceType::*;
+    use crate::DeviceType::*;
     let mut devices = [Cpu, DiscreteGpu, Other, IntegratedGpu, VirtualGpu];
-    devices.sort_by_key(|d| power_rank(*d));
+    devices.sort_unstable_by_key(|d| power_rank(*d));
     assert_eq!(devices, [IntegratedGpu, DiscreteGpu, VirtualGpu, Other, Cpu]);
 }
 
@@ -137,8 +137,8 @@ fn a_pci_hardware_id_gives_its_vendor_and_device() {
     assert_eq!(pci_ids(""), None);
 }
 
-fn gpu(name: &str, device_type: wgpu::DeviceType, vendor: u32, device: u32) -> wgpu::AdapterInfo {
-    wgpu::AdapterInfo { name: name.into(), vendor, device, ..wgpu::AdapterInfo::new(device_type, wgpu::Backend::Dx12) }
+fn gpu(name: &str, device_type: crate::DeviceType, vendor: u32, device: u32) -> crate::AdapterInfo {
+    crate::AdapterInfo { name: name.into(), vendor, device, ..crate::AdapterInfo::new(device_type, crate::Backend::Dx12) }
 }
 
 /// A desktop or laptop whose primary monitor is on its discrete card draws there, not on the
@@ -146,7 +146,7 @@ fn gpu(name: &str, device_type: wgpu::DeviceType, vendor: u32, device: u32) -> w
 /// keeps it.
 #[test]
 fn the_gpu_driving_the_primary_display_is_picked() {
-    use wgpu::DeviceType::*;
+    use crate::DeviceType::*;
     let adapters = [
         (gpu("NVIDIA GeForce RTX 5070 Ti", DiscreteGpu, 0x10de, 0x2c05), true),
         (gpu("AMD Radeon(TM) Graphics", IntegratedGpu, 0x1002, 0x13c0), true),
@@ -173,17 +173,40 @@ fn dxgi_hardware_classifier_excludes_flagged_software_and_headless_warp() {
     assert!(is_hardware_dxgi_adapter(0x8086, 0x56A0, false));
     assert!(is_hardware_dxgi_adapter(0x1AB8, 0x4005, false));
 
-    // Flagged WARP, headless non-software WARP (0x1414:0x008C), and any other software-flagged
-    // adapter are excluded.
+    // Flagged WARP, headless non-software WARP (0x1414:0x008C), any software-flagged adapter, and
+    // Intel Haswell (Gen7.5) iGPUs rejected by wgpu-hal DXGI enumeration are excluded.
     assert!(!is_hardware_dxgi_adapter(WARP_VENDOR_ID, WARP_DEVICE_ID, true));
     assert!(!is_hardware_dxgi_adapter(WARP_VENDOR_ID, WARP_DEVICE_ID, false));
     assert!(!is_hardware_dxgi_adapter(0x1234, 0x5678, true));
+    for hsw in [0x0412, 0x0416, 0x0A16, 0x0D26] {
+        assert!(!is_hardware_dxgi_adapter(crate::present_policy::INTEL_VENDOR_ID, hsw, false));
+    }
+    // Newer Intel GPUs (Skylake+, Iris Xe, Arc) and non-Intel GPUs sharing a Haswell device ID
+    // remain hardware candidates.
+    assert!(is_hardware_dxgi_adapter(crate::present_policy::INTEL_VENDOR_ID, 0x1912, false));
+    assert!(is_hardware_dxgi_adapter(crate::present_policy::INTEL_VENDOR_ID, 0x9A49, false));
+    assert!(is_hardware_dxgi_adapter(0x10DE, 0x0412, false));
 
     // Adapter list classification:
     assert!(!has_hardware_dxgi_in(&[]));
     assert!(!has_hardware_dxgi_in(&[(WARP_VENDOR_ID, WARP_DEVICE_ID, true)]));
     assert!(!has_hardware_dxgi_in(&[
         (WARP_VENDOR_ID, WARP_DEVICE_ID, false),
+        (WARP_VENDOR_ID, WARP_DEVICE_ID, true),
+    ]));
+    // Haswell-only + WARP host reports no usable DX12 hardware adapter; dual-GPU Haswell Optimus
+    // laptop with a discrete NVIDIA/AMD GPU reports hardware so DXGI selects the discrete GPU.
+    assert!(!has_hardware_dxgi_in(&[
+        (crate::present_policy::INTEL_VENDOR_ID, 0x0412, false),
+        (WARP_VENDOR_ID, WARP_DEVICE_ID, true),
+    ]));
+    assert!(!has_hardware_dxgi_in(&[
+        (crate::present_policy::INTEL_VENDOR_ID, 0x0416, false),
+        (WARP_VENDOR_ID, WARP_DEVICE_ID, true),
+    ]));
+    assert!(has_hardware_dxgi_in(&[
+        (crate::present_policy::INTEL_VENDOR_ID, 0x0416, false),
+        (0x10DE, 0x2C05, false),
         (WARP_VENDOR_ID, WARP_DEVICE_ID, true),
     ]));
     assert!(has_hardware_dxgi_in(&[
@@ -231,14 +254,14 @@ fn skip_test_without_gpu_skips_only_missing_adapter_when_opted_in() {
 #[test]
 fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() {
     use super::{Reason, pick_with};
-    use wgpu::DeviceType::*;
+    use crate::DeviceType::*;
 
     let make_list = || {
         let mut dgpu = gpu("NVIDIA RTX", DiscreteGpu, 0x10de, 0x2c05);
-        dgpu.backend = wgpu::Backend::Vulkan;
+        dgpu.backend = crate::Backend::Vulkan;
         dgpu.device_pci_bus_id = "0000:01:00.0".into();
         let mut igpu = gpu("AMD iGPU", IntegratedGpu, 0x1002, 0x13c0);
-        igpu.backend = wgpu::Backend::Vulkan;
+        igpu.backend = crate::Backend::Vulkan;
         igpu.device_pci_bus_id = "0000:0f:00.0".into();
         let cpu = gpu("llvmpipe", Cpu, 0, 0);
         (vec!["dgpu", "igpu", "cpu"], vec![(dgpu, true), (igpu, true), (cpu, true)])
@@ -293,7 +316,7 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
     let mut enum_calls = 0usize;
     let (picked, reason, count) = pick_with(
         None,
-        Some(wgpu::PowerPreference::HighPerformance),
+        Some(crate::PowerPreference::HighPerformance),
         None,
         Some("0000:01:00.0"),
         || unreachable!("env_power returns early"),
@@ -304,7 +327,7 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
             make_list()
         },
         |p| {
-            assert_eq!(p, wgpu::PowerPreference::HighPerformance);
+            assert_eq!(p, crate::PowerPreference::HighPerformance);
             Ok("perf")
         },
     )
@@ -315,8 +338,8 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
 #[test]
 fn app_power_preference_sits_between_env_and_compositor_or_display() {
     use super::{Reason, explicit_power, pick_with};
-    use wgpu::DeviceType::*;
-    use wgpu::PowerPreference::{HighPerformance, LowPower, None as NoPref};
+    use crate::DeviceType::*;
+    use crate::PowerPreference::{HighPerformance, LowPower, None as NoPref};
 
     assert_eq!(explicit_power(None, None), None);
     assert_eq!(explicit_power(None, Some(NoPref)), None);
@@ -339,10 +362,10 @@ fn app_power_preference_sits_between_env_and_compositor_or_display() {
 
     let make_list = || {
         let mut dgpu = gpu("NVIDIA RTX", DiscreteGpu, 0x10de, 0x2c05);
-        dgpu.backend = wgpu::Backend::Vulkan;
+        dgpu.backend = crate::Backend::Vulkan;
         dgpu.device_pci_bus_id = "0000:01:00.0".into();
         let mut igpu = gpu("AMD iGPU", IntegratedGpu, 0x1002, 0x13c0);
-        igpu.backend = wgpu::Backend::Vulkan;
+        igpu.backend = crate::Backend::Vulkan;
         igpu.device_pci_bus_id = "0000:0f:00.0".into();
         (vec!["dgpu", "igpu"], vec![(dgpu, true), (igpu, true)])
     };
@@ -446,7 +469,7 @@ fn app_power_preference_sits_between_env_and_compositor_or_display() {
 fn app_power_reason_is_not_from_env_keeps_automatic_policy_and_describes_preference() {
     use super::Reason;
     use crate::fallback::Policy;
-    use wgpu::PowerPreference::{HighPerformance, LowPower, None as NoPref};
+    use crate::PowerPreference::{HighPerformance, LowPower, None as NoPref};
 
     assert!(Reason::EnvName.is_from_env());
     assert_eq!(Reason::EnvName.policy(), Policy::Pinned);
@@ -498,9 +521,9 @@ fn pick_and_pick_software_emit_gpu_no_adapter_on_ordinary_request_adapter_failur
     use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
     use std::sync::{Arc, Mutex};
 
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::empty();
-    let instance = wgpu::Instance::new(desc);
+    let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+    desc.backends = crate::Backends::empty();
+    let instance = crate::Instance::new(desc);
 
     let tid = std::thread::current().id();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -533,9 +556,9 @@ fn pick_quiet_defers_diagnostic_and_pick_with_propagates_ordinary_request_errors
     use rune_core::diagnostic::tap_diagnostics;
     use std::sync::{Arc, Mutex};
 
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::empty();
-    let instance = wgpu::Instance::new(desc);
+    let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+    desc.backends = crate::Backends::empty();
+    let instance = crate::Instance::new(desc);
 
     let tid = std::thread::current().id();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -565,7 +588,7 @@ fn pick_quiet_defers_diagnostic_and_pick_with_propagates_ordinary_request_errors
     assert!(
         super::pick_with::<&str, _, _, _>(
             None,
-            Some(wgpu::PowerPreference::HighPerformance),
+            Some(crate::PowerPreference::HighPerformance),
             None,
             None,
             Vec::new,
@@ -590,59 +613,286 @@ fn pick_quiet_defers_diagnostic_and_pick_with_propagates_ordinary_request_errors
         )
         .is_err()
     );
-    assert!(super::check_software_device_type(wgpu::DeviceType::DiscreteGpu).is_err());
-    assert!(super::check_software_device_type(wgpu::DeviceType::Cpu).is_ok());
+    assert!(super::check_software_device_type(crate::DeviceType::DiscreteGpu).is_err());
+    assert!(super::check_software_device_type(crate::DeviceType::Cpu).is_ok());
 
     assert!(seen.lock().unwrap().is_empty(), "quiet helpers must not invoke diagnostic hooks");
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
 #[test]
 #[allow(unsafe_code)]
 fn dxgi_pick_uses_instance_factory_snapshot_and_rejects_unknown_luid() {
-    use windows::Win32::Foundation::LUID;
-    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter};
+    use rune_win32::Win32::Foundation::LUID;
+    use crate::win_com::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter};
 
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::DX12;
-    let instance = wgpu::Instance::new(desc);
-    // SAFETY: borrows the fresh DX12 HAL instance for the duration of this test.
-    let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }
-        .expect("Windows DX12 instance exposes DX12 HAL");
-    // SAFETY: borrows the instance's live IDXGIFactory4.
-    let factory = unsafe { hal.raw_factory4() };
+    let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+    desc.backends = crate::Backends::DX12;
+    let instance = crate::Instance::new(desc);
+    let factory = instance
+        .raw_factory()
+        .expect("Windows DX12 instance exposes IDXGIFactory4");
 
     let bogus = LUID { LowPart: 0xFFFF_FFFE, HighPart: 0x7FFF_FFFF };
     // SAFETY: plain read-only LUID lookup on a live IDXGIFactory4.
     let err = unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(bogus) }
         .expect_err("synthetic LUID must not exist in DXGI factory");
-    assert_eq!(err.code(), DXGI_ERROR_NOT_FOUND);
+    assert_eq!(err, DXGI_ERROR_NOT_FOUND);
     assert!(
-        matches!(
-            wgpu::hal::dx12::ensure_factory_has_adapter_luid(factory, bogus),
-            Err(wgpu::hal::SurfaceError::Other(_))
-        ),
+        crate::dx12::ensure_factory_has_adapter_luid(factory, bogus).is_err(),
         "ensure_factory_has_adapter_luid must refuse unknown LUIDs before CreateSwapChain"
     );
 
     let picked = super::pick(&instance, None, false).expect("DX12 pick succeeds on Windows");
-    // SAFETY: borrows the DX12 HAL adapter returned by pick.
-    let adapter_hal = unsafe { picked.adapter.as_hal::<wgpu::hal::api::Dx12>() }
-        .expect("picked adapter is DX12");
-    // SAFETY: reads the live adapter's descriptor.
-    let adapter_desc = unsafe { adapter_hal.as_raw().GetDesc1() }.expect("GetDesc1");
     // SAFETY: verifies the picked adapter's LUID exists in the exact instance factory.
-    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(adapter_desc.AdapterLuid) }
+    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(picked.adapter.luid()) }
         .expect("picked adapter LUID must exist in the instance's own IDXGIFactory4");
 
     let sw = super::pick_software(&instance, None).expect("WARP software pick succeeds on Windows");
-    // SAFETY: borrows the DX12 HAL WARP adapter returned by pick_software.
-    let sw_hal = unsafe { sw.adapter.as_hal::<wgpu::hal::api::Dx12>() }
-        .expect("software adapter is DX12");
-    // SAFETY: reads the live software adapter's descriptor.
-    let sw_desc = unsafe { sw_hal.as_raw().GetDesc1() }.expect("GetDesc1");
     // SAFETY: verifies the picked WARP adapter's LUID exists in the exact instance factory.
-    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(sw_desc.AdapterLuid) }
+    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(sw.adapter.luid()) }
         .expect("software adapter LUID must exist in the instance's own IDXGIFactory4");
 }
 
+fn info(name: &str, backend: crate::Backend, device_type: crate::DeviceType) -> crate::AdapterInfo {
+    crate::AdapterInfo { name: name.into(), ..crate::AdapterInfo::new(device_type, backend) }
+}
+
+#[test]
+fn linux_adapter_ranking_prefers_hardware_vulkan_then_hardware_gl_then_software() {
+    use crate::fallback::pick_best_adapter;
+    use crate::Backend::{Gl, Vulkan};
+    use crate::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+    use crate::PowerPreference::{HighPerformance, LowPower, None as NoPref};
+
+    // 1. Hardware Vulkan strictly beats hardware GL even when GL reports IntegratedGpu/Other
+    //    and appears first in enumeration.
+    let mixed = [
+        (info("Mesa Intel(R) HD Graphics 4000", Gl, IntegratedGpu), true),
+        (info("NVIDIA GeForce RTX 5070", Vulkan, DiscreteGpu), true),
+        (info("llvmpipe", Vulkan, Cpu), true),
+        (info("llvmpipe", Gl, Cpu), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &mixed), Some(1), "hardware Vulkan beats hardware GL on LowPower");
+    assert_eq!(pick_best_adapter(HighPerformance, &mixed), Some(1), "hardware Vulkan beats hardware GL on HighPerformance");
+    assert_eq!(pick_best_adapter(NoPref, &mixed), Some(1), "hardware Vulkan beats hardware GL on None");
+
+    // Virtual Vulkan (Venus) also strictly beats GL (virgl/Other).
+    let vm_vulkan = [
+        (info("virgl", Gl, Other), true),
+        (info("Virtio-GPU Venus", Vulkan, VirtualGpu), true),
+        (info("llvmpipe", Vulkan, Cpu), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &vm_vulkan), Some(1));
+
+    // 2. Vulkan unavailable (only lavapipe CPU on Vulkan, or no Vulkan at all):
+    //    hardware GL/GLES (Fermi GPU or VM virgl/SVGA3D) strictly beats software Vulkan & GL.
+    let fermi_with_lavapipe = [
+        (info("llvmpipe (LLVM 19.1.0, 256 bits)", Vulkan, Cpu), true),
+        (info("llvmpipe (LLVM 19.1.0, 256 bits)", Gl, Cpu), true),
+        (info("NVIDIA GeForce GT 520", Gl, Other), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &fermi_with_lavapipe), Some(2), "hardware GL beats lavapipe");
+    assert_eq!(pick_best_adapter(HighPerformance, &fermi_with_lavapipe), Some(2));
+
+    let vm_gl_only = [
+        (info("llvmpipe", Vulkan, Cpu), true),
+        (info("SVGA3D; build: RELEASE; LLVM;", Gl, Other), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &vm_gl_only), Some(1), "VM hardware GL beats lavapipe");
+
+    // Unusable hardware Vulkan adapter falls back to usable hardware GL over software Vulkan.
+    let unusable_vk = [
+        (info("Broken Vulkan", Vulkan, DiscreteGpu), false),
+        (info("llvmpipe", Vulkan, Cpu), true),
+        (info("virgl", Gl, Other), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &unusable_vk), Some(2));
+
+    // 3. Software-only host: software Vulkan (lavapipe) beats software GL (llvmpipe/softpipe/swrast).
+    let sw_only = [
+        (info("softpipe", Gl, Other), true),
+        (info("Gallium 0.4 on swrast", Gl, Other), true),
+        (info("llvmpipe", Gl, Cpu), true),
+        (info("llvmpipe", Vulkan, Cpu), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &sw_only), Some(3), "software Vulkan beats software GL");
+
+    // 4. GL-only software host (no Vulkan at all): picks software GL cleanly.
+    let gl_sw_only = [(info("llvmpipe", Gl, Cpu), true)];
+    assert_eq!(pick_best_adapter(LowPower, &gl_sw_only), Some(0));
+
+    // 5. PowerPreference chooses integrated vs discrete within hardware Vulkan.
+    let dual_vk = [
+        (info("NVIDIA RTX", Vulkan, DiscreteGpu), true),
+        (info("AMD iGPU", Vulkan, IntegratedGpu), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &dual_vk), Some(1));
+    assert_eq!(pick_best_adapter(HighPerformance, &dual_vk), Some(0));
+}
+
+#[test]
+fn by_name_prefers_vulkan_over_gl_for_matching_adapter() {
+    let adapters = [
+        (adapter("NVIDIA GeForce RTX 5070", crate::Backend::Gl, ""), true),
+        (adapter("NVIDIA GeForce RTX 5070", crate::Backend::Vulkan, "0000:01:00.0"), true),
+    ];
+    assert_eq!(by_name("nvidia", &adapters), Some(1));
+}
+
+#[test]
+fn hardware_only_pick_rejects_software_and_preserves_hardware_and_pinned_overrides() {
+    use super::{PickError, Reason, WARP_DEVICE_ID, WARP_VENDOR_ID, is_software_info, pick_with_requirement};
+    use crate::Backend::{Dx12, Gl, Vulkan};
+    use crate::DeviceType::{Cpu, DiscreteGpu, Other, VirtualGpu};
+
+    // Known software adapters classify as software; accelerated virtual GPUs stay hardware.
+    let lavapipe = info("llvmpipe (LLVM 19.1.0, 256 bits)", Vulkan, Cpu);
+    let misclassified_lava = crate::AdapterInfo { driver: "lavapipe".into(), ..info("Mesa CPU", Vulkan, Other) };
+    let warp_id = crate::AdapterInfo { vendor: WARP_VENDOR_ID, device: WARP_DEVICE_ID, ..info("Basic", Dx12, Other) };
+    let venus = info("Virtio-GPU Venus", Vulkan, VirtualGpu);
+    let svga = info("SVGA3D; build: RELEASE; LLVM;", Gl, Other);
+    let radeon = info("AMD Radeon RX 7900", Vulkan, DiscreteGpu);
+    assert!(is_software_info(&lavapipe) && is_software_info(&misclassified_lava) && is_software_info(&warp_id));
+    assert!(!is_software_info(&venus) && !is_software_info(&svga) && !is_software_info(&radeon));
+
+    let sw_label = |a: &crate::AdapterInfo| is_software_info(a).then(|| a.name.clone());
+
+    // hardware_only == true rejects software-only adapters with distinct NoHardwareAdapter.
+    let err = pick_with_requirement(
+        None, None, None, None, Vec::new, false, true, true,
+        || (vec![lavapipe.clone()], vec![(lavapipe.clone(), true)]),
+        |_| Ok(lavapipe.clone()),
+        sw_label,
+    ).unwrap_err();
+    assert!(matches!(err, PickError::NoHardwareAdapter(_)), "got {err:?}");
+
+    // Distinct from missing/unavailable driver errors.
+    let err = pick_with_requirement::<crate::AdapterInfo, _, _, _, _>(
+        None, None, None, None, Vec::new, false, true, true,
+        || (Vec::new(), Vec::new()),
+        |_| Err("no GPU adapter: none".into()),
+        sw_label,
+    ).unwrap_err();
+    assert!(matches!(err, PickError::Unavailable(_)), "got {err:?}");
+
+    // Hardware adapter still succeeds under hardware_only == true.
+    let (picked, reason, _) = pick_with_requirement(
+        None, None, None, None, Vec::new, false, true, true,
+        || (vec![radeon.clone()], vec![(radeon.clone(), true)]),
+        |_| Ok(radeon.clone()),
+        sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("AMD Radeon RX 7900", Reason::LowPower));
+
+    // Explicit WGPU_ADAPTER_NAME still permits software even when hardware_only == true.
+    let (picked, reason, _) = pick_with_requirement(
+        Some("llvmpipe"), None, None, None, Vec::new, false, true, true,
+        || (vec![lavapipe.clone()], vec![(lavapipe.clone(), true)]),
+        |_| Err("must not call request".into()),
+        sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), (lavapipe.name.as_str(), Reason::EnvName));
+
+    // hardware_only == false still permits software when requested.
+    let (picked, reason, _) = pick_with_requirement(
+        None, None, None, None, Vec::new, false, true, false,
+        || (vec![lavapipe.clone()], vec![(lavapipe.clone(), true)]),
+        |_| Ok(lavapipe.clone()),
+        sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), (lavapipe.name.as_str(), Reason::LowPower));
+}
+
+#[test]
+fn app_adapter_selector_priority_policy_and_automatic_fallback() {
+    use std::sync::Arc;
+    use super::{AppSelector, PickError, Reason, is_software_info, pick_with_selector_and_requirement as pick_sel};
+    use crate::fallback::Policy;
+    use crate::selector::AdapterSelector;
+    use crate::Backend::Vulkan;
+    use crate::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
+    use crate::PowerPreference::{HighPerformance, LowPower};
+
+    let igpu = crate::AdapterInfo {
+        device_pci_bus_id: "0000:00:02.0".into(), vendor: 0x8086, device: 0x9a49,
+        ..info("Intel Iris Xe", Vulkan, IntegratedGpu)
+    };
+    let dgpu = crate::AdapterInfo {
+        device_pci_bus_id: "0000:01:00.0".into(), vendor: 0x10de, device: 0x2c05,
+        ..info("NVIDIA GeForce RTX 5070", Vulkan, DiscreteGpu)
+    };
+    let sw = info("llvmpipe", Vulkan, Cpu);
+    let sw_label = |a: &crate::AdapterInfo| is_software_info(a).then(|| a.name.clone());
+    let mk_enum = |u0: bool, u1: bool| {
+        let (a0, a1, a2) = (igpu.clone(), dgpu.clone(), sw.clone());
+        move || (vec![a0.clone(), a1.clone(), a2.clone()], vec![(a0.clone(), u0), (a1.clone(), u1), (a2.clone(), true)])
+    };
+    let pick_dgpu: AdapterSelector = Arc::new(|a| a.iter().position(|i| i.device_type == DiscreteGpu));
+    let pick_none: AdapterSelector = Arc::new(|_| None);
+    let pick_oob: AdapterSelector = Arc::new(|_| Some(99));
+    let pick_sw: AdapterSelector = Arc::new(|a| a.iter().position(|i| i.device_type == Cpu));
+
+    // 1. WGPU_ADAPTER_NAME overrides app selector and pins Policy::Pinned.
+    let (picked, reason, _) = pick_sel(
+        Some("Intel"), AppSelector::Callback(&pick_dgpu), Some(HighPerformance), Some(HighPerformance),
+        None, Vec::new, true, true, false, mk_enum(true, true), |_| Err("no request".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason, reason.policy()), ("Intel Iris Xe", Reason::EnvName, Policy::Pinned));
+
+    // 2. App selector overrides WGPU_POWER_PREF, app power preference, display, and LowPower,
+    //    with Reason::AppAdapter, Policy::Automatic, and !is_from_env.
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_dgpu), Some(LowPower), Some(LowPower),
+        None, || vec![(0x8086, 0x9a49)], true, true, true, mk_enum(true, true), |_| Err("selector wins".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason, reason.policy()), ("NVIDIA GeForce RTX 5070", Reason::AppAdapter, Policy::Automatic));
+    assert!(!reason.is_from_env());
+
+    // 3. Returning None falls back cleanly to power preference / automatic selection.
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_none), None, Some(HighPerformance),
+        None, Vec::new, true, true, false, mk_enum(true, true),
+        |pref| { assert_eq!(pref, HighPerformance); Ok(dgpu.clone()) }, sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("NVIDIA GeForce RTX 5070", Reason::AppPower(HighPerformance)));
+
+    // 4. Out-of-bounds index (e.g. unplugged GPU) falls back automatically without failing.
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_oob), None, None,
+        None, || vec![(0x8086, 0x9a49)], true, true, false, mk_enum(true, true), |_| Err("display wins".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::Display));
+
+    // 5. Surface-incompatible index (usable == false) falls back automatically.
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_dgpu), None, None,
+        None, || vec![(0x8086, 0x9a49)], true, true, false, mk_enum(true, false), |_| Err("display wins".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::Display));
+
+    // 6. Compositor-incompatible index (wrong Wayland PCI device) falls back to compositor GPU.
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_dgpu), None, None,
+        Some("0000:00:02.0"), Vec::new, true, true, false, mk_enum(true, true), |_| Err("compositor wins".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::Compositor));
+
+    // 7. Under hardware_only, a software selector pick falls back to compatible hardware when
+    //    available, returns NoHardwareAdapter when only software exists, and succeeds when !hardware_only.
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_sw), None, None,
+        None, || vec![(0x8086, 0x9a49)], true, true, true, mk_enum(true, true), |_| Err("display wins".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::Display));
+    let err = pick_sel(
+        None, AppSelector::Preselected(Some(0)), None, None,
+        None, Vec::new, false, true, true, || (vec![sw.clone()], vec![(sw.clone(), true)]), |_| Ok(sw.clone()), sw_label,
+    ).unwrap_err();
+    assert!(matches!(err, PickError::NoHardwareAdapter(_)), "got {err:?}");
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_sw), None, None,
+        None, Vec::new, false, false, false, mk_enum(true, true), |_| Err("no request".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("llvmpipe", Reason::AppAdapter));
+}

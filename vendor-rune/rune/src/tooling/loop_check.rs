@@ -37,8 +37,7 @@ impl Tally {
             self.worst = self.worst.max(d);
         }
         if let Some(log) = self.log.as_mut() {
-            let (n, d) = checked.map_or((serde_json::Value::Null, serde_json::Value::Null), |(n, d)| (n.into(), if d.is_finite() { f64::from(d).into() } else { "inf".into() }));
-            writeln!(log, "{}", serde_json::json!({ "t": t, "input": input, "why": why, "differ": n, "worst": d })).ok();
+            write_row(log, t, input, why, checked).ok();
         }
     }
 
@@ -48,9 +47,14 @@ impl Tally {
     pub(super) fn report(&mut self) -> Result<(), String> {
         if !self.opened { return Ok(()); }
         if let Some(log) = self.log.as_mut() { log.flush().ok(); }
-        let why: Vec<String> = self.why.iter().map(|((input, w), n)| format!("{}{w}: {n}", if *input { "after an event, " } else { "" })).collect();
-        eprintln!("rune: loop check: {} steps checked against ordinary frames, {} differ (at most {} instances, largest difference {}); asked: {}",
-            self.checked, self.differ, self.most, self.worst, why.join(", "));
+        let mut why = String::new();
+        for (idx, ((input, w), n)) in self.why.iter().enumerate() {
+            if idx > 0 { why.push_str(", "); }
+            if *input { why.push_str("after an event, "); }
+            std::fmt::Write::write_fmt(&mut why, format_args!("{w}: {n}")).ok();
+        }
+        eprintln!("rune: loop check: {} steps checked against ordinary frames, {} differ (at most {} instances, largest difference {}); asked: {why}",
+            self.checked, self.differ, self.most, self.worst);
         let fail = if self.checked == 0 { Some("no step was checked (every frame was refused: see why above)".to_owned()) }
             else if self.differ > 0 { Some(format!("{} steps differ from the ordinary frame", self.differ)) } else { None };
         match fail {
@@ -64,4 +68,70 @@ impl Tally {
             }
         }
     }
+}
+
+struct IoSink<'a> {
+    out: &'a mut dyn std::io::Write,
+    err: std::io::Result<()>,
+}
+
+impl rune_json::JsonSink for IoSink<'_> {
+    fn push_str(&mut self, s: &str) {
+        if self.err.is_ok() {
+            self.err = self.out.write_all(s.as_bytes());
+        }
+    }
+
+    fn push_char(&mut self, ch: char) {
+        if self.err.is_ok() {
+            let mut buf = [0u8; 4];
+            self.err = self.out.write_all(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+}
+
+fn format_row(
+    sink: &mut IoSink<'_>,
+    t: f64,
+    input: bool,
+    why: &str,
+    checked: Option<(usize, f32)>,
+) -> Result<(), rune_json::JsonError> {
+    let mut w = rune_json::JsonWriter::compact(sink);
+    w.begin_object()?;
+    match checked {
+        Some((n, _)) => w.field_u64("differ", n as u64)?,
+        None => w.field_null("differ")?,
+    }
+    w.field_bool("input", input)?;
+    if t.is_finite() {
+        w.field_f64("t", t)?;
+    } else {
+        w.field_null("t")?;
+    }
+    w.field_str("why", why)?;
+    match checked {
+        None => w.field_null("worst")?,
+        Some((_, d)) if d.is_finite() => w.field_f64("worst", f64::from(d))?,
+        Some(_) => w.field_str("worst", "inf")?,
+    }
+    w.end_object()?;
+    w.finish()
+}
+
+/// Streams one log line without a per-step `rune_json::Value` tree, with keys in sorted ASCII
+/// order: `differ` and `worst` are `null` when nothing was compared, and a `worst` that isn't
+/// finite is `"inf"`.
+fn write_row(
+    log: &mut dyn std::io::Write,
+    t: f64,
+    input: bool,
+    why: &str,
+    checked: Option<(usize, f32)>,
+) -> std::io::Result<()> {
+    let mut sink = IoSink { out: log, err: Ok(()) };
+    let res = format_row(&mut sink, t, input, why, checked);
+    sink.err?;
+    res.map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    sink.out.write_all(b"\n")
 }

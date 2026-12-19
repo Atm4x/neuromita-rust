@@ -7,8 +7,8 @@ use crate::tooling::CaptureEncode;
 /// Returns `true` when `format` carries more than 8 bits per color channel and should preserve
 /// depth through `--video` (`rgba64le`) and `--out` (16-bit PNG).
 #[inline]
-pub(crate) const fn is_high_depth_format(format: wgpu::TextureFormat) -> bool {
-    matches!(format, wgpu::TextureFormat::Rgb10a2Unorm | wgpu::TextureFormat::Rgba16Float)
+pub(crate) const fn is_high_depth_format(format: rune_gpu::TextureFormat) -> bool {
+    matches!(format, rune_gpu::TextureFormat::Rgb10a2Unorm | rune_gpu::TextureFormat::Rgba16Float)
 }
 
 /// Bit-exact 10-bit unsigned (`0..=1023`) to 16-bit unsigned (`0..=65535`) expansion via top-bit
@@ -115,18 +115,18 @@ pub(crate) fn rgba16le_to_rgba8(rgba64le: &[u8]) -> Vec<u8> {
 /// output straight alpha).
 pub(crate) fn decode_readback_to_srgb_rgba8(
     mut raw: Vec<u8>,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     premultiplied: bool,
 ) -> Vec<u8> {
     match format {
-        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => raw,
-        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+        rune_gpu::TextureFormat::Rgba8Unorm | rune_gpu::TextureFormat::Rgba8UnormSrgb => raw,
+        rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb => {
             for px in raw.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
             raw
         }
-        wgpu::TextureFormat::Rgb10a2Unorm => {
+        rune_gpu::TextureFormat::Rgb10a2Unorm => {
             for px in raw.as_chunks_mut::<4>().0 {
                 let v = u32::from_le_bytes(*px);
                 let r = (v & 0x3ff) as f32 / 1023.0;
@@ -145,7 +145,7 @@ pub(crate) fn decode_readback_to_srgb_rgba8(
             }
             raw
         }
-        wgpu::TextureFormat::Rgba16Float => {
+        rune_gpu::TextureFormat::Rgba16Float => {
             let mut out = Vec::with_capacity(raw.len() / 2);
             for px in raw.as_chunks::<8>().0 {
                 let r = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]]));
@@ -178,16 +178,16 @@ pub(crate) fn decode_readback_to_srgb_rgba8(
 ///   for HDR modes), and quantizes cleanly to 16-bit unsigned LE integers.
 pub(crate) fn decode_readback_to_rgba64le(
     raw: &[u8],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     premultiplied: bool,
     srgb_blend: bool,
     encode: CaptureEncode,
 ) -> Vec<u8> {
     match format {
-        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
+        rune_gpu::TextureFormat::Rgba8Unorm | rune_gpu::TextureFormat::Rgba8UnormSrgb => {
             expand_rgba8_to_rgba64le(raw)
         }
-        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+        rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb => {
             let mut out = Vec::with_capacity(raw.len().saturating_mul(2));
             for px in raw.as_chunks::<4>().0 {
                 for c in [px[2], px[1], px[0], px[3]] {
@@ -196,7 +196,7 @@ pub(crate) fn decode_readback_to_rgba64le(
             }
             out
         }
-        wgpu::TextureFormat::Rgb10a2Unorm => {
+        rune_gpu::TextureFormat::Rgb10a2Unorm => {
             if srgb_blend && !encode.is_hdr() {
                 if !premultiplied {
                     return unpack_rgb10a2_to_rgba64le(raw);
@@ -252,7 +252,7 @@ pub(crate) fn decode_readback_to_rgba64le(
             }
             out
         }
-        wgpu::TextureFormat::Rgba16Float => {
+        rune_gpu::TextureFormat::Rgba16Float => {
             let mut out = Vec::with_capacity(raw.len());
             for px in raw.as_chunks::<8>().0 {
                 let r = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]]));
@@ -290,7 +290,7 @@ pub(crate) struct DecodedFrame {
     /// format exceeds 8 bits (`Rgb10a2Unorm` or `Rgba16Float`) and `--video` or `--out` is active.
     pub(crate) rgba16le: Option<Vec<u8>>,
     /// Output color metadata describing the encoded frame.
-    pub(crate) color: crate::native_surface::ColorInfo,
+    pub(crate) color: crate::image::ColorInfo,
 }
 
 impl DecodedFrame {
@@ -299,7 +299,7 @@ impl DecodedFrame {
         Self {
             rgba8: Some(px),
             rgba16le: None,
-            color: crate::native_surface::ColorInfo::default(),
+            color: crate::image::ColorInfo::default(),
         }
     }
 
@@ -309,7 +309,7 @@ impl DecodedFrame {
 
     pub(crate) fn decode_raw(
         raw: Vec<u8>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         premultiplied: bool,
         srgb_blend: bool,
         encode: CaptureEncode,
@@ -335,16 +335,44 @@ impl DecodedFrame {
     }
 }
 
+/// Returns the 4-byte PNG Third Edition `cICP` payload
+/// (`[colour_primaries, transfer_function, matrix_coefficients, video_full_range_flag]`, ITU-T H.273)
+/// for HDR 16-bit PNGs, or `None` for SDR (which emits an `sRGB` chunk).
+///
+/// - BT.2020 PQ (`SMPTE ST 2084`): `[9, 16, 0, 1]`
+/// - BT.2020 HLG (`ARIB STD-B67`): `[9, 18, 0, 1]`
+#[cfg_attr(not(feature = "png"), allow(dead_code))]
+#[inline]
+pub(crate) const fn hdr_png_cicp(color: crate::image::ColorInfo) -> Option<[u8; 4]> {
+    let transfer = match color.transfer {
+        crate::image::Transfer::Pq => 16,
+        crate::image::Transfer::Hlg => 18,
+        crate::image::Transfer::Srgb
+        | crate::image::Transfer::Bt709
+        | crate::image::Transfer::Linear => return None,
+    };
+    let primaries = match color.gamut {
+        crate::image::ColorGamut::Bt2020 => 9,
+        crate::image::ColorGamut::DisplayP3 => 12,
+        _ => 1,
+    };
+    // Matrix coefficients = 0 (Identity / RGB), full_range = 1 (0..=65535).
+    Some([primaries, transfer, 0, 1])
+}
+
 /// Writes tightly packed `rgba64le` (little-endian 16-bit straight RGBA) as a 16-bit RGBA PNG
 /// (converting each 16-bit sample to big-endian as required by the PNG specification).
+///
+/// Tags SDR outputs with an `sRGB` chunk and HDR outputs (PQ / HLG) with a PNG Third Edition
+/// `cICP` chunk (ISO/IEC 23091-2) before `IDAT`.
 pub(crate) fn write_png_rgba16le(
     path: &Path,
     width: u32,
     height: u32,
     rgba64le: &[u8],
-    is_hdr: bool,
+    color: crate::image::ColorInfo,
 ) -> std::io::Result<()> {
-    #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+    #[cfg(feature = "png")]
     {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
@@ -354,23 +382,29 @@ pub(crate) fn write_png_rgba16le(
             be.push(ch[1]);
             be.push(ch[0]);
         }
-        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-        let mut enc = png::Encoder::new(file, width, height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Sixteen);
-        if !is_hdr {
-            enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-        }
-        let mut w = enc.write_header().map_err(std::io::Error::other)?;
-        w.write_image_data(&be).map_err(std::io::Error::other)?;
-        Ok(())
+        let cicp = hdr_png_cicp(color).map(|[color_primaries, transfer_characteristics, matrix_coefficients, full_range]| {
+            rune_codecs::png::Cicp {
+                color_primaries,
+                transfer_characteristics,
+                matrix_coefficients,
+                video_full_range: full_range != 0,
+            }
+        });
+        let opts = rune_codecs::png::EncodeOptions {
+            srgb: cicp.is_none().then_some(rune_codecs::png::SrgbIntent::Perceptual),
+            cicp,
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        let bytes = rune_codecs::png::encode_rgba16_with_options(width, height, &be, &opts)
+            .map_err(std::io::Error::other)?;
+        std::fs::write(path, bytes)
     }
-    #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+    #[cfg(not(feature = "png"))]
     {
-        let _ = (path, width, height, rgba64le, is_hdr);
+        let _ = (path, width, height, rgba64le, color);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "write_png_rgba16le is unsupported on wasm32 without the `png` feature",
+            "write_png_rgba16le requires rune's `png` feature",
         ))
     }
 }

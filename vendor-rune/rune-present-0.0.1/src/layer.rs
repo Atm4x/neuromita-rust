@@ -1,6 +1,8 @@
 //! Internal retained layer representation, snapshot track carryover, and per-layer old+new ink
 //! damage classification.
 
+use std::sync::Arc;
+
 use rune_motion::Vec2;
 
 use super::frame::{DamageReason, DamageRect};
@@ -34,8 +36,9 @@ pub(crate) struct RetainedLayer {
     pub(crate) pinned_translation: Vec2,
     pub(crate) pinned_scroll: Vec2,
     pub(crate) scroll: Option<ScrollTrack>,
-    pub(crate) hit_regions: Vec<HitRegion>,
-    pub(crate) resource_fences: Vec<ResourceFence>,
+    pub(crate) hit_regions: Arc<[HitRegion]>,
+    pub(crate) resource_fences: Arc<[ResourceFence]>,
+    pub(crate) prev_visual: Option<PrevLayerVisual>,
 }
 
 impl RetainedLayer {
@@ -64,7 +67,8 @@ impl RetainedLayer {
             pinned_scroll,
             scroll,
             hit_regions: desc.hit_regions,
-            resource_fences: dedup_fences(&desc.resource_fences),
+            resource_fences: dedup_fences(desc.resource_fences),
+            prev_visual: None,
         }
     }
 
@@ -176,7 +180,8 @@ impl RetainedLayer {
             pinned_scroll,
             scroll,
             hit_regions: desc.hit_regions,
-            resource_fences: dedup_fences(&desc.resource_fences),
+            resource_fences: dedup_fences(desc.resource_fences),
+            prev_visual: None,
         };
         (layer, report, clamped)
     }
@@ -219,22 +224,22 @@ impl RetainedLayer {
             force_isolated: self.force_isolated,
             pinned_for_composition: self.pinned_for_composition,
             scroll,
-            hit_regions: self.hit_regions.clone(),
-            resource_fences: self.resource_fences.clone(),
+            hit_regions: Arc::clone(&self.hit_regions),
+            resource_fences: Arc::clone(&self.resource_fences),
             traits: LayerTraits::SUPPORTED_2D,
         }
     }
 
     pub(crate) fn approx_heap_bytes(&self) -> usize {
-        self.hit_regions.capacity() * core::mem::size_of::<HitRegion>()
-            + self.resource_fences.capacity() * core::mem::size_of::<ResourceFence>()
+        self.hit_regions.len() * core::mem::size_of::<HitRegion>()
+            + self.resource_fences.len() * core::mem::size_of::<ResourceFence>()
     }
 }
 
 /// Previous-frame visual fingerprint used for exact old+new incremental damage rects.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PrevLayerVisual {
-    pub(crate) order: usize,
+    pub(crate) order: u32,
     pub(crate) generation: TargetGeneration,
     pub(crate) content_rev: u64,
     pub(crate) screen_bounds: PresentRect,
@@ -243,6 +248,9 @@ pub(crate) struct PrevLayerVisual {
     pub(crate) opacity: f32,
     pub(crate) compositing: CompositingMode,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<PrevLayerVisual>() <= 72);
 
 /// Emits incremental dirty rectangles (uncovered previous ink + new ink) for one layer.
 pub(crate) fn push_layer_damage(
@@ -303,7 +311,8 @@ pub(crate) fn build_hit_order(
     samples: &[super::frame::LayerSample],
     viewport: PresentRect,
 ) -> Vec<super::frame::HitEntry> {
-    let mut hit_order = Vec::new();
+    let cap: usize = layers.iter().map(|l| l.hit_regions.len()).sum();
+    let mut hit_order = Vec::with_capacity(cap);
     for (idx, layer) in layers.iter().enumerate().rev() {
         let sample = &samples[idx];
         let Some(clip) = sample.visible_bounds.and_then(|c| c.intersect(viewport)) else {
@@ -313,7 +322,7 @@ pub(crate) fn build_hit_order(
             sample.screen_bounds.x - sample.snapped_scroll_offset.x,
             sample.screen_bounds.y - sample.snapped_scroll_offset.y,
         );
-        for region in layer.hit_regions.iter().rev() {
+        for (local_idx, region) in layer.hit_regions.iter().enumerate().rev() {
             if !region.pointer_events || (sample.opacity <= 0.0 && !region.hit_test_invisible) {
                 continue;
             }
@@ -333,6 +342,7 @@ pub(crate) fn build_hit_order(
                 local_origin: screen_rect.origin(),
                 target_generation: region.generation,
                 layer_generation: layer.generation,
+                local_idx: local_idx as u32,
                 hit_test_invisible: region.hit_test_invisible,
             });
         }
@@ -344,15 +354,14 @@ pub(crate) fn build_hit_order(
 pub(crate) fn scene_heap_bytes(
     layers: &Vec<RetainedLayer>,
     index_cap: usize,
-    visuals_cap: usize,
+    removed_visuals_cap: usize,
     targets_bytes: usize,
 ) -> usize {
     let layers_bytes: usize = layers.iter().map(RetainedLayer::approx_heap_bytes).sum();
     layers.capacity() * core::mem::size_of::<RetainedLayer>()
         + layers_bytes
         + index_cap * (core::mem::size_of::<RetainedLayerId>() + core::mem::size_of::<usize>())
-        + visuals_cap
-            * (core::mem::size_of::<RetainedLayerId>() + core::mem::size_of::<PrevLayerVisual>())
+        + removed_visuals_cap * core::mem::size_of::<(RetainedLayerId, PrevLayerVisual)>()
         + targets_bytes
 }
 

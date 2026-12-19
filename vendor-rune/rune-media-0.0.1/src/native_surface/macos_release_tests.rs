@@ -20,31 +20,28 @@ fn bgra_solid(width: u32, height: u32, bgra: [u8; 4]) -> ByteFrame {
 }
 
 fn create_iosurface_cv(width: usize, height: usize, pixel_format: u32) -> CFRetained<CVPixelBuffer> {
-    let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+    // SAFETY: empty key/value slices contain no invalid CoreFoundation pointers.
+    let empty = unsafe { CFDictionary::from_pairs(&[], &[]) };
+    let metal = CFBoolean::from_bool(true);
     // SAFETY: `kCVPixelBufferIOSurfacePropertiesKey` and `kCVPixelBufferMetalCompatibilityKey`
-    // are immutable static `CFString` constants.
+    // are immutable static `CFStringRef` constants; `empty` and `metal` are live CF objects.
     let attrs = unsafe {
-        CFDictionary::<CFString, CFType>::from_slices(
-            &[kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey],
-            &[AsRef::<CFType>::as_ref(&*empty), CFBoolean::new(true).as_ref()],
+        CFDictionary::from_pairs(
+            &[kCVPixelBufferIOSurfacePropertiesKey.cast(), kCVPixelBufferMetalCompatibilityKey.cast()],
+            &[empty.as_type_ref(), metal.as_type_ref()],
         )
     };
-    let mut raw = null_mut();
-    // SAFETY: `width`, `height`, and `attrs` are valid, and `raw` is a valid aligned out-pointer.
-    let status = unsafe {
-        CVPixelBufferCreate(None, width, height, pixel_format, Some(attrs.as_opaque()), NonNull::from(&mut raw))
-    };
-    assert_eq!(status, 0, "CVPixelBufferCreate({pixel_format:#x}) failed with {status}");
-    // SAFETY: `CVPixelBufferCreate` returned 0 and transferred ownership of a retained `CVPixelBuffer`.
-    unsafe { CFRetained::from_raw(NonNull::new(raw).expect("non-null CVPixelBuffer")) }
+    // SAFETY: `width`, `height`, and `attrs` are valid CoreVideo pixel-buffer attributes.
+    unsafe { CVPixelBuffer::create(width, height, pixel_format, Some(&attrs)) }
+        .unwrap_or_else(|status| panic!("CVPixelBufferCreate({pixel_format:#x}) failed with {status}"))
 }
 
 fn fill_bgra_cv(cv: &CVPixelBuffer, width: usize, height: usize, bgra: [u8; 4]) {
     // SAFETY: caller ensures `cv` is no longer read by any GPU submission before locking for CPU write.
     unsafe {
-        assert_eq!(CVPixelBufferLockBaseAddress(cv, CVPixelBufferLockFlags(0)), 0, "lock BGRA CVPixelBuffer");
-        let ptr = CVPixelBufferGetBaseAddress(cv).cast::<u8>();
-        let stride = CVPixelBufferGetBytesPerRow(cv);
+        assert_eq!(cv.lock_base_address(CVPixelBufferLockFlags(0)), 0, "lock BGRA CVPixelBuffer");
+        let ptr = cv.base_address().cast::<u8>();
+        let stride = cv.bytes_per_row();
         assert!(!ptr.is_null() && stride >= width * 4, "invalid BGRA mapping: stride={stride}");
         for y in 0..height {
             let row = ptr.add(y * stride);
@@ -52,31 +49,32 @@ fn fill_bgra_cv(cv: &CVPixelBuffer, width: usize, height: usize, bgra: [u8; 4]) 
                 std::ptr::copy_nonoverlapping(bgra.as_ptr(), row.add(x * 4), 4);
             }
         }
-        CVPixelBufferUnlockBaseAddress(cv, CVPixelBufferLockFlags(0));
+        let _ = cv.unlock_base_address(CVPixelBufferLockFlags(0));
     }
 }
 
 fn begin_clear_pass<'e>(
-    encoder: &'e mut wgpu::CommandEncoder,
-    view: &wgpu::TextureView,
-    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
-) -> wgpu::RenderPass<'e> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+    encoder: &'e mut rune_gpu::CommandEncoder,
+    view: &rune_gpu::TextureView,
+    timestamp_writes: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
+) -> rune_gpu::RenderPass<'e> {
+    encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
             view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
         })],
         timestamp_writes,
         ..Default::default()
     })
 }
 
-fn encode_sample_texture(device: &wgpu::Device, texture: &wgpu::Texture, target: &Offscreen) -> wgpu::CommandEncoder {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+fn encode_sample_texture(device: &rune_gpu::Device, texture: &rune_gpu::Texture, target: &Offscreen) -> rune_gpu::CommandEncoder {
+    crate::register_wgsl_compiler();
+    let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("release-sample-test"),
-        source: wgpu::ShaderSource::Wgsl(
+        source: rune_gpu::ShaderSource::Wgsl(
             r#"
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -95,23 +93,49 @@ fn fs() -> @location(0) vec4<f32> {
             .into(),
         ),
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("release-sample-test"),
-        layout: None,
-        vertex: wgpu::VertexState {
+        entries: &[
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+        label: Some("release-sample-test"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
+        label: Some("release-sample-test"),
+        layout: Some(&layout),
+        vertex: rune_gpu::VertexState {
             module: &shader,
             entry_point: Some("vs"),
             compilation_options: Default::default(),
             buffers: &[],
         },
-        fragment: Some(wgpu::FragmentState {
+        fragment: Some(rune_gpu::FragmentState {
             module: &shader,
             entry_point: Some("fs"),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
+            targets: &[Some(rune_gpu::ColorTargetState {
                 format: OFFSCREEN_FORMAT,
                 blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: rune_gpu::ColorWrites::ALL,
             })],
         }),
         primitive: Default::default(),
@@ -121,13 +145,13 @@ fn fs() -> @location(0) vec4<f32> {
         cache: None,
     });
     let view = texture.create_view(&Default::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor::default());
+    let bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
         label: Some("release-sample-test"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(&view) },
+            rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&sampler) },
         ],
     });
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -183,7 +207,7 @@ fn superseded_cleared_dropped_and_invalid_pixel_buffers_release_immediately() {
     let bad_released = Arc::new(AtomicBool::new(false));
     let bad_flag = bad_released.clone();
     // SAFETY: `bad_cv` is a live immutable `CVPixelBuffer` for this call.
-    let bad_pb = unsafe { PixelBuffer::from_raw(CFRetained::as_ptr(&bad_cv).as_ptr().cast()) }
+    let bad_pb = unsafe { PixelBuffer::from_raw(bad_cv.as_mut_ptr().cast()) }
         .unwrap()
         .on_release(move || bad_flag.store(true, Ordering::SeqCst));
     let surface = NativeSurface::new();
@@ -241,7 +265,7 @@ fn assert_rendered_release_after_gpu(gpu: Gpu) {
     drop(nv12);
     assert_eq!(seen_planes.load(Ordering::SeqCst), usize::MAX, "GPU plane owners must keep buffer live");
     drop(textures);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     assert_eq!(seen_planes.load(Ordering::SeqCst), 0, "all CVMetalTextures must drop before on_release");
 
     // Rendered BGRA (1 plane) and NV12 (2 planes) via SurfaceRenderer, including with FrameObserver.
@@ -311,7 +335,7 @@ fn assert_rendered_release_after_gpu(gpu: Gpu) {
     assert!(enc_rx.try_recv().is_err(), "encoded unsubmitted frame released too early");
     assert_eq!(renderer.live_planes(), 2);
     gpu.queue.submit([encoder.finish()]);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     gpu.wait(&enc_rx, WAIT_TIMEOUT).expect("released after plain submit + poll");
     assert_eq!(renderer.live_planes(), 0);
 
@@ -491,7 +515,7 @@ fn assert_three_surface_pool_recycles_cleanly(gpu: Gpu) {
         let rel_count = total_released.clone();
         let return_tx = pool_tx.clone();
         // SAFETY: `slots[slot_idx]` is live, just finished CPU fill, and stays immutable until `on_release` runs.
-        let pb = unsafe { PixelBuffer::from_raw(CFRetained::as_ptr(&slots[slot_idx]).as_ptr().cast()) }
+        let pb = unsafe { PixelBuffer::from_raw(slots[slot_idx].as_mut_ptr().cast()) }
             .unwrap()
             .on_release(move || {
                 assert!(!fired.swap(true, Ordering::SeqCst), "frame {seq} released twice");

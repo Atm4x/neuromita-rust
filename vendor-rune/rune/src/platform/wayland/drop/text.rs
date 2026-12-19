@@ -3,7 +3,7 @@
 //! Shares RFC 2045 charset parsing and plain-text alias rules with `clipboard::mime`:
 //! `text/plain;charset=utf-8` (0) > `UTF8_STRING` (1) > `text/plain` (2) > `TEXT` (3) > `STRING` (4).
 
-use crate::clipboard::mime;
+use rune_transfer::clipboard::mime;
 
 /// Hard upper bound on a single plain-text drop transfer (4 MiB, matching `MAX_PRIMARY_BYTES`).
 pub(crate) const MAX_TEXT_DROP_BYTES: usize = 4 * 1024 * 1024;
@@ -74,7 +74,17 @@ pub(crate) fn decode_drop_text(mut bytes: Vec<u8>, encoding: TextEncoding) -> Op
     let text = match encoding {
         TextEncoding::Utf8 => String::from_utf8(bytes)
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-        TextEncoding::Latin1 => bytes.into_iter().map(char::from).collect(),
+        TextEncoding::Latin1 => {
+            if bytes.is_ascii() {
+                String::from_utf8(bytes).unwrap_or_default()
+            } else {
+                let mut out = String::with_capacity(bytes.len());
+                for b in bytes {
+                    out.push(char::from(b));
+                }
+                out
+            }
+        }
     };
     (!text.is_empty()).then_some(text)
 }

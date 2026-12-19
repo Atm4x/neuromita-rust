@@ -110,6 +110,11 @@ pub struct PreparedNativeUpdate {
 }
 
 impl PreparedNativeUpdate {
+    pub(super) fn discard(mut self) -> Result<(), NativeInstallError> {
+        self.activator.take().expect("owned prepared transaction").discard_prepared()?;
+        Ok(())
+    }
+
     pub fn schedule(mut self) -> Result<u32, NativeInstallError> {
         schedule_activator(&self.activator.take().expect("owned prepared transaction"))
     }
@@ -296,6 +301,24 @@ mod tests {
         assert_eq!(make_activator().recover().unwrap(), RecoveryOutcome::NoTransaction);
         assert_eq!(fs::read(&stage).unwrap(), b"new app");
         assert_eq!(fs::read(data_dir.join("settings.json")).unwrap(), b"private settings");
+        use super::super::application::{ApplicationUpdater, ApplicationUpdateError};
+        let owner = ApplicationUpdater::new(data.clone(), "fixture".into(), CancellationToken::new());
+        let caller = CancellationToken::new();
+        let admission = owner.admit(&caller).unwrap();
+        let prepared = prepare_cached_candidate(&data, make_activator(), &asset, &token).await.unwrap();
+        let stale = owner.register_prepared(prepared, &caller, admission).unwrap();
+        assert!(matches!(owner.admit(&caller), Err(ApplicationUpdateError::Busy)));
+        owner.shutdown().await.unwrap();
+        assert_eq!(make_activator().recover().unwrap(), RecoveryOutcome::NoTransaction);
+        let replacement = ApplicationUpdater::new(data.clone(), "fixture".into(), CancellationToken::new());
+        let admission = replacement.admit(&caller).unwrap();
+        let prepared = prepare_cached_candidate(&data, make_activator(), &asset, &token).await.unwrap();
+        let fresh = replacement.register_prepared(prepared, &caller, admission).unwrap();
+        assert!(matches!(stale.schedule(), Err(ApplicationUpdateError::Stopped)));
+        assert_eq!(make_activator().recover().unwrap(), RecoveryOutcome::Prepared);
+        drop(fresh);
+        assert_eq!(make_activator().recover().unwrap(), RecoveryOutcome::NoTransaction);
+        assert_eq!(fs::read(scratch.0.join(target)).unwrap(), b"old app");
     }
 
     #[test]

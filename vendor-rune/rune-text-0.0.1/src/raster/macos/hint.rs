@@ -3,11 +3,7 @@
 //! point's y through a piecewise-linear transform that snaps the x-height ('o' top) and cap
 //! height ('X' top) to whole pixels. It runs after dilation and before flattening.
 
-use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::raw::TableProvider;
-use skrifa::string::StringId;
-use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
+use rune_font::{F2Dot14, FontRef, GlyphId, GlyphScratch, OutlineSink, name_id, tags};
 
 /// Unscaled font-unit metrics. `x_height` and `cap_height` are the bounding-box tops of 'o'
 /// and 'X', not the OS/2 fields; `max_y` is the font bounding box's top; `stem_height` is the
@@ -112,7 +108,7 @@ pub(crate) fn autohint(m: HintMetrics, ppem: f64, d: f64) -> Option<HintTransfor
 /// unhinted.
 struct MaxYPen(f64);
 
-impl OutlinePen for MaxYPen {
+impl OutlineSink for MaxYPen {
     fn move_to(&mut self, _x: f32, y: f32) { self.0 = self.0.max(y as f64); }
     fn line_to(&mut self, _x: f32, y: f32) { self.0 = self.0.max(y as f64); }
     fn quad_to(&mut self, _cx0: f32, cy0: f32, _x: f32, y: f32) { self.0 = self.0.max(cy0 as f64).max(y as f64); }
@@ -123,17 +119,26 @@ impl OutlinePen for MaxYPen {
 }
 
 pub(crate) fn truetype_metrics(font: &FontRef<'_>, coords: &[i16]) -> Option<HintMetrics> {
-    font.table_data(Tag::new(b"glyf"))?;
+    font.table_data(tags::GLYF)?;
     let head = font.head().ok()?;
-    let upem = head.units_per_em() as f64;
-    let max_y = head.y_max() as f64;
-    let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
-    let outlines = font.outline_glyphs();
-    let top = |name: (u16, &[u8])| {
+    let upem = head.units_per_em as f64;
+    let max_y = head.y_max as f64;
+    let mut stack_loc = [F2Dot14::ZERO; 16];
+    let heap_loc: Vec<F2Dot14>;
+    let location: &[F2Dot14] = if coords.len() <= stack_loc.len() {
+        for (dst, &src) in stack_loc.iter_mut().zip(coords) {
+            *dst = F2Dot14::from_raw(src);
+        }
+        &stack_loc[..coords.len()]
+    } else {
+        heap_loc = coords.iter().map(|&c| F2Dot14::from_raw(c)).collect();
+        &heap_loc
+    };
+    let mut scratch = GlyphScratch::new();
+    let mut top = |name: (u16, &[u8])| {
         let id = post_glyph(font, name)?;
-        let g = outlines.get(GlyphId::new(id as u32))?;
         let mut pen = MaxYPen(f64::NEG_INFINITY);
-        g.draw(DrawSettings::unhinted(Size::new(upem as f32), LocationRef::new(&location)), &mut pen).ok()?;
+        font.outline_glyph(GlyphId::new(id), location, &mut scratch, &mut pen).ok()?;
         Some(pen.0)
     };
     let x_height = top(O)?;
@@ -148,26 +153,36 @@ const X: (u16, &[u8]) = (59, b"X");
 /// The glyph the `post` table names `name`: format 1 keeps the standard order, format 2 indexes
 /// the standard names or its own Pascal strings after the index array. Format 3 names nothing.
 fn post_glyph(font: &FontRef<'_>, (standard, name): (u16, &[u8])) -> Option<u16> {
-    let post = font.table_data(Tag::new(b"post"))?;
-    let post = post.as_bytes();
+    let post = font.table_data(tags::POST)?;
     let u16_at = |at: usize| post.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     match post.get(0..4)? {
         [0, 1, 0, 0] => Some(standard),
         [0, 2, 0, 0] => {
             let count = u16_at(32)? as usize;
-            let indices = (0..count).map(|g| u16_at(34 + 2 * g)).collect::<Option<Vec<u16>>>()?;
-            if let Some(g) = indices.iter().position(|&i| i == standard) {
+            let index_end = 34usize.checked_add(count.checked_mul(2)?)?;
+            let index_bytes = post.get(34..index_end)?;
+            let indices = index_bytes.as_chunks::<2>().0;
+            if let Some(g) = indices.iter().position(|pair| u16::from_be_bytes(*pair) == standard) {
                 return Some(g as u16);
             }
             // The font's own names, in order, for indices from 258 up.
-            let mut at = 34 + 2 * count;
-            let mut own = Vec::new();
+            let mut at = index_end;
+            let mut k = 0usize;
+            let mut found_k = None;
             while let Some(&len) = post.get(at) {
-                own.push(post.get(at + 1..at + 1 + len as usize)?);
-                at += 1 + len as usize;
+                let next = at + 1 + len as usize;
+                let s = post.get(at + 1..next)?;
+                if found_k.is_none() && s == name {
+                    found_k = Some(k);
+                }
+                k += 1;
+                at = next;
             }
-            let k = own.iter().position(|n| *n == name)?;
-            indices.iter().position(|&i| i as usize == 258 + k).map(|g| g as u16)
+            let target = u16::try_from(258usize.checked_add(found_k?)?).ok()?;
+            indices
+                .iter()
+                .position(|pair| u16::from_be_bytes(*pair) == target)
+                .map(|g| g as u16)
         }
         _ => None,
     }
@@ -177,8 +192,19 @@ fn post_glyph(font: &FontRef<'_>, (standard, name): (u16, &[u8])) -> Option<u16>
 /// isn't in any SFNT table (`post`, `OS/2` or `cvt `), so these are the values
 /// macOS 15.3 reports for the faces measured; other TrueType faces, Inter among them, report 0.
 fn descriptor_stem_height(font: &FontRef<'_>) -> f64 {
-    let name = font.localized_strings(StringId::POSTSCRIPT_NAME).next().map(|s| s.chars().collect::<String>()).unwrap_or_default();
+    let Ok(name) = font.name() else {
+        return 0.0;
+    };
+    let Some(ps) = name.localized_strings(name_id::POSTSCRIPT_NAME).next() else {
+        return 0.0;
+    };
     // SF Pro (SFNS.ttf) at every weight and optical size tried, and Helvetica Regular. iOS's
     // file names the same design `.SFUI-...`; its stemH is unmeasured, so it reports 0 here.
-    if name.starts_with(".SFNS") { 79.0 } else if name == "Helvetica" { 85.0 } else { 0.0 }
+    if ps.chars().take(5).eq(".SFNS".chars()) {
+        79.0
+    } else if ps.chars().eq("Helvetica".chars()) {
+        85.0
+    } else {
+        0.0
+    }
 }

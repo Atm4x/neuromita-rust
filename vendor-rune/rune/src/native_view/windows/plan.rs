@@ -5,10 +5,11 @@
 //! Kept platform-independent so every calculation and state transition runs under deterministic
 //! unit tests on all targets.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 
 use super::super::focus::FocusDir;
-use super::super::{NativeViewDraw, NativeViewId, dedup_last_indices};
+use super::super::{NativeViewDraw, NativeViewId, NativeViewPlacement, dedup_last_indices};
 
 /// Safe coordinate clamp in physical pixels (`±1,000,000 px`), well above any virtual desktop
 /// while preventing `f32 -> i32` saturation or subtraction overflow in Win32 `RECT` arithmetic.
@@ -122,31 +123,110 @@ pub(crate) fn round_region_spec(
     })
 }
 
-/// Last-applied Win32 physical-pixel properties for one visible hosted native view slot.
+/// One occluding cutout rectangle in `clip_hwnd`-local physical pixels for
+/// `CombineRgn(base, base, hole, RGN_DIFF)`.
+///
+/// Coordinates may extend outside `[0, 0, clip_w, clip_h]` because `CombineRgn` clips `hole`
+/// against `base` automatically, preserving rounded corners when an overlay straddles the edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WinCutout {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+    /// Clamped corner ellipse diameter (`2 * min_radius`) in physical pixels when every corner has
+    /// a positive radius, or `0` for rectangular `CreateRectRgn`.
+    pub(crate) ellipse: i32,
+}
+
+/// Target `SetWindowRgn` cutout specification for `clip_hwnd` in physical pixels, or `None` when
+/// unoccluded (restoring the full rectangular window region).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WinClipRegion {
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) cutouts: Vec<WinCutout>,
+}
+
+/// Converts physical-pixel [`crate::Occluder`]s into `clip_hwnd`-local [`WinCutout`]s that
+/// intersect `[0, 0, clip_rect.w, clip_rect.h]`.
+pub(crate) fn win_cutouts_from_draw(
+    clip_rect: PhysicalRect,
+    occluders: &[crate::Occluder],
+) -> Vec<WinCutout> {
+    if clip_rect.is_empty() || occluders.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(occluders.len());
+    for occ in occluders {
+        if !occ.rect.iter().all(|v| v.is_finite()) || occ.rect[2] <= 0.0 || occ.rect[3] <= 0.0 {
+            continue;
+        }
+        let r = edge_rounded_rect(occ.rect);
+        if r.is_empty() {
+            continue;
+        }
+        let left = r.x.saturating_sub(clip_rect.x);
+        let top = r.y.saturating_sub(clip_rect.y);
+        let right = left.saturating_add(r.w);
+        let bottom = top.saturating_add(r.h);
+        if right <= 0 || bottom <= 0 || left >= clip_rect.w || top >= clip_rect.h {
+            continue;
+        }
+        let min_r = occ
+            .radii
+            .iter()
+            .copied()
+            .map(|v| if v.is_finite() { v.abs() } else { 0.0 })
+            .fold(f32::INFINITY, f32::min);
+        let short_side = r.w.min(r.h);
+        let ellipse = if min_r.is_finite() && min_r > 0.0 && short_side > 0 {
+            (min_r * 2.0).round().clamp(0.0, short_side as f32) as i32
+        } else {
+            0
+        };
+        out.push(WinCutout { left, top, right, bottom, ellipse });
+    }
+    out
+}
+
+/// Last-applied Win32 physical-pixel properties for one visible hosted native view slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WinAppliedState {
     pub(crate) view_id: NativeViewId,
     pub(crate) clip_rect: PhysicalRect,
     pub(crate) inner_rect: PhysicalRect,
     pub(crate) region: Option<RoundRegionSpec>,
+    pub(crate) clip_region: Option<WinClipRegion>,
     pub(crate) hit_enabled: bool,
 }
 
 impl WinAppliedState {
-    /// Converts a physical-pixel [`NativeViewDraw`] into its Win32 target state, returning `None`
-    /// if rounding collapses either the clip or inner rectangle to zero area.
+    /// Converts a physical-pixel [`NativeViewDraw`] into its Win32 `HWND` target state, returning
+    /// `None` for [`NativeViewPlacement::Under`] draws (which host via DirectComposition) or if
+    /// rounding collapses either the clip or inner rectangle to zero area.
     #[inline]
     pub(crate) fn from_draw(draw: &NativeViewDraw) -> Option<Self> {
+        if draw.placement != NativeViewPlacement::Above {
+            return None;
+        }
         let (clip_rect, inner_rect) = clip_and_inner_physical(draw.rect, draw.clip);
         if clip_rect.is_empty() || inner_rect.is_empty() {
             return None;
         }
         let region = round_region_spec(inner_rect.w, inner_rect.h, draw.radius);
+        let cutouts = win_cutouts_from_draw(clip_rect, &draw.occluders);
+        let clip_region = (!cutouts.is_empty()).then_some(WinClipRegion {
+            width: clip_rect.w,
+            height: clip_rect.h,
+            cutouts,
+        });
         Some(Self {
             view_id: draw.view_id,
             clip_rect,
             inner_rect,
             region,
+            clip_region,
             hit_enabled: !draw.inert,
         })
     }
@@ -159,6 +239,7 @@ pub(crate) struct SlotDiff {
     pub(crate) clip_changed: bool,
     pub(crate) inner_changed: bool,
     pub(crate) region_changed: bool,
+    pub(crate) clip_region_changed: bool,
     pub(crate) hit_changed: bool,
     pub(crate) went_inert: bool,
 }
@@ -167,13 +248,14 @@ impl SlotDiff {
     /// Computes which Win32 properties changed between `prev` (`None` when hidden/unattached) and
     /// `next`.
     #[inline]
-    pub(crate) fn compute(prev: Option<WinAppliedState>, next: WinAppliedState) -> Self {
+    pub(crate) fn compute(prev: Option<&WinAppliedState>, next: &WinAppliedState) -> Self {
         match prev {
             None => Self {
                 newly_shown: true,
                 clip_changed: true,
                 inner_changed: true,
                 region_changed: true,
+                clip_region_changed: true,
                 hit_changed: true,
                 went_inert: false,
             },
@@ -182,6 +264,7 @@ impl SlotDiff {
                 clip_changed: p.clip_rect != next.clip_rect,
                 inner_changed: p.inner_rect != next.inner_rect,
                 region_changed: p.region != next.region,
+                clip_region_changed: p.clip_region != next.clip_region,
                 hit_changed: p.hit_enabled != next.hit_enabled,
                 went_inert: p.hit_enabled && !next.hit_enabled,
             },
@@ -208,7 +291,7 @@ pub(crate) fn shown_matches_win_draws(
 
 /// Logical visibility/property transition computed by [`plan_visibility_step`].
 #[cfg_attr(not(test), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SlotTransition {
     Show(WinAppliedState),
     Update { prev: WinAppliedState, next: WinAppliedState, diff: SlotDiff },
@@ -216,8 +299,8 @@ pub(crate) enum SlotTransition {
 }
 
 /// Computes the next visible slot list and ordered transitions (`Show` / `Update` / `Hide`) for a
-/// frame's deduplicated draws. Used directly by unit tests to verify unmount, modal cover, and
-/// `El::inert` transitions deterministically across all platforms.
+/// frame's deduplicated draws. Used directly by unit tests to verify unmount, modal cover,
+/// non-modal overlay occlusion, and `El::inert` transitions deterministically across all platforms.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn plan_visibility_step(
     prev_visible: &[WinAppliedState],
@@ -231,13 +314,22 @@ pub(crate) fn plan_visibility_step(
         let Some(next) = WinAppliedState::from_draw(&draws[idx]) else {
             continue;
         };
-        if let Some(prev) = prev_visible.iter().copied().find(|p| p.view_id == next.view_id) {
-            let diff = SlotDiff::compute(Some(prev), next);
-            if diff.clip_changed || diff.inner_changed || diff.region_changed || diff.hit_changed {
-                transitions.push(SlotTransition::Update { prev, next, diff });
+        if let Some(prev) = prev_visible.iter().find(|p| p.view_id == next.view_id) {
+            let diff = SlotDiff::compute(Some(prev), &next);
+            if diff.clip_changed
+                || diff.inner_changed
+                || diff.region_changed
+                || diff.clip_region_changed
+                || diff.hit_changed
+            {
+                transitions.push(SlotTransition::Update {
+                    prev: prev.clone(),
+                    next: next.clone(),
+                    diff,
+                });
             }
         } else {
-            transitions.push(SlotTransition::Show(next));
+            transitions.push(SlotTransition::Show(next.clone()));
         }
         next_visible.push(next);
     }
@@ -314,4 +406,117 @@ pub(crate) const fn classify_tab_key(
         return None;
     }
     Some(FocusDir::from_back(shift))
+}
+
+/// Target DirectComposition visual geometry and styling for one visible
+/// [`NativeViewPlacement::Under`] slot, in window physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DcompUnderState {
+    pub(crate) view_id: NativeViewId,
+    /// Outer clipping visual origin `[x, y]` in window physical pixels.
+    pub(crate) clip_origin: [f32; 2],
+    /// Outer clipping rectangle size `[w, h]` in physical pixels.
+    pub(crate) clip_size: [f32; 2],
+    /// Inner container visual offset `[rect.x - clip.x, rect.y - clip.y]` relative to the outer
+    /// clipping visual so scroll/ancestor clips never resize or shift hosted content.
+    pub(crate) inner_offset: [f32; 2],
+    /// Full unclipped inner container size `[rect.w, rect.h]` in physical pixels.
+    pub(crate) inner_size: [f32; 2],
+    /// Clamped corner radius in physical pixels (`0.0` for square corners).
+    pub(crate) radius: f32,
+    /// Effective opacity in `0.0..=1.0`.
+    pub(crate) opacity: f32,
+}
+
+impl DcompUnderState {
+    /// Converts one physical-pixel [`NativeViewDraw`] into its DirectComposition under-visual
+    /// target state, returning `None` for `Above` draws, non-finite coordinates, zero-area
+    /// boxes, or dimmed-out opacity (`<= 0.001`).
+    #[inline]
+    pub(crate) fn from_draw(draw: &NativeViewDraw) -> Option<Self> {
+        if draw.placement != NativeViewPlacement::Under {
+            return None;
+        }
+        if !draw.rect.iter().all(|v| v.is_finite()) || !draw.opacity.is_finite() {
+            return None;
+        }
+        let opacity = draw.opacity.clamp(0.0, 1.0);
+        if opacity <= 0.001 {
+            return None;
+        }
+        let rx = sanitize_px(draw.rect[0]);
+        let ry = sanitize_px(draw.rect[1]);
+        let rw = sanitize_px(draw.rect[2]).max(0.0);
+        let rh = sanitize_px(draw.rect[3]).max(0.0);
+        if rw <= 0.0 || rh <= 0.0 {
+            return None;
+        }
+        let (cx, cy, cw, ch) = match draw.clip {
+            Some(c) => {
+                if !c.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                (
+                    sanitize_px(c[0]),
+                    sanitize_px(c[1]),
+                    sanitize_px(c[2]).max(0.0),
+                    sanitize_px(c[3]).max(0.0),
+                )
+            }
+            None => (rx, ry, rw, rh),
+        };
+        if cw <= 0.0 || ch <= 0.0 {
+            return None;
+        }
+        let max_radius = 0.5 * rw.min(rh);
+        let radius = if draw.radius.is_finite() && draw.radius > 0.0 {
+            draw.radius.min(max_radius)
+        } else {
+            0.0
+        };
+        Some(Self {
+            view_id: draw.view_id,
+            clip_origin: [cx, cy],
+            clip_size: [cw, ch],
+            inner_offset: [rx - cx, ry - cy],
+            inner_size: [rw, rh],
+            radius,
+            opacity,
+        })
+    }
+}
+
+/// Whether `opacity` requires an `IDCompositionEffectGroup` on the outer clipping visual.
+#[inline]
+pub(crate) fn dcomp_needs_opacity_effect(opacity: f32) -> bool {
+    opacity < 0.999
+}
+
+/// Builds the deduplicated back-to-front DirectComposition under-visual plan from a frame's
+/// native view draws (last draw wins per [`NativeViewId`], preserving painter's Z-order).
+pub(crate) fn dcomp_under_plan_from_draws(draws: &[NativeViewDraw]) -> Vec<DcompUnderState> {
+    dedup_last_indices(draws)
+        .into_iter()
+        .filter_map(|idx| DcompUnderState::from_draw(&draws[idx]))
+        .collect()
+}
+
+/// Decides whether resizing a direct child `HWND` should pass `SWP_ASYNCWINDOWPOS`.
+///
+/// Returns `None` when `GetWindowThreadProcessId` could not resolve a live owning thread and
+/// process (`child_tid == 0 || child_pid == 0`), `Some(false)` for same-process children (keeping
+/// in-process child resizes synchronous and tear-free), and `Some(true)` for child `HWND`s owned
+/// by another process so `SetWindowPos` posts the resize asynchronously when the foreign thread
+/// runs on an unattached input queue (avoiding synchronous cross-process `SendMessage` stalls,
+/// though Win32 input-queue attachment can still synchronize the two threads).
+#[inline]
+pub(crate) const fn child_resize_uses_async_pos(
+    current_pid: u32,
+    child_tid: u32,
+    child_pid: u32,
+) -> Option<bool> {
+    if child_tid == 0 || child_pid == 0 {
+        return None;
+    }
+    Some(child_pid != current_pid)
 }

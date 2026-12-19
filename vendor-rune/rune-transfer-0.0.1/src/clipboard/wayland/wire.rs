@@ -6,14 +6,16 @@
 //! providers on `send`, fires `ClipboardOffer::on_lost` immediately on `cancelled`, enumerates
 //! advertised MIME types, and reads any MIME type with bounded non-blocking pipe I/O.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use wayland_client::globals::{GlobalList, registry_queue_init};
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
+use rune_core::fx::FxHashMap;
+use rune_wayland::globals::{GlobalList, registry_queue_init};
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::{Connection, EventQueue, Proxy, QueueHandle};
 
 use super::super::native::SelectionOwnership;
 use super::super::offer::{
@@ -21,7 +23,7 @@ use super::super::offer::{
 };
 use super::protocol::{
     DataControlDevice, DataControlHandler, DataControlManager, DataControlOffer, DataControlSource,
-    bind_seats, impl_data_control_dispatch, poll_queue,
+    bind_seats, impl_data_control_dispatch, poll_queue, roundtrip_bounded,
 };
 use crate::pipe::unix::{
     CancelToken, DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded, make_pipe,
@@ -58,26 +60,25 @@ impl ActiveWriter {
 /// Tracks clipboard and primary-selection offers per seat, returning offers to destroy only
 /// once no seat references them in either slot.
 pub(super) struct OfferTable<O> {
-    seats: HashMap<u32, (Option<u32>, Option<u32>)>,
+    seats: FxHashMap<u32, (Option<u32>, Option<u32>)>,
     seat_order: Vec<u32>,
-    offers: HashMap<u32, (O, Vec<String>)>,
+    offers: FxHashMap<u32, (O, Vec<String>)>,
 }
 
 impl<O> OfferTable<O> {
     pub(super) fn new() -> Self {
         Self {
-            seats: HashMap::new(),
+            seats: FxHashMap::default(),
             seat_order: Vec::new(),
-            offers: HashMap::new(),
+            offers: FxHashMap::default(),
         }
     }
 
     pub(super) fn add_seat(&mut self, seat_id: u32) {
-        if self.seats.contains_key(&seat_id) {
-            return;
+        if let Entry::Vacant(entry) = self.seats.entry(seat_id) {
+            entry.insert((None, None));
+            self.seat_order.push(seat_id);
         }
-        self.seats.insert(seat_id, (None, None));
-        self.seat_order.push(seat_id);
     }
 
     fn referenced(&self, pid: u32) -> bool {
@@ -167,19 +168,21 @@ impl<O> OfferTable<O> {
 struct SeatEntry {
     seat: WlSeat,
     device: DataControlDevice,
+    primary_supported: bool,
 }
 
 struct OwnedSelection {
     offer: ClipboardOffer,
     secret: bool,
-    sources: HashMap<u64, DataControlSource>,
+    sources: FxHashMap<u64, DataControlSource>,
 }
 
 pub(super) struct WlState {
     manager: DataControlManager,
-    seats: HashMap<u32, SeatEntry>,
+    seats: FxHashMap<u32, SeatEntry>,
     table: OfferTable<DataControlOffer>,
     owned: Option<OwnedSelection>,
+    owned_primary: Option<OwnedSelection>,
     next_source_id: u64,
     writers: Vec<ActiveWriter>,
     ownership: Arc<SelectionOwnership>,
@@ -194,9 +197,10 @@ impl WlState {
     ) -> Self {
         Self {
             manager,
-            seats: HashMap::new(),
+            seats: FxHashMap::default(),
             table: OfferTable::new(),
             owned: None,
+            owned_primary: None,
             next_source_id: 1,
             writers: Vec::new(),
             ownership,
@@ -204,9 +208,29 @@ impl WlState {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn supports_primary_selection(&self) -> bool {
+        self.seats.values().any(|entry| entry.primary_supported)
+    }
+
+    fn owned_slot(&self, kind: SelectionKind) -> &Option<OwnedSelection> {
+        match kind {
+            SelectionKind::Clipboard => &self.owned,
+            SelectionKind::Primary => &self.owned_primary,
+        }
+    }
+
+    fn owned_slot_mut(&mut self, kind: SelectionKind) -> &mut Option<OwnedSelection> {
+        match kind {
+            SelectionKind::Clipboard => &mut self.owned,
+            SelectionKind::Primary => &mut self.owned_primary,
+        }
+    }
+
     fn sync_ownership(&self) {
-        self.ownership
-            .set_active(self.owned.is_some() || !self.writers.is_empty());
+        self.ownership.set_active(
+            self.owned.is_some() || self.owned_primary.is_some() || !self.writers.is_empty(),
+        );
     }
 
     fn reap_writers(&mut self) {
@@ -223,8 +247,8 @@ impl WlState {
         self.sync_ownership();
     }
 
-    fn drop_owned(&mut self, fire_lost: bool) {
-        if let Some(owned) = self.owned.take() {
+    fn drop_owned(&mut self, kind: SelectionKind, fire_lost: bool) {
+        if let Some(owned) = self.owned_slot_mut(kind).take() {
             for (_, src) in owned.sources {
                 src.destroy();
             }
@@ -237,39 +261,59 @@ impl WlState {
 
     fn write_offer(
         &mut self,
+        kind: SelectionKind,
         offer: ClipboardOffer,
         secret: bool,
         qh: &QueueHandle<Self>,
     ) -> Result<(), String> {
         self.reap_writers();
-        self.drop_owned(true);
+        self.drop_owned(kind, true);
         if self.table.seat_order.is_empty() {
             offer.fire_lost();
             return Err("no Wayland seats available".into());
         }
-        let mut sources = HashMap::new();
+        let mut sources =
+            FxHashMap::with_capacity_and_hasher(self.table.seat_order.len(), Default::default());
         let mimes = offer.format_names();
+        // Loop-invariant: scan the formats for the password hint once, not once per seat.
+        let add_hint = secret && !mimes.iter().any(|m| m == MIME_PASSWORD_HINT);
         for &seat_id in &self.table.seat_order {
             let Some(entry) = self.seats.get(&seat_id) else {
                 continue;
             };
+            if kind == SelectionKind::Primary && !entry.primary_supported {
+                continue;
+            }
             let sid = self.next_source_id;
             self.next_source_id = self.next_source_id.wrapping_add(1).max(1);
             let source = self.manager.create_source(qh, sid);
             for mime in &mimes {
                 source.offer(mime.clone());
             }
-            if secret && !mimes.iter().any(|m| m == MIME_PASSWORD_HINT) {
+            if add_hint {
                 source.offer(MIME_PASSWORD_HINT.to_owned());
             }
-            entry.device.set_selection(Some(&source));
+            match kind {
+                SelectionKind::Clipboard => entry.device.set_selection(Some(&source)),
+                SelectionKind::Primary => {
+                    if !entry.device.set_primary_selection(Some(&source)) {
+                        source.destroy();
+                        continue;
+                    }
+                }
+            }
             sources.insert(sid, source);
         }
         if sources.is_empty() {
             offer.fire_lost();
-            return Err("no Wayland data-control devices available".into());
+            return Err(match kind {
+                SelectionKind::Clipboard => "no Wayland data-control devices available".into(),
+                SelectionKind::Primary => {
+                    "Wayland primary selection is not supported by data-control".into()
+                }
+            });
         }
-        self.owned = Some(OwnedSelection {
+        *self.owned_slot_mut(kind) = Some(OwnedSelection {
             offer,
             secret,
             sources,
@@ -279,7 +323,7 @@ impl WlState {
     }
 
     fn clear(&mut self) {
-        self.drop_owned(true);
+        self.drop_owned(SelectionKind::Clipboard, true);
         for &seat_id in &self.table.seat_order {
             if let Some(entry) = self.seats.get(&seat_id) {
                 entry.device.set_selection(None);
@@ -295,7 +339,8 @@ impl WlState {
         for writer in self.writers.drain(..) {
             writer.cancel_and_join();
         }
-        self.drop_owned(false);
+        self.drop_owned(SelectionKind::Clipboard, false);
+        self.drop_owned(SelectionKind::Primary, false);
         for offer in self.table.drain_offers() {
             offer.destroy();
         }
@@ -311,11 +356,15 @@ impl WlState {
 
 impl DataControlHandler for WlState {
     fn add_seat(&mut self, seat_id: u32, seat: WlSeat, qh: &QueueHandle<Self>) {
-        if self.seats.contains_key(&seat_id) {
+        let Entry::Vacant(entry) = self.seats.entry(seat_id) else {
             return;
-        }
+        };
         let device = self.manager.get_device(&seat, qh, seat_id);
-        self.seats.insert(seat_id, SeatEntry { seat, device });
+        entry.insert(SeatEntry {
+            seat,
+            device,
+            primary_supported: false,
+        });
         self.table.add_seat(seat_id);
     }
 
@@ -340,6 +389,12 @@ impl DataControlHandler for WlState {
     }
 
     fn on_selection(&mut self, seat_id: u32, kind: SelectionKind, offer: Option<DataControlOffer>) {
+        if kind == SelectionKind::Primary
+            && let Some(seat) = self.seats.get_mut(&seat_id)
+            && seat.device.supports_primary_selection()
+        {
+            seat.primary_supported = true;
+        }
         let entry = offer.map(|o| (o.protocol_id(), o));
         for old in self.table.set_seat_offer(seat_id, kind, entry) {
             old.destroy();
@@ -353,12 +408,13 @@ impl DataControlHandler for WlState {
     fn on_source_send(&mut self, source_id: u64, mime_type: String, fd: OwnedFd) {
         self.reap_writers();
         let bytes = {
-            let Some(owned) = &self.owned else {
+            let Some(owned) = [&self.owned, &self.owned_primary]
+                .into_iter()
+                .flatten()
+                .find(|owned| owned.sources.contains_key(&source_id))
+            else {
                 return;
             };
-            if !owned.sources.contains_key(&source_id) {
-                return;
-            }
             if mime_type == MIME_PASSWORD_HINT && owned.secret {
                 Some(b"secret".to_vec())
             } else {
@@ -399,16 +455,20 @@ impl DataControlHandler for WlState {
     }
 
     fn on_source_cancelled(&mut self, source_id: u64) {
-        let lost_all = if let Some(owned) = &mut self.owned {
-            if let Some(src) = owned.sources.remove(&source_id) {
-                src.destroy();
+        for kind in [SelectionKind::Clipboard, SelectionKind::Primary] {
+            let lost_all = if let Some(owned) = self.owned_slot_mut(kind) {
+                if let Some(src) = owned.sources.remove(&source_id) {
+                    src.destroy();
+                    owned.sources.is_empty()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if lost_all {
+                self.drop_owned(kind, true);
             }
-            owned.sources.is_empty()
-        } else {
-            false
-        };
-        if lost_all {
-            self.drop_owned(true);
         }
     }
 }
@@ -417,8 +477,10 @@ impl_data_control_dispatch!(WlState);
 
 pub(super) enum Cmd {
     WriteOffer {
+        kind: SelectionKind,
         offer: ClipboardOffer,
         secret: bool,
+        cancelled: Arc<AtomicBool>,
         reply: mpsc::Sender<Result<(), String>>,
     },
     AvailableFormats {
@@ -454,23 +516,28 @@ pub(super) fn connect_data_control_on(
     let manager = DataControlManager::bind(&globals, &qh)?;
     let mut state = WlState::new(manager, ownership, loop_wake);
     bind_seats(&globals, &mut state, &qh);
-    queue.roundtrip(&mut state).ok()?;
+    if !roundtrip_bounded(&conn, &mut queue, &mut state, READ_TIMEOUT) {
+        state.teardown();
+        queue.flush().ok();
+        return None;
+    }
     Some((conn, globals, queue, state))
 }
 
 fn read_offer_bytes(
+    conn: &Connection,
     queue: &mut EventQueue<WlState>,
     state: &mut WlState,
     kind: SelectionKind,
     mime: &str,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    if kind == SelectionKind::Clipboard
-        && let Some(owned) = &state.owned
-    {
+    if let Some(owned) = state.owned_slot(kind) {
         return owned.offer.resolve(mime).filter(|b| b.len() <= max_bytes);
     }
-    queue.roundtrip(state).ok();
+    if !roundtrip_bounded(conn, queue, state, READ_TIMEOUT) {
+        return None;
+    }
     let (read_fd, write_fd) = make_pipe()?;
     {
         let (offer, mimes) = state.current_offer(kind)?;
@@ -487,7 +554,7 @@ fn read_offer_bytes(
 }
 
 pub(super) fn run_loop(
-    _conn: Connection,
+    conn: Connection,
     _globals: GlobalList,
     mut queue: EventQueue<WlState>,
     mut state: WlState,
@@ -503,23 +570,29 @@ pub(super) fn run_loop(
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 Cmd::WriteOffer {
+                    kind,
                     offer,
                     secret,
+                    cancelled,
                     reply,
                 } => {
-                    let res = state.write_offer(offer, secret, &qh);
+                    if cancelled.swap(true, Ordering::AcqRel) {
+                        continue;
+                    }
+                    let res = state.write_offer(kind, offer, secret, &qh);
                     queue.flush().ok();
                     reply.send(res).ok();
                 }
                 Cmd::AvailableFormats { reply } => {
                     let formats = if let Some(owned) = &state.owned {
                         owned.offer.format_names()
-                    } else {
-                        queue.roundtrip(&mut state).ok();
+                    } else if roundtrip_bounded(&conn, &mut queue, &mut state, READ_TIMEOUT) {
                         state
                             .current_offer(SelectionKind::Clipboard)
                             .map(|(_, m)| normalize_offered_types(m.iter().cloned()))
                             .unwrap_or_default()
+                    } else {
+                        Vec::new()
                     };
                     reply.send(formats).ok();
                 }
@@ -529,7 +602,8 @@ pub(super) fn run_loop(
                     max_bytes,
                     reply,
                 } => {
-                    let bytes = read_offer_bytes(&mut queue, &mut state, kind, &mime, max_bytes);
+                    let bytes =
+                        read_offer_bytes(&conn, &mut queue, &mut state, kind, &mime, max_bytes);
                     reply.send(bytes).ok();
                 }
                 Cmd::Clear { reply } => {

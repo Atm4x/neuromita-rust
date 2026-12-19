@@ -306,7 +306,7 @@ fn sample_points(w: f32, h: f32, cols: usize, rows: usize) -> Vec<(f32, f32)> {
 
 #[test]
 fn el_and_tx_sizes_and_below_threshold_allocates_no_grid() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain strictly 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
 
     // Empty / tiny tree stays below GRID_THRESHOLD and allocates zero grids.
@@ -801,7 +801,7 @@ fn input_indices_parity_key_layers_press_modal_key_up_textbox_and_fallback() {
                 el().key("tb-single")
                     .role("textbox")
                     .size(200.0, 36.0)
-                    .child(text_input(&s.edit_a, st).key("in-a").on_edit(|s: &mut S| &mut s.edit_a)),
+                    .child(text_input(&s.edit_a, st).key("in-a").size(200.0, 36.0).on_edit(|s: &mut S| &mut s.edit_a)),
             )
             .child(
                 el().key("tb-multi")

@@ -1,8 +1,8 @@
 // Written by `cargo run -p rune --example regen_dxbc` on Windows, the one way to regenerate the uber bytecode:
 // it also writes the pinned fragments and their hashes (dxbc_pinned_hash.rs), which nothing else updates.
-pub const UBER_DXBC_WGSL_BLAKE3: &str = "880adc84da4e6da2b93af890fa58e993824f46628284097104d180c8e7267a53";
-pub const UBER_DXBC_ABI_FNV64: u64 = 0x7f05859cd6399f77;
+pub const UBER_DXBC_WGSL_BLAKE3: &str = "5855895c923b9f2c1b91b24758f9cc6ebb20fdbd02560bc7219e81d2d7643036";
+pub const UBER_DXBC_ABI_FNV64: u64 = 0xbc5bf311530ef8f0;
 #[cfg(any(test, feature = "test-hooks"))]
-pub const UBER_DXBC_HLSL_BLAKE3: &str = "0b2d3b4ddb50daa1826efebe5c300dafd709876dc1ac2f5cb8f8dae8ac81cfc1";
+pub const UBER_DXBC_HLSL_BLAKE3: &str = "d9ac5416aa5c06af4e0f518a6461d28e7192ddfb482d9642c002346b5bfda876";
 #[cfg(any(test, feature = "test-hooks"))]
-pub const UBER_DXBC_DUAL_HLSL_BLAKE3: &str = "3ecfe3c26251c96317cebbfb277ad0a58183756402847b443d074ed491130fd2";
+pub const UBER_DXBC_DUAL_HLSL_BLAKE3: &str = "b61360772553c8ebd822329c96d0a398abe2121503c65117c2694b13d2009506";

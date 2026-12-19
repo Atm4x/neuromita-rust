@@ -1,13 +1,13 @@
 //! Chronological conversation boundaries, independent of the selected model context.
 use std::collections::BTreeSet;
 use crate::desktop::{state::State, settings_kit as sk, strings, theme::*};
-use neuromita::{character::character_definition, presentation::ConversationSnapshot, timeline::conversation::ConversationSpeaker};
+use neuromita::{character::character_definition, timeline::conversation::ConversationSpeaker};
 use rune::{Anim, El, Transition, el, row};
-use super::{local, messages};
+use super::local;
 
 type Participants = BTreeSet<ConversationSpeaker>;
 
-fn marker(s:&State, key:String, participants:&Participants, active:bool) -> El {
+pub(super) fn marker(s:&State, key:String, participants:&Participants, active:bool) -> El {
     let names = participants.iter().map(|id| match id {
         ConversationSpeaker::Player => s.t(strings::chat_you()),
         ConversationSpeaker::Character(id) => s.t(character_definition(*id).name),
@@ -23,29 +23,4 @@ fn marker(s:&State, key:String, participants:&Participants, active:bool) -> El {
             .fill(c(if active{"#392137"}else{"#171825"}))
             .child(sk::glyph('\u{f0c0}',11.0,ink)).child(label(title,11.0,600.0,ink).wrap()))
         .child(el().grow(1.0).min_w(0.0).h(1.0).fill(c(line)))
-}
-
-pub(super) fn append(s:&State,snapshot:&ConversationSnapshot,start:usize,mut list:El,layer:&mut Vec<El>)->El {
-    let current=s.chat_roster().map(|roster|roster.audience(ConversationSpeaker::Player).participants);
-    let mut previous:Option<&Participants>=None;
-    let mut boundaries=Vec::new();
-    for (index,message) in snapshot.messages.iter().enumerate() {
-        if let Some(next)=snapshot.participants.get(&message.event_id) && previous!=Some(next) {
-            boundaries.push((index,next));
-            previous=Some(next);
-        }
-    }
-    let last=boundaries.last().map(|(index,participants)|(*index,*participants));
-    let active_boundary=last.filter(|(_,set)|Some(*set)==current.as_ref()).map(|(index,_)|index);
-    let mut boundaries=boundaries.into_iter().skip_while(|(index,_)|*index<start).peekable();
-    for (index,message) in snapshot.messages.iter().enumerate().skip(start) {
-        if let Some((i,set))=boundaries.peek().copied() && i==index {
-            list=list.child(marker(s,format!("sandbox-participants-{}",message.event_id.0),set,active_boundary==Some(i)));
-            boundaries.next();
-        }
-        if message.role!=neuromita::timeline::domain::MessageRole::System || s.settings.as_ref().is_none_or(|v|v.values.interface.chat_presentation.show_system_messages) {
-            list=list.child(messages::view(s,snapshot,message,layer));
-        }
-    }
-    list
 }

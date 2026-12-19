@@ -23,6 +23,24 @@ fn charsets_follow_rfc_2045_spacing_and_quotes() {
     assert_eq!(charset("text/plain;charset=latin1"), Some("latin1"));
     assert_eq!(charset("text/plain"), None);
 
+    assert_eq!(charset(r#"text/plain; note="a; charset=iso-8859-1; b""#), None);
+    assert_eq!(
+        charset(r#"text/plain; note="a; charset=utf-8; b"; charset=iso-8859-1"#),
+        Some("iso-8859-1"),
+    );
+    assert_eq!(
+        charset(r#"text/plain; note="a\"; charset=utf-8"; charset=iso-8859-1"#),
+        Some("iso-8859-1"),
+    );
+    assert_eq!(
+        charset(r#"text/plain; note="a\\"; charset=iso-8859-1"#),
+        Some("iso-8859-1"),
+    );
+    assert_eq!(charset(r#"text/plain; note="a;b"; charset="utf-8""#), Some("utf-8"));
+    assert_eq!(charset(r#"text/plain; charset="utf-8;extra""#), Some("utf-8;extra"));
+
+    assert!(is_plain_text(r#"text/plain; note="a; charset=iso-8859-1""#));
+    assert!(!is_plain_text(r#"text/plain; note="a; charset=utf-8"; charset=iso-8859-1"#));
     assert!(is_utf8_text_alias(MIME_TEXT_UTF8));
     assert!(is_utf8_text_alias("text/plain; charset=\"utf-8\""));
     assert!(!is_utf8_text_alias("text/plain;charset=utf-16"));
@@ -68,4 +86,22 @@ fn offers_resolve_the_plain_text_spellings_this_module_accepts() {
     let offer = ClipboardOffer::new().mime("text/plain;charset=iso-8859-1", b"caf\xe9".to_vec());
     assert_eq!(offer.resolve(MIME_TEXT_UTF8), None);
     assert!(offer.to_content().custom_type("text/plain;charset=iso-8859-1").is_some());
+}
+
+#[test]
+fn apple_uti_to_mime_maps_urls_files_and_standard_types() {
+    use super::{
+        MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_UTF8, MIME_URI_LIST, UTI_URL, UTI_URL_NAME,
+        apple_uti_to_mime,
+    };
+    assert_eq!(apple_uti_to_mime(UTI_URL), MIME_URI_LIST);
+    assert_eq!(apple_uti_to_mime("public.file-url"), MIME_URI_LIST);
+    assert_eq!(apple_uti_to_mime("public.utf8-plain-text"), MIME_TEXT_UTF8);
+    assert_eq!(apple_uti_to_mime("public.plain-text"), MIME_TEXT_UTF8);
+    assert_eq!(apple_uti_to_mime("public.html"), MIME_HTML);
+    assert_eq!(apple_uti_to_mime("public.rtf"), MIME_RTF);
+    assert_eq!(apple_uti_to_mime("public.png"), MIME_PNG);
+    assert_eq!(apple_uti_to_mime("public.tiff"), MIME_PNG);
+    assert_eq!(apple_uti_to_mime(UTI_URL_NAME), UTI_URL_NAME);
+    assert_eq!(apple_uti_to_mime("com.example.custom"), "com.example.custom");
 }

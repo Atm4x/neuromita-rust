@@ -21,24 +21,24 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsWindow, KillTimer, NCCALCSIZE_PARAMS, SC_MOVE, SC_SIZE, SWP_NOACTIVATE, SWP_NOZORDER,
+use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
+    IsWindow, KillTimer, SC_MOVE, SC_SIZE, SWP_NOACTIVATE, SWP_NOZORDER,
     SetTimer, SetWindowPos, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_NCCALCSIZE, WM_NCDESTROY, WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WVR_VALIDRECTS,
+    WM_NCCALCSIZE, WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WVR_VALIDRECTS,
 };
+use winit::platform::windows::{Win32Next, Win32ResizeModalHook, WindowExtWindows};
 
 const _: () = {
     assert!(crate::window::win32_syscommand_is_size(SC_SIZE as usize));
     assert!(!crate::window::win32_syscommand_is_size(SC_MOVE as usize));
 };
 
+use super::nccalcsize::NcCalcSize;
 use crate::machine::Effects;
 use crate::time::Instant;
 
-const SUBCLASS: usize = 0x5255_4e44;
 /// Timer ID for modal size-move loop ticks (animations, due timers, and DComp priming).
 const MODAL_TICK_TIMER: usize = 0x5255_4e54;
 /// Requested `WM_TIMER` cadence in milliseconds for continuous animation or DComp priming inside
@@ -124,7 +124,8 @@ pub(crate) enum ModalTickEffect {
     ArmTimer { interval_ms: u32 },
     /// `KillTimer(hwnd, MODAL_TICK_TIMER)`.
     DisarmTimer,
-    /// `InvalidateRect(hwnd, null, 0)` so the modal loop delivers `WM_PAINT` -> `RedrawRequested`.
+    /// Schedules an internal paint wake (`RDW_INTERNALPAINT`) so the modal loop delivers
+    /// `WM_PAINT` -> `RedrawRequested` without marking the OS update region dirty.
     Invalidate,
 }
 
@@ -280,6 +281,7 @@ pub(crate) use crate::window::Win32ResizeSyncSignal as ResizeSyncSignal;
 struct ModalEntry {
     hwnd: usize,
     state: ModalTickState,
+    pending_resize: bool,
 }
 
 struct SyncEntry {
@@ -306,7 +308,7 @@ thread_local! {
 }
 
 fn step_hwnd_modal(hwnd: HWND, event: ModalTickEvent) -> Effects<ModalTickEffect> {
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     MODAL.with(|list| {
         let mut list = list.borrow_mut();
         if let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) {
@@ -315,7 +317,7 @@ fn step_hwnd_modal(hwnd: HWND, event: ModalTickEvent) -> Effects<ModalTickEffect
             let mut state = ModalTickState::default();
             let effects = step_modal_tick(&mut state, event);
             if !matches!(event, ModalTickEvent::Destroy) {
-                list.push(ModalEntry { hwnd: key, state });
+                list.push(ModalEntry { hwnd: key, state, pending_resize: false });
             }
             effects
         }
@@ -324,39 +326,44 @@ fn step_hwnd_modal(hwnd: HWND, event: ModalTickEvent) -> Effects<ModalTickEffect
 
 fn apply_modal_effects(hwnd: HWND, effects: Effects<ModalTickEffect>) {
     for effect in effects {
-        // SAFETY: `hwnd` is owned by this thread; `IsWindow` validates liveness before Win32 calls.
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
+        // SAFETY: `IsWindow` is a read-only liveness query on a thread-owned HWND.
+        if unsafe { IsWindow(hwnd) } == 0 {
+            return;
+        }
+        match effect {
+            ModalTickEffect::ArmTimer { interval_ms } => {
+                // SAFETY: `hwnd` is a live window owned by this thread.
+                unsafe { SetTimer(hwnd, MODAL_TICK_TIMER, interval_ms, None); }
             }
-            match effect {
-                ModalTickEffect::ArmTimer { interval_ms } => {
-                    SetTimer(hwnd, MODAL_TICK_TIMER, interval_ms, None);
-                }
-                ModalTickEffect::DisarmTimer => {
-                    KillTimer(hwnd, MODAL_TICK_TIMER);
-                }
-                ModalTickEffect::Invalidate => {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
+            ModalTickEffect::DisarmTimer => {
+                // SAFETY: `hwnd` is a live window owned by this thread.
+                unsafe { KillTimer(hwnd, MODAL_TICK_TIMER); }
+            }
+            ModalTickEffect::Invalidate => {
+                super::paint_wake::request_internal_paint(hwnd);
             }
         }
     }
 }
 
 /// Makes `window` take the rect Windows suggests when its scale changes during a move or size,
-/// and installs the modal size-move loop subclass.
+/// and registers the `RuneWndProc` resize/modal hook.
 pub(crate) fn follow_suggested_rect(window: &winit::window::Window) {
     let Some(hwnd) = super::hwnd(window) else { return };
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     MODAL.with(|list| {
         let mut list = list.borrow_mut();
         if !list.iter().any(|e| e.hwnd == key) {
-            list.push(ModalEntry { hwnd: key, state: ModalTickState::default() });
+            list.push(ModalEntry {
+                hwnd: key,
+                state: ModalTickState::default(),
+                pending_resize: false,
+            });
         }
     });
-    // SAFETY: the subclass reads no data, and goes at WM_NCDESTROY.
-    unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS, 0); }
+    if window.set_win32_resize_modal_hook(Some(Rc::new(ResizeModalHook))) {
+        super::paint_wake::register(hwnd);
+    }
 }
 
 /// Updates the window's redraw demand for Windows' modal size-move loop.
@@ -370,12 +377,41 @@ pub(crate) fn set_modal_tick_demand(hwnd: HWND, demand: ModalDemand) {
     apply_modal_effects(hwnd, effects);
 }
 
+/// Records whether `hwnd` currently holds a staged surface resize waiting to flush, so
+/// `WM_EXITSIZEMOVE` can issue one internal paint wake if a drag ends before the next compositor
+/// tick flushes it (zero Win32 calls during drags or pure moves).
+pub(crate) fn set_pending_surface_resize(hwnd: HWND, pending: bool) {
+    let key = hwnd.addr();
+    MODAL.with(|list| {
+        let mut list = list.borrow_mut();
+        if let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) {
+            entry.pending_resize = pending;
+        } else if pending {
+            list.push(ModalEntry {
+                hwnd: key,
+                state: ModalTickState::default(),
+                pending_resize: true,
+            });
+        }
+    });
+}
+
+fn take_pending_surface_resize(hwnd: HWND) -> bool {
+    let key = hwnd.addr();
+    MODAL.with(|list| {
+        let mut list = list.borrow_mut();
+        list.iter_mut()
+            .find(|e| e.hwnd == key)
+            .is_some_and(|entry| std::mem::replace(&mut entry.pending_resize, false))
+    })
+}
+
 /// Registers `wake` to fire when `WM_ENTERSIZEMOVE` (inside `WM_SYSCOMMAND(SC_SIZE)`) or
 /// `WM_EXITSIZEMOVE` arrives on `window` (only called when `ResizeSync` is enabled for an
 /// opaque app window).
 pub(crate) fn register_resize_sync(window: &winit::window::Window, wake: impl Fn() + 'static) {
     let Some(hwnd) = super::hwnd(window) else { return };
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     let wake: Rc<dyn Fn()> = Rc::new(wake);
     SYNC.with(|list| {
         let mut list = list.borrow_mut();
@@ -393,9 +429,10 @@ pub(crate) fn register_resize_sync(window: &winit::window::Window, wake: impl Fn
 
 /// Toggles `WVR_VALIDRECTS` and `WM_ERASEBKGND` suppression for `hwnd` during an active drag.
 pub(crate) fn set_resize_sync_active(hwnd: HWND, active: bool) {
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     SYNC.with(|list| {
-        if let Some(entry) = list.borrow_mut().iter_mut().find(|e| e.hwnd == key) {
+        let mut list = list.borrow_mut();
+        if let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) {
             entry.flags.active = active;
         }
     });
@@ -403,7 +440,7 @@ pub(crate) fn set_resize_sync_active(hwnd: HWND, active: bool) {
 
 /// Drains pending `WM_ENTERSIZEMOVE` / `WM_EXITSIZEMOVE` / `WM_NCDESTROY` flags for `hwnd`.
 pub(crate) fn take_resize_sync_signal(hwnd: HWND) -> ResizeSyncSignal {
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     SYNC.with(|list| {
         let mut list = list.borrow_mut();
         let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) else {
@@ -416,20 +453,8 @@ pub(crate) fn take_resize_sync_signal(hwnd: HWND) -> ResizeSyncSignal {
 /// Whether `hwnd` is actively in synchronized drag resize and wants `WVR_VALIDRECTS` + erase
 /// suppression. Always `false` when `RUNE_RESIZE_SYNC` is off.
 pub(super) fn wants_valid_rects(hwnd: HWND) -> bool {
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     SYNC.with(|list| list.borrow().iter().any(|e| e.hwnd == key && e.flags.active))
-}
-
-/// Writes `WVR_VALIDRECTS` destination (`rgrc[1]`) and source (`rgrc[2]`) rectangles from the
-/// proposed new client rect (`params.rgrc[0]`) and previous client rect (`old_client`).
-pub(super) fn apply_valid_rects(params: &mut NCCALCSIZE_PARAMS, old_client: RECT) {
-    let new_c = params.rgrc[0];
-    let (dest, src) = crate::window::win32_valid_rects(
-        [new_c.left, new_c.top, new_c.right, new_c.bottom],
-        [old_client.left, old_client.top, old_client.right, old_client.bottom],
-    );
-    params.rgrc[1] = RECT { left: dest[0], top: dest[1], right: dest[2], bottom: dest[3] };
-    params.rgrc[2] = RECT { left: src[0], top: src[1], right: src[2], bottom: src[3] };
 }
 
 /// Runs `f` synchronously inside `WM_PAINT` (`BeginPaint`/`EndPaint`) for `hwnd` by invalidating
@@ -438,16 +463,21 @@ pub(crate) fn run_in_paint(hwnd: HWND, mut f: impl FnMut()) -> bool {
     struct ResetGuard;
     impl Drop for ResetGuard {
         fn drop(&mut self) {
-            PAINT_ACTION.with(|slot| { *slot.borrow_mut() = None; });
+            PAINT_ACTION.with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut() {
+                    *slot = None;
+                }
+            });
         }
     }
-    let dyn_ref: &mut dyn FnMut() = &mut f;
-    // SAFETY: erased lifetime is strictly bounded by `_guard` before `f` returns.
-    let raw: *mut dyn FnMut() = unsafe { std::mem::transmute::<*mut dyn FnMut(), *mut dyn FnMut()>(dyn_ref) };
-    PAINT_ACTION.with(|slot| {
-        *slot.borrow_mut() = Some(ScopedPaint { hwnd: hwnd as usize, run: raw, ran: false });
-    });
+    let raw_local: *mut (dyn FnMut() + '_) = std::ptr::from_mut::<dyn FnMut()>(&mut f);
+    // SAFETY: `_guard` is armed before installing `raw` in `PAINT_ACTION`, clearing the slot on
+    // return or unwind before `f` leaves scope.
+    let raw: *mut (dyn FnMut() + 'static) = unsafe { std::mem::transmute(raw_local) };
     let _guard = ResetGuard;
+    PAINT_ACTION.with(|slot| {
+        *slot.borrow_mut() = Some(ScopedPaint { hwnd: hwnd.addr(), run: raw, ran: false });
+    });
     // SAFETY: `hwnd` is a live window owned by this thread; `InvalidateRect` + `UpdateWindow`
     // dispatches `WM_PAINT` synchronously on this stack before `_guard` drops.
     unsafe {
@@ -464,154 +494,168 @@ pub(crate) fn in_size_move(window: &winit::window::Window) -> bool {
 }
 
 fn moving(hwnd: HWND) -> bool {
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     MODAL.with(|list| list.borrow().iter().any(|e| e.hwnd == key && e.state.in_size_move()))
 }
 
-unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
-    let key = hwnd as usize;
-    match message {
-        // Distinguish border/corner or system-menu resize loops (`SC_SIZE`) from title-bar moves
-        // (`SC_MOVE`) so `WM_ENTERSIZEMOVE` can pre-prime the copy-model swap chain at press time
-        // while pure moves keep allocating zero GPU objects. The RAII guard clears the depth on
-        // return or unwind even if `DefWindowProcW` refuses to enter the modal loop.
-        WM_SYSCOMMAND if crate::window::win32_syscommand_is_size(wparam) => {
-            struct SizeCommandGuard(usize);
-            impl Drop for SizeCommandGuard {
-                fn drop(&mut self) {
-                    SYNC.with(|list| {
-                        if let Some(entry) = list.borrow_mut().iter_mut().find(|e| e.hwnd == self.0) {
-                            entry.flags.pop_size_command();
-                        }
-                    });
+struct ResizeModalHook;
+
+impl Win32ResizeModalHook for ResizeModalHook {
+    fn around_message(
+        &self,
+        raw_hwnd: isize,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        next: &mut Win32Next<'_>,
+    ) -> LRESULT {
+        let hwnd = raw_hwnd as HWND;
+        let key = hwnd.addr();
+        match message {
+            WM_SYSCOMMAND if crate::window::win32_syscommand_is_size(wparam) => {
+                struct SizeCommandGuard(usize);
+                impl Drop for SizeCommandGuard {
+                    fn drop(&mut self) {
+                        SYNC.with(|list| {
+                            let mut list = list.borrow_mut();
+                            if let Some(entry) = list.iter_mut().find(|e| e.hwnd == self.0) {
+                                entry.flags.pop_size_command();
+                            }
+                        });
+                    }
                 }
-            }
-            let tracked = SYNC.with(|list| {
-                if let Some(entry) = list.borrow_mut().iter_mut().find(|e| e.hwnd == key) {
+                let tracked = SYNC.with(|list| {
+                    let mut list = list.borrow_mut();
+                    let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) else {
+                        return false;
+                    };
                     entry.flags.push_size_command();
                     true
-                } else {
-                    false
-                }
-            });
-            let _guard = tracked.then_some(SizeCommandGuard(key));
-            // SAFETY: forwards `WM_SYSCOMMAND` unchanged to the next window procedure on this
-            // live thread-owned HWND; `_guard` decrements `size_command_depth` on exit or unwind
-            // (and becomes a no-op if `WM_NCDESTROY` already removed the entry).
-            return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
-        }
-        WM_ENTERSIZEMOVE => {
-            let effects = step_hwnd_modal(hwnd, ModalTickEvent::EnterSizeMove { now: crate::time::now() });
-            let wake = SYNC.with(|list| {
-                list.borrow_mut().iter_mut().find(|e| e.hwnd == key).and_then(|entry| {
-                    entry.flags.on_enter_size_move().then(|| entry.wake.clone())
-                })
-            });
-            apply_modal_effects(hwnd, effects);
-            if let Some(wake) = wake
-                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err()
-            {
-                eprintln!("rune: resize-sync wake callback panicked");
+                });
+                let _guard = tracked.then_some(SizeCommandGuard(key));
+                return next.call();
             }
-        }
-        WM_EXITSIZEMOVE => {
-            let effects = step_hwnd_modal(hwnd, ModalTickEvent::ExitSizeMove);
-            let wake = SYNC.with(|list| {
-                list.borrow_mut().iter_mut().find(|e| e.hwnd == key).map(|entry| {
-                    entry.flags.on_exit_size_move();
-                    entry.wake.clone()
-                })
-            });
-            apply_modal_effects(hwnd, effects);
-            if let Some(wake) = wake
-                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err()
-            {
-                eprintln!("rune: resize-sync wake callback panicked");
+            WM_ENTERSIZEMOVE => {
+                let effects = step_hwnd_modal(hwnd, ModalTickEvent::EnterSizeMove { now: crate::time::now() });
+                let wake = SYNC.with(|list| {
+                    list.borrow_mut().iter_mut().find(|e| e.hwnd == key).and_then(|entry| {
+                        entry.flags.on_enter_size_move().then(|| entry.wake.clone())
+                    })
+                });
+                apply_modal_effects(hwnd, effects);
+                if let Some(wake) = wake
+                    && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err()
+                {
+                    eprintln!("rune: resize-sync wake callback panicked");
+                }
             }
-        }
-        WM_TIMER if wparam == MODAL_TICK_TIMER => {
-            let effects = step_hwnd_modal(hwnd, ModalTickEvent::TimerTick { now: crate::time::now() });
-            apply_modal_effects(hwnd, effects);
-            return 0;
-        }
-        // Standard-frame windows (`!frame::installed`): return `WVR_VALIDRECTS` while drag-sync
-        // is active. Custom-frame windows apply the same helper inside `frame::subclass`.
-        WM_NCCALCSIZE if wparam != 0 && wants_valid_rects(hwnd) && !super::frame::installed(hwnd) => {
-            // SAFETY: `lparam` points to `NCCALCSIZE_PARAMS` when `wparam != 0`.
-            unsafe {
-                let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
-                let old_client = params.rgrc[2];
-                DefSubclassProc(hwnd, message, wparam, lparam);
-                apply_valid_rects(params, old_client);
-                return WVR_VALIDRECTS as LRESULT;
+            WM_EXITSIZEMOVE => {
+                let effects = step_hwnd_modal(hwnd, ModalTickEvent::ExitSizeMove);
+                let flush_pending_resize = take_pending_surface_resize(hwnd);
+                let wake = SYNC.with(|list| {
+                    list.borrow_mut().iter_mut().find(|e| e.hwnd == key).map(|entry| {
+                        entry.flags.on_exit_size_move();
+                        entry.wake.clone()
+                    })
+                });
+                apply_modal_effects(hwnd, effects);
+                // SAFETY: `IsWindow` is a read-only liveness query on a thread-owned HWND.
+                if flush_pending_resize && unsafe { IsWindow(hwnd) } != 0 {
+                    super::paint_wake::request_internal_paint(hwnd);
+                }
+                if let Some(wake) = wake
+                    && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err()
+                {
+                    eprintln!("rune: resize-sync wake callback panicked");
+                }
             }
-        }
-        // Suppress GDI background erase during active synchronized drag resize.
-        WM_ERASEBKGND if wants_valid_rects(hwnd) => return 1,
-        WM_PAINT => {
-            let action = PAINT_ACTION.with(|slot| {
-                let mut slot = slot.borrow_mut();
-                if let Some(p) = slot.as_mut().filter(|p| p.hwnd == key && !p.ran) {
-                    p.ran = true;
-                    Some(p.run)
-                } else {
-                    None
-                }
-            });
-            if let Some(run) = action {
-                struct PaintGuard(HWND, PAINTSTRUCT);
-                impl Drop for PaintGuard {
-                    fn drop(&mut self) {
-                        // SAFETY: balances the `BeginPaint` called on `self.0` with `self.1`.
-                        unsafe { EndPaint(self.0, &self.1); }
-                    }
-                }
-                // SAFETY: `hwnd` is live on this thread; `run` is the live closure on the caller's
-                // `run_in_paint` stack frame, invoked at most once before `PaintGuard` calls `EndPaint`.
-                unsafe {
-                    let mut guard = PaintGuard(hwnd, std::mem::zeroed());
-                    BeginPaint(hwnd, &mut guard.1);
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (*run)())).is_err() {
-                        eprintln!("rune: WM_PAINT callback panicked");
-                    }
-                }
+            WM_TIMER if wparam == MODAL_TICK_TIMER => {
+                let effects = step_hwnd_modal(hwnd, ModalTickEvent::TimerTick { now: crate::time::now() });
+                apply_modal_effects(hwnd, effects);
                 return 0;
             }
-        }
-        // SAFETY: WM_DPICHANGED's lparam points to the suggested RECT.
-        WM_DPICHANGED if moving(hwnd) && !super::frame::installed(hwnd) => unsafe {
-            let suggested = *(lparam as *const RECT);
-            let result = DefSubclassProc(hwnd, message, wparam, lparam);
-            if IsWindow(hwnd) != 0 {
-                let RECT { left, top, right, bottom } = suggested;
-                SetWindowPos(hwnd, std::ptr::null_mut(), left, top, right - left, bottom - top, SWP_NOZORDER | SWP_NOACTIVATE);
+            // Standard-frame windows (`!frame::installed`): return `WVR_VALIDRECTS` while drag-sync
+            // is active. Custom-frame windows apply the same helper inside `frame::procedure`.
+            WM_NCCALCSIZE if wparam != 0 && wants_valid_rects(hwnd) && !super::frame::installed(hwnd) => {
+                // SAFETY: with `wparam != 0`, `lparam` is the OS's `NCCALCSIZE_PARAMS *`, live for this
+                // dispatch; `params` holds it raw, so no reference to it crosses `next`.
+                let params = unsafe { NcCalcSize::from_lparam(lparam) };
+                let old_client = params.rect(2);
+                next.call();
+                params.set_valid_rects(params.rect(0), old_client);
+                return WVR_VALIDRECTS as LRESULT;
             }
-            return result;
-        },
-        WM_NCDESTROY => {
-            let effects = MODAL.with(|list| {
-                let mut list = list.borrow_mut();
-                if let Some(pos) = list.iter().position(|e| e.hwnd == key) {
-                    let mut entry = list.swap_remove(pos);
-                    step_modal_tick(&mut entry.state, ModalTickEvent::Destroy)
-                } else {
-                    Effects::none()
+            // Suppress GDI background erase during active synchronized drag resize.
+            WM_ERASEBKGND if wants_valid_rects(hwnd) => return 1,
+            WM_PAINT => {
+                let action = PAINT_ACTION.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    if let Some(p) = slot.as_mut().filter(|p| p.hwnd == key && !p.ran) {
+                        p.ran = true;
+                        Some(p.run)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(run) = action {
+                    let _wake = super::paint_wake::enter_scoped_paint(hwnd);
+                    struct PaintGuard(HWND, PAINTSTRUCT);
+                    impl Drop for PaintGuard {
+                        fn drop(&mut self) {
+                            // SAFETY: balances the `BeginPaint` called on `self.0` with `self.1`.
+                            unsafe { EndPaint(self.0, &self.1); }
+                        }
+                    }
+                    // SAFETY: `hwnd` is live on this thread; `run` is the live closure on the caller's
+                    // `run_in_paint` stack frame, invoked at most once before `PaintGuard` calls `EndPaint`.
+                    unsafe {
+                        let mut guard = PaintGuard(hwnd, std::mem::zeroed());
+                        BeginPaint(hwnd, &mut guard.1);
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (*run)())).is_err() {
+                            eprintln!("rune: WM_PAINT callback panicked");
+                        }
+                    }
+                    return 0;
                 }
-            });
-            SYNC.with(|list| list.borrow_mut().retain(|e| e.hwnd != key));
-            PAINT_ACTION.with(|slot| {
-                if slot.borrow().as_ref().is_some_and(|p| p.hwnd == key) {
-                    *slot.borrow_mut() = None;
+                let _wake = super::paint_wake::enter_wm_paint(hwnd);
+                return next.call();
+            }
+            // SAFETY: `WM_DPICHANGED`'s `lparam` carries the OS-provided suggested `RECT *`.
+            WM_DPICHANGED if moving(hwnd) && !super::frame::installed(hwnd) => unsafe {
+                let suggested = std::ptr::with_exposed_provenance::<RECT>(lparam as usize).read();
+                let result = next.call();
+                if IsWindow(hwnd) != 0 {
+                    let RECT { left, top, right, bottom } = suggested;
+                    SetWindowPos(hwnd, std::ptr::null_mut(), left, top, right - left, bottom - top, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
-            });
-            apply_modal_effects(hwnd, effects);
-            // SAFETY: removes this subclass from the window it's on.
-            unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS); }
+                return result;
+            },
+            _ => {}
         }
-        _ => {}
+        next.call()
     }
-    // SAFETY: forwards to the next window procedure.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+
+    fn on_ncdestroy(&self, raw_hwnd: isize) {
+        let hwnd = raw_hwnd as HWND;
+        let key = hwnd.addr();
+        let effects = MODAL.with(|list| {
+            let mut list = list.borrow_mut();
+            if let Some(pos) = list.iter().position(|e| e.hwnd == key) {
+                let mut entry = list.swap_remove(pos);
+                step_modal_tick(&mut entry.state, ModalTickEvent::Destroy)
+            } else {
+                Effects::none()
+            }
+        });
+        SYNC.with(|list| list.borrow_mut().retain(|e| e.hwnd != key));
+        PAINT_ACTION.with(|slot| {
+            if slot.borrow().as_ref().is_some_and(|p| p.hwnd == key) {
+                *slot.borrow_mut() = None;
+            }
+        });
+        apply_modal_effects(hwnd, effects);
+        super::paint_wake::unregister(hwnd);
+    }
 }
 
 #[cfg(test)]

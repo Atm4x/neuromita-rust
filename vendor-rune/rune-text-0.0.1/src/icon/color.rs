@@ -1,13 +1,12 @@
 //! Icons that paint their own colours (`fill="#…"`, gradients), such as file-type badges. They
-//! rasterize in colour with resvg and draw as images; a monochrome icon stays an alpha mask in
-//! the glyph atlas, tinted by its element's colour.
+//! rasterize in colour directly via `rune-svg` and draw as images; a monochrome icon stays an
+//! alpha mask in the glyph atlas, tinted by its element's colour.
 //!
 //! Static icon classification stays keyed by swapped `&'static Icon` address in an FxHashMap so
 //! static icons pay no extra lock or second hash lookup on the hot paint path. Dynamic icon
 //! classifications live in a bounded `dynamic_kinds` map keyed by strictly monotonic `OwnedIcon`
 //! generation so freed/reallocated dynamic icons never alias and churn cannot grow unboundedly.
-//! Multi-colour icons with SMIL animation elements deliberately render static (no UI-thread
-//! `usvg` animation).
+//! Multi-colour icons with SMIL animation elements deliberately render static.
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -17,7 +16,8 @@ use rune_image::pixels::Pixels;
 
 use super::anim;
 use super::dynamic::{IconCacheKey, IconData, IconSource, OwnedIcon};
-use crate::{Icon, TextSystem};
+use crate::raster::RasterState;
+use crate::Icon;
 
 /// CPU bytes of colour icon images kept before images unused last frame are dropped.
 const BUDGET: usize = 2 * 1024 * 1024;
@@ -38,7 +38,7 @@ pub(crate) struct ColorIcons {
     /// scale; None when it can't rasterize.
     images: FxMap<(IconCacheKey, u32, Paint, u16), Entry>,
     bytes: usize,
-    gauge: crate::layout::cache::CacheLease,
+    gauge: crate::atlas::cache_gauge::CacheLease,
 }
 
 /// What an image's colours depend on beside the icon, as 8-bit sRGB.
@@ -53,11 +53,12 @@ enum Paint {
 }
 
 impl Paint {
-    /// The `currentColor` substitute rasterizing gives the body: `#rrggbb`, or empty.
-    fn current(self) -> String {
+    /// The `currentColor` RGBA8 value passed directly to `rune-svg` at render time.
+    #[inline]
+    fn current_rgba(self) -> [u8; 4] {
         match self {
-            Paint::Own => String::new(),
-            Paint::Current([r, g, b]) | Paint::One([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
+            Paint::Own => [0, 0, 0, 255],
+            Paint::Current([r, g, b]) | Paint::One([r, g, b]) => [r, g, b, 255],
         }
     }
 }
@@ -87,17 +88,7 @@ impl Kind {
     }
 }
 
-/// Classification of an icon on the hot paint path (single cached lookup).
-#[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum IconKind {
-    /// Static monochrome icon drawn from the glyph atlas.
-    Mono,
-    /// Monochrome SMIL animated icon drawn from double-buffered glyph atlas tiles.
-    AnimatedMono,
-    /// Static multi-colour icon drawn via `color_icon`.
-    Color,
-}
+pub use rune_text_types::icon::IconKind;
 
 struct Entry {
     pixels: Option<Pixels>,
@@ -106,8 +97,26 @@ struct Entry {
 
 impl ColorIcons {
     #[inline]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        use crate::atlas::cache_gauge::hashbrown_map_bytes;
+        self.bytes
+            .saturating_add(hashbrown_map_bytes(
+                self.images.capacity(),
+                std::mem::size_of::<((IconCacheKey, u32, Paint, u16), Entry)>(),
+            ))
+            .saturating_add(hashbrown_map_bytes(
+                self.kinds.capacity(),
+                std::mem::size_of::<(usize, Kind)>(),
+            ))
+            .saturating_add(hashbrown_map_bytes(
+                self.dynamic_kinds.capacity(),
+                std::mem::size_of::<(u64, (Kind, bool))>(),
+            ))
+    }
+
+    #[inline]
     fn sync_gauge(&mut self) {
-        sync_gauge_parts(&mut self.gauge, self.bytes, &self.dynamic_kinds);
+        self.gauge.set(self.estimated_bytes());
     }
 
     #[cfg(test)]
@@ -146,14 +155,35 @@ impl ColorIcons {
     }
 
     pub(crate) fn trim(&mut self) {
-        let cap = self.images.len().saturating_mul(2).max(16);
-        if self.images.capacity() > cap {
-            self.images.shrink_to(cap);
+        self.trim_with_mode(false);
+    }
+
+    pub(crate) fn trim_with_mode(&mut self, keep_held: bool) {
+        fn shrink_or_reset<K: Eq + std::hash::Hash, V>(m: &mut FxMap<K, V>) {
+            if m.is_empty() {
+                if m.capacity() > 0 {
+                    *m = FxMap::default();
+                }
+                return;
+            }
+            let cap = m.len().saturating_mul(2).max(16);
+            if m.capacity() > crate::hash_usable_cap(cap) {
+                m.shrink_to(cap);
+            }
         }
-        let dcap = self.dynamic_kinds.len().saturating_mul(2).max(16);
-        if self.dynamic_kinds.capacity() > dcap {
-            self.dynamic_kinds.shrink_to(dcap);
+        if !keep_held {
+            self.images.retain(|_, e| e.used);
+            self.bytes = self
+                .images
+                .values()
+                .filter_map(|e| e.pixels.as_ref())
+                .map(bytes_of)
+                .fold(0usize, usize::saturating_add);
+            self.dynamic_kinds.retain(|_, (_, used)| *used);
         }
+        shrink_or_reset(&mut self.images);
+        shrink_or_reset(&mut self.dynamic_kinds);
+        shrink_or_reset(&mut self.kinds);
         self.sync_gauge();
     }
 
@@ -195,16 +225,20 @@ impl ColorIcons {
     }
 }
 
-impl TextSystem {
+impl RasterState {
     fn kind_cached(&mut self, icon: &'static Icon) -> (&'static Icon, IconCacheKey, Kind) {
         let icon = super::swapped(icon);
-        let at = icon as *const Icon as usize;
+        let at = std::ptr::from_ref(icon).addr();
         let key = IconCacheKey::Static(at);
+        let cap_before = self.color_icons.kinds.capacity();
         let k = *self
             .color_icons
             .kinds
             .entry(at)
             .or_insert_with(|| classify(IconData::from_icon(icon), key, &mut self.animated_icons));
+        if self.color_icons.kinds.capacity() != cap_before {
+            self.color_icons.sync_gauge();
+        }
         (icon, key, k)
     }
 
@@ -231,7 +265,6 @@ impl TextSystem {
                     vac.insert((classified, true));
                     self.color_icons.sync_gauge();
                 } else {
-                    drop(vac);
                     self.color_icons.dynamic_kinds.retain(|_, (_, used)| *used);
                     if self.color_icons.dynamic_kinds.len() < MAX_DYNAMIC_KINDS {
                         self.color_icons.dynamic_kinds.insert(id, (classified, true));
@@ -248,14 +281,14 @@ impl TextSystem {
     /// AST. Multi-colour icons stay static even if they contain SMIL tags (logged once in debug
     /// builds).
     #[doc(hidden)]
-    pub fn icon_kind(&mut self, icon: &'static Icon) -> IconKind {
+    pub(crate) fn icon_kind(&mut self, icon: &'static Icon) -> IconKind {
         self.kind_cached(icon).2.to_public()
     }
 
     /// Classifies either a static or dynamic [`IconSource`]. Static icons stay on the fast
     /// zero-alloc static map; dynamic icons use the bounded generation-keyed map.
     #[doc(hidden)]
-    pub fn icon_kind_source(&mut self, icon: &IconSource) -> IconKind {
+    pub(crate) fn icon_kind_source(&mut self, icon: &IconSource) -> IconKind {
         match icon {
             IconSource::Static(ic) => self.icon_kind(ic),
             IconSource::Dynamic(owned) => self.kind_cached_dynamic(owned).1.to_public(),
@@ -264,23 +297,24 @@ impl TextSystem {
 
     /// The colour image of `icon` at `px` device pixels square when its body names its own
     /// colours, its `currentColor` parts in `color`; None for a monochrome icon, which draws
-    /// from the alpha atlas ([`Self::icon_quad`]). Without Rune's `svg` feature every icon draws
-    /// monochrome.
+    /// from the alpha atlas ([`Self::icon_quad`]). Without Rune's `svg` feature native builds
+    /// draw every icon monochrome, while browser `wasm32` rasterizes restricted colour icons
+    /// synchronously via Canvas 2D.
     ///
     /// With `one` (`El::icon_one_color`) the image is the icon's silhouette in `color`: its own
     /// colours drawn as their coverage only, as an SVG mask filled with `currentColor` draws it.
-    pub fn color_icon(&mut self, icon: &'static Icon, px: u32, color: Color, one: bool) -> Option<&Pixels> {
+    pub(crate) fn color_icon(&mut self, icon: &'static Icon, px: u32, color: Color, one: bool) -> Option<&Pixels> {
         self.color_icon_scaled(icon, px, color, one, 1.0)
     }
 
     /// Like [`Self::color_icon`], accepting either a static or dynamic [`IconSource`].
-    pub fn color_icon_source(&mut self, icon: &IconSource, px: u32, color: Color, one: bool) -> Option<&Pixels> {
+    pub(crate) fn color_icon_source(&mut self, icon: &IconSource, px: u32, color: Color, one: bool) -> Option<&Pixels> {
         self.color_icon_scaled_source(icon, px, color, one, 1.0)
     }
 
     /// Like [`Self::color_icon`], multiplying every stroked element's `stroke-width` by
     /// `stroke_scale` (sanitized and quantized into the cache key).
-    pub fn color_icon_scaled(
+    pub(crate) fn color_icon_scaled(
         &mut self,
         icon: &'static Icon,
         px: u32,
@@ -293,7 +327,7 @@ impl TextSystem {
     }
 
     /// Like [`Self::color_icon_scaled`], accepting either a static or dynamic [`IconSource`].
-    pub fn color_icon_scaled_source(
+    pub(crate) fn color_icon_scaled_source(
         &mut self,
         icon: &IconSource,
         px: u32,
@@ -329,25 +363,19 @@ impl TextSystem {
         };
         let (scale_q, scale) = super::stroke_scale::quantize(stroke_scale);
         let cache_key = (key, px, paint, scale_q);
-        let entry = match self.color_icons.images.entry(cache_key) {
-            std::collections::hash_map::Entry::Occupied(occ) => {
-                let entry = occ.into_mut();
-                entry.used = true;
-                entry
-            }
-            std::collections::hash_map::Entry::Vacant(vac) => {
-                let one_c = matches!(paint, Paint::One(_)).then_some(color);
-                let pixels = rasterize(icon, px, &paint.current(), one_c, scale);
-                self.color_icons.bytes += pixels.as_ref().map_or(0, bytes_of);
-                sync_gauge_parts(
-                    &mut self.color_icons.gauge,
-                    self.color_icons.bytes,
-                    &self.color_icons.dynamic_kinds,
-                );
-                vac.insert(Entry { pixels, used: true })
-            }
-        };
-        entry.pixels.as_ref()
+        if let Some(entry) = self.color_icons.images.get_mut(&cache_key) {
+            entry.used = true;
+        } else {
+            let one_c = matches!(paint, Paint::One(_)).then_some(color);
+            let pixels = rasterize(icon, px, paint.current_rgba(), one_c, scale);
+            self.color_icons.bytes = self
+                .color_icons
+                .bytes
+                .saturating_add(pixels.as_ref().map_or(0, bytes_of));
+            self.color_icons.images.insert(cache_key, Entry { pixels, used: true });
+            self.color_icons.sync_gauge();
+        }
+        self.color_icons.images.get(&cache_key)?.pixels.as_ref()
     }
 }
 
@@ -372,35 +400,27 @@ fn classify(icon: IconData<'_>, key: IconCacheKey, animated: &mut anim::Animated
     Kind::Mono
 }
 
-#[inline]
-fn sync_gauge_parts(
-    gauge: &mut crate::layout::cache::CacheLease,
-    bytes: usize,
-    dynamic_kinds: &FxMap<u64, (Kind, bool)>,
-) {
-    let dyn_bytes = if dynamic_kinds.is_empty() {
-        0
-    } else {
-        dynamic_kinds.capacity().saturating_mul(std::mem::size_of::<(u64, (Kind, bool))>())
-    };
-    gauge.set(bytes.saturating_add(dyn_bytes));
-}
-
 fn bytes_of(p: &Pixels) -> usize {
     let (w, h) = p.size();
     w as usize * h as usize * 4
 }
 
 #[cfg(feature = "svg")]
-fn rasterize(icon: IconData<'_>, px: u32, current: &str, one: Option<Color>, stroke_scale: f32) -> Option<Pixels> {
+fn rasterize(icon: IconData<'_>, px: u32, current_rgba: [u8; 4], one: Option<Color>, stroke_scale: f32) -> Option<Pixels> {
     if px == 0 {
         return None;
     }
     let vb = icon.view_box()?;
-    let body = if current.is_empty() { icon.body.to_owned() } else { icon.body.replace("currentColor", current) };
-    let doc = super::view_box::svg_document(&body, vb, px);
-    let doc = if stroke_scale == 1.0 { doc } else { super::stroke_scale::scale_svg_strokes(&doc, stroke_scale) };
-    let (w, h, mut rgba) = rune_image::svg_rgba(doc.as_bytes(), px).ok()?;
+    let opts = rune_image::svg_icon_compile_options(current_rgba);
+    let doc = rune_svg::SvgDocument::from_fragment(icon.body, vb, &opts).ok()?;
+    let (w, h, mut rgba) = doc
+        .render_rgba(&rune_svg::RenderOptions {
+            target_px: [px, px],
+            view_box_override: None,
+            current_color: Some(current_rgba),
+            stroke_scale,
+        })
+        .ok()?;
     // One colour: the drawing's coverage in it; its alpha comes from the instance.
     if let Some(c) = one {
         let rgb = [c.r, c.g, c.b].map(|v| (rune_core::color::srgb_encode(v) * 255.0).round() as u8);
@@ -411,8 +431,21 @@ fn rasterize(icon: IconData<'_>, px: u32, current: &str, one: Option<Color>, str
     Some(pixels)
 }
 
-#[cfg(not(feature = "svg"))]
-fn rasterize(_: IconData<'_>, _: u32, _: &str, _: Option<Color>, _: f32) -> Option<Pixels> {
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
+fn rasterize(icon: IconData<'_>, px: u32, current_rgba: [u8; 4], one: Option<Color>, stroke_scale: f32) -> Option<Pixels> {
+    let mut rgba = super::color_canvas::rasterize_web(icon, px, current_rgba, stroke_scale)?;
+    // One colour: the drawing's coverage in it; its alpha comes from the instance.
+    if let Some(c) = one {
+        let rgb = [c.r, c.g, c.b].map(|v| (rune_core::color::srgb_encode(v) * 255.0).round() as u8);
+        rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[..3].copy_from_slice(&rgb));
+    }
+    let pixels = Pixels::new();
+    pixels.set(px, px, rgba);
+    Some(pixels)
+}
+
+#[cfg(all(not(feature = "svg"), not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))))]
+fn rasterize(_: IconData<'_>, _: u32, _: [u8; 4], _: Option<Color>, _: f32) -> Option<Pixels> {
     None
 }
 

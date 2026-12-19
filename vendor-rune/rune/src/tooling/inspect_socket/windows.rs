@@ -24,25 +24,25 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
-use serde_json::Value;
-use windows_sys::Win32::Foundation::{
+use rune_json::Value;
+use rune_win32::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Security::{
+use rune_win32::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, GetLengthSid, GetTokenInformation,
     InitializeAcl, InitializeSecurityDescriptor, IsValidAcl, IsValidSecurityDescriptor, PSID,
     SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
     SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::{
+use rune_win32::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
-use windows_sys::Win32::System::Pipes::{
+use rune_win32::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use rune_win32::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 mod io;
 use io::{ConnectedPipe, OwnedHandle, PipeReader, PipeWriter, StopEvent, overlapped_io, wait_backoff};
@@ -61,6 +61,13 @@ const PIPE_BUF_BYTES: u32 = 64 * 1024;
 /// Extra temporary pipe instances solely to pre-create the next listener and deliver structured
 /// `ERR_OVERLOADED` JSON-RPC replies without hitting a zero-instance gap.
 const MAX_PIPE_INSTANCES: u32 = (MAX_CLIENTS as u32) + 4;
+
+/// `op` failed with `GetLastError` code `err`, as one message; outlined off the setup path.
+#[cold]
+#[inline(never)]
+fn win32_err(op: &str, err: u32) -> String {
+    format!("{op} failed (Win32 error {err})")
+}
 
 /// Heap-owned current-user token SID and explicit single-ACE DACL buffer.
 ///
@@ -81,7 +88,7 @@ impl OwnerOnlySecurity {
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
             // SAFETY: reads thread-local Win32 error code.
             let err = unsafe { GetLastError() };
-            return Err(format!("OpenProcessToken failed (Win32 error {err})"));
+            return Err(win32_err("OpenProcessToken", err));
         }
         let token = OwnedHandle(raw_token);
 
@@ -94,9 +101,7 @@ impl OwnerOnlySecurity {
             // SAFETY: reads thread-local Win32 error code.
             let err = unsafe { GetLastError() };
             if err != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
-                return Err(format!(
-                    "GetTokenInformation size query failed (Win32 error {err})"
-                ));
+                return Err(win32_err("GetTokenInformation size query", err));
             }
         }
         if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
@@ -127,9 +132,7 @@ impl OwnerOnlySecurity {
         {
             // SAFETY: reads thread-local Win32 error code.
             let err = unsafe { GetLastError() };
-            return Err(format!(
-                "GetTokenInformation(TokenUser) failed (Win32 error {err})"
-            ));
+            return Err(win32_err("GetTokenInformation(TokenUser)", err));
         }
         if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
             return Err(format!(
@@ -138,8 +141,10 @@ impl OwnerOnlySecurity {
         }
 
         // SAFETY: `GetTokenInformation(TokenUser)` populated at least `size_of::<TOKEN_USER>()`
-        // bytes at offset 0 of `token_buf`.
-        let user_sid: PSID = unsafe { (*(token_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+        // bytes at offset 0 of `token_buf`; raw place projection reads `User.Sid` without forming
+        // `&TOKEN_USER` over the variable-length buffer.
+        let user_sid: PSID =
+            unsafe { (&raw const (*token_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid).read() };
         if user_sid.is_null() {
             return Err("process token returned null user SID".into());
         }
@@ -148,9 +153,9 @@ impl OwnerOnlySecurity {
         if sid_len == 0 {
             return Err("process token user SID has zero length".into());
         }
-        let buf_start = token_buf.as_ptr() as usize;
+        let buf_start = token_buf.as_ptr().addr();
         let buf_end = buf_start.saturating_add(byte_len);
-        let sid_addr = user_sid as usize;
+        let sid_addr = user_sid.addr();
         if sid_addr < buf_start || sid_addr.checked_add(sid_len).is_none_or(|e| e > buf_end) {
             return Err("process token user SID points outside token buffer".into());
         }
@@ -173,11 +178,11 @@ impl OwnerOnlySecurity {
         unsafe {
             if InitializeAcl(acl_ptr, acl_bytes as u32, ACL_REVISION) == 0 {
                 let err = GetLastError();
-                return Err(format!("InitializeAcl failed (Win32 error {err})"));
+                return Err(win32_err("InitializeAcl", err));
             }
             if AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, user_sid) == 0 {
                 let err = GetLastError();
-                return Err(format!("AddAccessAllowedAce failed (Win32 error {err})"));
+                return Err(win32_err("AddAccessAllowedAce", err));
             }
             if IsValidAcl(acl_ptr) == 0 {
                 return Err("constructed owner-only DACL failed IsValidAcl".into());
@@ -189,7 +194,7 @@ impl OwnerOnlySecurity {
 
     fn user_sid(&self) -> PSID {
         // SAFETY: `token_buf` holds an immutable `TOKEN_USER` populated by `GetTokenInformation`.
-        unsafe { (*(self.token_buf.as_ptr() as *const TOKEN_USER)).User.Sid }
+        unsafe { (&raw const (*self.token_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid).read() }
     }
 
     fn with_security_attributes<R>(
@@ -206,27 +211,19 @@ impl OwnerOnlySecurity {
         unsafe {
             if InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) == 0 {
                 let err = GetLastError();
-                return Err(format!(
-                    "InitializeSecurityDescriptor failed (Win32 error {err})"
-                ));
+                return Err(win32_err("InitializeSecurityDescriptor", err));
             }
             if SetSecurityDescriptorOwner(sd_ptr, owner_sid, 0) == 0 {
                 let err = GetLastError();
-                return Err(format!(
-                    "SetSecurityDescriptorOwner failed (Win32 error {err})"
-                ));
+                return Err(win32_err("SetSecurityDescriptorOwner", err));
             }
             if SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) == 0 {
                 let err = GetLastError();
-                return Err(format!(
-                    "SetSecurityDescriptorDacl failed (Win32 error {err})"
-                ));
+                return Err(win32_err("SetSecurityDescriptorDacl", err));
             }
             if SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0 {
                 let err = GetLastError();
-                return Err(format!(
-                    "SetSecurityDescriptorControl failed (Win32 error {err})"
-                ));
+                return Err(win32_err("SetSecurityDescriptorControl", err));
             }
             if IsValidSecurityDescriptor(sd_ptr) == 0 {
                 return Err(
@@ -508,13 +505,13 @@ fn accept_loop(
 pub(super) fn verify_owner_only_dacl(
     raw_handle: std::os::windows::io::RawHandle,
 ) -> Result<(u32, bool), u32> {
-    use windows_sys::Win32::Security::{
+    use rune_win32::Win32::Security::{
         ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
         GetAclInformation, GetKernelObjectSecurity, GetSecurityDescriptorDacl,
     };
 
     let sec = OwnerOnlySecurity::current_user().map_err(|_| ERROR_ACCESS_DENIED)?;
-    let handle = raw_handle as HANDLE;
+    let handle: HANDLE = raw_handle.cast();
     let mut needed = 0u32;
     // SAFETY: queries required buffer size for the kernel object's DACL.
     unsafe {

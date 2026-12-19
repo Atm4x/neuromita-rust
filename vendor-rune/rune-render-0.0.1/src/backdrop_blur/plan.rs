@@ -4,8 +4,17 @@
 //! `ActivePass::split` and one packed pyramid texture (with one render pass per mip level across
 //! the whole batch) whenever no draw between the batch leader and the candidate record can write
 //! to the candidate's copied blur region (`rect` plus `3σ + 2` reach).
-use super::{MAX_BACKDROP_BLURS, MIPS, SIGMAS, SLOT, SLOTS, STEP};
-use crate::{Instance, Kind};
+
+mod batches;
+
+#[cfg(test)]
+pub(crate) use self::batches::{gap_touches_region, summarize_gap};
+pub use self::batches::{plan_batches, rects_overlap};
+use super::{MAX_BACKDROP_BLURS, SLOT, SLOTS, STEP};
+use crate::Instance;
+pub use rune_paint::backdrop_math::{
+    GapSummary, LayerStep, Plan, level_scissor, levels, plan_region,
+};
 
 /// Maximum records packed into one shared pyramid batch. Bounds shelf-packing work to O(1) per
 /// record while eliminating up to 96.9% of splits and pyramid passes on blur-heavy screens.
@@ -58,64 +67,6 @@ pub fn pack_area_limit(vw: u32, vh: u32, max_texture_dim: u32) -> (u32, u64) {
     let floor_area = u64::from(STEP) * u64::from(STEP) * 16;
     let dim_area = u64::from(aligned_max).saturating_mul(u64::from(aligned_max));
     (aligned_max, window_area.saturating_mul(2).max(floor_area).min(dim_area))
-}
-
-/// The up chain's start level `n` (1..=top) and the share of level `n` that gives `sigma`.
-pub fn levels(sigma: f32, top: usize) -> (usize, f32) {
-    let top = top.clamp(1, SIGMAS.len() - 1);
-    let sigma = sigma.clamp(SIGMAS[0], SIGMAS[top]);
-    let n = (1..=top).find(|&n| sigma <= SIGMAS[n]).unwrap_or(top);
-    let (a, b) = (SIGMAS[n - 1], SIGMAS[n]);
-    (n, ((sigma * sigma - a * a) / (b * b - a * a)).clamp(0.0, 1.0))
-}
-
-/// Planned pyramid geometry for one `KIND_BACKDROP_BLUR` record, shared with `cpu_boot::backdrop`.
-#[derive(Clone, Copy, Debug)]
-pub struct Plan {
-    /// The up chain starts at this level (at least 1), mixing `share` of it with the finer level.
-    pub levels: usize,
-    pub share: f32,
-    /// Window device pixels blurred: the rect plus the blur's reach, inside the viewport.
-    pub region: [f32; 4],
-    /// The pyramid's window origin, aligned to a texel of level `levels`.
-    pub origin: [f32; 2],
-    /// Minimum level-0 pyramid size in half-resolution texels (a positive multiple of `STEP`).
-    pub size: [u32; 2],
-}
-
-/// Plans one backdrop blur record's region, aligned origin, start level and minimum pyramid size,
-/// or returns `None` when its region is empty or non-finite.
-pub fn plan_region(i: &Instance, viewport: (u32, u32)) -> Option<Plan> {
-    let sigma = i.params[0];
-    if !sigma.is_finite() || !i.rect.iter().all(|v| v.is_finite()) { return None; }
-    let (n, share) = levels(sigma, MIPS as usize - 1);
-    let reach = sigma.max(0.0).min(SIGMAS[n]) * 3.0 + 2.0;
-    let v = [viewport.0 as f32, viewport.1 as f32];
-    let region = [
-        (i.rect[0] - reach).max(0.0),
-        (i.rect[1] - reach).max(0.0),
-        (i.rect[0] + i.rect[2] + reach).min(v[0]),
-        (i.rect[1] + i.rect[3] + reach).min(v[1]),
-    ];
-    if !(region[2] > region[0] && region[3] > region[1]) { return None; }
-    // On level n's texel grid, so the blur stays put while content scrolls under it.
-    let align = (2u32 << n) as f32;
-    let origin = [(region[0] / align).floor() * align, (region[1] / align).floor() * align];
-    let size = [0, 1].map(|k| ((((region[k + 2] - origin[k]) / 2.0).ceil() as u32).next_multiple_of(STEP)).max(STEP));
-    Some(Plan { levels: n, share, region, origin, size })
-}
-
-/// Inclusive-start, exclusive-end texel bounds `(x0, y0, x1, y1)` of pyramid level `m` covering
-/// `region` plus two texels on each side (the reach of its taps into the next level), clamped to
-/// the level's dimensions.
-pub fn level_scissor(region: [f32; 4], origin: [f32; 2], pyramid: [u32; 2], m: usize) -> (u32, u32, u32, u32) {
-    let k = (2u32 << m) as f32;
-    let (w, h) = ((pyramid[0] >> m).max(1), (pyramid[1] >> m).max(1));
-    let x = (((region[0] - origin[0]) / k).floor() as u32).saturating_sub(2).min(w - 1);
-    let y = (((region[1] - origin[1]) / k).floor() as u32).saturating_sub(2).min(h - 1);
-    let r = (((region[2] - origin[0]) / k).ceil() as u32 + 2).min(w);
-    let b = (((region[3] - origin[1]) / k).ceil() as u32 + 2).min(h);
-    (x, y, r.max(x + 1), b.max(y + 1))
 }
 
 /// Scissor `(x, y, width, height)` in pyramid level `m` for a record placed at `tile_origin`
@@ -215,19 +166,6 @@ pub struct BatchGroup {
     pub total_size: [u32; 2],
 }
 
-/// How a `Kind::Layer` record encountered between two blurs executes inside their pass.
-#[derive(Clone, Copy, Debug)]
-pub enum LayerStep {
-    /// Hidden, empty, or missing target: draws nothing through `end` inclusive.
-    Skip { end: u32 },
-    /// Draws its children directly into the enclosing pass.
-    Inline,
-    /// Rendered earlier into its own offscreen target; composites only `bounds` into this pass.
-    Composite { end: u32, bounds: [f32; 4] },
-    /// Non-finite or unresolvable layer scope: conservatively breaks the batch.
-    Barrier,
-}
-
 /// Computes the shifted origin and padded `STEP`-aligned level-0 tile size for a record inside a
 /// multi-record batch. Adding one level-`n` texel (`align = 2 << levels` window pixels) on every
 /// interior side guarantees that `level_scissor` renders edge-clamped guard texels inside the tile
@@ -247,27 +185,25 @@ fn padded_tile(plan: &Plan, pad_left: bool, pad_top: bool) -> ([f32; 2], [u32; 2
     (origin, size)
 }
 
-fn shelf_pack(
+fn shelf_measure(
     plans: &[Plan],
     target_w: u32,
     frame_need: [u32; 2],
     max_dim: u32,
     max_area: u64,
-) -> Option<PackedBatch> {
-    let mut tiles = Vec::with_capacity(plans.len());
+) -> Option<[u32; 2]> {
     let (mut cx, mut sy, mut sh, mut used_w) = (0u32, 0u32, 0u32, 0u32);
     for plan in plans {
-        let (mut origin, mut size) = padded_tile(plan, cx > 0, sy > 0);
+        let (_, mut size) = padded_tile(plan, cx > 0, sy > 0);
         if cx > 0 && cx.saturating_add(size[0]) > target_w {
             sy = sy.checked_add(sh)?;
             cx = 0;
             sh = 0;
-            (origin, size) = padded_tile(plan, false, sy > 0);
+            (_, size) = padded_tile(plan, false, sy > 0);
         }
         let nx = cx.checked_add(size[0])?;
         let ny = sy.checked_add(size[1])?;
         if nx > max_dim || ny > max_dim { return None; }
-        tiles.push(PackedTile { origin, tile_origin: [cx, sy], tile_size: size });
         cx = nx;
         used_w = used_w.max(cx);
         sh = sh.max(size[1]);
@@ -278,26 +214,19 @@ fn shelf_pack(
     if total_h > max_dim || u64::from(combined_w).saturating_mul(u64::from(combined_h)) > max_area {
         return None;
     }
-    Some(PackedBatch { tiles, total_size: [used_w, total_h] })
+    Some([used_w, total_h])
 }
 
-/// Packs `plans` into disjoint `STEP`-aligned level-0 pyramid tiles within `(max_dim, max_area)`,
-/// accounting for the shared frame pyramid's existing `frame_need` per-axis envelope so mixed
-/// aspect-ratio batches do not balloon `max_w * max_h`. A singleton batch keeps its exact
-/// unpadded `Plan` geometry with zero guard expansion.
-pub fn pack_batch(
+fn best_shelf_width(
     plans: &[Plan],
     frame_need: [u32; 2],
     max_dim: u32,
     max_area: u64,
-) -> Option<PackedBatch> {
+) -> Option<(u32, [u32; 2])> {
     if plans.is_empty() { return None; }
     if plans.len() == 1 {
-        let p = plans[0];
-        return Some(PackedBatch {
-            tiles: vec![PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }],
-            total_size: p.size,
-        });
+        let size = plans[0].size;
+        return Some((size[0], size));
     }
     let aligned_max = (max_dim / STEP) * STEP;
     if aligned_max < STEP { return None; }
@@ -316,20 +245,61 @@ pub fn pack_batch(
     let sqrt_w = raw_sqrt.next_multiple_of(STEP).clamp(max_w, aligned_max);
     let frame_w = frame_need[0].clamp(max_w, aligned_max);
     let candidates = [max_w, sum_w.min(aligned_max), sqrt_w, frame_w];
-    let mut best: Option<PackedBatch> = None;
+    let mut best: Option<(u32, [u32; 2])> = None;
     for (ci, &tw) in candidates.iter().enumerate() {
         if candidates[..ci].contains(&tw) { continue; }
-        let Some(cand) = shelf_pack(plans, tw, frame_need, aligned_max, max_area) else { continue };
-        if best.as_ref().is_none_or(|b| is_better_pack(&cand, b, frame_need)) {
-            best = Some(cand);
+        let Some(total) = shelf_measure(plans, tw, frame_need, aligned_max, max_area) else { continue };
+        if best.is_none_or(|(_, b)| is_better_pack(total, b, frame_need)) {
+            best = Some((tw, total));
         }
     }
     best
 }
 
-fn is_better_pack(cand: &PackedBatch, best: &PackedBatch, frame_need: [u32; 2]) -> bool {
-    let metrics = |b: &PackedBatch| {
-        let [w, h] = b.total_size;
+fn materialize_shelf_pack(plans: &[Plan], target_w: u32) -> PackedBatch {
+    if plans.len() == 1 {
+        let p = plans[0];
+        return PackedBatch {
+            tiles: vec![PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }],
+            total_size: p.size,
+        };
+    }
+    let mut tiles = Vec::with_capacity(plans.len());
+    let (mut cx, mut sy, mut sh, mut used_w) = (0u32, 0u32, 0u32, 0u32);
+    for plan in plans {
+        let (mut origin, mut size) = padded_tile(plan, cx > 0, sy > 0);
+        if cx > 0 && cx.saturating_add(size[0]) > target_w {
+            sy += sh;
+            cx = 0;
+            sh = 0;
+            (origin, size) = padded_tile(plan, false, sy > 0);
+        }
+        tiles.push(PackedTile { origin, tile_origin: [cx, sy], tile_size: size });
+        cx += size[0];
+        used_w = used_w.max(cx);
+        sh = sh.max(size[1]);
+    }
+    PackedBatch { tiles, total_size: [used_w, sy + sh] }
+}
+
+/// Packs `plans` into disjoint `STEP`-aligned level-0 pyramid tiles within `(max_dim, max_area)`,
+/// accounting for the shared frame pyramid's existing `frame_need` per-axis envelope so mixed
+/// aspect-ratio batches do not balloon `max_w * max_h`. A singleton batch keeps its exact
+/// unpadded `Plan` geometry with zero guard expansion.
+pub fn pack_batch(
+    plans: &[Plan],
+    frame_need: [u32; 2],
+    max_dim: u32,
+    max_area: u64,
+) -> Option<PackedBatch> {
+    let (target_w, total_size) = best_shelf_width(plans, frame_need, max_dim, max_area)?;
+    let packed = materialize_shelf_pack(plans, target_w);
+    debug_assert_eq!(packed.total_size, total_size);
+    Some(packed)
+}
+
+fn is_better_pack(cand: [u32; 2], best: [u32; 2], frame_need: [u32; 2]) -> bool {
+    let metrics = |[w, h]: [u32; 2]| {
         let cw = w.max(frame_need[0]);
         let ch = h.max(frame_need[1]);
         let combined = u64::from(cw).saturating_mul(u64::from(ch));
@@ -346,260 +316,6 @@ fn is_better_pack(cand: &PackedBatch, best: &PackedBatch, frame_need: [u32; 2]) 
         if b_ok && bc.saturating_mul(4) <= cc.saturating_mul(5) { return false; }
     }
     (cc, ca, cm) < (bc, ba, bm)
-}
-
-/// NaN-safe half-open axis-aligned rectangle overlap test: returns `true` when any coordinate is
-/// non-finite so degenerate records conservatively stay unbatched.
-#[inline]
-pub fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
-    !(a[2] <= b[0] || a[0] >= b[2] || a[3] <= b[1] || a[1] >= b[3])
-}
-
-#[inline]
-fn union_rect(cur: Option<[f32; 4]>, r: [f32; 4]) -> [f32; 4] {
-    match cur {
-        Some(c) => [c[0].min(r[0]), c[1].min(r[1]), c[2].max(r[2]), c[3].max(r[3])],
-        None => r,
-    }
-}
-
-enum WriteBounds {
-    Empty,
-    Rect([f32; 4]),
-    Barrier,
-}
-
-/// Conservative device-pixel bounds written by a single non-`Layer` instance inside its pass.
-fn instance_write_bounds(inst: &Instance) -> WriteBounds {
-    match inst.kind() {
-        Some(Kind::LayerEnd) => return WriteBounds::Empty,
-        Some(Kind::Effect) => return WriteBounds::Barrier,
-        _ => {}
-    }
-    let Some((x0, y0, x1, y1)) = inst.damage_quad_bounds() else {
-        return WriteBounds::Empty;
-    };
-    let c = inst.clip;
-    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()
-        && c[0].is_finite() && c[1].is_finite() && c[2].is_finite() && c[3].is_finite())
-    {
-        return WriteBounds::Barrier;
-    }
-    // Pad by 1 px to cover rotated-glyph trig rounding and soft clip AA fringes.
-    let pad = 1.0;
-    let ix0 = (x0 - pad).max(c[0] - pad);
-    let iy0 = (y0 - pad).max(c[1] - pad);
-    let ix1 = (x1 + pad).min(c[2] + pad);
-    let iy1 = (y1 + pad).min(c[3] + pad);
-    if !(ix1 > ix0 && iy1 > iy0) {
-        return WriteBounds::Empty;
-    }
-    WriteBounds::Rect([ix0, iy0, ix1, iy1])
-}
-
-#[derive(Clone, Copy)]
-pub struct GapSummary {
-    pub start: u32,
-    pub end: u32,
-    pub barrier: bool,
-    pub bounds: Option<[f32; 4]>,
-}
-
-fn summarize_gap(
-    start: u32,
-    end: u32,
-    instances: &[Instance],
-    surfaces: &[u32],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
-) -> GapSummary {
-    if surfaces.iter().any(|&before| before > start && before <= end) {
-        return GapSummary { start, end, barrier: true, bounds: None };
-    }
-    let mut bounds: Option<[f32; 4]> = None;
-    let mut idx = start;
-    while idx < end {
-        let Some(inst) = instances.get(idx as usize) else {
-            return GapSummary { start, end, barrier: true, bounds: None };
-        };
-        if inst.kind() == Some(Kind::Layer) {
-            match layer_at(idx) {
-                Some(LayerStep::Skip { end: layer_end }) if layer_end >= idx => {
-                    idx = layer_end.saturating_add(1);
-                }
-                Some(LayerStep::Inline) => idx += 1,
-                Some(LayerStep::Composite { end: layer_end, bounds: lb }) if layer_end >= idx => {
-                    if lb[2] > lb[0] && lb[3] > lb[1] {
-                        bounds = Some(union_rect(bounds, lb));
-                    }
-                    idx = layer_end.saturating_add(1);
-                }
-                _ => return GapSummary { start, end, barrier: true, bounds: None },
-            }
-            continue;
-        }
-        match instance_write_bounds(inst) {
-            WriteBounds::Empty => {}
-            WriteBounds::Rect(r) => bounds = Some(union_rect(bounds, r)),
-            WriteBounds::Barrier => return GapSummary { start, end, barrier: true, bounds: None },
-        }
-        idx += 1;
-    }
-    GapSummary { start, end, barrier: false, bounds }
-}
-
-fn gap_touches_region(
-    gap: GapSummary,
-    region_px: [f32; 4],
-    instances: &[Instance],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
-) -> bool {
-    if gap.barrier { return true; }
-    let Some(union) = gap.bounds else { return false; };
-    if !rects_overlap(union, region_px) { return false; }
-    // Fast-reject box overlapped: check exact individual draws to avoid diagonal false positives.
-    let mut idx = gap.start;
-    while idx < gap.end {
-        let Some(inst) = instances.get(idx as usize) else { return true; };
-        if inst.kind() == Some(Kind::Layer) {
-            match layer_at(idx) {
-                Some(LayerStep::Skip { end: layer_end }) if layer_end >= idx => {
-                    idx = layer_end.saturating_add(1);
-                }
-                Some(LayerStep::Inline) => idx += 1,
-                Some(LayerStep::Composite { end: layer_end, bounds: lb }) if layer_end >= idx => {
-                    if lb[2] > lb[0] && lb[3] > lb[1] && rects_overlap(lb, region_px) {
-                        return true;
-                    }
-                    idx = layer_end.saturating_add(1);
-                }
-                _ => return true,
-            }
-            continue;
-        }
-        match instance_write_bounds(inst) {
-            WriteBounds::Empty => {}
-            WriteBounds::Rect(r) if rects_overlap(r, region_px) => return true,
-            WriteBounds::Rect(_) => {}
-            WriteBounds::Barrier => return true,
-        }
-        idx += 1;
-    }
-    false
-}
-
-/// Groups eligible `BackdropBlur` records by render pass (`target`) and merges consecutive
-/// records into shared split batches whenever no intervening draw in that pass touches the
-/// candidate's copied blur region and the packed tiles fit within `(max_dim, max_area)`.
-pub fn plan_batches(
-    inputs: &[PreparedInput],
-    instances: &[Instance],
-    surfaces: &[u32],
-    allow_batching: bool,
-    max_dim: u32,
-    max_area: u64,
-    layer_at: impl Fn(u32) -> Option<LayerStep>,
-) -> Vec<BatchGroup> {
-    if inputs.is_empty() { return Vec::new(); }
-    if !allow_batching || inputs.len() == 1 {
-        return inputs
-            .iter()
-            .enumerate()
-            .map(|(idx, inp)| BatchGroup {
-                members: vec![idx],
-                tiles: vec![PackedTile {
-                    origin: inp.plan.origin,
-                    tile_origin: [0, 0],
-                    tile_size: inp.plan.size,
-                }],
-                total_size: inp.plan.size,
-            })
-            .collect();
-    }
-    // Preserve ascending `at` order within each distinct target pass.
-    let mut by_target: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
-    for (idx, inp) in inputs.iter().enumerate() {
-        if let Some((_, list)) = by_target.iter_mut().find(|(t, _)| *t == inp.target) {
-            list.push(idx);
-        } else {
-            by_target.push((inp.target, vec![idx]));
-        }
-    }
-    // Seed the shared pyramid envelope with every record's unavoidable unpadded dimensions so
-    // an earlier narrow batch prefers filling width already required by a later wide record.
-    let mut frame_need = [STEP; 2];
-    for inp in inputs {
-        frame_need[0] = frame_need[0].max(inp.plan.size[0]);
-        frame_need[1] = frame_need[1].max(inp.plan.size[1]);
-    }
-    let mut out = Vec::new();
-    let mut cand_plans: Vec<Plan> = Vec::new();
-    for (_, list) in by_target {
-        if list.len() == 1 {
-            let idx = list[0];
-            let p = inputs[idx].plan;
-            out.push(BatchGroup {
-                members: vec![idx],
-                tiles: vec![PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }],
-                total_size: p.size,
-            });
-            continue;
-        }
-        let gaps: Vec<GapSummary> = list
-            .windows(2)
-            .map(|w| summarize_gap(inputs[w[0]].at, inputs[w[1]].at, instances, surfaces, &layer_at))
-            .collect();
-        let mut batch_start = 0usize;
-        let first_plan = inputs[list[0]].plan;
-        let mut cur_pack = PackedBatch {
-            tiles: vec![PackedTile {
-                origin: first_plan.origin,
-                tile_origin: [0, 0],
-                tile_size: first_plan.size,
-            }],
-            total_size: first_plan.size,
-        };
-        for pos in 1..list.len() {
-            let r = inputs[list[pos]].plan.region;
-            let region_px = [r[0].floor(), r[1].floor(), r[2].ceil(), r[3].ceil()];
-            let independent = inputs[list[batch_start]].batchable
-                && inputs[list[pos]].batchable
-                && (pos - batch_start) < MAX_BATCH_MEMBERS
-                && (batch_start..pos).all(|g| !gap_touches_region(gaps[g], region_px, instances, &layer_at));
-            let next_pack = if independent {
-                cand_plans.clear();
-                cand_plans.extend(list[batch_start..=pos].iter().map(|&i| inputs[i].plan));
-                pack_batch(&cand_plans, frame_need, max_dim, max_area)
-            } else {
-                None
-            };
-            if let Some(packed) = next_pack {
-                cur_pack = packed;
-            } else {
-                frame_need[0] = frame_need[0].max(cur_pack.total_size[0]);
-                frame_need[1] = frame_need[1].max(cur_pack.total_size[1]);
-                out.push(BatchGroup {
-                    members: list[batch_start..pos].to_vec(),
-                    tiles: cur_pack.tiles,
-                    total_size: cur_pack.total_size,
-                });
-                batch_start = pos;
-                let p = inputs[list[pos]].plan;
-                cur_pack = PackedBatch {
-                    tiles: vec![PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }],
-                    total_size: p.size,
-                };
-            }
-        }
-        frame_need[0] = frame_need[0].max(cur_pack.total_size[0]);
-        frame_need[1] = frame_need[1].max(cur_pack.total_size[1]);
-        out.push(BatchGroup {
-            members: list[batch_start..].to_vec(),
-            tiles: cur_pack.tiles,
-            total_size: cur_pack.total_size,
-        });
-    }
-    out.sort_by_key(|g| inputs[g.members[0]].at);
-    out
 }
 
 /// Exact geometry and batch-tile signature of one record encoded into `Pyramid::up[0]`.
@@ -621,3 +337,7 @@ pub struct CachedRecord {
 pub fn batch_pyramid_passes(max_levels: usize) -> usize {
     max_levels * 2 + 1
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

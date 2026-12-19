@@ -5,67 +5,19 @@
 //! CPU SDR thumbnails (`video/nv12.rs`), and `SurfaceRenderer`'s GPU shader agree closely.
 
 use super::{ColorGamut, Transfer};
-
-/// ITU-R BT.2408 Table 1 diffuse reference white luminance in `cd/m²` (nits), mapped to linear `1.0`.
-pub const SDR_REFERENCE_WHITE_NITS: f32 = 203.0;
-
-/// SMPTE ST 2084 (PQ) nominal peak luminance in `cd/m²` (nits); `10_000 / 203 ≈ 49.2611` linear EDR.
-pub const PQ_PEAK_NITS: f32 = 10_000.0;
-
-/// Default HDR content peak luminance in `cd/m²` (nits) when neither MaxCLL nor mastering display
-/// peak luminance metadata is present (per ITU-R BT.2408 / Chromium convention).
-pub const DEFAULT_HDR_PEAK_NITS: f32 = 1000.0;
+pub use rune_image::{
+    DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, pq_eotf, pq_inv_eotf,
+};
 
 /// Scale factor mapping BT.2100 1000 `cd/m²` nominal display HLG OOTF (`γ = 1.2`) output so that
 /// a 75% HLG signal equals `1.0` (`1.0 / hlg_inv_oetf(0.75).powf(1.2) ≈ 4.922419`; peak `100%`
 /// HLG is `~999.25 cd/m²` when `1.0 == 203 cd/m²`).
 pub(crate) const HLG_PEAK_SCALE: f32 = 4.922_419;
 
-// Exact rational constants from SMPTE ST 2084-2014 / ITU-R BT.2100 Table 4.
-const PQ_M1: f32 = 2610.0 / 16_384.0;
-const PQ_M2: f32 = (2523.0 / 4096.0) * 128.0;
-const PQ_C1: f32 = 3424.0 / 4096.0;
-const PQ_C2: f32 = (2413.0 / 4096.0) * 32.0;
-const PQ_C3: f32 = (2392.0 / 4096.0) * 32.0;
-
 // ITU-R BT.2100-2 Table 5 HLG constants.
 const HLG_A: f32 = 0.178_832_77;
 const HLG_B: f32 = 0.284_668_92;
 const HLG_C: f32 = 0.559_910_7;
-
-/// SMPTE ST 2084 (PQ) EOTF: non-linear signal `e ∈ [0, 1]` → normalized luminance `[0, 1]` where
-/// `1.0` equals [`PQ_PEAK_NITS`] (`10_000 cd/m²`).
-#[inline]
-pub fn pq_eotf(e: f32) -> f32 {
-    if e <= 0.0 || e.is_nan() {
-        return 0.0;
-    }
-    if e >= 1.0 {
-        return 1.0;
-    }
-    let p = e.powf(1.0 / PQ_M2);
-    let num = (p - PQ_C1).max(0.0);
-    let den = (PQ_C2 - PQ_C3 * p).max(1e-30);
-    if num <= 0.0 {
-        0.0
-    } else {
-        (num / den).powf(1.0 / PQ_M1)
-    }
-}
-
-/// SMPTE ST 2084 (PQ) inverse EOTF: normalized luminance `y ∈ [0, 1]` (`1.0 == 10_000 cd/m²`) →
-/// non-linear PQ signal `[0, 1]`.
-#[inline]
-pub fn pq_inv_eotf(y: f32) -> f32 {
-    if y <= 0.0 || y.is_nan() {
-        return 0.0;
-    }
-    if y >= 1.0 {
-        return 1.0;
-    }
-    let ym = y.powf(PQ_M1);
-    ((PQ_C1 + PQ_C2 * ym) / (1.0 + PQ_C3 * ym)).powf(PQ_M2)
-}
 
 /// Decodes a non-linear PQ signal `e ∈ [0, 1]` to display-referred linear EDR (`1.0 == 203 cd/m²`).
 #[inline]
@@ -183,16 +135,19 @@ pub(crate) fn bt2390_eetf_edr(e_edr: f32, content_edr: f32, target_edr: f32) -> 
 pub fn tone_map_bt2390(rgb: [f32; 3], content_peak_nits: f32, edr_headroom: f32) -> [f32; 3] {
     let target_edr = sanitize_headroom(edr_headroom);
     let content_edr = sanitize_peak_nits(content_peak_nits) / SDR_REFERENCE_WHITE_NITS;
-    let r = rgb[0].max(0.0);
-    let g = rgb[1].max(0.0);
-    let b = rgb[2].max(0.0);
+    let [r, g, b] = rgb.map(|c| if c.is_nan() || c <= 0.0 { 0.0 } else { c.min(f32::MAX) });
     let peak = r.max(g).max(b);
     if peak <= 0.0 {
         return [0.0; 3];
     }
     let mapped = bt2390_eetf_edr(peak, content_edr, target_edr);
-    let scale = mapped / peak;
-    [r * scale, g * scale, b * scale]
+    [(r / peak) * mapped, (g / peak) * mapped, (b / peak) * mapped]
+}
+
+/// Clamps `x` into `[0.0, 1.0]`, mapping `NaN` and negative non-finite values to `0.0`.
+#[inline]
+fn clamp_unit_clean(x: f32) -> f32 {
+    if x.is_nan() || x <= 0.0 { 0.0 } else { x.min(1.0) }
 }
 
 /// Packs `Uniforms.hdr = [content_edr, target_edr, src_max_pq, dst_max_pq]` for `video.wgsl`.
@@ -212,21 +167,32 @@ pub(crate) fn hdr_uniform(transfer: Transfer, peak_nits: Option<f32>, effective_
 
 /// Decodes source-gamut RGB according to `transfer` (without tone mapping).
 ///
-/// `Transfer::Linear` stays completely unclamped; `Transfer::Pq` and `Transfer::Hlg` clamp input
-/// signal codes to `[0, 1]` and return unclamped linear EDR (`1.0 == 203 cd/m²`).
+/// `Transfer::Linear` preserves all finite channels unclamped (including HDR `> 1.0` and
+/// negative wide-gamut values) while mapping `NaN` and `-Inf` to `0.0` and `+Inf` to
+/// `f32::MAX`. `Transfer::Pq`, `Transfer::Hlg`, `Transfer::Srgb`, and `Transfer::Bt709`
+/// clamp input signal codes to `[0, 1]` (mapping `NaN` to `0.0`); `Pq` and `Hlg` return
+/// unclamped linear EDR (`1.0 == 203 cd/m²`).
 #[inline]
 pub(crate) fn decode_rgb_linear(rgb: [f32; 3], transfer: Transfer, gamut: ColorGamut) -> [f32; 3] {
     match transfer {
-        Transfer::Linear => rgb,
-        Transfer::Hlg => hlg_to_linear_edr_rgb(rgb.map(|x| x.clamp(0.0, 1.0)), gamut),
-        Transfer::Pq => rgb.map(|x| pq_to_linear_edr(x.clamp(0.0, 1.0))),
-        Transfer::Srgb | Transfer::Bt709 => rgb.map(|x| super::linear(x.clamp(0.0, 1.0), transfer)),
+        Transfer::Linear => rgb.map(|c| {
+            if c.is_finite() {
+                c
+            } else if c > 0.0 {
+                f32::MAX
+            } else {
+                0.0
+            }
+        }),
+        Transfer::Hlg => hlg_to_linear_edr_rgb(rgb.map(clamp_unit_clean), gamut),
+        Transfer::Pq => rgb.map(|x| pq_to_linear_edr(clamp_unit_clean(x))),
+        Transfer::Srgb | Transfer::Bt709 => rgb.map(|x| super::linear(clamp_unit_clean(x), transfer)),
     }
 }
 
 /// Parses `MaxCLL` (in `cd/m²`) from a 4-byte big-endian ITU-T H.265 §D.2.35 / CTA-861.3 `clli`
 /// payload (`kCVImageBufferContentLightLevelInfoKey`). Returns `None` when absent, malformed, or `0`.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
 #[inline]
 pub(crate) fn parse_content_light_level_info(bytes: &[u8]) -> Option<f32> {
     if bytes.len() != 4 {
@@ -239,7 +205,7 @@ pub(crate) fn parse_content_light_level_info(bytes: &[u8]) -> Option<f32> {
 /// Parses `max_display_mastering_luminance` (in `cd/m²`) from a 24-byte big-endian SMPTE ST 2086 /
 /// ISO 14496-12 `mdcv` payload (`kCVImageBufferMasteringDisplayColorVolumeKey`; bytes `16..20` in
 /// `0.0001 cd/m²` units). Returns `None` when malformed or `0`.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
 #[inline]
 pub(crate) fn parse_mastering_display_max_nits(bytes: &[u8]) -> Option<f32> {
     if bytes.len() != 24 {

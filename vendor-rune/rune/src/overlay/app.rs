@@ -2,11 +2,12 @@
 //! `Compositor<T>`, `setup` hook and `Shared<T>` updates queue, plus the concrete non-generic
 //! [`OverlayHost`] and the `#[cfg(test)]` [`Overlay<T>`] test harness.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::frame::OverlayRenderArgs;
-use super::requests::{AfterHidden, AfterPresented};
-use super::{Availability, Shared};
+use super::requests::{AfterCommitted, AfterHidden, AfterPresented};
+use super::{Availability, CommittedOutcome, Shared};
 use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::runtime::{AppDriver, Runtime, RuntimeCore, Waker};
@@ -56,26 +57,40 @@ pub(super) trait OverlayApp {
     fn take_after_presented(&mut self) -> bool;
     /// Closes the `after_presented` queue and moves any queued callbacks into `rt`.
     fn close_after_presented(&mut self) -> bool;
+    /// Moves newly queued `OverlayHandle::after_committed` callbacks into this host's slot,
+    /// returning their monotonic IDs.
+    fn take_after_committed(&mut self) -> Vec<u64>;
+    /// Closes the `after_committed` queue and moves any remaining queued callbacks into this
+    /// host's slot, returning their monotonic IDs.
+    fn close_after_committed(&mut self) -> Vec<u64>;
+    /// Runs the stored `after_committed` callback with `id` on the UI thread via `rt.update`.
+    fn deliver_after_committed(&mut self, id: u64, outcome: crate::CommittedOutcome) -> bool;
+    /// Runs every still-unanswered `after_committed` callback once with
+    /// [`CommittedOutcome::NotCommitted`], bounded against re-entrant re-queueing.
+    fn cancel_all_after_committed(&mut self) -> bool;
     fn has_compositor(&self) -> bool;
-    fn compositor_features(&self) -> wgpu::Features;
+    fn compositor_features(&self) -> rune_gpu::Features;
     fn compositor_animating(&self) -> bool;
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool;
     fn release_compositor_gpu(&mut self);
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn scene_names(&self) -> Vec<&'static str>;
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn apply_scene(&mut self, name: &str) -> Result<(), String>;
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn has_updates(&self) -> bool;
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn has_pending_callbacks(&self) -> bool;
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String>;
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler;
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler);
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool);
 }
 
@@ -212,6 +227,85 @@ impl<T: 'static> Drop for AfterPresentedSlot<T> {
     }
 }
 
+/// Owns pending and in-flight `OverlayHandle::after_committed` callbacks for one overlay host
+/// with monotonic IDs, closing the shared handle queue on drop.
+pub(super) struct AfterCommittedSlot<T: 'static> {
+    shared: Arc<Shared<T>>,
+    next_id: u64,
+    callbacks: VecDeque<(u64, AfterCommitted<T>)>,
+}
+
+impl<T: 'static> AfterCommittedSlot<T> {
+    pub(super) fn new(shared: Arc<Shared<T>>) -> Self {
+        Self {
+            shared,
+            next_id: 0,
+            callbacks: VecDeque::new(),
+        }
+    }
+
+    fn enqueue_all(&mut self, newly: Vec<AfterCommitted<T>>) -> Vec<u64> {
+        let mut ids = Vec::with_capacity(newly.len());
+        for f in newly {
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            let id = self.next_id;
+            ids.push(id);
+            self.callbacks.push_back((id, f));
+        }
+        ids
+    }
+
+    pub(super) fn take_from_shared(&mut self) -> Vec<u64> {
+        let newly = crate::sync::lock_unpoisoned(&self.shared.after_committed).take();
+        self.enqueue_all(newly)
+    }
+
+    pub(super) fn close_from_shared(&mut self) -> Vec<u64> {
+        let queued = crate::sync::lock_unpoisoned(&self.shared.after_committed).close();
+        self.enqueue_all(queued)
+    }
+
+    pub(super) fn deliver(
+        &mut self,
+        rt: &mut Runtime<T>,
+        id: u64,
+        outcome: CommittedOutcome,
+    ) -> bool {
+        let Some(pos) = self.callbacks.iter().position(|(cb_id, _)| *cb_id == id) else {
+            return false;
+        };
+        let Some((_, f)) = self.callbacks.remove(pos) else {
+            return false;
+        };
+        rt.update(move |s, tx| f(s, outcome, tx));
+        true
+    }
+
+    pub(super) fn cancel_all(&mut self, rt: &mut Runtime<T>) -> bool {
+        let mut any = false;
+        for _ in 0..=super::committed::MAX_PENDING {
+            let pending = std::mem::take(&mut self.callbacks);
+            if pending.is_empty() {
+                break;
+            }
+            for (_, f) in pending {
+                rt.update(move |s, tx| f(s, CommittedOutcome::NotCommitted, tx));
+                any = true;
+            }
+        }
+        self.callbacks.clear();
+        any
+    }
+}
+
+impl<T: 'static> Drop for AfterCommittedSlot<T> {
+    fn drop(&mut self) {
+        let queued = crate::sync::lock_unpoisoned(&self.shared.after_committed).close();
+        let parked = std::mem::take(&mut self.callbacks);
+        drop((queued, parked));
+    }
+}
+
 fn run_setup_hook<T: 'static>(rt: &mut Runtime<T>, setup: fn(&mut T, Waker), waker: Waker) {
     #[cfg(feature = "hot")]
     {
@@ -219,8 +313,8 @@ fn run_setup_hook<T: 'static>(rt: &mut Runtime<T>, setup: fn(&mut T, Waker), wak
     }
     crate::text::lend(&mut rt.text, || {
         #[cfg(feature = "hot")]
-        if crate::hot::enabled() {
-            crate::hot::patched_or_original!("setup", setup, &mut rt.state, waker);
+        if crate::app::tooling_hooks::hot_enabled() {
+            crate::app::tooling_hooks::patched_or_original!("setup", setup, &mut rt.state, waker);
             return;
         }
         setup(&mut rt.state, waker);
@@ -235,7 +329,7 @@ fn notify_callback<T: 'static, A: Copy + 'static>(
     let Some(f) = cb else { return false };
     rt.update(|state, tx| {
         #[cfg(feature = "hot")]
-        crate::hot::patched_or_original!("callback", f, state, arg, tx);
+        crate::app::tooling_hooks::patched_or_original!("callback", f, state, arg, tx);
         #[cfg(not(feature = "hot"))]
         f(state, arg, tx);
     });
@@ -322,14 +416,30 @@ macro_rules! impl_overlay_app {
                 self.after_presented_slot.close_into(self.rt.core_mut())
             }
 
+            fn take_after_committed(&mut self) -> Vec<u64> {
+                self.after_committed_slot.take_from_shared()
+            }
+
+            fn close_after_committed(&mut self) -> Vec<u64> {
+                self.after_committed_slot.close_from_shared()
+            }
+
+            fn deliver_after_committed(&mut self, id: u64, outcome: crate::CommittedOutcome) -> bool {
+                self.after_committed_slot.deliver(&mut $($deref)? self.rt, id, outcome)
+            }
+
+            fn cancel_all_after_committed(&mut self) -> bool {
+                self.after_committed_slot.cancel_all(&mut $($deref)? self.rt)
+            }
+
             fn has_compositor(&self) -> bool {
                 self.compositor.is_some()
             }
 
-            fn compositor_features(&self) -> wgpu::Features {
+            fn compositor_features(&self) -> rune_gpu::Features {
                 self.compositor
                     .as_ref()
-                    .map_or(wgpu::Features::empty(), |c| c.features())
+                    .map_or(rune_gpu::Features::empty(), |c| c.features())
             }
 
             fn compositor_animating(&self) -> bool {
@@ -351,12 +461,12 @@ macro_rules! impl_overlay_app {
                 }
             }
 
-            #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
             fn scene_names(&self) -> Vec<&'static str> {
                 self.scenes.iter().map(|(name, _)| *name).collect()
             }
 
-            #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
             fn apply_scene(&mut self, name: &str) -> Result<(), String> {
                 let f = self
                     .scenes
@@ -364,41 +474,53 @@ macro_rules! impl_overlay_app {
                     .find(|(n, _)| *n == name)
                     .map(|(_, f)| *f)
                     .ok_or_else(|| {
-                        let names: Vec<_> = self.scenes.iter().map(|(n, _)| *n).collect();
-                        format!("no scene {name:?}; scenes: {}", names.join(", "))
+                        struct SceneList<'a, S>(&'a [(&'static str, fn(&mut S))]);
+                        impl<S> std::fmt::Display for SceneList<'_, S> {
+                            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                                for (i, (scene, _)) in self.0.iter().enumerate() {
+                                    if i > 0 {
+                                        f.write_str(", ")?;
+                                    }
+                                    f.write_str(scene)?;
+                                }
+                                Ok(())
+                            }
+                        }
+                        format!("no scene {name:?}; scenes: {}", SceneList(self.scenes))
                     })?;
                 f(&mut self.rt.state);
                 self.rt.core_mut().commit.dirty = true;
                 Ok(())
             }
 
-            #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
             fn has_updates(&self) -> bool {
                 !crate::sync::lock_unpoisoned(&self.shared.updates).is_empty()
             }
 
-            #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
             fn has_pending_callbacks(&self) -> bool {
                 !crate::sync::lock_unpoisoned(&self.shared.after_hidden).is_empty()
                     || !crate::sync::lock_unpoisoned(&self.shared.after_presented).is_empty()
+                    || !crate::sync::lock_unpoisoned(&self.shared.after_committed).is_empty()
             }
 
-            #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
-            fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
+            fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
                 self.compositor.as_mut().and_then(|c| c.summary(device))
             }
 
-            #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+            #[cfg(test)]
             fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
                 crate::motion_gate::Sampler::new(&mut $($deref)? self.rt, hz)
             }
 
-            #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+            #[cfg(test)]
             fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
                 gate.before(&mut $($deref)? self.rt);
             }
 
-            #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+            #[cfg(test)]
             fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
                 gate.frame(&mut $($deref)? self.rt, awake);
             }
@@ -416,7 +538,8 @@ pub(super) struct TypedOverlayApp<T: 'static> {
     pub(super) shared: Arc<Shared<T>>,
     pub(super) after_hidden_slot: AfterHiddenSlot<T>,
     pub(super) after_presented_slot: AfterPresentedSlot<T>,
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    pub(super) after_committed_slot: AfterCommittedSlot<T>,
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     pub(super) scenes: &'static [(&'static str, fn(&mut T))],
 }
 

@@ -23,6 +23,7 @@ mod transforms;
 mod web_tools;
 pub use effects::ResponseEffect;
 pub use presets::{
+    PresetAssignments,
     EnvironmentPresetCredentials, GeminiPresetDefinition, JsonPresetRepository, PresetCatalog,
     PresetAdvancedEdit, PresetCatalogError, PresetCatalogSnapshot, PresetConnectionEdit, PresetCredentials,
     PresetDefinition, PresetGenerationEdit, PresetId, PresetProtocol, PresetRecord,
@@ -42,11 +43,7 @@ pub use provider::{
     ProviderReply, ProviderUsage, ResponseGenerator,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProviderKind {
-    Gemini,
-    OpenAi,
-}
+pub use crate::generation_contract::ProviderKind;
 
 #[derive(Debug, Clone)]
 pub enum ProviderTemplate {

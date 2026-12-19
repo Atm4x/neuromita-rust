@@ -3,7 +3,8 @@
 //! In-memory synchronous clipboard ([`MemoryClipboard`]) for headless tests.
 
 use std::sync::{Arc, Mutex};
-use zeroize::Zeroizing;
+
+use rune_core::zeroize::Zeroizing;
 
 use super::watch::{Callback, ClipboardSubscription, fan_out};
 use super::{Backend, ClipboardContent, ClipboardOffer, ClipboardWrite, Core, Purpose, Reply, Request, lock};
@@ -238,7 +239,7 @@ impl std::fmt::Debug for MemoryClipboard {
 impl Backend for Board {
     fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
         if let Some(error) = &self.fail { return Err(error.clone()); }
-        self.offer = copy.offer.clone();
+        self.offer.clone_from(&copy.offer);
         self.content = Some(copy.content.clone());
         self.revision += 1;
         Ok(())

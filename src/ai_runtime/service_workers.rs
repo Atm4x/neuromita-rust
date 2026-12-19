@@ -243,7 +243,7 @@ mod tests {
     fn model(service: AiService, model: SpeechModelReference) -> ServiceModel {
         ServiceModel {
             service,
-            model: model.into(),
+            model,
         }
     }
 
@@ -315,13 +315,13 @@ mod tests {
         let embedding = registry
             .claim(ServiceModel {
                 service: AiService::Embedding,
-                model: SpeechModelReference::python("encoder").into(),
+                model: SpeechModelReference::python("encoder"),
             })
             .unwrap();
         let reranker = registry
             .claim(ServiceModel {
                 service: AiService::Reranker,
-                model: SpeechModelReference::rust("encoder", "a".repeat(64)).into(),
+                model: SpeechModelReference::rust("encoder", "a".repeat(64)),
             })
             .unwrap();
         assert_eq!(
@@ -346,7 +346,7 @@ mod tests {
             registry
                 .claim(ServiceModel {
                     service: AiService::Embedding,
-                    model: SpeechModelReference::rust("encoder", "a".repeat(64)).into(),
+                    model: SpeechModelReference::rust("encoder", "a".repeat(64)),
                 })
                 .is_err()
         );

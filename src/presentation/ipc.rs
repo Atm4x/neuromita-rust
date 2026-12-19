@@ -8,7 +8,6 @@ use crate::{
     ai_runtime::{AiService, runtime_status::RuntimePhase},
     character::CharacterId,
     request::{RequestHandle, RequestId, RequestState},
-    server::ServerHandle,
     settings::{AsrPreferences, GuideLevel, SpeechModelReference, TtsPreferences, Volume},
 };
 
@@ -17,15 +16,7 @@ use super::{
     RuntimeStatePresenter, VoiceSettingsPresenter,
 };
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum PresenterToolOption {
-    Enabled,
-    Calculator,
-    MemorySearch,
-    WebSearch,
-    WebReader,
-}
+use super::ToolOption as PresenterToolOption;
 
 /// Application-level actions are dispatched to the exact presenters used by the GUI.
 /// Core-debug calls deliberately use a different command and permission boundary.
@@ -122,7 +113,7 @@ pub(crate) enum PresenterAction {
         path: std::path::PathBuf,
     },
     MigrateLegacyModels {
-        request: crate::migration::legacy_models::LegacyModelsRequest,
+        request: crate::ai_runtime::legacy_models::LegacyModelsRequest,
         confirmation: String,
     },
     SpeechImportVoiceSet {
@@ -313,12 +304,15 @@ pub(crate) enum PresenterSurface {
 
 #[derive(Clone)]
 pub(crate) struct PresenterProbe {
+    #[cfg(feature = "mcp")]
+    pub(crate) diagnostic_key: uuid::Uuid,
     pub(super) chat: ChatPresenter,
     pub(super) selection: std::sync::Arc<super::ChatSelectionPresenter>,
     pub(super) speech_chat: super::SpeechChatPresenter,
     runtime: RuntimeStatePresenter,
     speech: super::SpeechSessionPresenter,
     releases: ReleasesPresenter,
+    connections: super::ConnectionsPresenter,
     pub(super) audio_input: AudioInputPresenter,
     voice: VoiceSettingsPresenter,
     guide: OnboardingSettingsPresenter,
@@ -331,7 +325,7 @@ pub(crate) struct PresenterProbe {
     pub(super) guide_persistence: super::GuidePersistencePresenter,
     pub(super) prompt_folder: super::PromptFolderPresenter,
     pub(super) native: Option<super::NativeHubApi>,
-    pub(super) speech_capture: crate::app::SharedSpeechCapture,
+    pub(super) speech_capture: super::speech_capture::SharedSpeechCapture,
     pub(super) telegram_admin: Option<super::TelegramPresenter>,
     pub(super) remote_voice_admin: Option<super::RemoteVoicePresenter>,
 }
@@ -390,15 +384,18 @@ pub(super) fn request_status_json(row: &super::RequestView) -> Value {
 impl PresenterProbe {
     pub(crate) fn new(
         presenter: &super::GuiPresenter,
-        speech_capture: crate::app::SharedSpeechCapture,
+        speech_capture: super::speech_capture::SharedSpeechCapture,
     ) -> Self {
         Self {
+            #[cfg(feature = "mcp")]
+            diagnostic_key: uuid::Uuid::new_v4(),
             chat: presenter.chat.clone(),
             selection: presenter.selection.clone(),
             speech_chat: presenter.speech_chat.clone(),
             runtime: presenter.ai_runtime.clone(),
             speech: presenter.speech.clone(),
             releases: presenter.releases.clone(),
+            connections: presenter.connections.clone(),
             audio_input: presenter.audio_input.clone(),
             voice: presenter.settings.voice.clone(),
             guide: presenter.settings.onboarding.clone(),
@@ -453,7 +450,7 @@ impl PresenterProbe {
             "character":character,"timeline_anchor":state.at,
             "selection":{"branch_id":state.selection.branch_id.0,"generation":state.selection.generation},
             "total_visible_messages":total,"returned":messages.len(),"messages":messages,
-            "preset_id":state.preset.0,"preset_name":state.preset_name,
+            "preset_id":state.preset,"preset_name":state.preset_name,
             "content_included":include_content,"evidence_level":"presenter_snapshot",
             "full_stack_e2e_verified":false}),
         )
@@ -607,10 +604,10 @@ impl PresenterProbe {
             }
             PresetSelect { preset_id } => {
                 let id = crate::generation::PresetId(preset_id);
-                self.presets.require(id).map_err(|e| e.to_string())?;
+                self.presets.require_configured(id).map_err(|e| e.to_string())?;
                 self.preset_selection
                     .active
-                    .set(id)
+                    .set(Some(id))
                     .map_err(|e| e.to_string())?;
                 json!({"action":"preset_select","preset_id":preset_id})
             }
@@ -637,35 +634,12 @@ impl PresenterProbe {
                 json!({"action":"preset_delete","preset_id":preset_id})
             }
             ToolSetOption { option, enabled } => {
-                let mut state = self.settings.tools.state.get();
-                match option {
-                    PresenterToolOption::Enabled => state.enabled = enabled,
-                    PresenterToolOption::Calculator => state.calculator = enabled,
-                    PresenterToolOption::MemorySearch => state.memory_search = enabled,
-                    PresenterToolOption::WebSearch => state.web.search_enabled = enabled,
-                    PresenterToolOption::WebReader => state.web.reader_enabled = enabled,
-                }
-                state.web.enabled = state.web.search_enabled || state.web.reader_enabled;
-                state.validate().map_err(|e| e.to_string())?;
-                self.settings
-                    .tools
-                    .state
-                    .set(state)
-                    .map_err(|e| e.to_string())?;
+                self.settings.set_tool_option(option, enabled).map_err(|e| e.to_string())?;
                 json!({"action":"tool_set_option","option":option,"enabled":enabled,
                     "settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision})
             }
             ToolSetDepth { depth } => {
-                if !(1..=5).contains(&depth) {
-                    return Err("Tool chain depth must be 1..5".into());
-                }
-                let mut state = self.settings.tools.state.get();
-                state.max_depth = depth;
-                self.settings
-                    .tools
-                    .state
-                    .set(state)
-                    .map_err(|e| e.to_string())?;
+                self.settings.set_tool_depth(depth).map_err(|e| e.to_string())?;
                 json!({"action":"tool_set_depth","depth":depth,
                     "settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision})
             }
@@ -823,10 +797,7 @@ impl PresenterProbe {
                     .await?;
                 json!({"action":"speech_set_voice_conversion","model":model,"enabled":enabled})
             }
-            SpeechSaveTts { mut preferences } => {
-                let current = self.settings.tts.preferences.get();
-                preferences.character_voice_ids = current.character_voice_ids;
-                preferences.default_voice_id = current.default_voice_id;
+            SpeechSaveTts { preferences } => {
                 self.settings
                     .tts
                     .save_preferences(preferences)
@@ -838,27 +809,9 @@ impl PresenterProbe {
                 };
                 json!({"action":"speech_save_tts","settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision,"telegram_auth":telegram})
             }
-            SpeechSaveAsr {
-                mut preferences,
-                language,
-            } => {
-                if language.as_ref().is_some_and(|value| value.len() > 32) {
-                    return Err("invalid ASR model language".into());
-                }
-                let current = self.settings.asr.preferences.get();
-                preferences.recognizer_id = current.recognizer_id;
-                preferences.model_languages = current.model_languages;
-                if let Some(language) = language
-                    && !preferences.recognizer_id.is_empty()
-                {
-                    preferences
-                        .model_languages
-                        .insert(preferences.recognizer_id.clone(), language);
-                }
-                self.settings
-                    .asr
-                    .preferences
-                    .set(preferences)
+            SpeechSaveAsr { preferences, language } => {
+                let enabled = preferences.enabled;
+                self.settings.asr.save_preferences(preferences, language, Some(enabled))
                     .map_err(|e| e.to_string())?;
                 json!({"action":"speech_save_asr","settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision})
             }
@@ -866,19 +819,7 @@ impl PresenterProbe {
                 character,
                 voice_id,
             } => {
-                if voice_id.len() > 512 {
-                    return Err("invalid voice ID".into());
-                }
-                let mut preferences = self.settings.tts.preferences.get();
-                if let Some(character) = character {
-                    preferences.character_voice_ids.insert(character, voice_id);
-                } else {
-                    preferences.default_voice_id = voice_id;
-                }
-                self.settings
-                    .tts
-                    .preferences
-                    .set(preferences)
+                self.settings.tts.save_character_voice(character, voice_id)
                     .map_err(|e| e.to_string())?;
                 json!({"action":"speech_save_character_voice", "character":character,
                     "settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision})
@@ -1392,7 +1333,6 @@ impl PresenterProbe {
         &self,
         surface: PresenterSurface,
         character: Option<CharacterId>,
-        server: &ServerHandle,
     ) -> Result<Value, &'static str> {
         match surface {
             PresenterSurface::Chat => {
@@ -1524,7 +1464,7 @@ impl PresenterProbe {
                     .collect::<Vec<_>>();
                 Ok(
                     json!({"schema_version":1,"surface":"presets","source":"presets_presenter",
-                    "active_preset_id":self.preset_selection.active.get().0,"revision":revision,"records":records,
+                    "active_preset_id":self.preset_selection.active.get(),"revision":revision,"records":records,
                     "privacy":"no provider credentials or prompt templates"}),
                 )
             }
@@ -1579,7 +1519,7 @@ impl PresenterProbe {
                 if character.is_some() {
                     return Err("connections does not accept character");
                 }
-                let state = server.snapshot();
+                let state = self.connections.snapshot();
                 Ok(json!({"schema_version":1,"surface":"connections",
                     "source":"connections_presenter_server_handle",
                     "running":state.running,"connected_clients":state.connected_clients,

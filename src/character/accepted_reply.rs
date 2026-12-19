@@ -1,17 +1,17 @@
 //! Read-only disclosure of committed reply effects known to the selected character.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    character::state::CharacterStateDelta,
+    character_state::{CharacterBehavior, CharacterStateDelta},
     identity::{CharacterId, EventId},
     memory::MemoryChange,
-    reminders::{ReminderDeletion, ReminderRecord},
+    reminder_contract::{ReminderDeletion, ReminderRecord},
     timeline::domain::{self, CausalRelation, EventKind, KnownEvent, ProjectedMessage, MessageRole, TimelineError},
 };
 
-use super::projection::AcceptedStateChanges;
+use crate::timeline::character_projection::{AcceptedStateChanges, behavior_delta, committed_behavior};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -48,40 +48,115 @@ pub(crate) fn project_accepted_replies(
             && domain::accepted_reply_request(&event.fact, character).is_some())
         .map(|event| event.fact.draft.id)
         .collect();
+    project_reply_effects(character, known.iter().map(|item| &item.fact), &accepted, state_changes)
+}
+
+/// Shared disclosure kinds for both observer and launcher projections.
+fn is_reply_effect(kind: EventKind) -> bool {
+    matches!(kind, EventKind::CharacterStateChanged | EventKind::CharacterMemoryChanged |
+        EventKind::ReminderScheduled | EventKind::ReminderUpdated | EventKind::ReminderDeleted | EventKind::ReminderToolResult)
+}
+
+fn project_reply_effects<'a>(
+    character: CharacterId,
+    facts: impl IntoIterator<Item = &'a domain::TimelineFact>,
+    accepted: &BTreeSet<EventId>,
+    state_changes: &AcceptedStateChanges,
+) -> Result<AcceptedReplies, TimelineError> {
     let mut replies = AcceptedReplies::new();
-    let mut effects: Vec<_> = known.iter().filter(|event| {
-        let draft = &event.fact.draft;
-        draft.actor.as_deref().and_then(CharacterId::parse) == Some(character)
-            && matches!(draft.kind, EventKind::CharacterStateChanged | EventKind::CharacterMemoryChanged |
-                EventKind::ReminderScheduled | EventKind::ReminderUpdated | EventKind::ReminderDeleted | EventKind::ReminderToolResult)
+    let mut effects: Vec<_> = facts.into_iter().filter(|fact| {
+        let draft = &fact.draft;
+        draft.actor.as_deref().and_then(CharacterId::parse) == Some(character) && is_reply_effect(draft.kind)
     }).collect();
-    effects.sort_unstable_by_key(|event| event.fact.sequence);
-    for event in effects {
-        let draft = &event.fact.draft;
-        let mut causes = draft.links.iter().filter(|link| link.relation == CausalRelation::CausedBy);
-        let Some(cause) = causes.next().filter(|_| causes.next().is_none()) else { continue; };
-        let reply = cause.event_id;
+    effects.sort_unstable_by_key(|fact| fact.sequence);
+    for fact in effects {
+        let draft = &fact.draft;
+        let Some(reply) = reply_cause(draft) else { continue; };
         if !accepted.contains(&reply) { continue; }
-        if draft.kind == EventKind::CharacterStateChanged {
-            if let Some(delta) = state_changes.get(&draft.id) {
-                let total = replies.entry(reply).or_default().state_change.get_or_insert_with(Default::default);
+        if let Some(contribution) = reply_contribution(draft, state_changes.get(&draft.id))? {
+            contribution.apply(replies.entry(reply).or_default());
+        }
+    }
+    Ok(replies)
+}
+
+fn reply_cause(draft: &domain::EventDraft) -> Option<EventId> {
+    let mut causes = draft.links.iter().filter(|link| link.relation == CausalRelation::CausedBy);
+    let cause = causes.next()?;
+    causes.next().is_none().then_some(cause.event_id)
+}
+
+enum ReplyContribution {
+    State(CharacterStateDelta),
+    Effect(AcceptedReplyEffect),
+}
+
+impl ReplyContribution {
+    fn apply(self, details: &mut AcceptedReplyDetails) {
+        match self {
+            Self::State(delta) => {
+                let total = details.state_change.get_or_insert_with(Default::default);
                 total.attitude += delta.attitude;
                 total.boredom += delta.boredom;
                 total.stress += delta.stress;
             }
-            continue;
+            Self::Effect(effect) => details.effects.push(effect),
         }
-        let effect = match draft.kind {
-            EventKind::CharacterMemoryChanged => AcceptedReplyEffect::Memory(payload(draft,"change")?),
-            EventKind::ReminderScheduled => AcceptedReplyEffect::ReminderScheduled(payload(draft,"reminder")?),
-            EventKind::ReminderUpdated => AcceptedReplyEffect::ReminderUpdated(payload(draft,"reminder")?),
-            EventKind::ReminderDeleted => AcceptedReplyEffect::ReminderDeleted(payload(draft,"deleted")?),
-            EventKind::ReminderToolResult => AcceptedReplyEffect::ReminderToolResult(payload(draft,"content")?),
-            _ => unreachable!("disclosure kinds are selected above"),
-        };
-        replies.entry(reply).or_default().effects.push(effect);
     }
-    Ok(replies)
+}
+
+fn reply_contribution(
+    draft: &domain::EventDraft,
+    state_change: Option<&CharacterStateDelta>,
+) -> Result<Option<ReplyContribution>, TimelineError> {
+    if draft.kind == EventKind::CharacterStateChanged {
+        return Ok(state_change.cloned().map(ReplyContribution::State));
+    }
+    let effect = match draft.kind {
+        EventKind::CharacterMemoryChanged => AcceptedReplyEffect::Memory(payload(draft,"change")?),
+        EventKind::ReminderScheduled => AcceptedReplyEffect::ReminderScheduled(payload(draft,"reminder")?),
+        EventKind::ReminderUpdated => AcceptedReplyEffect::ReminderUpdated(payload(draft,"reminder")?),
+        EventKind::ReminderDeleted => AcceptedReplyEffect::ReminderDeleted(payload(draft,"deleted")?),
+        EventKind::ReminderToolResult => AcceptedReplyEffect::ReminderToolResult(payload(draft,"content")?),
+        _ => unreachable!("disclosure kinds are selected above"),
+    };
+    Ok(Some(ReplyContribution::Effect(effect)))
+}
+
+/// Canonical launcher disclosure fold. Unlike a character's subjective view,
+/// it retains the effects of hidden accepted replies for a possible restore.
+/// Facts must arrive in certified committed sequence; causal targets precede
+/// their effects by the Timeline append contract.
+#[derive(Default)]
+pub(crate) struct LauncherReplyEffects {
+    accepted: HashMap<EventId, CharacterId>,
+    behavior: HashMap<CharacterId, CharacterBehavior>,
+    details: HashMap<EventId, Arc<AcceptedReplyDetails>>,
+}
+
+impl LauncherReplyEffects {
+    pub(crate) fn observe(&mut self, fact: &domain::TimelineFact) -> Result<Option<EventId>, TimelineError> {
+        let draft = &fact.draft;
+        let Some(character) = draft.actor.as_deref().and_then(CharacterId::parse) else { return Ok(None); };
+        if domain::accepted_reply_request(fact, character).is_some() {
+            self.accepted.insert(draft.id, character);
+        }
+        if !is_reply_effect(draft.kind) { return Ok(None); }
+        let delta = if draft.kind == EventKind::CharacterStateChanged {
+            let next = committed_behavior(fact)?;
+            let previous = self.behavior.insert(character, next).unwrap_or_default();
+            Some(behavior_delta(previous, next))
+        } else { None };
+        let Some(reply) = reply_cause(draft) else { return Ok(None); };
+        if self.accepted.get(&reply) != Some(&character) { return Ok(None); }
+        let Some(contribution) = reply_contribution(draft, delta.as_ref())? else { return Ok(None); };
+        contribution.apply(Arc::make_mut(self.details.entry(reply).or_default()));
+        Ok(Some(reply))
+    }
+
+    pub(crate) fn details(&self, reply: &EventId) -> Option<&Arc<AcceptedReplyDetails>> {
+        self.details.get(reply)
+    }
 }
 
 fn payload<T: serde::de::DeserializeOwned>(draft: &domain::EventDraft, field: &str) -> Result<T,TimelineError> {
@@ -149,7 +224,8 @@ mod tests {
     fn committed_disclosures_survive_sqlite_reopen_and_follow_message_visibility() {
         use crate::{
             identity::RequestId, interaction::TurnIntent,
-            reminders::{DueSpec, LocalDateTime, LocalTimePolicy, ReminderChange, ReminderKind, ReminderProjection, RepeatRule, TimeZoneId, UtcInstant},
+            timeline::reminder::ReminderProjection,
+            reminder_contract::{DueSpec, LocalDateTime, LocalTimePolicy, ReminderChange, ReminderKind, RepeatRule, TimeZoneId, UtcInstant},
             timeline::{GeneratedReply, SessionTimeline, TimelineConfig, conversation::ConversationAudience, domain::{AppliedEffect, CharacterBehavior}, message_actions::MessageAction},
         };
         let who=CharacterId::Crazy;

@@ -2,20 +2,18 @@
 //! hover focus machine, semantic action draining, and bounded acquire-miss retry hooks for
 //! [`PopupHost`].
 
-use crate::input::host_events::WheelInput;
+mod route;
+
+use crate::Tx;
 use crate::machine::Effects;
-use crate::runtime::Unhandled;
-use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton, Tx};
+use crate::time::Instant;
 
 use super::super::actions::{PopupAction, PopupActionQueue, PopupActionSender};
 use super::super::machine::PopupEvent;
 use super::super::placement::sanitize_scale_factor;
 use super::super::retry::{self, FrameRetryEffect, FrameRetryEvent, FrameRetryState};
-use super::super::types::{
-    PopupAnchorRect, PopupDismissReason, PopupId, PopupInputKind, PopupNotification,
-};
-use super::backend::BackendEvent;
-use super::runtime::PopupKeyDispatch;
+use super::super::types::{PopupDismissReason, PopupId};
+use super::backend::{BackendEvent, BackendKeyEvent};
 use super::{PendingFrameWait, PopupHost, ScaleAuthority};
 
 /// Explicit host-level pointer focus state tracking which popup surface currently holds hover so
@@ -31,12 +29,14 @@ pub(super) enum HostPointerFocus {
 pub(super) enum HostPointerEvent {
     Move { id: PopupId, x: f32, y: f32 },
     Leave { id: PopupId },
+    Cancel { id: PopupId },
     PopupDestroyed { id: PopupId },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum HostPointerEffect {
     Leave(PopupId),
+    Cancel(PopupId),
     Move { id: PopupId, x: f32, y: f32 },
 }
 
@@ -60,6 +60,11 @@ pub(super) fn step_host_pointer(
             *state = HostPointerFocus::Outside;
             Effects::one(HostPointerEffect::Leave(cur))
         }
+        (HostPointerFocus::OnPopup(cur), HostPointerEvent::Cancel { id }) if cur == id => {
+            *state = HostPointerFocus::Outside;
+            Effects::one(HostPointerEffect::Cancel(id))
+        }
+        (_, HostPointerEvent::Cancel { id }) => Effects::one(HostPointerEffect::Cancel(id)),
         (HostPointerFocus::OnPopup(cur), HostPointerEvent::PopupDestroyed { id }) if cur == id => {
             *state = HostPointerFocus::Outside;
             Effects::none()
@@ -173,10 +178,23 @@ impl PopupHost {
         due
     }
 
-    /// Convenience helper for `AppSpec::poll`: when a transient acquire miss left a retryable
-    /// popup frame un-armed, schedules `tx.wake_at(due)` and returns `Some(due)`.
+    /// Convenience helper for `AppSpec::poll`: schedules `tx.wake_at(due)` for the earliest
+    /// pending acquire-miss retry deadline ([`Self::next_retry_deadline`]) or popup animation /
+    /// timed-wake deadline ([`Self::next_motion_delay`]), returning `Some(due)`.
     pub fn schedule_retry_wake(&mut self, tx: &mut Tx) -> Option<f64> {
-        let due = self.next_retry_deadline(tx.clock())?;
+        let now = tx.clock();
+        let retry_due = self.next_retry_deadline(now);
+        let motion_due = if now.is_finite() && now >= 0.0 {
+            self.next_motion_delay().map(|delay| now + delay)
+        } else {
+            None
+        };
+        let due = match (retry_due, motion_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }?;
         tx.wake_at(due);
         Some(due)
     }
@@ -192,7 +210,7 @@ impl PopupHost {
     /// `Configured` so initial layout commits once at the authoritative scale, routes interactive
     /// pointer/wheel/keyboard/focus events directly into each popup's retained `PopupContent`
     /// runtime, and returns popup ids whose presentation was deferred during this batch.
-    pub(super) fn drain_backend_events(&mut self) -> Vec<PopupId> {
+    pub(super) fn drain_backend_events(&mut self, now: Instant) -> Vec<PopupId> {
         let mut deferred = Vec::new();
         let mut events = self.backend.as_mut().drain_events();
         if events.is_empty() {
@@ -243,14 +261,15 @@ impl PopupHost {
                             scale_factor: effective_scale,
                         },
                         &mut deferred,
+                        now,
                     );
                 }
                 BackendEvent::Repositioned { id, token } => {
-                    self.step_popup(id, PopupEvent::Repositioned { token });
+                    self.step_popup_at(id, PopupEvent::Repositioned { token }, now);
                 }
                 BackendEvent::PopupDone { id } => {
                     let live_children = self.direct_live_children(id).len();
-                    self.step_popup(id, PopupEvent::CompositorPopupDone { live_children });
+                    self.step_popup_at(id, PopupEvent::CompositorPopupDone { live_children }, now);
                 }
                 BackendEvent::FrameReady { id } => {
                     deferred.retain(|&d| d != id);
@@ -269,6 +288,7 @@ impl PopupHost {
                         id,
                         PopupEvent::ScaleChanged { scale_factor },
                         &mut deferred,
+                        now,
                     );
                 }
                 BackendEvent::PreferredFractionalScale { id, scale_factor } => {
@@ -287,14 +307,18 @@ impl PopupHost {
                             scale_factor: sanitized,
                         },
                         &mut deferred,
+                        now,
                     );
                 }
                 BackendEvent::PointerEnter { id, x, y }
                 | BackendEvent::PointerMotion { id, x, y } => {
-                    self.route_pointer_move(id, x, y);
+                    self.route_pointer_move(id, x, y, now);
                 }
                 BackendEvent::PointerLeave { id } => {
-                    self.route_pointer_leave(id);
+                    self.route_pointer_leave(id, now);
+                }
+                BackendEvent::PointerCancel { id } => {
+                    self.route_pointer_cancel(id, now);
                 }
                 BackendEvent::PointerButton {
                     id,
@@ -305,10 +329,10 @@ impl PopupHost {
                     x,
                     y,
                 } => {
-                    self.route_pointer_button(id, seat, serial, button, pressed, x, y);
+                    self.route_pointer_button(id, seat, serial, button, pressed, x, y, now);
                 }
                 BackendEvent::PointerWheel { id, x, y, wheel } => {
-                    self.route_pointer_wheel(id, x, y, wheel);
+                    self.route_pointer_wheel(id, x, y, wheel, now);
                 }
                 BackendEvent::OutsidePointerPress => {
                     self.handle_outside_click();
@@ -328,7 +352,7 @@ impl PopupHost {
                         })
                         .collect();
                     for id in focused_ids {
-                        self.route_keyboard_focus(id, false);
+                        self.route_keyboard_focus(id, false, now);
                     }
                     self.serials.invalidate_all();
                     self.pending_parent_focus_restore = false;
@@ -346,7 +370,7 @@ impl PopupHost {
                         })
                         .collect();
                     for id in focused_ids {
-                        self.route_keyboard_focus(id, false);
+                        self.route_keyboard_focus(id, false, now);
                     }
                     self.serials.invalidate_all();
                     let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
@@ -364,29 +388,30 @@ impl PopupHost {
                     self.handle_parent_closed();
                 }
                 BackendEvent::KeyboardFocus { id, focused } => {
-                    self.route_keyboard_focus(id, focused);
+                    self.route_keyboard_focus(id, focused, now);
                 }
                 BackendEvent::KeyboardModifiers {
                     id,
                     mods,
                     modifier_state,
                 } => {
-                    self.route_keyboard_modifiers(id, mods, modifier_state);
+                    self.route_keyboard_modifiers(id, mods, modifier_state, now);
                 }
-                BackendEvent::KeyboardKey {
-                    id,
-                    seat,
-                    serial,
-                    physical,
-                    logical,
-                    text,
-                    consumed_mods,
-                    logical_modifier,
-                    mods,
-                    modifier_state,
-                    pressed,
-                    repeat,
-                } => {
+                BackendEvent::KeyboardKey(key) => {
+                    let BackendKeyEvent {
+                        id,
+                        seat,
+                        serial,
+                        physical,
+                        logical,
+                        text,
+                        consumed_mods,
+                        logical_modifier,
+                        mods,
+                        modifier_state,
+                        pressed,
+                        repeat,
+                    } = *key;
                     self.route_keyboard_key(
                         id,
                         seat,
@@ -400,6 +425,7 @@ impl PopupHost {
                         modifier_state,
                         pressed,
                         repeat,
+                        now,
                     );
                 }
                 BackendEvent::SeatRemoved { seat } => {
@@ -412,314 +438,6 @@ impl PopupHost {
             }
         }
         deferred
-    }
-
-    fn mapped_geometry(&self, id: PopupId) -> Option<(PopupAnchorRect, f32)> {
-        let entry = self.entries.get(&id)?;
-        if !entry.state.is_mapped() {
-            return None;
-        }
-        let rect = entry.state.rect()?;
-        Some((rect, entry.effective_scale(self.scale_factor)))
-    }
-
-    fn finish_content_input(&mut self, id: PopupId, rect: PopupAnchorRect, scale: f32) {
-        let dark = self.system_dark;
-        let srgb = self.srgb_blend;
-        let (shell_close, user_close, became_dirty) = {
-            let Some(entry) = self.entries.get_mut(&id) else {
-                return;
-            };
-            let Some(content) = entry.content.as_deref_mut() else {
-                return;
-            };
-            content.flush_input(rect, scale, dark, srgb);
-            let shell = content.take_shell_close();
-            let user = content.take_user_close_request();
-            let dirty = content.is_dirty();
-            if dirty {
-                entry.frame_wait.on_new_work();
-            }
-            (shell, user, dirty)
-        };
-        if became_dirty {
-            self.reset_frame_retry();
-        }
-        if shell_close {
-            self.dismiss(id, PopupDismissReason::Programmatic);
-        } else if user_close {
-            self.dismiss(id, PopupDismissReason::Escape);
-        }
-    }
-
-    fn apply_host_pointer_effects(&mut self, effects: Effects<HostPointerEffect>) {
-        let dark = self.system_dark;
-        let srgb = self.srgb_blend;
-        for effect in effects {
-            match effect {
-                HostPointerEffect::Leave(prev_id) => {
-                    let Some((rect, scale)) = self.mapped_geometry(prev_id) else {
-                        continue;
-                    };
-                    if let Some(content) = self
-                        .entries
-                        .get_mut(&prev_id)
-                        .and_then(|e| e.content.as_deref_mut())
-                    {
-                        content.ensure_laid_out(rect, scale, dark, srgb);
-                        content.pointer_leave();
-                    }
-                    self.finish_content_input(prev_id, rect, scale);
-                }
-                HostPointerEffect::Move { id, x, y } => {
-                    let Some((rect, scale)) = self.mapped_geometry(id) else {
-                        continue;
-                    };
-                    let moved = self
-                        .entries
-                        .get_mut(&id)
-                        .and_then(|e| e.content.as_deref_mut())
-                        .is_some_and(|content| {
-                            content.ensure_laid_out(rect, scale, dark, srgb);
-                            content.pointer_move(x, y)
-                        });
-                    if moved {
-                        self.finish_content_input(id, rect, scale);
-                    }
-                }
-            }
-        }
-    }
-
-    fn route_pointer_move(&mut self, id: PopupId, x: f32, y: f32) {
-        if !self.entries.get(&id).is_some_and(|e| e.state.is_open()) {
-            return;
-        }
-        let effects =
-            step_host_pointer(&mut self.pointer_focus, HostPointerEvent::Move { id, x, y });
-        self.apply_host_pointer_effects(effects);
-    }
-
-    fn route_pointer_leave(&mut self, id: PopupId) {
-        let effects = step_host_pointer(&mut self.pointer_focus, HostPointerEvent::Leave { id });
-        self.apply_host_pointer_effects(effects);
-    }
-
-    fn dismiss_outside_click_descendants(&mut self, ancestor: PopupId) {
-        for child in self.direct_live_children_reverse(ancestor) {
-            let wants_dismiss = self
-                .entries
-                .get(&child)
-                .is_some_and(|e| e.state.is_open() && e.dismiss_on_outside_click);
-            if wants_dismiss {
-                self.dismiss(child, PopupDismissReason::OutsideClick);
-            } else {
-                self.dismiss_outside_click_descendants(child);
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn route_pointer_button(
-        &mut self,
-        id: PopupId,
-        seat: u32,
-        serial: u32,
-        button: PointerButton,
-        pressed: bool,
-        x: f32,
-        y: f32,
-    ) {
-        if pressed {
-            let _ = self.serials.record(seat, serial, PopupInputKind::Pointer);
-        }
-        self.push_notification(PopupNotification::PointerButtonOnPopup {
-            id,
-            seat,
-            serial,
-            pressed,
-            x,
-            y,
-        });
-        if !self.entries.get(&id).is_some_and(|e| e.state.is_open()) {
-            return;
-        }
-        // Clicking an ancestor menu row while a child submenu is open unwinds only descendants
-        // opting into outside-click dismissal in strict topmost-first order, keeping `id` live so
-        // its row handler still fires and may safely open a sibling grabbed submenu.
-        if pressed {
-            self.dismiss_outside_click_descendants(id);
-        }
-        let effects =
-            step_host_pointer(&mut self.pointer_focus, HostPointerEvent::Move { id, x, y });
-        for effect in effects {
-            if let HostPointerEffect::Leave(prev_id) = effect
-                && let Some((prect, pscale)) = self.mapped_geometry(prev_id)
-            {
-                let dark = self.system_dark;
-                let srgb = self.srgb_blend;
-                if let Some(content) = self
-                    .entries
-                    .get_mut(&prev_id)
-                    .and_then(|e| e.content.as_deref_mut())
-                {
-                    content.ensure_laid_out(prect, pscale, dark, srgb);
-                    content.pointer_leave();
-                }
-                self.finish_content_input(prev_id, prect, pscale);
-            }
-        }
-        let Some((rect, scale)) = self.mapped_geometry(id) else {
-            return;
-        };
-        let dark = self.system_dark;
-        let srgb = self.srgb_blend;
-        let delivered = self
-            .entries
-            .get_mut(&id)
-            .and_then(|e| e.content.as_deref_mut())
-            .is_some_and(|content| {
-                content.ensure_laid_out(rect, scale, dark, srgb);
-                content.pointer_button(x, y, button, pressed)
-            });
-        if delivered {
-            self.finish_content_input(id, rect, scale);
-        }
-    }
-
-    fn route_pointer_wheel(&mut self, id: PopupId, x: f32, y: f32, wheel: WheelInput) {
-        let Some((rect, scale)) = self.mapped_geometry(id) else {
-            return;
-        };
-        let dark = self.system_dark;
-        let srgb = self.srgb_blend;
-        let delivered = self
-            .entries
-            .get_mut(&id)
-            .and_then(|e| e.content.as_deref_mut())
-            .is_some_and(|content| {
-                content.ensure_laid_out(rect, scale, dark, srgb);
-                content.pointer_wheel(x, y, wheel)
-            });
-        if delivered {
-            self.finish_content_input(id, rect, scale);
-        }
-    }
-
-    fn route_keyboard_focus(&mut self, id: PopupId, focused: bool) {
-        if !self.entries.contains_key(&id) {
-            return;
-        }
-        self.step_popup(id, PopupEvent::KeyboardFocusChanged { focused });
-        self.push_notification(PopupNotification::KeyboardFocusChanged { id, focused });
-        if let Some(content) = self
-            .entries
-            .get_mut(&id)
-            .and_then(|e| e.content.as_deref_mut())
-        {
-            content.window_focus(focused);
-        }
-        if let Some((rect, scale)) = self.mapped_geometry(id) {
-            self.finish_content_input(id, rect, scale);
-        }
-    }
-
-    fn route_keyboard_modifiers(
-        &mut self,
-        id: PopupId,
-        mods: Mods,
-        modifier_state: KeyModifierState,
-    ) {
-        let Some((rect, scale)) = self.mapped_geometry(id) else {
-            return;
-        };
-        let dark = self.system_dark;
-        let srgb = self.srgb_blend;
-        let queued = self
-            .entries
-            .get_mut(&id)
-            .and_then(|e| e.content.as_deref_mut())
-            .is_some_and(|content| {
-                content.ensure_laid_out(rect, scale, dark, srgb);
-                content.set_modifiers(mods, modifier_state)
-            });
-        if queued {
-            self.finish_content_input(id, rect, scale);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn route_keyboard_key(
-        &mut self,
-        id: PopupId,
-        seat: u32,
-        serial: u32,
-        physical: Option<PhysicalKeyCode>,
-        logical: Option<KeyEvent>,
-        text: Option<String>,
-        consumed_mods: Mods,
-        logical_modifier: Option<Modifier>,
-        mods: Mods,
-        modifier_state: KeyModifierState,
-        pressed: bool,
-        repeat: bool,
-    ) {
-        if pressed && !repeat {
-            let _ = self.serials.record(seat, serial, PopupInputKind::Keyboard);
-        }
-        let Some((is_open, dismiss_on_escape, has_content)) = self
-            .entries
-            .get(&id)
-            .map(|e| (e.state.is_open(), e.dismiss_on_escape, e.content.is_some()))
-        else {
-            return;
-        };
-        if !is_open {
-            return;
-        }
-        let is_plain_escape = pressed
-            && !repeat
-            && logical
-                .as_ref()
-                .is_some_and(|ev| ev.key == Key::Escape && ev.mods == Mods::default());
-
-        let mapped = self.mapped_geometry(id);
-        if !has_content || mapped.is_none() {
-            if is_plain_escape && dismiss_on_escape {
-                self.dismiss(id, PopupDismissReason::Escape);
-            }
-            return;
-        }
-        let Some((rect, scale)) = mapped else {
-            return;
-        };
-        let unhandled = (is_plain_escape && dismiss_on_escape).then_some(Unhandled::Close);
-        let dark = self.system_dark;
-        let srgb = self.srgb_blend;
-        let queued = self
-            .entries
-            .get_mut(&id)
-            .and_then(|e| e.content.as_deref_mut())
-            .is_some_and(|content| {
-                content.ensure_laid_out(rect, scale, dark, srgb);
-                content.keyboard_key(PopupKeyDispatch {
-                    physical,
-                    logical,
-                    text,
-                    consumed_mods,
-                    logical_modifier,
-                    mods,
-                    modifier_state,
-                    pressed,
-                    repeat,
-                    unhandled,
-                })
-            });
-        if queued {
-            self.finish_content_input(id, rect, scale);
-        } else if is_plain_escape && dismiss_on_escape {
-            self.dismiss(id, PopupDismissReason::Escape);
-        }
     }
 
     #[cfg(test)]
@@ -751,6 +469,14 @@ impl PopupHost {
     #[cfg(test)]
     pub(crate) fn content_pointer(&self, id: PopupId) -> Option<(f32, f32)> {
         self.entries.get(&id)?.content.as_deref()?.core().pointer()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn content_pressing(&self, id: PopupId) -> bool {
+        self.entries
+            .get(&id)
+            .and_then(|e| e.content.as_deref())
+            .is_some_and(|c| c.core().pressing())
     }
 
     #[cfg(test)]

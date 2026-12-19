@@ -1,6 +1,10 @@
 //! Startup GPU prewarm and process-wide policy setters (`prewarm_gpu`,
 //! `set_gpu_experimental_features`, `set_gpu_memory_policy`, `set_gpu_limits`,
+//! `set_gpu_adapter_selector`, `clear_gpu_adapter_selector`, `gpu_adapters`,
 //! `set_gpu_power_preference`, `set_pipeline_cache`).
+
+#[cfg(not(target_arch = "wasm32"))]
+mod adapter;
 
 use super::super::prewarm;
 
@@ -14,21 +18,43 @@ use super::super::prewarm;
 /// presents to any window; elsewhere the window's surface decides the adapter, and this does
 /// nothing.
 ///
-/// It starts on the backend the app draws with when nothing chose one: Rune's native Metal
-/// backend with the `metal-backend` feature (on by default), wgpu without it. An app that opts
-/// out with `GpuBackend::Wgpu` should call `prewarm_gpu_on(GpuBackend::Wgpu)` instead, so the
-/// thread starts on wgpu rather than on the native backend and starting over.
+/// It starts on the default Apple backend: Rune's direct native `Metal` backend when
+/// `metal-backend` is on (`default` enables it; `default-features = false` leaves it off so
+/// Apple GPU apps must enable `metal-backend`, and `wgpu-metal-fallback` is only a deprecated
+/// no-op alias after retiring `wgpu`). Call `prewarm_gpu_on` to pick a backend up front.
 pub fn prewarm_gpu() {
     prewarm::start();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prewarm_gpu_for(mode: crate::CpuFirst) {
+    prewarm::start_for(mode);
+}
+
 /// Chooses `backend` (as `App::gpu_backend` does), then starts `prewarm_gpu`'s thread on it, so an
 /// app that picks a backend other than the default never prewarms on the default and restarts.
-/// `App::gpu_backend` with the same backend afterwards changes nothing. On iOS it only chooses: call
-/// it before the first `embed::LayerHost` (and `embed::prewarm`). Elsewhere, or without
-/// `metal-backend`, it is `prewarm_gpu`.
+/// `App::gpu_backend` with the same backend afterwards changes nothing. On iOS it only chooses
+/// (`Metal` is the default when `metal-backend` is on without the deprecated
+/// `wgpu-metal-fallback` alias): call before `embed::LayerHost`. Elsewhere, it is `prewarm_gpu`.
 pub fn prewarm_gpu_on(backend: crate::GpuBackend) {
     choose_then_start(backend, choose_gpu_backend, prewarm::start);
+}
+
+/// Whether speculative macOS startup prewarm (`prewarm_gpu` / `prewarm::start_for`) should skip
+/// spawning a background GPU thread because the process will open on `CpuPainter`
+/// (`CpuFirst::Only`, `RUNE_CPU_FIRST=only`, or no Metal device under `CpuFirst::Auto` +
+/// `Policy::Automatic`). Never invokes `has_metal_device` when the resolved mode is
+/// `CpuFirst::Only`, `CpuFirst::Off`, or when `Policy::Pinned` is active.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(in crate::render) fn should_skip_macos_prewarm(
+    mode: crate::window::CpuFirst,
+    cpu_first_env: Option<&str>,
+    policy: crate::gpu::fallback::Policy,
+    has_metal_device: impl FnOnce() -> bool,
+) -> bool {
+    mode.resolve(cpu_first_env)
+        .macos_opens_on_cpu_lazy(policy, false, has_metal_device)
 }
 
 /// `choose` before `start`: a thread started first would run on the old backend.
@@ -106,7 +132,7 @@ pub(in crate::render) fn apply_gpu_memory_policy(
 ///     limits.max_texture_array_layers = adapter.max_texture_array_layers;
 /// });
 /// ```
-pub fn set_gpu_limits(modify: impl Fn(&wgpu::Limits, &mut wgpu::Limits) + Send + Sync + 'static) {
+pub fn set_gpu_limits(modify: impl Fn(&rune_gpu::Limits, &mut rune_gpu::Limits) + Send + Sync + 'static) {
     apply_gpu_limits(modify, crate::gpu::limits::set, invalidate_prewarm_for_policy);
 }
 
@@ -144,7 +170,7 @@ pub(in crate::render) fn apply_gpu_limits<F>(
 /// ```no_run
 /// rune::set_gpu_power_preference(rune::wgpu::PowerPreference::HighPerformance);
 /// ```
-pub fn set_gpu_power_preference(preference: wgpu::PowerPreference) {
+pub fn set_gpu_power_preference(preference: rune_gpu::PowerPreference) {
     apply_gpu_power_preference(
         preference,
         crate::gpu::power::choose,
@@ -155,8 +181,8 @@ pub fn set_gpu_power_preference(preference: wgpu::PowerPreference) {
 /// Updates the power preference before invalidating any prewarmed or parked GPU so a restarted
 /// thread always reads the new preference.
 pub(in crate::render) fn apply_gpu_power_preference(
-    preference: wgpu::PowerPreference,
-    choose: impl FnOnce(wgpu::PowerPreference) -> bool,
+    preference: rune_gpu::PowerPreference,
+    choose: impl FnOnce(rune_gpu::PowerPreference) -> bool,
     invalidate: impl FnOnce(),
 ) {
     if choose(preference) {
@@ -164,7 +190,116 @@ pub(in crate::render) fn apply_gpu_power_preference(
     }
 }
 
+/// Lists candidate GPU adapters in Rune's evaluation order (`wgpu::AdapterInfo`), matching the
+/// indices passed to [`set_gpu_adapter_selector`] and [`crate::App::gpu_adapter`].
+///
+/// On macOS/iOS when Rune's native Metal backend (`GpuBackend::Metal`) is active, this enumerates
+/// Metal devices directly via `MTLCopyAllDevices()`; on other native targets (and macOS under
+/// `GpuBackend::Wgpu`), it enumerates adapters from Rune's `wgpu::Instance` (loading all installed
+/// Vulkan ICDs on Linux so discrete GPUs remain visible). Returns an empty `Vec` on `wasm32`,
+/// where the browser owns adapter discovery.
+///
+/// # Example
+///
+/// ```no_run
+/// for (index, info) in rune::gpu_adapters().iter().enumerate() {
+///     println!("{index}: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+/// }
+/// ```
+pub fn gpu_adapters() -> Vec<rune_gpu::AdapterInfo> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        if crate::gpu::metal::enabled() {
+            return crate::gpu::metal::adapter_infos();
+        }
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        {
+            Vec::new()
+        }
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        {
+            let instance = super::Gpu::wgpu_instance_unlimited();
+            let infos = {
+                let _serial = super::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+                crate::gpu::pick::enumerate_adapter_infos(&instance)
+            };
+            #[cfg(target_os = "linux")]
+            if infos.is_empty() && crate::gpu::backend::linux_lazy_gl_enabled() {
+                let gl = super::Gpu::wgpu_instance_for(rune_gpu::Backends::GL);
+                let _serial = super::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+                return crate::gpu::pick::enumerate_adapter_infos(&gl);
+            }
+            infos
+        }
+    }
+}
+
+/// Installs a process-wide GPU adapter selector evaluated when choosing adapters from now on.
+///
+/// `select(adapters)` receives candidate [`wgpu::AdapterInfo`] entries in the same order as
+/// [`gpu_adapters`] and returns the index of the adapter to use, or `None` to fall back to Rune's
+/// automatic selection. Evaluated right after `WGPU_ADAPTER_NAME` (so user environment overrides
+/// always win) and ahead of `WGPU_POWER_PREF` and [`set_gpu_power_preference`]. If the returned
+/// index is `None`, out of bounds (for example an unplugged eGPU), or incompatible with the target
+/// surface or Wayland compositor, Rune falls back cleanly to normal automatic selection without
+/// failing.
+///
+/// Call before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or
+/// [`crate::App::run`] (or use [`crate::App::gpu_adapter`]); any prewarmed or parked GPU is
+/// restarted (macOS) or discarded (Windows/Linux). Live devices keep their existing adapter until
+/// recreated. Ignored on `wasm32`.
+///
+/// # Example
+///
+/// ```no_run
+/// rune::set_gpu_adapter_selector(|adapters| {
+///     adapters.iter().position(|info| info.device_type == rune::wgpu::DeviceType::DiscreteGpu)
+/// });
+/// ```
+pub fn set_gpu_adapter_selector(
+    select: impl Fn(&[rune_gpu::AdapterInfo]) -> Option<usize> + Send + Sync + 'static,
+) {
+    apply_gpu_adapter_selector(select, crate::gpu::selector::set, invalidate_prewarm_for_policy);
+}
+
+/// Installs the selector before invalidating any prewarmed or parked GPU so a restarted thread
+/// always reads the new selector.
+pub(in crate::render) fn apply_gpu_adapter_selector<F>(
+    select: F,
+    install: impl FnOnce(F),
+    invalidate: impl FnOnce(),
+) {
+    install(select);
+    invalidate();
+}
+
+/// Clears any process-wide GPU adapter selector installed via [`set_gpu_adapter_selector`] or
+/// [`crate::App::gpu_adapter`], restoring Rune's default automatic selection.
+///
+/// When a selector was active, restarts (macOS) or discards (Windows/Linux) any prewarmed or
+/// parked GPU so subsequent devices pick adapters under the default policy.
+pub fn clear_gpu_adapter_selector() {
+    apply_clear_gpu_adapter_selector(crate::gpu::selector::clear, invalidate_prewarm_for_policy);
+}
+
+/// Clears the selector before invalidating any prewarmed or parked GPU, skipping invalidation when
+/// no selector was installed.
+pub(in crate::render) fn apply_clear_gpu_adapter_selector(
+    clear: impl FnOnce() -> bool,
+    invalidate: impl FnOnce(),
+) {
+    if clear() {
+        invalidate();
+    }
+}
+
 fn invalidate_prewarm_for_policy() {
+    crate::gpu::selector::bump_policy_epoch();
     #[cfg(target_os = "macos")]
     prewarm::restart();
     #[cfg(not(target_os = "macos"))]
@@ -215,7 +350,7 @@ pub(crate) fn shutdown_prewarm() -> super::super::warm_machine::ShutdownOutcome 
 /// // SAFETY: Caller accepts wgpu's experimental feature safety contract.
 /// rune::set_gpu_experimental_features(unsafe { rune::wgpu::ExperimentalFeatures::enabled() });
 /// ```
-pub fn set_gpu_experimental_features(features: wgpu::ExperimentalFeatures) {
+pub fn set_gpu_experimental_features(features: rune_gpu::ExperimentalFeatures) {
     apply_gpu_experimental_features(
         features,
         crate::gpu::experimental::choose,
@@ -226,8 +361,8 @@ pub fn set_gpu_experimental_features(features: wgpu::ExperimentalFeatures) {
 /// Updates the experimental feature token before invalidating any prewarmed or parked GPU so a
 /// restarted thread always reads the new setting.
 pub(in crate::render) fn apply_gpu_experimental_features(
-    features: wgpu::ExperimentalFeatures,
-    choose: impl FnOnce(wgpu::ExperimentalFeatures) -> bool,
+    features: rune_gpu::ExperimentalFeatures,
+    choose: impl FnOnce(rune_gpu::ExperimentalFeatures) -> bool,
     invalidate: impl FnOnce(),
 ) {
     if choose(features) {
@@ -236,13 +371,14 @@ pub(in crate::render) fn apply_gpu_experimental_features(
 }
 
 fn invalidate_prewarm_for_pipeline_cache() {
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     {
         use super::super::pipelines::vulkan_cache::{EnvOverride, parse_env_override};
-        if matches!(
-            parse_env_override(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref()),
-            EnvOverride::Default
-        ) {
+        static OVERRIDE: std::sync::OnceLock<EnvOverride> = std::sync::OnceLock::new();
+        let env_override = *OVERRIDE.get_or_init(|| {
+            parse_env_override(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref())
+        });
+        if env_override == EnvOverride::Default {
             invalidate_prewarm_for_policy();
         }
     }
@@ -262,10 +398,10 @@ fn invalidate_prewarm_for_pipeline_cache() {
 /// Call with `false` before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`],
 /// or [`crate::App::run`] (or use [`crate::App::pipeline_cache`]) to disable persistent Vulkan
 /// pipeline caching process-wide. Explicit `RUNE_PIPELINE_CACHE=on` / `RUNE_PIPELINE_CACHE=off`
-/// overrides this setting. On Android and Linux (when not overridden by `RUNE_PIPELINE_CACHE`),
-/// changing the flag discards any prewarmed or parked GPU built under the previous setting; live
-/// devices keep their current cache state. Ignored on macOS, Windows, non-Vulkan backends, and
-/// the web.
+/// overrides this setting. On Android, Linux, and macOS (when not overridden by
+/// `RUNE_PIPELINE_CACHE`), changing the flag restarts or discards any prewarmed or parked GPU
+/// built under the previous setting; live devices keep their current cache state. Ignored on
+/// Windows, backends without `wgpu::Features::PIPELINE_CACHE`, and the web.
 ///
 /// # Example
 ///
@@ -291,7 +427,237 @@ pub(in crate::render) fn apply_pipeline_cache(
 /// Re-opens a cleanly drained warm-up slot when a new event loop starts in the same process.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn reopen_prewarm() {
+    #[cfg(all(target_os = "windows", feature = "accessibility"))]
+    crate::a11y_host::register_screen_reader_probe(crate::platform::win32::screen_reader);
     prewarm::reopen();
+}
+
+/// Process-wide cache of native `wgpu::Instance`s keyed by `(backends, display_gen)` and whether
+/// the instance is a Linux direct-driver Vulkan instance.
+///
+/// Lock invariant: never held across `wgpu::Instance::new` or across dropping a replaced,
+/// redundant, or evicted `wgpu::Instance`, so `wgpu-hal` `log::*` callbacks never execute under
+/// this mutex.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
+static MADE_INSTANCES: std::sync::Mutex<Vec<((rune_gpu::Backends, u64), bool, rune_gpu::Instance)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Process-wide cache of Windows DX12 `DxgiFromHwnd` `wgpu::Instance`s used when automatic
+/// `Cpu -> Gpu` handover (or opaque `Software` reattach) lands on WARP.
+///
+/// Lock invariant: never held across `wgpu::Instance::new` or across dropping a replaced/redundant
+/// `wgpu::Instance`, and `Gpu::wgpu_dx12_hwnd_instance` never holds `GPU_INIT`, so `wgpu-hal`
+/// `log::*` callbacks and diagnostic hooks can never deadlock on re-entry.
+#[cfg(target_os = "windows")]
+static MADE_DX12_HWND_INSTANCES: std::sync::Mutex<Vec<(rune_gpu::Backends, bool, rune_gpu::Instance)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Active Linux `winit` display handle (Wayland or X11) registered for the lifetime of an
+/// `EventLoop::run_app` call so `wgpu`'s GLES/EGL backend binds to the windowing display rather
+/// than falling back to `EGL_MESA_platform_surfaceless`.
+#[cfg(target_os = "linux")]
+static LINUX_DISPLAY: std::sync::Mutex<(u64, Option<winit::event_loop::OwnedDisplayHandle>)> =
+    std::sync::Mutex::new((0, None));
+
+/// Registers or clears the active Linux windowing display handle for GLES/EGL instance creation,
+/// evicting any display-bound cached `wgpu::Instance`s so handles are never retained past exit.
+///
+/// Evicted `wgpu::Instance`s are moved out of `MADE_INSTANCES` and dropped strictly after the
+/// cache mutex is released so `wgpu-hal` `log::*` callbacks never run under the lock.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_linux_display_handle(handle: Option<winit::event_loop::OwnedDisplayHandle>) {
+    let prev_handle = {
+        let mut slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let next = slot.0.wrapping_add(1);
+        slot.0 = if next == 0 { 1 } else { next };
+        std::mem::replace(&mut slot.1, handle)
+    };
+    let evicted = {
+        let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < made.len() {
+            if made[i].0.1 != 0 {
+                evicted.push(made.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    };
+    drop(evicted);
+    drop(prev_handle);
+}
+
+#[cfg(target_os = "linux")]
+fn linux_display_handle() -> Option<winit::event_loop::OwnedDisplayHandle> {
+    LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+}
+
+/// Active Linux display-handle generation (`0` before `EventLoop::run_app` registers a Wayland/X11
+/// display handle, or during headless work).
+#[cfg(target_os = "linux")]
+pub(super) fn linux_display_gen() -> u64 {
+    let slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.1.is_some() { slot.0 } else { 0 }
+}
+
+/// Monotonic epoch incremented on every [`set_linux_display_handle`] transition (both registration
+/// and teardown), preventing stale cache inserts even across a `0 -> N -> 0` transition while
+/// `wgpu::Instance::new` was in flight.
+#[cfg(target_os = "linux")]
+fn linux_display_epoch() -> u64 {
+    LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner()).0
+}
+
+/// Atomically snapshots `(display_gen, epoch)` from `LINUX_DISPLAY` so the cache key's
+/// `display_gen` and the insertion-time `expected_gen` validation come from the same state.
+#[cfg(target_os = "linux")]
+fn linux_display_state() -> (u64, u64) {
+    let slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    let display_gen = if slot.1.is_some() { slot.0 } else { 0 };
+    (display_gen, slot.0)
+}
+
+/// Whether `instance` is one of Rune's cached Linux `Backends::VULKAN`-only instances (excluding
+/// caller-supplied/empty test instances and already-switched `Backends::GL` instances).
+#[cfg(target_os = "linux")]
+pub(super) fn is_cached_vulkan_instance(instance: &rune_gpu::Instance) -> bool {
+    MADE_INSTANCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|((backends, _), _, cached)| *backends == rune_gpu::Backends::VULKAN && cached == instance)
+}
+
+/// Whether pre-window GL warm-up must be deferred on Linux because no windowing display handle has
+/// been registered yet (`display_gen == 0`), avoiding a surfaceless EGL GL device before
+/// `EventLoop::run_app` registers its Wayland/X11 display handle.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) const fn defer_linux_gl_warmup(backends: rune_gpu::Backends, display_gen: u64) -> bool {
+    backends.contains(rune_gpu::Backends::GL) && display_gen == 0
+}
+
+/// Whether lazy Linux GL fallback may probe a `Backends::GL` instance: headless work
+/// (`!presented`) may use surfaceless EGL, whereas display-bound warm-up (`presented`) waits
+/// until `EventLoop::run_app` registers the display handle (`display_gen != 0`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) const fn allow_linux_lazy_gl_for_display(presented: bool, display_gen: u64) -> bool {
+    !presented || display_gen != 0
+}
+
+/// Builds the base `wgpu::InstanceDescriptor`, attaching the active Linux display handle when
+/// `backends` includes `Backends::GL` so Wayland and X11 EGL surfaces configure cleanly.
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
+pub(super) fn base_instance_descriptor(backends: rune_gpu::Backends) -> rune_gpu::InstanceDescriptor {
+    #[cfg(target_os = "linux")]
+    if backends.contains(rune_gpu::Backends::GL)
+        && let Some(display) = linux_display_handle()
+    {
+        return rune_gpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = backends;
+    rune_gpu::InstanceDescriptor::new_without_display_handle()
+}
+
+/// Whether Android explicitly opted into `wgpu::InstanceFlags::DEBUG` via `WGPU_DEBUG` (truthy /
+/// `"1"` / `"true"`, matching pinned `wgpu-types` where `"0"` disables and non-empty non-falsy
+/// values enable) or `WGPU_INSTANCE_FLAGS` (case-insensitive token match for `"DEBUG"`).
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
+fn android_debug_opt_in(
+    wgpu_debug: Option<&str>,
+    wgpu_instance_flags: Option<&str>,
+) -> bool {
+    let debug_env = wgpu_debug.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && trimmed != "0"
+            && !trimmed.eq_ignore_ascii_case("false")
+            && !trimmed.eq_ignore_ascii_case("off")
+            && !trimmed.eq_ignore_ascii_case("no")
+    });
+    let flags_env = wgpu_instance_flags.is_some_and(|raw| {
+        raw.split(|c: char| matches!(c, ',' | '|' | ';' | '+' | ':') || c.is_ascii_whitespace())
+            .any(|token| token.eq_ignore_ascii_case("DEBUG"))
+    });
+    debug_env || flags_env
+}
+
+/// Resolves the `wgpu::InstanceFlags` for a new Rune instance from wgpu's build-config default.
+///
+/// Always strips `VALIDATION_INDIRECT_CALL` (Rune issues no indirect draws or dispatches) and sets
+/// `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` when `allow_noncompliant` is true. Desktop and Web
+/// targets keep their build-config `InstanceFlags` unchanged without reading environment
+/// overrides.
+///
+/// On Android, strips `DEBUG` by default so debug APKs do not enable `VK_EXT_debug_utils` and
+/// invoke `vkSetDebugUtilsObjectNameEXT` on every labelled resource, which triggers `SIGSEGV`
+/// inside Android Vulkan drivers and shims that advertise the extension without an initialized
+/// object-name table (#6788). `VALIDATION` is kept untouched, and Android developers can still
+/// opt back into `DEBUG` by setting `WGPU_DEBUG` (e.g. `1` / `true`) or naming `DEBUG` in
+/// `WGPU_INSTANCE_FLAGS`.
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
+pub(super) fn resolve_instance_flags(
+    mut flags: rune_gpu::InstanceFlags,
+    is_android: bool,
+    allow_noncompliant: bool,
+    wgpu_debug: Option<&str>,
+    wgpu_instance_flags: Option<&str>,
+) -> rune_gpu::InstanceFlags {
+    flags.remove(rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    if is_android {
+        if android_debug_opt_in(wgpu_debug, wgpu_instance_flags) {
+            flags.insert(rune_gpu::InstanceFlags::DEBUG);
+        } else {
+            flags.remove(rune_gpu::InstanceFlags::DEBUG);
+        }
+    }
+    if allow_noncompliant {
+        flags.insert(rune_gpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER);
+    }
+    flags
+}
+
+/// Looks up or creates a cached native `wgpu::Instance`, scoping Linux GL-capable instances to
+/// the active display handle generation so Vulkan-only and lazy GL instances never collide,
+/// windowed apps bind to Wayland/X11 EGL, and headless work uses surfaceless EGL.
+///
+/// Releases `MADE_INSTANCES` before invoking `create` (and before dropping any retired instance)
+/// so `wgpu-hal` `log::*` hooks triggered during `wgpu::Instance::new` never run under the cache
+/// lock.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
+pub(super) fn cached_wgpu_instance(
+    backends: rune_gpu::Backends,
+    unlimited_vulkan: bool,
+    create: impl FnOnce() -> (rune_gpu::Instance, bool),
+) -> rune_gpu::Instance {
+    #[cfg(target_os = "linux")]
+    let gl_display = backends.contains(rune_gpu::Backends::GL);
+    #[cfg(target_os = "linux")]
+    let (display_gen, expected_gen) = if gl_display { linux_display_state() } else { (0, 0) };
+    #[cfg(not(target_os = "linux"))]
+    let (display_gen, expected_gen) = (0u64, 0u64);
+    crate::gpu::health::cached_instance_unlocked(
+        &MADE_INSTANCES,
+        (backends, display_gen),
+        unlimited_vulkan,
+        crate::gpu::health::instance_is_current,
+        expected_gen,
+        || {
+            #[cfg(target_os = "linux")]
+            {
+                if gl_display { linux_display_epoch() } else { 0 }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                0
+            }
+        },
+        create,
+    )
 }
 
 impl super::Gpu {
@@ -317,45 +683,59 @@ impl super::Gpu {
         self.whole_frames_reason().is_some()
     }
 
+    /// Whether fixed-scale text glides may emit per-pixel Windfoil outlines on this adapter.
+    #[inline]
+    pub(crate) fn outline_gliding(&self) -> bool {
+        self.outline_gliding
+    }
+
     /// Cached DX12 `wgpu::Instance` configured with `Dx12SwapchainKind::DxgiFromHwnd`, used on
     /// Windows when automatic `Cpu -> Gpu` handover (or opaque `Software` reattach) lands on WARP.
+    ///
+    /// Lock invariant: holds neither `GPU_INIT` nor `MADE_DX12_HWND_INSTANCES` across
+    /// `create_with_fxc_fallback` / `wgpu::Instance::new`, across dropping a replaced/redundant
+    /// instance, or across `flush_fallback_notice`. Windows DX12 instance creation never touches
+    /// Vulkan loaders or D3D12 device-removal serialization, and `wgpu-hal` emits `log::*` calls
+    /// during DX12 init, so keeping both locks unheld prevents re-entrant `log` subscribers and
+    /// diagnostic hooks from deadlocking.
     #[cfg(target_os = "windows")]
-    pub(crate) fn wgpu_dx12_hwnd_instance() -> wgpu::Instance {
-        let _serial = super::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        static MADE: std::sync::Mutex<Vec<(wgpu::Backends, bool, wgpu::Instance)>> =
-            std::sync::Mutex::new(Vec::new());
+    pub(crate) fn wgpu_dx12_hwnd_instance() -> rune_gpu::Instance {
         let backends = Self::default_backends();
-        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-        crate::gpu::health::cached_instance(
-            &mut made,
+        let instance = crate::gpu::health::cached_instance_unlocked(
+            &MADE_DX12_HWND_INSTANCES,
             backends,
             false,
             crate::gpu::health::instance_is_current,
+            0,
+            || 0,
             || {
-                let mut desc = Self::instance_descriptor(backends, false);
-                desc.backend_options.dx12.presentation_system =
-                    wgpu::Dx12SwapchainKind::DxgiFromHwnd;
-                (wgpu::Instance::new(desc), false)
+                let instance = crate::gpu::dx12_compiler::create_with_fxc_fallback(
+                    Self::dx12_compiler(),
+                    |compiler| {
+                        let mut desc = Self::instance_descriptor(backends, false);
+                        desc.backend_options.dx12.presentation_system =
+                            rune_gpu::Dx12SwapchainKind::DxgiFromHwnd;
+                        desc.backend_options.dx12.shader_compiler = compiler;
+                        rune_gpu::Instance::new(desc)
+                    },
+                    crate::gpu::dx12_compiler::instance_has_dx12,
+                    crate::gpu::dx12_compiler::latch_fxc_fallback,
+                );
+                (instance, false)
             },
-        )
+        );
+        crate::gpu::dx12_compiler::flush_fallback_notice();
+        instance
     }
 
     /// Whether `self.instance` borrows the same DX12 `IDXGIFactory4` instance as `other`.
     #[cfg(target_os = "windows")]
-    #[allow(unsafe_code)]
-    pub(crate) fn shares_dx12_instance(&self, other: &wgpu::Instance) -> bool {
-        use windows::core::Interface;
-        // SAFETY: borrows wgpu's DX12 HAL instance only to read its `IDXGIFactory4` pointer.
-        let a = unsafe { self.instance.as_hal::<wgpu::hal::api::Dx12>() }.map(|hal| {
-            // SAFETY: `hal` is a live DX12 instance borrowed for the duration of this closure.
-            unsafe { hal.raw_factory4() }.as_raw()
-        });
-        // SAFETY: borrows `other`'s DX12 HAL instance only to read its `IDXGIFactory4` pointer.
-        let b = unsafe { other.as_hal::<wgpu::hal::api::Dx12>() }.map(|hal| {
-            // SAFETY: `hal` is a live DX12 instance borrowed for the duration of this closure.
-            unsafe { hal.raw_factory4() }.as_raw()
-        });
-        matches!((a, b), (Some(pa), Some(pb)) if pa == pb)
+    pub(crate) fn shares_dx12_instance(&self, other: &rune_gpu::Instance) -> bool {
+        use rune_gpu::win_com::DxWrapper;
+        matches!(
+            (self.instance.raw_factory(), other.raw_factory()),
+            (Some(a), Some(b)) if a.as_raw() == b.as_raw()
+        )
     }
 }
 
@@ -363,7 +743,7 @@ impl super::Gpu {
 /// (`textures <count> <bytes>`, `buffers <count> <bytes>`, views, bind groups, pipelines, command
 /// encoders, shader modules, memory allocations) and its suballocator's allocations by label.
 #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
-pub(super) fn report_gpu_allocations(device: wgpu::Device) {
+pub(super) fn report_gpu_allocations(device: rune_gpu::Device) {
     procwatch::alloc::sites::contribute("gpu", move || {
         // What the device holds, by kind (wgpu's counters: committed resources count here too).
         let c = device.get_internal_counters().hal;
@@ -381,9 +761,18 @@ pub(super) fn report_gpu_allocations(device: wgpu::Device) {
             c.memory_allocations.read()
         );
         if let Some(r) = device.generate_allocator_report() {
-            out.push_str(&format!("gpu {} {} {}\n", r.total_allocated_bytes, r.total_reserved_bytes, r.blocks.len()));
+            use std::fmt::Write as _;
+            // Formats straight into `out`: no temporary `String` per allocation line.
+            writeln!(
+                out,
+                "gpu {} {} {}",
+                r.total_allocated_bytes,
+                r.total_reserved_bytes,
+                r.blocks.len()
+            )
+            .ok();
             for a in &r.allocations {
-                out.push_str(&format!("alloc {} {}\n", a.size, a.name));
+                writeln!(out, "alloc {} {}", a.size, a.name).ok();
             }
         }
         out
@@ -393,3 +782,11 @@ pub(super) fn report_gpu_allocations(device: wgpu::Device) {
 #[cfg(test)]
 #[path = "experimental_tests.rs"]
 mod experimental_tests;
+
+#[cfg(test)]
+#[path = "policy/linux_gl_tests.rs"]
+mod linux_gl_policy_tests;
+
+#[cfg(test)]
+#[path = "policy/instance_flags_tests.rs"]
+mod instance_flags_tests;

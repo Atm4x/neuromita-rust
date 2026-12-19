@@ -102,10 +102,10 @@ fn video_interleaves_with_renderer_and_external_timing_on(gpu: Gpu) {
 
     // External pass timing takes precedence without resolving NativeSurface's unwritten
     // query set. Frame completion still arrives, with no native GPU timestamps.
-    if gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-        let external = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+    if gpu.device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY) {
+        let external = gpu.device.create_query_set(&rune_gpu::QuerySetDescriptor {
             label: Some("external UI timing"),
-            ty: wgpu::QueryType::Timestamp,
+            ty: rune_gpu::QueryType::Timestamp,
             count: 2,
         });
         let (done, completion) = std::sync::mpsc::channel();
@@ -120,7 +120,7 @@ fn video_interleaves_with_renderer_and_external_timing_on(gpu: Gpu) {
             &mut encoder,
             &target.view,
             [0.0; 4],
-            Some(wgpu::RenderPassTimestampWrites {
+            Some(rune_gpu::RenderPassTimestampWrites {
                 query_set: &external,
                 beginning_of_pass_write_index: Some(0),
                 end_of_pass_write_index: Some(1),
@@ -485,4 +485,272 @@ fn native_surface_turns_with_el_rotate_on(gpu: Gpu) {
     let live_turned = target.read(&gpu.device);
     assert_eq!(px(&live_turned, 12, 6), [255, 0, 0, 255], "live_rotation 90 deg CW top must be red");
     assert_eq!(px(&live_turned, 12, 18), [0, 0, 255, 255], "live_rotation 90 deg CW bottom must be blue");
+}
+
+on_each_backend!(
+    build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats,
+    build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_on_metal,
+    build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_on
+);
+fn build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_on(gpu: Gpu) {
+    use crate::native_surface::SurfaceDraw;
+
+    let surface = NativeSurface::new();
+    surface
+        .push_bytes(
+            ByteFrame {
+                width: 4,
+                height: 4,
+                format: Format::Bgra,
+                color: ColorInfo::default(),
+                planes: [vec![255; 4 * 4 * 4], vec![]],
+            },
+            1,
+        )
+        .unwrap();
+    let draw = SurfaceDraw::new(surface, [0.0, 0.0, 16.0, 8.0]);
+
+    // 1. Formats already in `self.extra` (e.g. Rgba16Float for HDR/wide-color layers) compile off
+    // the UI thread in `build_surfaces`; `prepare_surfaces` hits existing pipelines with 0 compiles.
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.add_format(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    renderer.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || {
+        assert!(done_tx.send(()).is_ok());
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("background surface build finished");
+    assert_eq!(renderer.uploads.surface_format_compiles, 0);
+
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 8));
+    assert!(!renderer.surfaces_pending());
+    assert_eq!(
+        renderer.uploads.surface_format_compiles, 0,
+        "prepare_surfaces must not compile pre-known extra formats on the UI thread",
+    );
+    let surfaces = renderer.surfaces.as_ref().expect("surface renderer installed");
+    assert!(surfaces.has_format(OFFSCREEN_FORMAT));
+    assert!(surfaces.has_format(rune_gpu::TextureFormat::Rgba16Float));
+
+    // Repeating `prepare_surfaces` stays idempotent with zero compiles.
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 8));
+    assert_eq!(renderer.uploads.surface_format_compiles, 0);
+
+    // Adding a brand new format after `surfaces` exists compiles lazily once.
+    renderer.add_format(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(renderer.uploads.surface_format_compiles, 1);
+    assert!(
+        renderer
+            .surfaces
+            .as_ref()
+            .expect("surface renderer")
+            .has_format(rune_gpu::TextureFormat::Bgra8Unorm),
+    );
+    renderer.add_format(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(renderer.uploads.surface_format_compiles, 1);
+
+    // 2. A format added AFTER `build_surfaces` started (while the background thread is in flight)
+    // is still compiled lazily by `prepare_surfaces`, while pre-known `Rgba16Float` is reused.
+    let mut late_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    late_renderer.add_format(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    let (late_tx, late_rx) = std::sync::mpsc::sync_channel(1);
+    late_renderer.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || {
+        assert!(late_tx.send(()).is_ok());
+    });
+    late_renderer.add_format(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
+    late_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("background surface build finished");
+
+    late_renderer.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 8));
+    assert_eq!(
+        late_renderer.uploads.surface_format_compiles, 1,
+        "only the format added after build_surfaces started should compile in prepare_surfaces",
+    );
+    let late_surfaces = late_renderer.surfaces.as_ref().expect("surface renderer installed");
+    assert!(late_surfaces.has_format(OFFSCREEN_FORMAT));
+    assert!(late_surfaces.has_format(rune_gpu::TextureFormat::Rgba16Float));
+    assert!(late_surfaces.has_format(rune_gpu::TextureFormat::Bgra8Unorm));
+
+    // 3. 8-bit SDR renderer with empty `self.extra` compiles zero extra formats on the UI thread.
+    let mut sdr = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
+    let (sdr_tx, sdr_rx) = std::sync::mpsc::sync_channel(1);
+    sdr.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || {
+        assert!(sdr_tx.send(()).is_ok());
+    });
+    sdr_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("sdr background surface build finished");
+    sdr.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 8));
+    assert_eq!(sdr.uploads.surface_format_compiles, 0);
+    assert!(sdr.surfaces.as_ref().expect("sdr surface renderer").has_format(rune_gpu::TextureFormat::Bgra8Unorm));
+}
+
+#[test]
+fn native_surface_preserves_el_and_node_size_and_wakes_on_push() {
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+        assert_eq!(
+            std::mem::size_of::<crate::runtime::Node>(),
+            136,
+            "Node must remain 136 bytes"
+        );
+    }
+
+    let surface = NativeSurface::new();
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let w = wakes.clone();
+    surface.set_waker(Arc::new(move || {
+        w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+
+    let mut rt = Runtime::new(
+        surface.clone(),
+        |s: &NativeSurface, _: &mut Cx<NativeSurface>| {
+            el().size(64.0, 36.0).native_surface(s, SurfaceFit::Fit)
+        },
+        (64.0, 36.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.surfaces.len(), 1);
+    assert_eq!(rt.surfaces[0].surface.key(), surface.key());
+
+    let rev_before = surface.revision();
+    let frame = ByteFrame {
+        width: 8,
+        height: 4,
+        format: Format::Bgra,
+        color: ColorInfo::default(),
+        planes: [vec![0xff; 8 * 4 * 4], Vec::new()],
+    };
+    surface.push_bytes(frame, 1).expect("valid frame push");
+    assert!(surface.revision() > rev_before);
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+fn p010_solid_frame(
+    width: u32,
+    height: u32,
+    y_code10: u16,
+    cb_code10: u16,
+    cr_code10: u16,
+    format: Format,
+    color: ColorInfo,
+) -> ByteFrame {
+    let y_bytes = (y_code10 << 6).to_le_bytes();
+    let cb_bytes = (cb_code10 << 6).to_le_bytes();
+    let cr_bytes = (cr_code10 << 6).to_le_bytes();
+    let uv_pair = [cb_bytes[0], cb_bytes[1], cr_bytes[0], cr_bytes[1]];
+    let n = (width * height) as usize;
+    ByteFrame {
+        width,
+        height,
+        format,
+        color,
+        planes: [y_bytes.repeat(n), uv_pair.repeat(n / 4)],
+    }
+}
+
+fn srgb_u8(linear: f32) -> u8 {
+    (crate::color::srgb_encode(linear.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[test]
+fn p010_byte_frames_render_on_default_wgpu_device() {
+    use crate::native_surface::{
+        ColorGamut, Matrix, PQ_PEAK_NITS, SurfaceDraw, Transfer, p010_reference, pq_inv_eotf,
+        tone_map_bt2390,
+    };
+
+    let Some(gpu) = Gpu::test_headless_wgpu() else { return };
+    let adapter_supports_16bit_norm = gpu
+        .adapter
+        .features()
+        .contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+    assert_eq!(
+        gpu.device.features().contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+        adapter_supports_16bit_norm,
+        "default wgpu device must enable TEXTURE_FORMAT_16BIT_NORM whenever the adapter advertises it",
+    );
+    if !adapter_supports_16bit_norm {
+        return;
+    }
+
+    let surface = NativeSurface::new();
+    let mut atlas = crate::text::Atlas::new();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 16, 16);
+    let draw = SurfaceDraw::new(surface.clone(), [0.0, 0.0, 16.0, 16.0]);
+
+    let sdr_bt2020 = ColorInfo {
+        matrix: Matrix::Bt2020,
+        transfer: Transfer::Bt709,
+        gamut: ColorGamut::Bt2020,
+    };
+    let pq_bt2020 = ColorInfo {
+        matrix: Matrix::Bt2020,
+        transfer: Transfer::Pq,
+        gamut: ColorGamut::Bt2020,
+    };
+    let pq_203_code = (64.0 + pq_inv_eotf(203.0 / PQ_PEAK_NITS) * 876.0).round() as u16;
+
+    let cases = [
+        ("P010Video BT.2020 SDR", Format::P010Video, [560u16, 420, 640], sdr_bt2020, None),
+        ("P010Full BT.2020 SDR", Format::P010Full, [600u16, 380, 680], sdr_bt2020, None),
+        (
+            "P010Video BT.2020 PQ HDR",
+            Format::P010Video,
+            [pq_203_code, 512, 512],
+            pq_bt2020,
+            Some(4000.0_f32),
+        ),
+    ];
+
+    for (idx, (label, format, codes, color, peak_nits)) in cases.into_iter().enumerate() {
+        let frame = p010_solid_frame(16, 16, codes[0], codes[1], codes[2], format, color);
+        let id = (idx + 1) as u64;
+        if let Some(peak) = peak_nits {
+            surface.push_bytes_with_peak_nits(frame, id, peak).unwrap();
+        } else {
+            surface.push_bytes(frame, id).unwrap();
+        }
+
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (16, 16));
+        renderer.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 16));
+        assert_eq!(
+            surface.last_error(),
+            None,
+            "{label}: P010 import must succeed on default wgpu device",
+        );
+
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+        target.copy(&mut encoder);
+        renderer.submit(&gpu.queue, encoder);
+        let px = target.read(&gpu.device);
+        assert_eq!(surface.last_error(), None, "{label}: unexpected post-draw surface error");
+
+        let center = (8 * 16 + 8) * 4;
+        let got = [px[center], px[center + 1], px[center + 2], px[center + 3]];
+        let ref_lin = p010_reference(codes[0] << 6, codes[1] << 6, codes[2] << 6, format, color);
+        let mapped_lin = if let Some(peak) = peak_nits {
+            tone_map_bt2390(ref_lin, peak, 1.0)
+        } else {
+            ref_lin
+        };
+        let got_rgb = [got[0], got[1], got[2]];
+        let want_rgb = [srgb_u8(mapped_lin[0]), srgb_u8(mapped_lin[1]), srgb_u8(mapped_lin[2])];
+
+        assert_ne!(got_rgb, [0, 0, 0], "{label}: rendered frame must not stay black");
+        assert_eq!(got[3], 255, "{label}: rendered alpha must be opaque");
+        for (ch, (got_ch, want_ch)) in got_rgb.into_iter().zip(want_rgb).enumerate() {
+            assert!(
+                got_ch.abs_diff(want_ch) <= 2,
+                "{label}: channel {ch} mismatch: got {got:?}, want {want_rgb:?}",
+            );
+        }
+    }
 }

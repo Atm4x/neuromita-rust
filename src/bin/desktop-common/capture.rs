@@ -1,49 +1,20 @@
 use std::{
     future::{Future, pending},
     pin::Pin,
-    sync::Arc,
 };
 
 use neuromita::{
     presentation::{CapturePreview, ChatSelection, ConversationPresenter, SpeechChatPresenter},
-    video_capture::{CameraDevice, CapturedJpeg, VideoSource},
+    video_capture::{CameraDevice, VideoSource},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::runtime::ChatOrigin;
-
-#[derive(Clone)]
-pub enum Action {
-    ListCameras,
-    Screen(u8),
-    #[cfg(feature = "gui")]
-    Camera(Uuid, usize, u8),
-    #[cfg(feature = "rune-ui")]
-    SelectedCamera,
-    Discard,
-    Commit(Uuid, String),
-    #[cfg(feature = "gui")]
-    Save(String),
-}
-
-pub struct View {
-    pub available: bool,
-    pub cameras: Vec<String>,
-    pub camera_ids: Vec<String>,
-    pub camera_inventory: Uuid,
-    pub busy: bool,
-    pub frames: Arc<[CapturedJpeg]>,
-    pub preview_id: Option<Uuid>,
-    pub preview_origin: Option<ChatOrigin>,
-    pub status: String,
-}
-
-impl View {
-    pub fn camera_index(&self, id: &str) -> Option<usize> {
-        self.camera_ids.iter().position(|candidate| candidate == id).filter(|&i| i < self.cameras.len())
-    }
-}
+use super::contracts::ChatOrigin;
+#[cfg(feature = "rune-ui")]
+use super::contracts::capture::{Action, View};
+#[cfg(not(feature = "rune-ui"))]
+pub use super::contracts::capture::{Action, View};
 
 enum ResultKind {
     Cameras(Result<Vec<CameraDevice>, String>),
@@ -157,12 +128,6 @@ impl State {
         match action {
             Action::Discard => self.clear(),
             Action::Commit(id, text) => return self.commit(origin, id, text, speech).await,
-            #[cfg(feature = "gui")]
-            Action::Save(text) => {
-                if let Some(id) = self.preview.as_ref().map(|p| p.id) {
-                    return self.commit(origin, id, text, speech).await;
-                }
-            }
             action => {
                 if self.job.is_some() || self.preview.is_some() {
                     self.status = "Завершите или отмените текущий захват".into();
@@ -184,22 +149,11 @@ impl State {
                         });
                     }
                     Action::Screen(count) => self.grab(origin, VideoSource::Screen, count),
-                    #[cfg(feature = "rune-ui")]
                     Action::SelectedCamera => {
                         let presenter = self.presenter.clone();
                         self.start(origin, Some(neuromita::video_capture::CaptureKind::Webcam), move |stop| async move {
                             ResultKind::Capture(presenter.prepare_selected_camera(origin.character, &stop).await)
                         });
-                    }
-                    #[cfg(feature = "gui")]
-                    Action::Camera(inventory, index, count) => {
-                        if inventory == self.camera_inventory
-                            && let Some(camera) = self.cameras.get(index).cloned()
-                        {
-                            self.grab(origin, VideoSource::Camera(camera), count);
-                        } else {
-                            self.status = "Список камер изменился. Выберите источник снова".into();
-                        }
                     }
                     _ => unreachable!(),
                 }

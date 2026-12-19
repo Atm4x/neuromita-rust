@@ -77,6 +77,7 @@ pub(crate) fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) ->
     }
 }
 
+pub(crate) mod loopback;
 #[cfg(unix)]
 mod unix;
 
@@ -86,7 +87,7 @@ mod native {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
-    use serde_json::Value;
+    use rune_json::Value;
 
     use super::super::check_launch_support;
     use super::super::protocol::{ERR_SHUTDOWN, ParsedRequest, error_response, ok_response};
@@ -95,7 +96,7 @@ mod native {
     use super::super::writer::spawn_snap_writer;
 
     /// Atomically increments `counter` when strictly below `limit`, returning `true` on success.
-    #[cfg_attr(any(target_os = "android", not(any(unix, windows, feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+    #[cfg_attr(any(target_os = "android", not(any(unix, windows, feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
     pub(crate) fn try_increment_bounded(counter: &AtomicUsize, limit: usize) -> bool {
         let mut cur = counter.load(Ordering::Acquire);
         loop {
@@ -191,7 +192,7 @@ mod native {
         }
 
         /// Whether this handle belongs to a call with an `"id"` (false for notifications).
-        #[cfg_attr(any(target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+        #[cfg_attr(any(target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
         pub(crate) fn expects_reply(&self) -> bool {
             self.id.is_some()
         }
@@ -308,11 +309,27 @@ mod native {
         writer: &mut W,
         value: &Value,
     ) -> std::io::Result<()> {
-        let mut bytes = serde_json::to_vec(value)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        bytes.push(b'\n');
-        writer.write_all(&bytes)?;
-        writer.flush()
+        let mut buf = Vec::new();
+        write_json_line_into(writer, value, &mut buf)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn write_json_line_into(
+        writer: &mut dyn std::io::Write,
+        value: &Value,
+        buf: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        buf.clear();
+        write!(buf, "{value}")?;
+        buf.push(b'\n');
+        writer.write_all(buf)?;
+        let res = writer.flush();
+        if buf.capacity() > 64 * 1024 && buf.len() < 8 * 1024 {
+            buf.shrink_to(16 * 1024);
+        }
+        res
     }
 
     /// Idle disconnect timeout for connected clients with no active request in flight.
@@ -323,8 +340,8 @@ mod native {
     const PARTIAL_LINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     #[cfg(any(unix, windows))]
-    fn read_client_line<R: std::io::BufRead>(
-        reader: &mut R,
+    fn read_client_line(
+        reader: &mut dyn std::io::BufRead,
         max_bytes: usize,
         stopped: &std::sync::atomic::AtomicBool,
     ) -> std::io::Result<super::LineRead> {
@@ -408,8 +425,20 @@ mod native {
 
     #[cfg(any(unix, windows))]
     pub(in super::super) fn serve_client<R: std::io::Read, W: std::io::Write>(
-        reader: R,
+        mut reader: R,
         mut writer: W,
+        stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        req_tx: mpsc::SyncSender<IncomingRequest>,
+        wake: crate::runtime::Waker,
+        global_inflight: std::sync::Arc<AtomicUsize>,
+    ) {
+        serve_client_dyn(&mut reader, &mut writer, stopped, req_tx, wake, global_inflight);
+    }
+
+    #[cfg(any(unix, windows))]
+    fn serve_client_dyn(
+        reader: &mut dyn std::io::Read,
+        writer: &mut dyn std::io::Write,
         stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
         req_tx: mpsc::SyncSender<IncomingRequest>,
         wake: crate::runtime::Waker,
@@ -425,6 +454,7 @@ mod native {
 
         let budget = ClientBudget::new(global_inflight);
         let mut reader = BufReader::new(reader);
+        let mut write_buf = Vec::with_capacity(512);
         while !stopped.load(Ordering::Acquire) {
             let line = match read_client_line(&mut reader, MAX_REQUEST_BYTES, &stopped) {
                 Ok(LineRead::Eof) => return,
@@ -435,7 +465,7 @@ mod native {
                         format!("request exceeds {MAX_REQUEST_BYTES}-byte limit"),
                         None,
                     );
-                    write_json_line(&mut writer, &resp).ok();
+                    write_json_line_into(writer, &resp, &mut write_buf).ok();
                     return;
                 }
                 Ok(LineRead::InvalidUtf8) => {
@@ -445,7 +475,7 @@ mod native {
                         "request line is not valid UTF-8",
                         None,
                     );
-                    if write_json_line(&mut writer, &resp).is_err() {
+                    if write_json_line_into(writer, &resp, &mut write_buf).is_err() {
                         return;
                     }
                     continue;
@@ -457,7 +487,7 @@ mod native {
             match parse_line(&line) {
                 ParseOutcome::Empty => continue,
                 ParseOutcome::Error(Some(resp)) => {
-                    if write_json_line(&mut writer, &resp).is_err() {
+                    if write_json_line_into(writer, &resp, &mut write_buf).is_err() {
                         return;
                     }
                 }
@@ -476,7 +506,7 @@ mod native {
                                 "too many in-flight inspector requests",
                                 None,
                             );
-                            if write_json_line(&mut writer, &resp).is_err() {
+                            if write_json_line_into(writer, &resp, &mut write_buf).is_err() {
                                 return;
                             }
                         }
@@ -499,7 +529,7 @@ mod native {
                                         None,
                                     )
                                 });
-                                if write_json_line(&mut writer, &resp).is_err() {
+                                if write_json_line_into(writer, &resp, &mut write_buf).is_err() {
                                     return;
                                 }
                             }
@@ -513,7 +543,7 @@ mod native {
                                     "inspector request queue is full",
                                     None,
                                 );
-                                if write_json_line(&mut writer, &resp).is_err() {
+                                if write_json_line_into(writer, &resp, &mut write_buf).is_err() {
                                     return;
                                 }
                             }
@@ -527,7 +557,7 @@ mod native {
                                     "inspector socket shutting down",
                                     None,
                                 );
-                                write_json_line(&mut writer, &resp).ok();
+                                write_json_line_into(writer, &resp, &mut write_buf).ok();
                             }
                             return;
                         }
@@ -544,12 +574,15 @@ mod native {
         idle_disconnect: std::sync::Arc<std::sync::atomic::AtomicBool>,
         snap_writer: Option<SnapWriterHandle>,
         is_stdin: bool,
+        transport_override: Option<&'static str>,
         #[cfg(any(unix, windows))]
         stdin: Option<super::super::stdin::StdinGuard>,
         #[cfg(unix)]
         unix: Option<super::unix::UnixGuard>,
         #[cfg(windows)]
         windows: Option<super::super::windows::WindowsGuard>,
+        #[cfg(any(unix, windows))]
+        loopback: Option<super::loopback::LoopbackGuard>,
     }
 
     impl InspectServer {
@@ -579,11 +612,13 @@ mod native {
                     idle_disconnect: idle,
                     snap_writer: Some(snap_writer),
                     is_stdin: true,
+                    transport_override: None,
                     stdin: Some(stdin),
                     #[cfg(unix)]
                     unix: None,
                     #[cfg(windows)]
                     windows: None,
+                    loopback: None,
                 });
             }
             #[cfg(unix)]
@@ -604,8 +639,10 @@ mod native {
                     idle_disconnect: idle,
                     snap_writer: Some(snap_writer),
                     is_stdin: false,
+                    transport_override: None,
                     stdin: None,
                     unix: Some(unix),
+                    loopback: None,
                 })
             }
             #[cfg(windows)]
@@ -626,22 +663,57 @@ mod native {
                     idle_disconnect: idle,
                     snap_writer: Some(snap_writer),
                     is_stdin: false,
+                    transport_override: None,
                     stdin: None,
                     windows: Some(windows),
+                    loopback: None,
                 })
             }
             #[cfg(not(any(unix, windows)))]
             {
-                let _ = (path, wake);
+                drop((path, wake));
                 Err(super::super::UNSUPPORTED_PLATFORM_ERROR.to_owned())
             }
         }
 
-        /// Whether this server uses the local `stdin`/`stdout` pipe transport.
+        /// Starts a strict loopback-only listener (`127.0.0.1:<port>`, `[::1]:<port>`, or Android /
+        /// Linux `localabstract:<name>`) for opt-in mobile automation.
+        #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+        pub(crate) fn bind_loopback(endpoint: &super::loopback::LoopbackEndpoint, dev_tooling: bool, wake: crate::runtime::Waker) -> Result<Self, String> {
+            check_launch_support(dev_tooling)?;
+            #[cfg(any(unix, windows))]
+            {
+                let (req_tx, req_rx) = mpsc::sync_channel(super::super::MAX_PENDING_REQUESTS);
+                let idle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let global_inflight = std::sync::Arc::new(AtomicUsize::new(0));
+                let snap_writer = spawn_snap_writer()?;
+                let loopback = super::loopback::start_loopback(endpoint, req_tx, wake, std::sync::Arc::clone(&idle), global_inflight)?;
+                let label = loopback.transport_label();
+                Ok(Self {
+                    rx: req_rx, idle_disconnect: idle, snap_writer: Some(snap_writer),
+                    is_stdin: false, transport_override: Some(label), stdin: None,
+                    #[cfg(unix)] unix: None, #[cfg(windows)] windows: None, loopback: Some(loopback),
+                })
+            }
+            #[cfg(not(any(unix, windows)))]
+            { drop((endpoint, wake)); Err(super::super::UNSUPPORTED_PLATFORM_ERROR.to_owned()) }
+        }
+
         #[inline]
-        #[cfg_attr(any(target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
-        pub(crate) const fn is_stdin(&self) -> bool {
-            self.is_stdin
+        #[cfg_attr(any(target_os = "android", target_os = "ios", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
+        pub(crate) const fn is_stdin(&self) -> bool { self.is_stdin }
+
+        #[inline]
+        #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+        pub(crate) const fn transport_label(&self) -> &'static str {
+            match self.transport_override { Some(l) => l, None => super::super::transport_name_for(self.is_stdin) }
+        }
+
+        #[inline]
+        #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+        pub(crate) fn bound_tcp_addr(&self) -> Option<std::net::SocketAddr> {
+            #[cfg(any(unix, windows))] { self.loopback.as_ref().and_then(super::loopback::LoopbackGuard::bound_tcp_addr) }
+            #[cfg(not(any(unix, windows)))] { None }
         }
 
         /// Returns `true` once after the last connected client disconnects so the UI bridge can
@@ -674,6 +746,10 @@ mod native {
             #[cfg(windows)]
             if let Some(mut windows) = self.windows.take() {
                 windows.shutdown();
+            }
+            #[cfg(any(unix, windows))]
+            if let Some(mut loopback) = self.loopback.take() {
+                loopback.shutdown();
             }
             while let Ok(req) = self.rx.try_recv() {
                 req.reply.send_err(ERR_SHUTDOWN, "inspector socket shutting down", None);

@@ -74,7 +74,8 @@ impl ExclusiveZone {
                 Some(
                     OverlayPlacement::Edge { .. }
                     | OverlayPlacement::Rect { .. }
-                    | OverlayPlacement::AtPointer { .. },
+                    | OverlayPlacement::AtPointer { .. }
+                    | OverlayPlacement::FollowPointer { .. },
                 )
                 | None => 0,
             },
@@ -217,7 +218,11 @@ impl CompositorSizedAxes {
     ) -> Self {
         match placement {
             Some(OverlayPlacement::FullScreen) => Self::BOTH,
-            Some(OverlayPlacement::Rect { .. } | OverlayPlacement::AtPointer { .. }) => Self::NONE,
+            Some(
+                OverlayPlacement::Rect { .. }
+                | OverlayPlacement::AtPointer { .. }
+                | OverlayPlacement::FollowPointer { .. },
+            ) => Self::NONE,
             Some(OverlayPlacement::Edge { edge, .. }) if span_edge => match edge {
                 ScreenEdge::Top | ScreenEdge::Bottom => Self::WIDTH,
                 ScreenEdge::Left | ScreenEdge::Right => Self::HEIGHT,
@@ -367,7 +372,7 @@ impl<T: 'static> OverlaySpec<T> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl super::OverlayCore {
     /// Which axes are currently sized by the compositor (`FullScreen` or `span_edge`).
     pub(super) fn compositor_sized_axes(&self) -> CompositorSizedAxes {
@@ -376,7 +381,8 @@ impl super::OverlayCore {
 
     /// Active content-sizing mode with compositor-stretched axes stripped out.
     pub(super) fn effective_sizing_mode(&self) -> crate::ContentSizing {
-        self.sizing.mode.without_compositor_axes(self.compositor_sized_axes())
+        let stretched = self.compositor_sized_axes();
+        self.sizing.mode.without_stretched_axes(stretched.width, stretched.height)
     }
 
     /// Active `SizingConfig` with compositor-stretched axes stripped from `mode`.

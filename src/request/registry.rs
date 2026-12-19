@@ -195,7 +195,8 @@ impl RequestRegistry {
         id: RequestId,
         admission: TimelineAdmission,
     ) -> RequestHandle {
-        self.register_with_configuration(message, id, admission, None, None, None)
+        let AdmittedConfiguration { settings, preset, prompt } = test_configuration();
+        self.register_with_configuration(message, id, admission, settings, preset, prompt)
     }
 
     #[cfg(test)]
@@ -204,8 +205,8 @@ impl RequestRegistry {
         message: Box<dyn GenerationCommand>,
         id: RequestId,
         admission: TimelineAdmission,
-        settings: Option<Arc<crate::settings::SettingsSnapshot>>,
-        preset: Option<crate::generation::GenerationPreset>,
+        settings: Arc<crate::settings::SettingsSnapshot>,
+        preset: crate::generation::GenerationPreset,
         prompt: Option<Arc<crate::prompts::PromptSetSnapshot>>,
     ) -> RequestHandle {
         self.register_with_regenerate_protocol(
@@ -385,6 +386,27 @@ impl RequestRegistry {
 }
 
 #[cfg(test)]
+fn test_configuration() -> AdmittedConfiguration {
+    let settings = Arc::new(crate::settings::SettingsSnapshot {
+        closed: false,
+        revision: 0,
+        values: crate::settings::AppSettings::initial_profile(),
+        persisted_revision: None,
+        persistence: crate::settings::PersistenceState::Pending,
+    });
+    let template = crate::generation::gemini::GeminiTemplate::google(
+        "registry-fixture", "fixture-key",
+        crate::generation::gemini::GenerationSettings::new(
+            0.0, 100, std::time::Duration::from_secs(5),
+        ).unwrap(),
+    ).unwrap();
+    let preset = crate::generation::GenerationPreset::new(
+        crate::generation::ProviderTemplate::Gemini(template),
+    );
+    AdmittedConfiguration { settings, preset, prompt: None }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -413,7 +435,7 @@ mod tests {
                 },
                 context_epoch: 0,
             },
-            AdmittedConfiguration::default(),
+            test_configuration(),
             std::sync::Weak::new(),
             None,
             None,
@@ -482,18 +504,18 @@ mod tests {
                 },
                 context_epoch: 0,
             },
-            Some(settings.clone()),
-            Some(preset),
+            settings.clone(),
+            preset,
             None,
         );
         let mut changed = settings.values.clone();
         changed.voice.voice = "voice-after".into();
         let record = registry.get(handle.id()).unwrap();
-        let admitted = record.admitted_settings().unwrap();
+        let admitted = record.admitted_settings();
         assert_eq!(admitted.revision, 17);
         assert_ne!(admitted.values.voice.voice, changed.voice.voice);
         assert_eq!(
-            record.admitted_preset().unwrap().template().model(),
+            record.admitted_preset().template().model(),
             "model-before"
         );
     }

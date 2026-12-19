@@ -1,15 +1,15 @@
 use bytemuck::Zeroable as _;
 
 use super::draw::{
-    MAX_RUNS, MIN_TRIANGLE_PINNED_RUN, RunKind, RunPipeline, coalesced_pipeline_runs,
-    emit_span_draws, pipeline_runs,
+    MAX_RUNS, MIN_TRIANGLE_PINNED_RUN, RunKind, RunPipeline, SpanRunPolicy,
+    coalesced_pipeline_runs, emit_span_draws, pipeline_runs,
 };
 use super::{Instance, KIND_SEGMENT, KIND_TRIANGLE, NO_CLIP};
 
 const MASK_NONE: [bool; super::variant::PINNED_SLOTS] = [false; super::variant::PINNED_SLOTS];
-const MASK_DX12: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, false];
-const MASK_DX12_TRI: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, true];
-const MASK_VULKAN: [bool; super::variant::PINNED_SLOTS] = [true, true, true, true, true, true, true, false];
+const MASK_DX12: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, false, false, false];
+const MASK_DX12_TRI: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, true, false, false];
+const MASK_VULKAN: [bool; super::variant::PINNED_SLOTS] = [true, true, true, true, true, true, true, false, false, false];
 
 fn inst(kind: f32) -> Instance {
     Instance {
@@ -29,7 +29,7 @@ fn collect_draws(
     force_split: bool,
 ) -> (bool, Vec<(std::ops::Range<u32>, RunPipeline)>) {
     let mut draws = Vec::new();
-    let split = emit_span_draws(kinds, span.clone(), pinned, lcd_pass, force_split, |run, slot| {
+    let split = emit_span_draws(kinds, span.clone(), pinned, lcd_pass, force_split, SpanRunPolicy::Standard, |run, slot| {
         draws.push((run, slot));
     });
     if span.is_empty() {
@@ -286,6 +286,7 @@ fn tri_inst(
 #[test]
 fn pinned_triangle_pipeline_matches_uber_shader_pixels() {
     let Some(gpu) = super::Gpu::test_headless() else { return };
+    crate::gpu::register_wgsl_compiler();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let (w, h) = (160u32, 128u32);
 
@@ -338,7 +339,7 @@ fn pinned_triangle_pipeline_matches_uber_shader_pixels() {
     for format in [
         super::OFFSCREEN_FORMAT,
         super::OFFSCREEN_FORMAT_LINEAR,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba16Float,
     ] {
         let mut atlas = crate::text::Atlas::new();
         let mut renderer = super::Renderer::try_create(device, format, false).expect("windfoil renderer");
@@ -347,9 +348,9 @@ fn pinned_triangle_pipeline_matches_uber_shader_pixels() {
         let compile_wgsl = || {
             let wgsl = super::variant::pinned_wgsl(super::Kind::Triangle.as_u32())
                 .expect("pinned triangle wgsl");
-            let shader = super::dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let shader = super::dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                 label: Some("test pinned triangle"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
             }));
             super::Renderer::pipeline_with(
                 device,
@@ -400,7 +401,7 @@ fn pinned_triangle_pipeline_matches_uber_shader_pixels() {
         let reference = target.read(device);
 
         // Specialized draw: slot 7 (`PINNED_SLOT_TRIANGLE`) active.
-        let mut slots: Vec<Option<wgpu::RenderPipeline>> = (0..super::variant::PINNED_SLOTS).map(|_| None).collect();
+        let mut slots: Vec<Option<rune_gpu::RenderPipeline>> = (0..super::variant::PINNED_SLOTS).map(|_| None).collect();
         slots[super::variant::PINNED_SLOT_TRIANGLE] = Some(pinned_tri);
         renderer.pinned = Some(slots);
         let mut enc = device.create_command_encoder(&Default::default());
@@ -410,7 +411,7 @@ fn pinned_triangle_pipeline_matches_uber_shader_pixels() {
         let specialized = target.read(device);
 
         assert_eq!(reference.len(), specialized.len());
-        if format == wgpu::TextureFormat::Rgba16Float {
+        if format == rune_gpu::TextureFormat::Rgba16Float {
             assert_eq!(reference.len(), (w * h * 8) as usize);
             assert!(
                 reference

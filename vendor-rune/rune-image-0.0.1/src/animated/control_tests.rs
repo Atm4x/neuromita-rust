@@ -8,6 +8,7 @@ use super::{AnimationControl, Motion};
 use crate::pixels::{Backing, ImageAtlas, Pixels, Placed};
 use crate::{
     ColorGamut, Decoded, FrameRgba, Image, ImageCache, ImageError, ImageLimits, State, mip_chain,
+    mip_chain_eager,
 };
 
 struct WakeProbe {
@@ -49,30 +50,23 @@ fn eager_decoded(colors: &[[u8; 4]], ends: Vec<f64>, gamut: ColorGamut) -> Decod
         .map(|rgba| mip_chain(4, 4, &rgba.repeat(16)).unwrap().mips);
     let first = chains.next().unwrap();
     Decoded {
-        mips: first,
+        mips: first, blocks: None,
         motion: Some(Box::new(Motion::eager(chains.collect(), ends, None))),
         intrinsic: None,
         gamut,
+        opaque: false,
     }
 }
 
 fn pixel_at(atlas: &ImageAtlas, placed: Placed) -> [u8; 4] {
     let page = &atlas.pages[placed.page];
     let off = ((placed.rect[1] * page.width + placed.rect[0]) * 4) as usize;
-    [page.data[off], page.data[off + 1], page.data[off + 2], page.data[off + 3]]
+    [page.data()[off], page.data()[off + 1], page.data()[off + 2], page.data()[off + 3]]
 }
 
 fn encode_solid_gif(w: u32, h: u32, frames: &[([u8; 4], u32)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
-    enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
-    for &(rgba, delay_ms) in frames {
-        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
-        let delay = image::Delay::from_numer_denom_ms(delay_ms, 1);
-        enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay)).unwrap();
-    }
-    drop(enc);
-    out
+    let conv: Vec<([u8; 4], u16)> = frames.iter().map(|&(c, d)| (c, d as u16)).collect();
+    crate::test_fixtures::encode_gif_solid_frames(w as u16, h as u16, &conv, true)
 }
 
 fn encode_rgba_apng(
@@ -86,12 +80,7 @@ fn encode_rgba_apng(
         for p in pixels {
             raw.extend_from_slice(p);
         }
-        let mut out = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::from_raw(w, h, raw)
-            .unwrap()
-            .write_to(&mut out, image::ImageFormat::Png)
-            .unwrap();
-        out.into_inner()
+        crate::test_fixtures::encode_png_rgba(w, h, &raw, None)
     };
     let png_chunks = |data: &[u8]| -> Vec<([u8; 4], Vec<u8>)> {
         let mut out = Vec::new();
@@ -589,7 +578,7 @@ fn stream_motion_paused_view_holds_atlas_slot_without_thrashing_stream() {
     };
 
     // Deterministically seed frame 1 (green).
-    let green = Arc::new(mip_chain(w, h, &[0, 255, 0, 255].repeat(n_px)).unwrap().mips);
+    let green = Arc::from(mip_chain_eager(w, h, &[0, 255, 0, 255].repeat(n_px)).unwrap());
     drop(stream.test_step(SlotEvent::Request { target: 1, wake: false }));
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 1 });
     drop(stream.finish(0, FinishOutcome::Frame { index: 1, mips: green, reached_target: true }));
@@ -610,7 +599,7 @@ fn stream_motion_paused_view_holds_atlas_slot_without_thrashing_stream() {
 
     // Seed frame 2 (blue) and advance the uncontrolled view to t = 2.5 (frame 2; next prefetch is
     // frame 0, so zero worker decode is enqueued).
-    let blue = Arc::new(mip_chain(w, h, &[0, 0, 255, 255].repeat(n_px)).unwrap().mips);
+    let blue = Arc::from(mip_chain_eager(w, h, &[0, 0, 255, 255].repeat(n_px)).unwrap());
     drop(stream.test_step(SlotEvent::Request { target: 2, wake: false }));
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 2 });
     drop(stream.finish(0, FinishOutcome::Frame { index: 2, mips: blue, reached_target: true }));
@@ -629,13 +618,14 @@ fn stream_motion_paused_view_holds_atlas_slot_without_thrashing_stream() {
     assert_eq!(nv2, None);
     assert_eq!(stream.test_slot(), slot_before);
 
-    // Evicting `view`'s standalone page while `img.pixels()` stays shown does NOT trim the shared
-    // stream.
+    // Evicting `view`'s standalone page at rest while `img.pixels()` stays shown does NOT trim
+    // the shared stream.
     let gen_before = stream.test_slot().0;
     atlas.end_frame();
     let _pb_keep = atlas.place_at(img.pixels(), drawn, Some(2.5)).unwrap();
     atlas.end_frame();
-    assert!(!atlas.has_slot(&view, 0), "untouched controlled standalone slot evicted");
+    atlas.rest();
+    assert!(!atlas.has_slot(&view, 0), "unshown controlled standalone slot evicted at rest");
     assert!(atlas.has_slot(img.pixels(), 0), "base view slot stays live");
     assert_eq!(stream.test_slot().0, gen_before, "stream stays alive while base view still holds a slot");
 
@@ -689,7 +679,7 @@ fn stream_motion_controlled_step_wakes_only_waiting_source_and_gpu_fallback_wake
     assert_eq!(nb_wait, None);
 
     // Completing frame 2 wakes ONLY view_b (not base, not paused view_c).
-    let blue = Arc::new(mip_chain(8, 8, &[0, 0, 255, 255].repeat(64)).unwrap().mips);
+    let blue = Arc::from(mip_chain_eager(8, 8, &[0, 0, 255, 255].repeat(64)).unwrap());
     let fx = stream.finish(0, FinishOutcome::Frame { index: 2, mips: blue, reached_target: true });
     assert!(!fx.is_empty());
     stream.notify();
@@ -797,7 +787,7 @@ fn frame_rgba_eager_streamed_native_display_p3_and_unpremultiply() {
     };
 
     // Seed frame 1 in `next` slot; leave frame 2 uncached.
-    let f1_mips = Arc::new(mip_chain(3, 1, &r1.rgba).unwrap().mips);
+    let f1_mips = Arc::from(mip_chain_eager(3, 1, &r1.rgba).unwrap());
     drop(stream.test_step(SlotEvent::Request { target: 1, wake: false }));
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 1 });
     drop(stream.finish(0, FinishOutcome::Frame { index: 1, mips: f1_mips, reached_target: true }));

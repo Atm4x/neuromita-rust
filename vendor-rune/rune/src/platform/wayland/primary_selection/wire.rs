@@ -1,30 +1,32 @@
 //! Wayland wire backend for `zwp_primary_selection_unstable_v1` on winit's shared `wl_display`.
 //!
 //! Lazily initialized once per `wl_display` strictly after frame 1, with zero background
-//! `WaylandWatch` threads: incoming `send` and `cancelled` events wake winit through
+//! reader threads: incoming `send` and `cancelled` events wake winit through
 //! `window::wayland_wake` strictly while our own `zwp_primary_selection_source_v1` is owned.
 //! Reuses the shared unwatched serial tracker (`platform::wayland::serial`), bounded pipe
 //! reader (`platform::wayland::pipe`), and non-blocking pipe writer (`platform::wayland::pipe_write`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, mpsc};
 
-use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-use wayland_backend::client::Backend;
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
+#[cfg(test)]
+use raw_window_handle::RawDisplayHandle;
+use rune_core::fx::FxHashMap;
+use rune_wayland::backend::Backend;
+use rune_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_wayland::protocol::wl_seat::{self, WlSeat};
+use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
+use rune_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
     self, ZwpPrimarySelectionDeviceV1,
 };
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
+use rune_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
     self, ZwpPrimarySelectionOfferV1,
 };
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::{
+use rune_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::{
     self, ZwpPrimarySelectionSourceV1,
 };
 
@@ -45,9 +47,30 @@ use crate::platform::wayland::serial::wire::{SerialGuard, attach as attach_seria
 mod lazy;
 pub(crate) use lazy::{ClaimDispatch, provide, take_wanted, try_claim};
 
+/// Set once any display slot enters `CONTROLLERS` so event-loop polls skip TLS init when unused
+/// and LTO can dead-strip primary selection when no selection hook is registered.
+static HAS_CONTROLLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+pub(super) fn has_any_controller() -> bool {
+    HAS_CONTROLLER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn register_teardown() {
+    HAS_CONTROLLER.store(true, std::sync::atomic::Ordering::Release);
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::PrimarySelection,
+        mark_display_dead,
+    );
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::PrimarySelection,
+        shutdown,
+    );
+}
+
 thread_local! {
     /// One per-`wl_display` primary-selection slot on the UI thread, torn down before `wl_display` closes.
-    static CONTROLLERS: RefCell<HashMap<usize, DisplaySlot>> = RefCell::new(HashMap::new());
+    static CONTROLLERS: RefCell<FxHashMap<usize, DisplaySlot>> = RefCell::new(FxHashMap::default());
 }
 
 
@@ -68,12 +91,12 @@ struct QueueState {
     machine: State,
     manager: Option<ZwpPrimarySelectionDeviceManagerV1>,
     manager_global_name: Option<u32>,
-    seats: HashMap<SeatId, WlSeat>,
-    devices: HashMap<SeatId, ZwpPrimarySelectionDeviceV1>,
-    offers: HashMap<OfferId, ZwpPrimarySelectionOfferV1>,
-    sources: HashMap<SourceId, ZwpPrimarySelectionSourceV1>,
+    seats: FxHashMap<SeatId, WlSeat>,
+    devices: FxHashMap<SeatId, ZwpPrimarySelectionDeviceV1>,
+    offers: FxHashMap<OfferId, ZwpPrimarySelectionOfferV1>,
+    sources: FxHashMap<SourceId, ZwpPrimarySelectionSourceV1>,
     next_fd_id: WriteFdId,
-    pending_fds: HashMap<WriteFdId, OwnedFd>,
+    pending_fds: FxHashMap<WriteFdId, OwnedFd>,
     writers: Vec<ActiveWriter>,
     writer_done_tx: mpsc::Sender<()>,
     writer_done_rx: mpsc::Receiver<()>,
@@ -81,7 +104,7 @@ struct QueueState {
     cancelled_readers: Vec<ActiveReader>,
     read_done_tx: mpsc::Sender<(Attempt, ReadOutcome)>,
     read_done_rx: mpsc::Receiver<(Attempt, ReadOutcome)>,
-    pending_deliveries: HashMap<Attempt, DeliverFn>,
+    pending_deliveries: FxHashMap<Attempt, DeliverFn>,
     /// Our own middle-click paste waiting for the lazy source's text.
     parked_delivery: Option<DeliverFn>,
     /// The lazy source whose text a peer (or our paste) asked for since the last `take_wanted`.
@@ -99,12 +122,12 @@ impl QueueState {
             machine: State::new(Availability::Available),
             manager: Some(manager),
             manager_global_name: Some(manager_global_name),
-            seats: HashMap::new(),
-            devices: HashMap::new(),
-            offers: HashMap::new(),
-            sources: HashMap::new(),
+            seats: FxHashMap::default(),
+            devices: FxHashMap::default(),
+            offers: FxHashMap::default(),
+            sources: FxHashMap::default(),
             next_fd_id: 1,
-            pending_fds: HashMap::new(),
+            pending_fds: FxHashMap::default(),
             writers: Vec::new(),
             writer_done_tx,
             writer_done_rx,
@@ -112,7 +135,7 @@ impl QueueState {
             cancelled_readers: Vec::new(),
             read_done_tx,
             read_done_rx,
-            pending_deliveries: HashMap::new(),
+            pending_deliveries: FxHashMap::default(),
             parked_delivery: None,
             wanted: None,
             selection_lost: false,
@@ -122,9 +145,10 @@ impl QueueState {
     }
 
     fn bind_seat(&mut self, registry: &WlRegistry, qh: &QueueHandle<Self>, name: u32, version: u32) {
-        if self.tearing_down || self.seats.contains_key(&name) { return; }
+        if self.tearing_down { return; }
+        let Entry::Vacant(entry) = self.seats.entry(name) else { return };
         let seat = registry.bind::<WlSeat, _, _>(name, version.min(5), qh, name);
-        self.seats.insert(name, seat);
+        entry.insert(seat);
         let effects = machine::step(&mut self.machine, Event::SeatAdded { seat: name });
         self.apply_effects(effects, qh, None, None, true);
         self.needs_flush = true;
@@ -241,11 +265,11 @@ impl QueueState {
             match effect {
                 Effect::GetDevice { seat } => {
                     if !self.tearing_down
-                        && !self.devices.contains_key(&seat)
                         && let Some(manager) = self.manager.as_ref()
                         && let Some(wl_seat) = self.seats.get(&seat)
+                        && let Entry::Vacant(entry) = self.devices.entry(seat)
                     {
-                        self.devices.insert(seat, manager.get_device(wl_seat, qh, seat));
+                        entry.insert(manager.get_device(wl_seat, qh, seat));
                         self.needs_flush = true;
                     }
                 }
@@ -381,7 +405,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, u32> for QueueState {
         }
     }
 
-    wayland_client::event_created_child!(QueueState, ZwpPrimarySelectionDeviceV1, [
+    rune_wayland::event_created_child!(QueueState, ZwpPrimarySelectionDeviceV1, [
         zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (ZwpPrimarySelectionOfferV1, ()),
     ]);
 }
@@ -436,16 +460,19 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, SourceId> for QueueState {
 
 struct Controller {
     display_ptr: usize,
+    liveness: Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     globals: Option<GlobalList>,
     queue: EventQueue<QueueState>,
     state: QueueState,
     _serial_guard: Option<SerialGuard>,
+    dead: bool,
 }
 
 impl Controller {
     #[allow(unsafe_code)]
     fn open(display_ptr: usize) -> Option<DisplaySlot> {
+        let liveness = crate::platform::wayland::teardown::display_liveness(display_ptr);
         // SAFETY: winit owns `wl_display` while the event loop runs, and `shutdown()` clears
         // every controller strictly before winit closes `wl_display`.
         let backend = unsafe { Backend::from_foreign_display((display_ptr as *mut std::ffi::c_void).cast()) };
@@ -482,15 +509,27 @@ impl Controller {
         queue.flush().ok();
         Some(DisplaySlot::Live(Box::new(Self {
             display_ptr,
+            liveness,
             conn,
             globals: Some(globals),
             queue,
             state,
             _serial_guard: serial_guard,
+            dead: false,
         })))
     }
 
+    fn is_dead(&self) -> bool {
+        self.dead
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+    }
+
     fn dispatch_pending(&mut self) {
+        if self.is_dead() {
+            self.dead = true;
+            return;
+        }
         if self.state.machine.availability() == Availability::Dead { return; }
         let ok = drain_queue(&mut self.queue, &mut self.state);
         if !ok || self.conn.backend().last_error().is_some() {
@@ -510,10 +549,12 @@ impl Controller {
         }
     }
 
-    fn needs_wake_on_read(&self) -> bool { self.state.machine.needs_wake_on_read() }
+    fn needs_wake_on_read(&self) -> bool {
+        !self.is_dead() && self.state.machine.needs_wake_on_read()
+    }
 
     fn has_pending_events(&self) -> bool {
-        self.state.machine.needs_wake_on_read() && self.queue.prepare_read().is_none()
+        self.needs_wake_on_read() && self.queue.prepare_read().is_none()
     }
 }
 
@@ -526,7 +567,8 @@ impl Drop for Controller {
         if let Some((_, reader)) = self.state.reader.take() { reader.cancel_and_join(); }
         ActiveReader::cancel_and_join_all(self.state.cancelled_readers.drain(..));
         ActiveWriter::cancel_and_join_all(&mut self.state.writers);
-        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
+            self.dead = true;
             crate::platform::wayland::forget_foreign_connection(&self.conn);
             return;
         }
@@ -547,29 +589,46 @@ impl Drop for Controller {
 
 /// Lazily binds `zwp_primary_selection_device_manager_v1` for `window`'s `wl_display` after frame 1.
 pub(crate) fn ensure_for_window(window: &winit::window::Window) {
-    if let Ok(handle) = window.display_handle() { ensure_for_display(handle.as_raw()); }
+    use winit::platform::wayland::WindowExtWayland;
+    if let Some(ptr) = window.wayland_display_ptr() {
+        ensure_for_display_ptr(ptr.as_ptr() as usize);
+    }
 }
 
 /// Lazily binds `zwp_primary_selection_device_manager_v1` for `event_loop`'s `wl_display`
 /// (for overlay-only apps after their first frame).
 pub(crate) fn ensure_for_event_loop(event_loop: &winit::event_loop::ActiveEventLoop) {
-    if let Ok(handle) = event_loop.display_handle() { ensure_for_display(handle.as_raw()); }
+    use winit::platform::wayland::ActiveEventLoopExtWayland;
+    if let Some(ptr) = event_loop.wayland_display_ptr() {
+        ensure_for_display_ptr(ptr.as_ptr() as usize);
+    }
 }
 
 /// Lazily binds `zwp_primary_selection_device_manager_v1` for a raw Wayland display handle.
+#[cfg(test)]
 pub(crate) fn ensure_for_display(display: RawDisplayHandle) {
     let RawDisplayHandle::Wayland(display) = display else { return };
-    let display_ptr = display.display.as_ptr() as usize;
+    ensure_for_display_ptr(display.display.as_ptr() as usize);
+}
+
+pub(crate) fn ensure_for_display_ptr(display_ptr: usize) {
     CONTROLLERS.with(|map| {
         let mut map = map.borrow_mut();
-        if map.contains_key(&display_ptr) { return; }
-        if let Some(slot) = Controller::open(display_ptr) { map.insert(display_ptr, slot); }
+        if let Entry::Vacant(entry) = map.entry(display_ptr)
+            && let Some(slot) = Controller::open(display_ptr)
+        {
+            register_teardown();
+            entry.insert(slot);
+        }
     });
 }
 
 /// Reads the Wayland primary selection via `zwp_primary_selection_v1`, or returns `Fallback`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn try_read(target: String, wake: Waker, deliver: DeliverFn) -> ReadDispatch {
+    if !has_any_controller() {
+        return ReadDispatch::Fallback(target);
+    }
     let mut args = Some((target, wake, deliver));
     let outcome = CONTROLLERS.try_with(|map| {
         let mut map = map.borrow_mut();
@@ -578,7 +637,7 @@ pub(crate) fn try_read(target: String, wake: Waker, deliver: DeliverFn) -> ReadD
         };
         let (target, wake, deliver) = args.take()?;
         controller.dispatch_pending();
-        if controller.state.machine.availability() == Availability::Dead {
+        if controller.is_dead() || controller.state.machine.availability() == Availability::Dead {
             return Some(ReadDispatch::Handled);
         }
         let preferred_seat = latest_input(controller.display_ptr).map(|c| c.seat);
@@ -604,7 +663,9 @@ pub(crate) fn try_read(target: String, wake: Waker, deliver: DeliverFn) -> ReadD
 }
 
 /// Drains completed off-thread pipe reads into `Client` reply channels on the UI thread.
+#[inline]
 pub(crate) fn drain_completed_reads(wake_needed: bool) {
+    if !has_any_controller() { return; }
     CONTROLLERS.try_with(|map| {
         for slot in map.borrow_mut().values_mut() {
             if let DisplaySlot::Live(controller) = slot {
@@ -617,7 +678,9 @@ pub(crate) fn drain_completed_reads(wake_needed: bool) {
 
 /// Dispatches already-read Wayland events and completed pipe workers on the UI thread.
 /// Returns `true` if our owned primary-selection source was cancelled since the last check.
+#[inline]
 pub(crate) fn dispatch_pending() -> bool {
+    if !has_any_controller() { return false; }
     CONTROLLERS.try_with(|map| {
         let mut lost = false;
         for slot in map.borrow_mut().values_mut() {
@@ -631,20 +694,50 @@ pub(crate) fn dispatch_pending() -> bool {
 }
 
 /// True strictly while a live controller owns a `zwp_primary_selection_source_v1`.
+#[inline]
 pub(crate) fn needs_wake_on_read() -> bool {
+    if !has_any_controller() { return false; }
     CONTROLLERS.try_with(|map| {
         map.borrow().values().any(|slot| matches!(slot, DisplaySlot::Live(c) if c.needs_wake_on_read()))
     }).unwrap_or(false)
 }
 
 /// Syscall-free check for whether an owned primary-selection queue has unread events.
+#[inline]
 pub(crate) fn has_pending_events() -> bool {
+    if !has_any_controller() { return false; }
     CONTROLLERS.try_with(|map| {
         map.borrow().values().any(|slot| matches!(slot, DisplaySlot::Live(c) if c.has_pending_events()))
     }).unwrap_or(false)
 }
 
+/// Marks the primary-selection controller for `display_ptr` dead so `Drop` skips
+/// `libwayland-client` teardown after a fatal display error or once winit closes `wl_display`.
+pub(crate) fn mark_display_dead(display_ptr: usize) {
+    if !has_any_controller() { return; }
+    CONTROLLERS
+        .try_with(|map| {
+            if let Ok(mut map) = map.try_borrow_mut()
+                && let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr)
+            {
+                controller.dead = true;
+            }
+        })
+        .ok();
+}
+
 /// Tears down all primary-selection controllers strictly before winit closes `wl_display`.
 pub(crate) fn shutdown() {
-    CONTROLLERS.try_with(|map| { map.borrow_mut().clear(); }).ok();
+    if !has_any_controller() { return; }
+    let drained = CONTROLLERS
+        .try_with(|map| {
+            map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default()
+        })
+        .unwrap_or_default();
+    drop(drained);
+}
+
+#[cfg(test)]
+pub(crate) fn has_controller(display_ptr: usize) -> bool {
+    CONTROLLERS.try_with(|map| map.borrow().contains_key(&display_ptr)).unwrap_or(false)
 }

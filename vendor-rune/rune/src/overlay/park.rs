@@ -20,14 +20,14 @@ impl OverlayCore {
     /// before the view moves into the panel; elsewhere without one (`parked`).
     pub(in crate::overlay) fn window(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) -> Option<()> {
         let mut attrs = self.base_window_attributes(true).with_visible(false);
-        if let Some(p) = position(event_loop, self.at, &self.options) {
+        if let Some(p) = position(event_loop, self.at, &self.options, self.pointer_edge) {
             attrs = attrs.with_position(p);
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         {
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             attrs = attrs.with_override_redirect(true).with_x11_window_type(vec![WindowType::Notification]);
-            if let Some(id) = crate::tooling::app_id() {
+            if let Some(id) = crate::app::app_id() {
                 attrs = attrs.with_name(id, id);
             }
         }
@@ -56,7 +56,7 @@ impl OverlayCore {
         };
         crate::window::displays::track(&window);
         #[cfg(target_os = "macos")]
-        crate::native_menu::adopt_standard_view();
+        crate::overlay::runtime_hooks::shell_presenters::native_menu_adopt_standard_view();
         self.dark = crate::platform::preferences::window_dark(&window, None);
         app.rt_mut().set_system_dark(self.dark);
         if self.cursor.is_none() { self.cursor = Some(crate::cursor::os::OsCursor::new()); }
@@ -67,7 +67,11 @@ impl OverlayCore {
         #[cfg(target_os = "macos")]
         {
             let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
-            self.panel = Some(crate::platform::macos::Panel::adopt(&window, self.at, self.interactive, &self.options, self.macos_color_space, self.wide_color, wake)?);
+            let Some(panel) = crate::platform::macos::Panel::adopt(&window, self.at, self.interactive, &self.options, self.pointer_edge, self.macos_color_space, self.wide_color, wake) else {
+                crate::overlay::surface::clear_detached_render_tier(app.rt_mut());
+                return None;
+            };
+            self.panel = Some(panel);
             let panel = self.panel.as_ref().unwrap();
             if let Some(level) = self.macos_level { panel.set_level(level); }
             let native = (Some(panel.window_number()), crate::OverlayCapabilities::placed(
@@ -78,10 +82,16 @@ impl OverlayCore {
         #[cfg(not(target_os = "macos"))]
         {
             window.set_cursor_hittest(self.options.input.resolved(self.interactive) == OverlayInput::All).ok();
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             {
                 let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
-                self.x11 = crate::platform::x11::overlay::InputWindow::new(&window, wake, self.options.input.resolved(self.interactive), self.options.follow_pointer, self.options.keys);
+                self.x11 = crate::platform::x11::overlay::InputWindow::new(
+                    &window,
+                    wake,
+                    self.options.input.resolved(self.interactive),
+                    crate::input::pointer_observer::FollowMode::from_options(&self.options),
+                    self.options.keys,
+                );
                 if self.options.input == OverlayInput::Regions && self.x11.is_none() { return None; }
                 self.x11_drag_window = crate::platform::x11::drag_source::WindowGuard::register(&window);
                 crate::sync::lock_unpoisoned(&self.shared.native).1 = crate::OverlayCapabilities::placed(
@@ -91,12 +101,19 @@ impl OverlayCore {
             #[cfg(target_os = "windows")]
             {
                 let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
-                match crate::platform::win32::OverlayWindow::new(&window, self.interactive, &self.options, wake) {
+                match crate::platform::win32::OverlayWindow::new(&window, self.interactive, &self.options, wake.clone()) {
                     Ok(native) => self.native = Some(native),
                     Err(error) => {
                         self.fail(app, error);
                         return None;
                     }
+                }
+                if self.options.keys.takes_keys() {
+                    crate::platform::win32::wm_paste::install(&window, move || {
+                        if let Some(w) = &wake {
+                            w();
+                        }
+                    });
                 }
                 crate::sync::lock_unpoisoned(&self.shared.native).1 = crate::OverlayCapabilities::placed(
                     self.native.as_ref().unwrap().capture_exclusion(), keys::keys_support(self.options.keys, true), OverlaySupport::Supported,

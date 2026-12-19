@@ -276,6 +276,19 @@ impl WorkerWeightsPlan {
         Ok(super::native_worker_store::model_directory(root, &self.model_id)?.join("weights"))
     }
 
+    /// Local replacements may differ from publisher weights in both size and content.
+    pub(super) fn check_presence(&self, directory: &Path) -> Result<(), NativeHttpsError> {
+        check_path(directory, true)?;
+        for download in &self.downloads {
+            let path = directory.join(&download.file.path);
+            check_path(&path, false)?;
+            if std::fs::symlink_metadata(&path)?.len() == 0 {
+                return Err(NativeHttpsError::Invalid("Empty model artifact"));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn verify_installed(&self, directory: &Path) -> Result<(), NativeHttpsError> {
         check_path(directory, true)?;
         for download in &self.downloads {
@@ -482,6 +495,44 @@ fn allowed_url(url: &Url, redirect_from: Option<&Url>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_weights_are_usable_but_cannot_be_reused_as_official_files() {
+        let stage = DownloadStage::new(&std::env::temp_dir(), "inventory").unwrap();
+        let root = &stage.package;
+        let stop = CancellationToken::new();
+        let file = root.join("weights.bin");
+        std::fs::write(&file, b"good").unwrap();
+        let artifact = LocalWorkerArtifact::fingerprint(file, None, 1024, &stop).await.unwrap();
+        let plan = WorkerWeightsPlan {
+            model_id: "fixture".into(),
+            source_revision: "a".repeat(40),
+            launch_arguments: Vec::new(),
+            downloads: vec![ModelArtifact {
+                argument: "--weights".into(),
+                role: "weights".into(),
+                file: artifact.file,
+                url: None,
+            }],
+        };
+        let dir = plan.directory(root).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(&plan.downloads[0].file.path);
+        assert!(plan.check_presence(&dir).is_err());
+        std::fs::write(&path, b"").unwrap();
+        assert!(plan.check_presence(&dir).is_err());
+        std::fs::write(&path, b"good").unwrap();
+        plan.check_presence(&dir).unwrap();
+        plan.verify_installed(&dir).unwrap();
+        for local in ["edit", "alternative"] {
+            std::fs::write(&path, local).unwrap();
+            plan.check_presence(&dir).unwrap();
+            assert!(plan.verify_installed(&dir).is_err());
+        }
+        let (progress, _) = mpsc::unbounded_channel();
+        assert!(plan.install(root, &stage.root, &Default::default(), &stop, &progress).await.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"alternative");
+    }
 
     #[tokio::test]
     async fn retained_weights_publish_without_a_download() {

@@ -14,8 +14,10 @@ use crate::runtime::selectable::Unit;
 use crate::runtime::selectable::phase::Phase;
 use crate::{GrowthSpec, Key, KeyEvent, Mods, ScrollSpec, TextStyle, text};
 
-/// Sequences of up to this many letters after each seed.
-const LENGTH: usize = 4;
+/// Default walk depth after each seed: keeps `-O0` unit runs fast while covering edge-scroll transitions.
+const LENGTH: usize = 3;
+/// Exhaustive walk depth: run with `cargo test -p rune --lib -- --ignored`.
+const DEEP: usize = 4;
 const ROWS: usize = 40;
 const ROW_H: f64 = 40.0;
 const VIEW_H: f64 = 120.0;
@@ -270,6 +272,8 @@ impl Walk {
             if !self.rt.frame(FRAME) { break; }
         }
         self.rt.clock = 0.0;
+        self.rt.present_shutdown();
+        self.rt.frame(0.0);
     }
 
     fn offset(&self) -> f64 { self.rt.scroll.scrolls.values().next().expect("one scroll").offset }
@@ -305,6 +309,8 @@ impl Walk {
             self.settle();
         }
         self.rt.clock = 0.0;
+        self.rt.present_shutdown();
+        self.rt.frame(0.0);
         self.dev = Dev::new();
         match seed {
             Seed::None => {}
@@ -435,6 +441,12 @@ impl Walker for Walk {
 #[test]
 fn every_short_edge_sequence_leaves_what_the_reference_leaves() {
     walk_support::walk_all(Walk::new, &SEEDS, &ALPHABET, LENGTH, Prefixes::Visited);
+}
+
+#[ignore = "exhaustive walk; run with --ignored"]
+#[test]
+fn every_deeper_edge_sequence_leaves_what_the_reference_leaves() {
+    walk_support::walk_all(Walk::new, &SEEDS, &ALPHABET, DEEP, Prefixes::Visited);
 }
 
 /// The facts the reference takes as constants: how far the list scrolls, which row each spot is

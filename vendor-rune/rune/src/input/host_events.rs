@@ -4,22 +4,44 @@
 //! Rune values so both winit and DOM-bridge callers share one translation and unit tests run
 //! natively.
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::event::{ElementState, MouseScrollDelta, TouchPhase};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::keyboard::{ModifiersState, PhysicalKey};
 
-use crate::runtime::{AppDriver, RuntimeCore, Unhandled};
-use crate::window::{consumed_mods, key_base, map_key_event, map_mods, platform_text};
+use crate::runtime::RuntimeCore;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use crate::runtime::{AppDriver, Unhandled};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use crate::window::{
+    consumed_mods_for_key, key_base_from, key_without_modifiers_ref, map_key_event_with_mods,
+    map_mods, platform_text,
+};
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod ime;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[allow(unused_imports)]
 pub(crate) use ime::*;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) mod ime_hooks;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[allow(unused_imports)]
+pub(crate) use ime_hooks::{ime_blur_cleanup, ime_take_direct_commit, ime_take_key_commands};
+#[cfg(target_os = "windows")]
+#[allow(unused_imports)]
+pub(crate) use ime_hooks::{ime_install, ime_take_layout_changed};
+mod pointer;
+#[allow(unused_imports)]
+pub(crate) use pointer::*;
 mod wheel;
 #[allow(unused_imports)]
 pub(crate) use wheel::*;
 
 /// Host-neutral key input over plain Rune types.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) struct KeyInput {
-    pub physical: Option<crate::PhysicalKeyCode>,
+    pub physical: Option<rune_el::shortcuts::PhysicalKeyCode>,
     pub logical: Option<crate::KeyEvent>,
     pub base: Option<char>,
     pub mods: crate::Mods,
@@ -32,6 +54,65 @@ pub(crate) struct KeyInput {
     pub consumed_mods: crate::Mods,
 }
 
+/// Compact 4-byte `Option<f32>` storing `None` as `f32::NAN` so [`WheelInput`] stays `<= 36 B`
+/// (keeping popup backend/wire event enums `<= 56 B`). Wheel ticks are always finite when present.
+#[derive(Clone, Copy)]
+pub(crate) struct CompactOptF32(f32);
+
+impl CompactOptF32 {
+    pub(crate) const NONE: Self = Self(f32::NAN);
+
+    #[inline]
+    pub(crate) const fn some(v: f32) -> Self {
+        Self(v)
+    }
+
+    #[inline]
+    pub(crate) const fn from_option(v: Option<f32>) -> Self {
+        match v {
+            Some(x) => Self(x),
+            None => Self::NONE,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(self) -> Option<f32> {
+        if self.0.is_nan() { None } else { Some(self.0) }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_none(self) -> bool {
+        self.0.is_nan()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_none_or(self, f: impl FnOnce(f32) -> bool) -> bool {
+        self.get().is_none_or(f)
+    }
+}
+
+impl PartialEq for CompactOptF32 {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl PartialEq<Option<f32>> for CompactOptF32 {
+    #[inline]
+    fn eq(&self, other: &Option<f32>) -> bool {
+        self.get() == *other
+    }
+}
+
+impl std::fmt::Debug for CompactOptF32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
 /// Host-neutral wheel input in window points (before dividing by `rt.zoom()`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WheelInput {
@@ -40,7 +121,10 @@ pub(crate) struct WheelInput {
     /// Raw vertical wheel ticks (notches for line-delta wheels, page counts for browser
     /// `DOM_DELTA_PAGE`), independent of OS scroll-lines scaling and preserved under Shift
     /// re-routing and page-scroll modes; `None` for pixel-precise deltas.
-    pub ticks: Option<f32>,
+    pub ticks: CompactOptF32,
+    /// Raw horizontal wheel ticks (notches for line-delta wheels, page counts for browser
+    /// `DOM_DELTA_PAGE`), independent of OS scroll-chars scaling; `None` for pixel-precise deltas.
+    pub ticks_x: CompactOptF32,
     /// Pre-shift vertical delta in window points (before dividing by `rt.zoom()`) when Shift
     /// re-routed a vertical wheel delta into `dx`; `None` when no Shift re-routing occurred.
     pub unrouted_dy: Option<f32>,
@@ -58,6 +142,8 @@ pub(crate) struct WheelInput {
     pub pinch: bool,
 }
 
+const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
+
 /// How [`wheel_core`] handled a wheel input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WheelOutcome {
@@ -69,194 +155,11 @@ pub(crate) enum WheelOutcome {
     Ignored,
 }
 
-/// Host-neutral mouse button input at view point `(x, y)`.
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-pub(crate) struct MouseButtonInput {
-    pub x: f32,
-    pub y: f32,
-    pub button: crate::PointerButton,
-    pub pressed: bool,
-    pub mods: crate::Mods,
-    pub ctrl_click_is_secondary: bool,
-    pub queue_mods_on_primary_down: bool,
-}
-
-/// Resolved mouse button action after macOS Ctrl+click mapping.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-pub(crate) enum ButtonAction {
-    PrimaryDown,
-    PrimaryUp,
-    SecondaryDown,
-    SecondaryUp,
-    OtherDown(crate::PointerButton),
-    OtherUp(crate::PointerButton),
-}
-
-/// Converts physical surface pixels into view points (dividing by `rt.input_scale()` = scale × zoom).
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-pub(crate) fn physical_point(rt: &RuntimeCore, x: f64, y: f64) -> (f32, f32) {
-    let scale = rt.input_scale();
-    (x as f32 / scale, y as f32 / scale)
-}
-
-/// Converts logical window points (CSS pixels on web) into view points (dividing by `rt.zoom()`).
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-pub(crate) fn window_point(rt: &RuntimeCore, x: f32, y: f32) -> (f32, f32) {
-    let zoom = rt.zoom();
-    (x / zoom, y / zoom)
-}
-
-/// Classifies a mouse button press/release, turning primary Ctrl+click into a secondary click
-/// when `ctrl_click_is_secondary` is true (macOS) and pairing its release via `control_click`.
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-pub(crate) fn mouse_button_action(
-    button: crate::PointerButton,
-    pressed: bool,
-    ctrl_held: bool,
-    ctrl_click_is_secondary: bool,
-    control_click: &mut bool,
-) -> ButtonAction {
-    match button {
-        crate::PointerButton::Primary => {
-            if pressed {
-                *control_click = ctrl_click_is_secondary && ctrl_held;
-            }
-            let secondary = *control_click;
-            if !pressed {
-                *control_click = false;
-            }
-            match (pressed, secondary) {
-                (true, true) => ButtonAction::SecondaryDown,
-                (false, true) => ButtonAction::SecondaryUp,
-                (true, false) => ButtonAction::PrimaryDown,
-                (false, false) => ButtonAction::PrimaryUp,
-            }
-        }
-        crate::PointerButton::Secondary => {
-            if pressed { ButtonAction::SecondaryDown } else { ButtonAction::SecondaryUp }
-        }
-        other => {
-            if pressed { ButtonAction::OtherDown(other) } else { ButtonAction::OtherUp(other) }
-        }
-    }
-}
-
-/// Whether a `Ctrl` + primary press at view point `at` should be translated into a secondary
-/// press on this platform (`ctrl_click_is_secondary`), honoring [`crate::El::control_click_presses`].
-#[inline]
-pub(crate) fn is_control_click(
-    rt: &RuntimeCore,
-    at: Option<(f32, f32)>,
-    ctrl_held: bool,
-    ctrl_click_is_secondary: bool,
-) -> bool {
-    ctrl_click_is_secondary && ctrl_held && !at.is_some_and(|(x, y)| rt.control_click_presses_at(x, y))
-}
-
-/// Dispatches a host-neutral mouse button event through the runtime, returning the resolved
-/// [`ButtonAction`] so callers can run host-specific side effects.
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-pub(crate) fn mouse_button_core(
-    rt: &mut RuntimeCore,
-    app: &mut dyn AppDriver,
-    input: MouseButtonInput,
-    control_click: &mut bool,
-) -> ButtonAction {
-    let ctrl_click_is_secondary = if input.pressed && input.button == crate::PointerButton::Primary {
-        is_control_click(rt, Some((input.x, input.y)), input.mods.ctrl, input.ctrl_click_is_secondary)
-    } else {
-        input.ctrl_click_is_secondary
-    };
-    let action = mouse_button_action(
-        input.button,
-        input.pressed,
-        input.mods.ctrl,
-        ctrl_click_is_secondary,
-        control_click,
-    );
-    match action {
-        ButtonAction::PrimaryDown => {
-            rt.pointer_down(app, input.x, input.y);
-            if input.queue_mods_on_primary_down {
-                rt.physical_input(crate::PhysicalInput::Modifiers(input.mods));
-            }
-        }
-        ButtonAction::PrimaryUp => rt.pointer_up(app, input.x, input.y),
-        ButtonAction::SecondaryDown => rt.secondary_down(input.x, input.y),
-        ButtonAction::SecondaryUp => rt.secondary_up(app, input.x, input.y),
-        ButtonAction::OtherDown(b) => rt.button_down(app, input.x, input.y, b),
-        ButtonAction::OtherUp(b) => rt.button_up(app, input.x, input.y, b),
-    }
-    action
-}
-
-/// When a web input event should activate the browser's editing proxy (`bridge.js::activate`)
-/// after its immediate frame commits.
-#[cfg(any(target_arch = "wasm32", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WebActivate {
-    /// Leave DOM focus alone.
-    Never,
-    /// Activate the editing proxy (or the canvas outside document mode when no field is focused).
-    Always,
-    /// Activate only when the committed frame has an editable text field focused, so a mouse
-    /// release handler that calls `Tx::focus` moves DOM focus to the proxy without disturbing
-    /// DOM focus on ordinary releases.
-    IfFieldFocused,
-}
-
-#[cfg(test)]
-impl WebActivate {
-    /// Resolves whether `sync_input` should call `activate()` for the post-frame runtime state.
-    /// Never steals DOM focus while a pop-up menu is open.
-    pub(crate) fn should_activate(self, rt: &RuntimeCore) -> bool {
-        if rt.popup_menu().is_some() {
-            return false;
-        }
-        match self {
-            Self::Never => false,
-            Self::Always => true,
-            Self::IfFieldFocused => rt.web_has_editable_focus(),
-        }
-    }
-}
-
-/// Returns how a web mouse button action should activate DOM focus after its immediate frame.
-#[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn web_mouse_activate(action: ButtonAction) -> WebActivate {
-    match action {
-        ButtonAction::PrimaryDown => WebActivate::Always,
-        ButtonAction::PrimaryUp => WebActivate::IfFieldFocused,
-        ButtonAction::SecondaryDown
-        | ButtonAction::SecondaryUp
-        | ButtonAction::OtherDown(_)
-        | ButtonAction::OtherUp(_) => WebActivate::Never,
-    }
-}
-
-/// Returns how a web touch release (`TouchPhase::Ended`) should activate DOM focus after its
-/// immediate frame. Lifting a finger after a long press (`ended_in_menu`) or while a pop-up menu
-/// is open leaves DOM focus alone so `[data-rune-menu]` keeps focus.
-#[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn web_touch_end_activate(rt: &RuntimeCore, document: bool, ended_in_menu: bool) -> WebActivate {
-    if ended_in_menu || rt.popup_menu().is_some() {
-        return WebActivate::Never;
-    }
-    if !document || rt.has_focus() {
-        WebActivate::Always
-    } else {
-        // Focus now lands on tap-up rather than touch-down, so in document mode check after the
-        // tap's frame commits whether it focused an editable field.
-        WebActivate::IfFieldFocused
-    }
-}
-
 /// Maps a winit touch/gesture phase to Rune's `(GesturePhase, cancelled)`.
 ///
 /// `TouchPhase::Cancelled` keeps `GesturePhase::Ended` so exhaustive matches on
 /// `GesturePhase` remain unchanged while setting `cancelled = true`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn gesture_step(phase: TouchPhase) -> (crate::GesturePhase, bool) {
     match phase {
         TouchPhase::Started => (crate::GesturePhase::Began, false),
@@ -267,29 +170,14 @@ pub(crate) fn gesture_step(phase: TouchPhase) -> (crate::GesturePhase, bool) {
 }
 
 /// Maps a winit touch/gesture phase to Rune's `GesturePhase`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn gesture_phase(phase: TouchPhase) -> crate::GesturePhase {
     gesture_step(phase).0
 }
 
-/// Returns `(drop, dirty)` for a legacy mouse event: drops it while a finger is active or when
-/// Windows promoted it from touch/pen (`MI_WP_SIGNATURE`). Pen promotion leaves touch mode when
-/// `switch_on_pen` is true without double-firing the mouse event.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn drop_touch_promoted_mouse(rt: &mut RuntimeCore, switch_on_pen: bool) -> (bool, bool) {
-    if rt.touching() { return (true, false); }
-    #[cfg(target_os = "windows")]
-    match crate::platform::win32::touch_input::current_promoted_source() {
-        crate::platform::win32::touch_input::PromotedSource::Mouse => (false, false),
-        crate::platform::win32::touch_input::PromotedSource::Touch => (true, false),
-        crate::platform::win32::touch_input::PromotedSource::Pen => {
-            (true, switch_on_pen && rt.sync_primary_pointer(crate::runtime::PrimaryPointer::Hover))
-        }
-    }
-    #[cfg(not(target_os = "windows"))] { let _ = switch_on_pen; (false, false) }
-}
-
 /// Builds a `ModifiersState` from individual shift/ctrl/alt/meta flags.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn modifiers_from_flags(shift: bool, ctrl: bool, alt: bool, meta: bool) -> ModifiersState {
     let mut state = ModifiersState::empty();
@@ -301,6 +189,7 @@ pub(crate) fn modifiers_from_flags(shift: bool, ctrl: bool, alt: bool, meta: boo
 }
 
 /// Builds a `ModifiersState` from browser DOM modifier and lock flags (`getModifierState`).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn modifiers_from_web_flags(
@@ -325,6 +214,7 @@ pub(crate) fn modifiers_from_web_flags(
 
 /// Extracts extended lock and modifier flags (`CapsLock`, `NumLock`, `ScrollLock`, `AltGraph`,
 /// `Hyper`, and XKB `Meta`) from a winit `ModifiersState`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn map_key_modifier_state(m: ModifiersState) -> crate::KeyModifierState {
     crate::KeyModifierState::default()
         .with_caps_lock(m.caps_lock())
@@ -341,6 +231,7 @@ pub(crate) fn map_key_modifier_state(m: ModifiersState) -> crate::KeyModifierSta
 /// `SuperLeft`). When `Meta` only appears as a shifted level on an `Alt` key (e.g. XKB's
 /// default `[ Alt_L, Meta_L ]`), `key_without_modifiers` is `NamedKey::Alt` and this returns
 /// `None` so `Shift+Alt` still pairs cleanly as `AltLeft`/`AltRight`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn logical_modifier_from_winit(
     key: &winit::keyboard::Key,
     location: winit::keyboard::KeyLocation,
@@ -367,6 +258,7 @@ pub(crate) fn logical_modifier_from_winit(
 }
 
 /// Notifies the runtime of the current modifier state; returns whether a redraw is needed.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn modifiers_core(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -376,6 +268,7 @@ pub(crate) fn modifiers_core(
 }
 
 /// Updates tracked modifiers and notifies the runtime; returns whether a redraw is needed.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn modifiers(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -389,6 +282,7 @@ pub(crate) fn modifiers(
 
 /// Updates tracked modifiers and notifies the runtime only when `next` differs from `*mods`.
 /// Used where both DOM capture refresh and winit's `ModifiersChanged` report the same transition.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn sync_modifiers(
     rt: &mut RuntimeCore,
@@ -402,6 +296,7 @@ pub(crate) fn sync_modifiers(
 
 /// Translates a host-neutral key input into runtime physical/logical key calls. Returns whether a
 /// redraw is needed.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn keyboard_core(
     rt: &mut RuntimeCore,
@@ -413,6 +308,7 @@ pub(crate) fn keyboard_core(
 
 /// [`keyboard_core`] with a layout-level logical modifier override (such as
 /// [`Modifier::AltGraph`](crate::Modifier::AltGraph)).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn keyboard_core_with_modifier(
     rt: &mut RuntimeCore,
@@ -425,6 +321,7 @@ pub(crate) fn keyboard_core_with_modifier(
 
 /// [`keyboard_core_with_modifier`] carrying platform text-editing selector commands (such as
 /// macOS AppKit `doCommandBySelector:` commands from `DefaultKeyBinding.dict`).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn keyboard_core_with_commands(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -468,6 +365,7 @@ pub(crate) fn keyboard_core_with_commands(
 
 /// Translates a non-synthetic winit `KeyboardInput` into runtime physical/logical key calls.
 /// Returns whether a redraw is needed.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn keyboard(
     rt: &mut RuntimeCore,
@@ -482,6 +380,8 @@ pub(crate) fn keyboard(
 
 /// [`keyboard`] carrying platform text-editing selector commands (such as macOS AppKit
 /// `doCommandBySelector:` commands from `DefaultKeyBinding.dict`).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn keyboard_with_commands(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -491,26 +391,44 @@ pub(crate) fn keyboard_with_commands(
     suppress_logical: bool,
     commands: crate::edit::KeyCommands,
 ) -> bool {
+    keyboard_with_pre_mapped(rt, app, event, mods, map_mods(mods), None, unhandled, suppress_logical, commands)
+}
+
+/// Single-pass keyboard dispatch reusing pre-mapped `mapped_mods` and optional pre-translated
+/// `pre_mapped_logical` (`Some(logical)` when the caller already mapped this key press),
+/// borrowing `event.key_without_modifiers` directly with zero clones.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn keyboard_with_pre_mapped(
+    rt: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    event: &winit::event::KeyEvent,
+    mods: ModifiersState,
+    mapped_mods: crate::Mods,
+    pre_mapped_logical: Option<Option<crate::KeyEvent>>,
+    unhandled: Option<Unhandled>,
+    suppress_logical: bool,
+    commands: crate::edit::KeyCommands,
+) -> bool {
     rt.set_key_modifier_state(map_key_modifier_state(mods));
     let pressed = event.state == ElementState::Pressed;
-    let logical = (!suppress_logical && (pressed || rt.wants_key_up()))
-        .then(|| map_key_event(event, mods))
-        .flatten()
-        .filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    let key_without_mods = {
-        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-        Some(event.key_without_modifiers())
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    let key_without_mods: Option<winit::keyboard::Key> = None;
-    let logical_modifier = logical_modifier_from_winit(&event.logical_key, event.location, key_without_mods.as_ref());
+    let logical = if suppress_logical || !(pressed || rt.wants_key_up()) {
+        None
+    } else {
+        match pre_mapped_logical {
+            Some(pre) => pre,
+            None => map_key_event_with_mods(event, mods, mapped_mods),
+        }
+    }
+    .filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
+    let key_without_mods = key_without_modifiers_ref(event);
+    let logical_modifier = logical_modifier_from_winit(&event.logical_key, event.location, key_without_mods);
     let physical = match event.physical_key {
         PhysicalKey::Code(key) => Some(key),
         PhysicalKey::Unidentified(_) => None,
     };
     let text = (!suppress_logical).then(|| platform_text(event)).flatten();
-    let consumed_mods = consumed_mods(event, text.as_deref(), map_mods(mods));
+    let consumed_mods = consumed_mods_for_key(mapped_mods, text.as_deref(), key_without_mods);
     let commands = if pressed && !suppress_logical { commands } else { crate::edit::KeyCommands::default() };
     keyboard_core_with_commands(
         rt,
@@ -518,8 +436,8 @@ pub(crate) fn keyboard_with_commands(
         KeyInput {
             physical,
             logical,
-            base: key_base(event, mods),
-            mods: map_mods(mods),
+            base: key_base_from(event, key_without_mods, mapped_mods),
+            mods: mapped_mods,
             pressed,
             repeat: event.repeat,
             unhandled: (!suppress_logical).then_some(unhandled).flatten(),
@@ -533,6 +451,7 @@ pub(crate) fn keyboard_with_commands(
 
 /// Releases held keys, cancels active pointer/drag capture, finishes open IME composition,
 /// and clears host modifier/control-click tracking when a host hides without a blur.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn hide_reset(
     rt: &mut RuntimeCore,
@@ -544,51 +463,41 @@ pub(crate) fn hide_reset(
     rt.set_key_modifier_state(crate::KeyModifierState::default());
     rt.cancel_pointer();
     rt.finish_composition();
-    rt.keys_lost();
-}
-
-/// Cancels active pointer/drag/secondary capture on pointer cancel or abnormal capture loss.
-/// When `only_if_captured` is true (e.g. `lostpointercapture`, which also fires after a
-/// normal `pointerup`), does nothing if no pointer capture is currently held, so hover is
-/// preserved. Returns whether anything was cancelled and needs a frame.
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-pub(crate) fn pointer_cancel(
-    rt: &mut RuntimeCore,
-    control_click: &mut bool,
-    only_if_captured: bool,
-) -> bool {
-    if only_if_captured && !rt.pointer_captured() && !rt.autoscroll_held() && !*control_click {
-        return false;
-    }
-    *control_click = false;
-    rt.cancel_pointer();
-    true
+    rt.keys_lost_without_app();
 }
 
 /// Samples OS accessibility preferences (reduced motion, contrast theme, increased contrast,
-/// full keyboard access, and Linux double-click interval) onto `rt`.
+/// full keyboard access, and double-click interval) onto `rt`.
 ///
 /// Called on window and overlay construction and before reveal so non-activating hosts—which never
 /// receive `WindowEvent::Focused` and have no native handle to hear `WM_SETTINGCHANGE` before
 /// creation or while parked—reflect current preferences on their first draw.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
     rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
     rt.set_system_caret_blink(crate::platform::caret_blink::current());
-    #[cfg(target_os = "linux")]
-    { rt.double_click_interval = crate::platform::preferences::double_click_interval(); }
+    rt.set_system_double_click_interval(crate::platform::preferences::double_click_interval());
     let contrast = crate::platform::preferences::contrast();
     rt.set_system_contrast(contrast);
     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(contrast.is_some()));
     rt.set_system_text_scale(crate::platform::text_scale::current());
     rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+    rt.set_bold_text(crate::platform::preferences::bold_text());
+    rt.set_button_shapes(crate::platform::preferences::button_shapes());
+    rt.set_differentiate_without_color(crate::platform::preferences::differentiate_without_color());
+    rt.set_invert_colors(crate::platform::preferences::invert_colors());
     rt.set_full_keyboard_access(crate::platform::preferences::full_keyboard_access());
     #[cfg(target_os = "windows")]
-    rt.sync_windows_tablet_mode();
+    {
+        rt.sync_windows_tablet_mode();
+        rt.sync_windows_hour_cycle();
+    }
+    #[cfg(not(target_os = "windows"))]
+    rt.sync_os_hour_cycle(crate::platform::hour_cycle::current());
 }
 
 /// Refreshes OS accessibility and appearance preferences sampled on window/overlay focus changes.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn refresh_focus_preferences(
     rt: &mut RuntimeCore,
     scroll_bars_override: Option<crate::platform::scroll_bars::ScrollBars>,

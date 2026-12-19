@@ -40,7 +40,7 @@ fn a_culled_row_collects_a_disabled_or_opted_out_field_unfocused() {
         .on_edit(|s: &mut Form| &mut s.edit);
     for (el, why) in [(disabled, "a disabled field"), (opted_out, "an opted-out field")] {
         let mut inputs = HashMap::default();
-        collect_virtual_inputs(&el, "row", 0, false, &mut inputs);
+        collect_virtual_inputs(&el, "row", 0, false, false, &mut inputs);
         let collected: Vec<_> = inputs.values().collect();
         assert_eq!(collected.len(), 1, "{why} in a culled row is still collected for its edit access");
         assert!(!collected[0].edit.focused, "{why} in a culled row was collected as a focus request");
@@ -80,4 +80,60 @@ fn abandon_build_staging_clears_kept_lists_culled_rows_inputs_and_windows() {
     assert!(m.virtual_inputs.is_empty(), "offscreen focused fields leaked into the retry");
     assert!(m.windowed.is_empty(), "picked windows leaked into the retry");
     assert!(m.virtual_items.mounted_keys("items").next().is_none(), "staged item windows leaked into the retry");
+}
+
+#[test]
+fn measurement_shares_layout_seen_without_cloning_map_and_light_reuses_empty() {
+    struct BoxState;
+
+    fn box_view(_s: &BoxState, cx: &mut crate::Cx<BoxState>) -> crate::El {
+        let _seen = cx.layout("panel");
+        crate::col().key("root").size(200.0, 120.0).child(crate::el().key("panel").size(80.0, 40.0))
+    }
+
+    let mut rt = crate::Runtime::new(BoxState, box_view, (200.0, 120.0), Env::default());
+    rt.frame(0.0);
+
+    let (core, app) = rt.split_mut();
+    let expected_rect = layout_read::seen_rect(&core.commit.layout_seen.rects, "panel");
+    assert_eq!(expected_rect, Some([0.0, 0.0, 80.0, 40.0]));
+    let committed_map_ptr: *const HashMap<String, Option<[f32; 4]>> = &*core.commit.layout_seen.rects;
+
+    {
+        let (m, _text) = core.measurement(&app, true);
+        let m_map_ptr: *const HashMap<String, Option<[f32; 4]>> = &*m.layout_seen;
+        assert!(
+            std::ptr::eq(m_map_ptr, committed_map_ptr),
+            "Full Measurement must share layout_seen Rc<HashMap> without cloning map entries",
+        );
+        assert_eq!(layout_read::seen_rect(&m.layout_seen, "panel"), expected_rect);
+        let cx = m.fresh_cx();
+        let cx_map_ptr: *const HashMap<String, Option<[f32; 4]>> = &*cx.layout;
+        assert!(std::ptr::eq(cx_map_ptr, committed_map_ptr), "fresh_cx must share layout_seen Rc<HashMap>");
+    }
+
+    let light_ptr_a = {
+        let (m, _text) = core.build_measurement(MeasureMode::Light {
+            app: &app,
+            content_sizing: crate::ContentSizing::Fixed,
+            content_limits: (None, None),
+        });
+        assert!(m.layout_seen.is_empty());
+        let ptr: *const HashMap<String, Option<[f32; 4]>> = &*m.layout_seen;
+        ptr
+    };
+    let light_ptr_b = {
+        let (m, _text) = core.build_measurement(MeasureMode::Light {
+            app: &app,
+            content_sizing: crate::ContentSizing::Fixed,
+            content_limits: (None, None),
+        });
+        assert!(m.layout_seen.is_empty());
+        let ptr: *const HashMap<String, Option<[f32; 4]>> = &*m.layout_seen;
+        ptr
+    };
+    assert!(
+        std::ptr::eq(light_ptr_a, light_ptr_b),
+        "MeasureMode::Light must reuse a shared empty LayoutRects with zero per-call heap allocations",
+    );
 }

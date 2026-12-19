@@ -1,21 +1,44 @@
 //! Regression checks ensuring browser-only WebAssembly dependencies and `cfg` gates in the
 //! foundation and companion crates target `all(target_arch = "wasm32", target_os = "unknown")`
 //! rather than bare `target_arch = "wasm32"`, keeping non-browser `wasm32` targets (such as
-//! `wasm32-wasip2`) free of `wasm-bindgen`, `js-sys`, `web-sys`, `web-time`, and `wgpu/webgpu`.
+//! `wasm32-wasip2`) free of `wasm-bindgen`, `js-sys`, `web-sys`, `rune-time`, and `wgpu/webgpu`.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 #[cfg(not(target_arch = "wasm32"))]
-const BROWSER_TABLE: &str = r#"[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]"#;
+const BROWSER_TABLE: &str =
+    r#"[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]"#;
 #[cfg(not(target_arch = "wasm32"))]
 const BARE_WASM_TABLE: &str = r#"[target.'cfg(target_arch = "wasm32")'.dependencies]"#;
 #[cfg(not(target_arch = "wasm32"))]
-const NON_BROWSER_TABLE: &str = r#"[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]"#;
+const NON_BROWSER_TABLE: &str =
+    r#"[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]"#;
 #[cfg(not(target_arch = "wasm32"))]
 const BARE_NON_WASM_TABLE: &str = r#"[target.'cfg(not(target_arch = "wasm32"))'.dependencies]"#;
 #[cfg(not(target_arch = "wasm32"))]
-const VULKAN_TABLE: &str = r#"[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]"#;
+const LINUX_ANDROID_TABLE: &str =
+    r#"[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]"#;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_toml_key(line: &str, key: &str) -> bool {
+    line.strip_prefix(key)
+        .is_some_and(|rest| rest.trim_start().starts_with(['=', '.']))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn has_unconditional_dep(manifest: &str, dep: &str) -> bool {
+    let mut in_deps = false;
+    for raw in manifest.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_deps = line == "[dependencies]";
+        } else if in_deps && !line.starts_with('#') && is_toml_key(line, dep) {
+            return true;
+        }
+    }
+    false
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn read_crate_file(crate_name: &str, rel: &str) -> String {
@@ -52,14 +75,13 @@ fn assert_no_bare_wasm32_cfgs(crate_name: &str, files: &[&str]) {
 fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
     let crates = [
         "rune-core",
-        "rune-staging",
         "rune-gpu",
-        "rune-fx",
-        "rune-light",
         "rune-i18n",
         "rune-spell",
         "rune-edit",
-        "rune-kit",
+        "rune-highlights",
+        "rune-mermaid",
+        "rune-kit-core",
     ];
     for name in crates {
         let manifest = read_crate_file(name, "Cargo.toml");
@@ -73,29 +95,87 @@ fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
         );
     }
 
+    // `rune-fx` and `rune-light` delegate GPU and browser dependencies to `rune-gpu`
+    // (migrated off `wgpu` alongside `rune-staging` in #7646), so they declare no
+    // browser-only dependency table of their own — still reject bare `wasm32` tables.
+    for name in ["rune-fx", "rune-light"] {
+        let manifest = read_crate_file(name, "Cargo.toml");
+        assert!(
+            !manifest.contains(BARE_WASM_TABLE),
+            "crates/{name}/Cargo.toml must not use bare {BARE_WASM_TABLE}; scope browser deps to target_os = \"unknown\"",
+        );
+    }
+
     let spell = read_crate_file("rune-spell", "Cargo.toml");
     assert!(
         !spell.contains(r#"any(target_os = "linux", target_arch = "wasm32")"#),
         "crates/rune-spell/Cargo.toml must scope wasm32 hunspell deps to target_os = \"unknown\"",
     );
-
-    let kit = read_crate_file("rune-kit", "Cargo.toml");
     assert!(
-        kit.contains(NON_BROWSER_TABLE),
-        "crates/rune-kit/Cargo.toml must enable wasmi on non-browser wasm32 targets",
+        spell.contains(r#"[target.'cfg(target_os = "linux")'.dependencies]"#),
+        "crates/rune-spell/Cargo.toml must keep spellbook on Linux only (offloaded to lazy spell.wasm on browser wasm32)",
+    );
+
+    let kit_core = read_crate_file("rune-kit-core", "Cargo.toml");
+    assert!(
+        kit_core.contains(NON_BROWSER_TABLE),
+        "crates/rune-kit-core/Cargo.toml must enable wasmi on non-browser wasm32 targets",
     );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn gpu_manifests_keep_vulkan_excluded_on_all_wasm32_targets() {
-    for name in ["rune-staging", "rune-gpu", "rune-fx", "rune-light", "rune-media"] {
+    // `wgpu` was retired in #8098 (satellite crates migrated in #7646) and `ash`/`libloading`
+    // were replaced by first-party direct Vulkan FFI over `libc::dlopen` in #8129.
+    for name in ["rune-gpu", "rune-fx", "rune-light", "rune-media"] {
+        let manifest = read_crate_file(name, "Cargo.toml");
+        for (dep, dep_feature) in [
+            ("ash", "dep:ash"),
+            ("libloading", "dep:libloading"),
+            ("wgpu", "dep:wgpu"),
+        ] {
+            assert!(
+                !manifest.lines().any(|raw| {
+                    let line = raw.trim();
+                    !line.starts_with('#') && (is_toml_key(line, dep) || line.contains(dep_feature))
+                }),
+                "crates/{name}/Cargo.toml must not depend on `{dep}` (Vulkan is direct FFI in rune-gpu)",
+            );
+        }
+    }
+
+    for name in ["rune-gpu", "rune-media"] {
         let manifest = read_crate_file(name, "Cargo.toml");
         assert!(
-            manifest.contains(VULKAN_TABLE),
-            "crates/{name}/Cargo.toml must keep Vulkan excluded for all wasm32 targets (including WASI)",
+            manifest.contains(LINUX_ANDROID_TABLE),
+            "crates/{name}/Cargo.toml must gate Vulkan FFI `libc` under {LINUX_ANDROID_TABLE} so all wasm32 targets (including WASI) exclude it",
+        );
+        assert!(
+            !has_unconditional_dep(&manifest, "libc"),
+            "crates/{name}/Cargo.toml must not pull `libc` unconditionally into wasm32 targets",
         );
     }
+
+    let gpu = read_crate_file("rune-gpu", "Cargo.toml");
+    assert!(
+        gpu.lines().any(|raw| raw.trim() == "direct-vulkan = []"),
+        "crates/rune-gpu/Cargo.toml must keep `direct-vulkan` as a no-op alias without pulling Vulkan crates",
+    );
+
+    let gpu_lib = read_crate_file("rune-gpu", "src/lib.rs").replace("\r\n", "\n");
+    assert!(
+        gpu_lib.contains(
+            "#[cfg(any(target_os = \"linux\", target_os = \"android\"))]\npub mod vulkan;"
+        ),
+        "crates/rune-gpu/src/lib.rs must gate `pub mod vulkan` on linux/android so all wasm32 targets (including WASI) exclude it",
+    );
+    assert!(
+        gpu_lib.contains(
+            "#[cfg(any(target_os = \"linux\", target_os = \"android\"))]\n#[doc(hidden)]\npub use crate::vulkan::vk_ffi as vk;"
+        ),
+        "crates/rune-gpu/src/lib.rs must gate `rune_gpu::vk` on linux/android so all wasm32 targets (including WASI) exclude it",
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -107,6 +187,7 @@ fn core_production_cfgs_do_not_conflate_wasm32_with_browser() {
         "src/latest.rs",
         "src/marks.rs",
         "src/prefs.rs",
+        "src/prefs/storage.rs",
         "src/prefs/store.rs",
         "src/task.rs",
         "src/task/queue.rs",
@@ -124,7 +205,8 @@ fn core_production_cfgs_do_not_conflate_wasm32_with_browser() {
             if !line.contains(r#"target_arch = "wasm32""#) {
                 continue;
             }
-            let is_browser_scoped = line.contains(r#"all(target_arch = "wasm32", target_os = "unknown")"#);
+            let is_browser_scoped =
+                line.contains(r#"all(target_arch = "wasm32", target_os = "unknown")"#);
             let is_threaded_test_gate = rel == "src/latest.rs"
                 && line.contains(r#"#[cfg(all(test, not(target_arch = "wasm32")))]"#);
             assert!(
@@ -159,14 +241,12 @@ fn phase2_manifests_gate_browser_deps_on_wasm32_unknown_os() {
 
     let text = read_crate_file("rune-text", "Cargo.toml");
     assert!(
-        text.contains(
-            r#"[target.'cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(target_os = "windows"), not(target_os = "macos")))'.dependencies]"#,
-        ),
-        "crates/rune-text/Cargo.toml must enable parley/complex-scripts on non-browser wasm32 targets",
+        !text.contains("parley"),
+        "crates/rune-text/Cargo.toml must not depend on parley or parley_engine",
     );
     assert!(
-        text.contains(BARE_NON_WASM_TABLE),
-        "crates/rune-text/Cargo.toml must keep fontique/system excluded across all wasm32 targets (including WASI)",
+        !text.contains("fontique"),
+        "crates/rune-text/Cargo.toml must not depend on fontique",
     );
 
     let psycho = read_crate_file("rune-psychoscript", "Cargo.toml");
@@ -175,7 +255,7 @@ fn phase2_manifests_gate_browser_deps_on_wasm32_unknown_os() {
         "crates/rune-psychoscript/Cargo.toml must keep notify excluded across all wasm32 targets",
     );
 
-    for name in ["rune-paint", "rune-headless", "rune-notify"] {
+    for name in ["rune-paint", "rune-headless", "rune-kit", "rune-notify"] {
         let manifest = read_crate_file(name, "Cargo.toml");
         assert!(
             !manifest.contains(BARE_WASM_TABLE),
@@ -193,6 +273,51 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
     );
 
     assert_no_bare_wasm32_cfgs(
+        "rune-spell",
+        &[
+            "src/lib.rs",
+            "src/hunspell.rs",
+            "src/web.rs",
+            "src/wasm_host.rs",
+            "src/wasm_state.rs",
+            "src/wire.rs",
+        ],
+    );
+
+    assert_no_bare_wasm32_cfgs(
+        "rune-highlights",
+        &[
+            "src/lib.rs",
+            "src/rt.rs",
+            "src/session.rs",
+            "src/session_tests.rs",
+            "src/tests.rs",
+            "src/wasm_host.rs",
+            "src/web_state.rs",
+            "src/web_state_tests.rs",
+        ],
+    );
+
+    assert_no_bare_wasm32_cfgs(
+        "rune-mermaid",
+        &[
+            "src/lib.rs",
+            "src/error.rs",
+            "src/style.rs",
+            "src/wasm_host.rs",
+            "src/web_state.rs",
+            "src/web_state_tests.rs",
+            "src/wire/mod.rs",
+            "src/wire/tests.rs",
+            "src/canvas/mod.rs",
+            "src/canvas/model.rs",
+            "src/canvas/drawing.rs",
+            "src/canvas/scene.rs",
+            "src/canvas/scenes.rs",
+        ],
+    );
+
+    assert_no_bare_wasm32_cfgs(
         "rune-image",
         &[
             "src/animated/mod.rs",
@@ -204,6 +329,7 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
             "src/avif/mod.rs",
             "src/cache.rs",
             "src/decode.rs",
+            "src/exr/mod.rs",
             "src/from_url.rs",
             "src/header.rs",
             "src/image.rs",
@@ -258,12 +384,6 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
         "rune-text",
         &[
             "src/atlas/glyph_emit.rs",
-            "src/fonts.rs",
-            "src/fonts/collate.rs",
-            "src/fonts/default_fonts.rs",
-            "src/fonts/face_weights.rs",
-            "src/fonts/families.rs",
-            "src/fonts/full_faces.rs",
             "src/icon/color.rs",
             "src/layout/rich.rs",
             "src/layout/shape_styles.rs",
@@ -275,7 +395,19 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
             "src/segmenter.rs",
             "src/system/config.rs",
             "src/system/fonts.rs",
-            "src/system/shared_fonts.rs",
+        ],
+    );
+
+    assert_no_bare_wasm32_cfgs(
+        "rune-text-fonts",
+        &[
+            "src/fonts.rs",
+            "src/fonts/collate.rs",
+            "src/fonts/default_fonts.rs",
+            "src/fonts/face_weights.rs",
+            "src/fonts/families.rs",
+            "src/fonts/full_faces.rs",
+            "src/fonts/shared_fonts.rs",
         ],
     );
 

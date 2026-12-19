@@ -3,78 +3,9 @@
 use super::options::app_setters;
 use super::*;
 
-/// Decision returned by [`App::on_close_request`] and
-/// [`WindowSpec::on_close_request`](crate::WindowSpec::on_close_request) when a native window
-/// receives a close request (`WindowEvent::CloseRequested`).
-///
-/// ```no_run
-/// use rune::{App, AppSpec, CloseResponse, el};
-///
-/// let spec = AppSpec::new("Draft", (480.0, 320.0), || true, |_, _| el());
-/// App::new(spec)
-///     .on_close_request(|has_unsaved, _| {
-///         if *has_unsaved { CloseResponse::Defer } else { CloseResponse::Close }
-///     })
-///     .run();
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseResponse {
-    /// Proceed with closing the window as usual (running [`App::on_close`], and finishing or
-    /// hiding the window according to [`App::keep_running`]).
-    Close,
-    /// Keep the window open and commit any state or [`Tx`] changes made in the hook. Close the
-    /// window later with [`Tx::close_window`], [`AppHandle::close`], or
-    /// [`WindowHandle::close`](crate::WindowHandle::close).
-    Defer,
-}
+pub use rune_el::runtime_pods::app::CloseResponse;
 
-/// Stored hooks for [`App::turn_scope`] or [`App::turn_scope_with_key`].
-pub(crate) enum TurnScope<S> {
-    Simple { enter: fn(&mut S), leave: fn(&mut S) },
-    WithKey { enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>) },
-}
-
-impl<S> Clone for TurnScope<S> {
-    fn clone(&self) -> Self { *self }
-}
-
-impl<S> Copy for TurnScope<S> {}
-
-impl<S> TurnScope<S> {
-    pub(crate) fn enter(self, state: &mut S, key: Option<&str>) {
-        match self {
-            Self::Simple { enter, .. } => {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::enter", enter, state);
-                #[cfg(not(feature = "hot"))]
-                enter(state);
-            }
-            Self::WithKey { enter, .. } => {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::enter", enter, state, key);
-                #[cfg(not(feature = "hot"))]
-                enter(state, key);
-            }
-        }
-    }
-
-    pub(crate) fn leave(self, state: &mut S, key: Option<&str>) {
-        match self {
-            Self::Simple { leave, .. } => {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::leave", leave, state);
-                #[cfg(not(feature = "hot"))]
-                leave(state);
-            }
-            Self::WithKey { leave, .. } => {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::leave", leave, state, key);
-                #[cfg(not(feature = "hot"))]
-                leave(state, key);
-            }
-        }
-    }
-}
+pub(crate) use crate::runtime::api::TurnScope;
 
 impl<S: 'static> App<S> {
     app_setters! { @set
@@ -86,8 +17,18 @@ impl<S: 'static> App<S> {
         /// installed panic hook untouched, keeps other windows running, and shows Rune's built-in
         /// fallback UI (with Reload and Copy details buttons). Use [`Self::recover_panics_with`] to
         /// supply a custom fallback element and [`Self::on_panic`] to inspect or reset state when a
-        /// panic is caught. Requires compiling with `panic = "unwind"` (Rust's default); under
-        /// `panic = "abort"` this setting is a safe no-op.
+        /// panic is caught.
+        ///
+        /// In-canvas recovery requires `panic = "unwind"` (Rust's default on native targets). On
+        /// `wasm32-unknown-unknown` (`panic = "abort"`), `catch_unwind` cannot resume execution or
+        /// paint a fallback view inside the trapped WebAssembly instance; instead, Rune installs a
+        /// web panic hook during startup (chaining any previously installed panic hook and logging
+        /// to `console.error`) that latches the web host dead, sets `data-rune-panicked="true"` on
+        /// active canvases (or `document.documentElement` before a canvas exists), dispatches a
+        /// bubbling, cancelable `runepanic` DOM `CustomEvent` with
+        /// `detail: { message, location, phase }` on `canvas[data-rune-canvas]` (falling back to
+        /// `window`), and invokes any registered [`Self::on_panic`] callback when app state is not
+        /// already borrowed on the panicking call stack.
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, el};
@@ -99,15 +40,15 @@ impl<S: 'static> App<S> {
         recover_panics(enabled: bool) => runtime.recover_panics;
     }
 
-    app_setters! { @opt
+    app_setters! { @opt_hook
         /// Called once per native focus transition, including while hidden or occluded.
         /// Headless scripts deliver the same callback with `{"focus": false}`.
-        on_focus(f: fn(&mut S, bool, &mut Tx)) => runtime.on_focus;
+        on_focus(f: fn(&mut S, bool, &mut Tx)) => runtime.on_focus; rune_core::render_used::mark_layer_isolation;
         /// Window-wide key-release hook: hears every non-IME key coming up before elements do,
         /// regardless of active modal scope, mirroring [`App::on_key_capture`]. Return `true` to
         /// consume the release (use [`Tx::live_only`] when the view need not rebuild); return `false`
         /// to observe and let normal element `El::on_key_up` dispatch continue.
-        on_key_up_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_up_capture;
+        on_key_up_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_up_capture; rune_core::render_used::mark_layer_isolation;
         /// Hears the modifier keys held down (Shift, Control, Alt or Option, the logo key) each time
         /// they change, wherever focus is and whether or not anything takes the key, as a web page's
         /// window-level `keydown`/`keyup` for `Alt` hear it; and none held once the window loses
@@ -124,26 +65,64 @@ impl<S: 'static> App<S> {
         /// app.on_modifiers(|s: &mut App, mods, _| s.alt_held = mods.alt)
         /// # ;
         /// ```
-        on_modifiers(f: fn(&mut S, crate::Mods, &mut Tx)) => runtime.on_mods;
+        on_modifiers(f: fn(&mut S, crate::Mods, &mut Tx)) => runtime.on_mods; rune_core::render_used::mark_layer_isolation; } app_setters! { @opt
         /// Hears the window go off screen (minimised, hidden, or covered whole by other windows
         /// where the system says so) and come back, with whether it shows now, as a web page's
-        /// `visibilitychange` hears `document.hidden` change: for work that should wait while no
-        /// one can see it, such as a notification's timer. Called once per change after the first
-        /// frame; a poll reads the same with [`Tx::window_visible`].
+        /// `visibilitychange`, `pagehide`, and `freeze` report hiding: for work that should wait
+        /// while no one can see it, such as a notification's timer. Called once per change after
+        /// the first frame; a poll reads the same with [`Tx::window_visible`]. To flush unsaved
+        /// state synchronously on web `pagehide` even when the tab was already backgrounded, use
+        /// [`Self::on_quit`].
         on_visibility(f: fn(&mut S, bool, &mut Tx)) => runtime.on_visibility;
+        /// Runs on the UI thread whenever the host's network reachability or active path properties
+        /// change (online/offline transitions, transport kind changes such as Wi-Fi <-> Cellular,
+        /// or metered/constrained flag changes).
+        ///
+        /// - **macOS & iOS:** `Network.framework` `nw_path_monitor` on a serial dispatch queue.
+        /// - **Windows:** IP Helper `NotifyRouteChange2` / `NotifyIpInterfaceChange` with
+        ///   `GetBestInterfaceEx` / `GetIfEntry2` and `GetNetworkConnectivityHint` when available.
+        /// - **Linux:** non-blocking `AF_NETLINK` (`NETLINK_ROUTE`) listener probing `/proc/net/route`,
+        ///   `/proc/net/ipv6_route`, and `/sys/class/net/*`.
+        /// - **Android:** `ConnectivityManager.registerDefaultNetworkCallback` (`NetworkCapabilities`).
+        /// - **Web:** `navigator.onLine`, `online`/`offline` window events, and `navigator.connection`.
+        ///
+        /// Fires strictly on real sanitized [`crate::NetworkStatus`] transitions; identical
+        /// consecutive OS notifications are deduplicated. Views can also read the latest snapshot
+        /// reactively with [`Cx::network_status`](crate::Cx::network_status), and headless tests
+        /// drive transitions deterministically via
+        /// [`Runtime::set_network_status`](crate::Runtime::set_network_status).
+        ///
+        /// ```
+        /// use rune::{App, AppSpec, NetworkStatus, el};
+        ///
+        /// #[derive(Default)]
+        /// struct State { last: NetworkStatus }
+        /// let spec = AppSpec::new("Net", (480.0, 320.0), State::default, |_, _| el());
+        /// let _app = App::new(spec).on_network_change(|s, status, _| {
+        ///     s.last = status;
+        /// });
+        /// ```
+        on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut Tx)) => runtime.on_network_change;
         /// Runs when a window rests: it has drawn nothing for 10 s (1 s while the system says memory
-        /// is low), or it was hidden, minimised or covered whole (and on iOS when the app enters the
-        /// background or receives `UIApplicationDidReceiveMemoryWarningNotification`). By then its
-        /// renderer and Rune's own caches have given back what they keep for frames to come
-        /// (`window::rest`); this is for the app's caches of what isn't on screen. Return whether
-        /// state the view reads changed (normally false: nothing on screen should).
+        /// is low on macOS, Linux, or Windows), or it was hidden, minimised or covered whole (and on
+        /// macOS, Linux, Windows, iOS, and Android when the OS reports memory pressure, on iOS when
+        /// the app enters the background, and on Android when `ComponentCallbacks2.onTrimMemory`
+        /// reports `TRIM_MEMORY_RUNNING_LOW` or `TRIM_MEMORY_UI_HIDDEN`). By then its renderer and
+        /// Rune's own caches have given back what they keep for frames to come (`window::rest`); this
+        /// is for the app's caches of what isn't on screen. Return whether state the view reads
+        /// changed (normally false: nothing on screen should).
         on_rest(f: fn(&mut S, &mut Tx) -> bool) => on_rest;
-        /// Runs when the operating system reports memory pressure
-        /// (`UIApplicationDidReceiveMemoryWarningNotification` on iOS), after Rune has trimmed its
-        /// own image atlases, glyph/text caches, and GPU scratch buffers (and after [`Self::on_rest`]
-        /// if registered). Drop non-essential app caches here and return whether visible state
-        /// changed (normally `false`).
+        /// Runs when the operating system reports memory pressure — even while a window keeps
+        /// drawing: macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (`WARN` / `CRITICAL`), Linux
+        /// `/proc/pressure/memory` (PSI), `/proc/meminfo`, and cgroup v2 memory limits, Windows
+        /// `LowMemoryResourceNotification`, iOS `UIApplicationDidReceiveMemoryWarningNotification`,
+        /// and Android `ComponentCallbacks2.onTrimMemory` (`TRIM_MEMORY_RUNNING_CRITICAL`,
+        /// `TRIM_MEMORY_BACKGROUND` or higher, or `onLowMemory`) — after Rune has trimmed its own
+        /// image atlases, glyph/text caches, and GPU scratch buffers (and after [`Self::on_rest`] if
+        /// registered). Drop non-essential app caches here and return whether visible state changed
+        /// (normally `false`).
         on_memory_warning(f: fn(&mut S, &mut Tx) -> bool) => on_memory_warning;
+    } app_setters! { @opt_hook
         /// Hear the input method for an editor the app draws itself, whose caret is marked with
         /// [`El::ime_cursor`](crate::El::ime_cursor): `Ime::Preedit` with its cursor range (draw it
         /// at the caret, not yet in the text; empty ends it), `Ime::Commit` (insert it) and
@@ -156,7 +135,56 @@ impl<S: 'static> App<S> {
         /// CJK conversion, the emoji picker, dictation), as for `text_input`. While a composition
         /// is open, Return and Escape go to the input method, not `on_key`. Supported on native
         /// windows, mobile, and Web (through the hidden textarea proxy while `El::ime_cursor` is drawn).
-        on_ime(f: fn(&mut S, &crate::Ime, &mut Tx) -> bool) => runtime.on_ime;
+        on_ime(f: fn(&mut S, &crate::Ime, &mut Tx) -> bool) => runtime.on_ime; crate::runtime::hooks::register_edit;
+    }
+    app_setters! { @opt_hook
+        /// iOS: fallback handler for VoiceOver's Magic Tap gesture (two-finger double tap,
+        /// `accessibilityPerformMagicTap`) when no live, enabled, modal-allowed ancestor of the
+        /// VoiceOver-focused element handles it via
+        /// [`El::on_magic_tap`](crate::El::on_magic_tap).
+        ///
+        /// Return `true` when the app handled the gesture (for example toggling playback or
+        /// recording); return `false` so UIKit runs its system default behavior. No-op on Android,
+        /// desktop, and web; headless tests may invoke it via
+        /// [`Runtime::perform_magic_tap`](crate::Runtime::perform_magic_tap).
+        ///
+        /// ```
+        /// use rune::{App, AppSpec, el};
+        ///
+        /// struct Player { playing: bool }
+        /// let spec = AppSpec::new("Player", (390.0, 844.0), || Player { playing: false }, |_, _| el());
+        /// let _app = App::new(spec).on_magic_tap(|s, _| {
+        ///     s.playing = !s.playing;
+        ///     true
+        /// });
+        /// ```
+        on_magic_tap(f: fn(&mut S, &mut Tx) -> bool) => runtime.on_magic_tap; rune_core::render_used::mark_layer_isolation;
+        /// Window-level fallback handler for predictive back gestures (`Started`, `Progressed`,
+        /// `Cancelled`, `Committed`) when no live, enabled, modal-allowed element handles the
+        /// gesture via [`El::on_back_gesture`](crate::El::on_back_gesture).
+        ///
+        /// Active on Android 14+ (`OnBackAnimationCallback`, with `Committed` fallback on older
+        /// Android versions) and testable off-device via
+        /// [`Runtime::back_gesture`](crate::Runtime::back_gesture). Return `true` to consume the
+        /// gesture (preventing fallback to `Key::Escape`, page pop, or system back on
+        /// [`BackGestureEvent::Committed`](crate::BackGestureEvent::Committed)); return `false` to
+        /// decline and let default back handling proceed.
+        ///
+        /// ```
+        /// use rune::{App, AppSpec, BackGestureEvent, el};
+        ///
+        /// struct Nav { progress: f32, depth: usize }
+        /// let spec = AppSpec::new("Nav", (360.0, 800.0), || Nav { progress: 0.0, depth: 2 }, |_, _| el());
+        /// let _app = App::new(spec).on_back_gesture(|s, ev, _| match ev {
+        ///     BackGestureEvent::Started { .. } => { s.progress = 0.0; s.depth > 1 }
+        ///     BackGestureEvent::Progressed { progress, .. } => { s.progress = progress; s.depth > 1 }
+        ///     BackGestureEvent::Cancelled => { s.progress = 0.0; true }
+        ///     BackGestureEvent::Committed if s.depth > 1 => { s.progress = 0.0; s.depth -= 1; true }
+        ///     BackGestureEvent::Committed => false,
+        /// });
+        /// ```
+        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => runtime.on_back_gesture; rune_core::render_used::mark_layer_isolation;
+    } app_setters! { @opt_hook
         /// In-window handler for a text field's context menu (right-click, Menu key, Shift+F10) on
         /// platforms where [`crate::popup_menu_supported`] is false (such as Linux), or on macOS
         /// and Windows when opted in via [`Self::in_window_popup_menus`].
@@ -176,7 +204,9 @@ impl<S: 'static> App<S> {
         ///         s.menu = Some(req);
         ///     });
         /// ```
-        on_field_menu(f: fn(&mut S, crate::FieldMenuRequest, &mut Tx)) => runtime.on_field_menu;
+        on_field_menu(f: fn(&mut S, FieldMenuRequest, &mut Tx)) => runtime.on_field_menu; crate::runtime::hooks::register_edit;
+    }
+    app_setters! { @opt_hook
         /// Intercepts a user-initiated window-close request (the native close button, Alt+F4, the
         /// window menu's Close, macOS unhandled ⌘W / Window › Close, and assistive activation of the
         /// custom close button) before the window hides, changes lifecycle or first-frame state, or
@@ -212,7 +242,7 @@ impl<S: 'static> App<S> {
         ///     })
         ///     .run();
         /// ```
-        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request;
+        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request; rune_core::render_used::mark_layer_isolation; } app_setters! { @opt
         /// Runs once with the failure reason when initial native creation fails and the host finishes,
         /// immediately before [`Self::on_close`]. [`Self::on_ready`] never runs, and the window's
         /// [`WindowHandle`](crate::WindowHandle) is already closed with its `failure()` set.
@@ -232,8 +262,16 @@ impl<S: 'static> App<S> {
         /// on [`crate::quitting`] holds, so an `on_close` that follows (macOS, the end of a Windows
         /// session, or another window closing for the quit) can tell the app ending from its window
         /// closing alone. A Windows shutdown another app refuses clears it, and a later quit runs
-        /// this again. What it asks of its `Tx` beyond state is moot once the loop ends. Native
-        /// windows only.
+        /// this again. What it asks of its `Tx` beyond state is moot once the loop ends.
+        ///
+        /// On web (`wasm32`), runs synchronously when the browser fires `pagehide` (tab close,
+        /// reload, navigation away, or entering the back/forward cache) and on programmatic quit
+        /// (`Tx::quit` / `AppHandle::quit`), guarded against double-firing across a single hide or
+        /// quit cycle and re-armed if the page is restored from bfcache (`pageshow` with
+        /// `persisted == true`). Use it to persist drafts synchronously (for example `localStorage`
+        /// or `navigator.sendBeacon`); pair with [`Tx::set_confirm_leave`](crate::Tx::set_confirm_leave)
+        /// or [`Self::confirm_leave`](Self::confirm_leave) to opt in to the browser's "Leave site?"
+        /// prompt while unsaved state exists.
         on_quit(f: fn(&mut S, &mut Tx)) => on_quit;
         /// macOS: runs on the main thread when the app is reopened while it runs: its Dock icon
         /// clicked, or opened again from Finder, Spotlight or `open`, also in an accessory app.
@@ -292,14 +330,37 @@ impl<S: 'static> App<S> {
         ///     }
         /// });
         /// ```
-        on_power(f: fn(&mut S, crate::PowerEvent, &mut Tx)) => on_power;
-        /// Runs on the UI thread when the OS clipboard changes. Strictly opt-in: no listener or
-        /// background watcher runs unless registered (Windows `WM_CLIPBOARDUPDATE`, macOS 250 ms
-        /// `NSPasteboard.changeCount` poll, Linux Wayland data-control / focused `wl_data_device`
-        /// / X11 `XFixes`, iOS `UIPasteboardChangedNotification`, Android listener; no-op on web).
-        /// Headless scripts deliver it with `{"clipboard_change": true}`.
-        on_clipboard_change(f: fn(&mut S, &mut Tx)) => on_clipboard_change;
-        /// macOS: runs on the main thread with each link the system opens with this app
+        on_power(f: fn(&mut S, PowerEvent, &mut Tx)) => on_power;
+        /// Runs on the UI thread when the system time zone, wall clock, or sleep/wake boundary
+        /// changes ([`ClockChangeKind`](crate::ClockChangeKind)).
+        ///
+        /// Rune also increments [`Cx::clock_generation`](crate::Cx::clock_generation), invalidates
+        /// views/memos, and automatically re-evaluates all armed wall-clock deadlines
+        /// ([`Cx::wake_at_wall_time`](crate::Cx::wake_at_wall_time),
+        /// [`Tx::wake_at_wall_time`](crate::Tx::wake_at_wall_time),
+        /// [`Tx::wake_at_unix`](crate::Tx::wake_at_unix)) without polling.
+        ///
+        /// - **macOS:** `NSSystemTimeZoneDidChangeNotification`,
+        ///   `NSSystemClockDidChangeNotification`, and `NSWorkspaceDidWakeNotification`.
+        /// - **iOS:** `NSSystemTimeZoneDidChangeNotification`,
+        ///   `NSSystemClockDidChangeNotification`, and
+        ///   `UIApplicationSignificantTimeChangeNotification`.
+        /// - **Windows:** `WM_TIMECHANGE`, `WM_SETTINGCHANGE`, and
+        ///   `WM_POWERBROADCAST` (`PBT_APMRESUMEAUTOMATIC`).
+        /// - **Linux:** `timerfd_create(CLOCK_REALTIME)` with `TFD_TIMER_CANCEL_ON_SET` plus
+        ///   `/etc/localtime` / `TZ` change checks.
+        /// - **Android:** `ACTION_TIMEZONE_CHANGED`, `ACTION_TIME_CHANGED`, and
+        ///   `ACTION_DATE_CHANGED`.
+        /// - **Web:** `visibilitychange` foreground resume with `Date.getTimezoneOffset()` and
+        ///   coarse wall-clock drift detection.
+        on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => runtime.on_clock_change;
+    }
+    /// Runs on the UI thread when the OS clipboard changes. Strictly opt-in: no listener or
+    /// background watcher runs unless registered (Windows `WM_CLIPBOARDUPDATE`, macOS 250 ms
+    /// `NSPasteboard.changeCount` poll, Linux Wayland/X11, iOS, Android; no-op on web).
+    /// Headless scripts deliver it with `{"clipboard_change": true}`.
+    pub fn on_clipboard_change(mut self, f: fn(&mut S, &mut Tx)) -> Self { #[cfg(not(target_arch = "wasm32"))] super::shell_hooks::clipboard_watch_register(); self.on_clipboard_change = Some(f); self }
+    app_setters! { @opt /// macOS: runs on the main thread with each link the system opens with this app
         /// (`myapp://...`, from `open`, a browser or another app), including the one that launched
         /// it, which runs before the window's first frame. Each runs in arrival order as an
         /// `AppHandle::update`, so a window it opens through a handle opens in the same turn. The
@@ -401,7 +462,9 @@ impl<S: 'static> App<S> {
         /// Calls `fallback` whenever this window is in panic recovery; render a button that calls
         /// [`Tx::recover_panic`] (and optionally resets app state) to resume normal rendering. If
         /// `fallback` itself panics, Rune falls back to its built-in recovery UI. Requires
-        /// `panic = "unwind"`; under `panic = "abort"` this setting is a safe no-op.
+        /// `panic = "unwind"`; on `wasm32` (`panic = "abort"`), listen for the bubbling
+        /// `runepanic` DOM `CustomEvent` (see [`Self::recover_panics`]) to render a host-page
+        /// reload banner.
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, TxHandler, col, el, text};
@@ -420,8 +483,11 @@ impl<S: 'static> App<S> {
         ///
         /// Runs with mutable access to the window's state and a fresh [`Tx`] so the app can record
         /// diagnostics, reset broken state, or announce recovery. If `f` itself panics, its
-        /// transaction is dropped and the fallback UI stays visible. Requires `panic = "unwind"`;
-        /// under `panic = "abort"` this setting is a safe no-op.
+        /// transaction is dropped and the fallback UI stays visible. Full in-window recovery
+        /// requires `panic = "unwind"`; on `wasm32` (`panic = "abort"`), Rune's web panic hook
+        /// still invokes `f` before abort whenever the app state is not already borrowed on the
+        /// panicking call stack, and always marks `data-rune-panicked="true"` and dispatches the
+        /// bubbling `runepanic` DOM `CustomEvent` (see [`Self::recover_panics`]).
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, el};
@@ -462,7 +528,7 @@ impl<S: 'static> App<S> {
         ///     seen.push(launch);
         /// });
         /// ```
-        on_open_args(f: impl Fn(&mut S, crate::LaunchArgs, &mut Tx) + 'static) => on_open_args;
+        on_open_args(f: impl Fn(&mut S, LaunchArgs, &mut Tx) + 'static) => on_open_args;
         /// macOS: runs on the UI thread with the unique identifier of each CoreSpotlight item the
         /// person opens from Spotlight (indexed with [`crate::spotlight_index`]).
         ///
@@ -483,6 +549,29 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_spotlight_open(f: impl Fn(&mut S, String, &mut Tx) + 'static) => on_spotlight_open;
+        /// Runs on the UI thread when another app shares content with this app (for example
+        /// Android's `Intent.ACTION_SEND` or `Intent.ACTION_SEND_MULTIPLE`).
+        ///
+        /// Delivers a [`crate::SharedContent`] containing any shared plain text, subject, HTML,
+        /// MIME type, and readable [`crate::FileHandle`]s (backed on Android by read-only
+        /// `content://` descriptors via `ContentResolver`). Shares arriving during cold launch
+        /// are buffered in FIFO order and delivered before the first frame; warm shares arriving
+        /// while running wake the host and run in a normal update transaction. With several
+        /// windows whose apps have the hook, the first still running receives shares.
+        ///
+        /// Incoming content comes from outside the app: validate text, MIME types, and files
+        /// before acting, and read [`crate::SharedContent::files`] asynchronously or on a worker
+        /// thread rather than blocking the UI thread.
+        ///
+        /// ```no_run
+        /// use rune::{App, AppSpec, SharedContent, el};
+        ///
+        /// let spec = AppSpec::new("Inbox", (390.0, 844.0), Vec::<SharedContent>::new, |_, _| el());
+        /// let _app = App::new(spec).on_share(|received, content, _| {
+        ///     received.push(content);
+        /// });
+        /// ```
+        on_share(f: impl Fn(&mut S, SharedContent, &mut Tx) + 'static) => on_share;
         /// iOS: runs on the UI thread with the result of registering for remote (APNs) notifications
         /// via [`Tx::register_remote_notifications`] or `rune::ios::register_remote_notifications`.
         ///
@@ -617,10 +706,8 @@ impl<S: 'static> App<S> {
     /// [`Runtime::with_window`](crate::Runtime::with_window)). Use [`Self::turn_scope_with_key`]
     /// to also receive the active window's key. Replaces any earlier `turn_scope` or
     /// `turn_scope_with_key` on this app.
-    pub fn turn_scope(mut self, enter: fn(&mut S), leave: fn(&mut S)) -> Self {
-        self.runtime.turn_scope = Some(TurnScope::Simple { enter, leave });
-        self
-    }
+    #[inline]
+    pub fn turn_scope(mut self, enter: fn(&mut S), leave: fn(&mut S)) -> Self { self.runtime.turn_scope = Some(TurnScope::Simple { enter, leave }); self }
 
     /// Like [`Self::turn_scope`], but passes the active window's key (`Option<&str>`, matching
     /// [`Cx::window_key`](crate::Cx::window_key) and [`Tx::window_key`](crate::Tx::window_key))
@@ -638,28 +725,19 @@ impl<S: 'static> App<S> {
     /// use rune::{App, AppSpec, el};
     ///
     /// #[derive(Default)]
-    /// struct State {
-    ///     active: Option<u32>,
-    ///     per_window: HashMap<String, u32>,
-    /// }
-    ///
+    /// struct State { active: Option<u32>, per_window: HashMap<String, u32> }
     /// fn enter(s: &mut State, key: Option<&str>) {
-    ///     if let Some(k) = key {
-    ///         s.active = s.per_window.remove(k).or(Some(0));
-    ///     }
+    ///     if let Some(k) = key { s.active = s.per_window.remove(k).or(Some(0)); }
     /// }
-    ///
     /// fn leave(s: &mut State, key: Option<&str>) {
-    ///     if let (Some(k), Some(v)) = (key, s.active.take()) {
-    ///         s.per_window.insert(k.to_owned(), v);
-    ///     }
+    ///     if let (Some(k), Some(v)) = (key, s.active.take()) { s.per_window.insert(k.to_owned(), v); }
     /// }
-    ///
     /// let _app = App::new(AppSpec::new("Main", (480.0, 320.0), State::default, |_, _| el()))
     ///     .turn_scope_with_key(enter, leave);
     /// ```
-    pub fn turn_scope_with_key(mut self, enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>)) -> Self {
-        self.runtime.turn_scope = Some(TurnScope::WithKey { enter, leave });
-        self
-    }
+    #[inline]
+    pub fn turn_scope_with_key(mut self, enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>)) -> Self { self.runtime.turn_scope = Some(TurnScope::WithKey { enter, leave }); self }
 }
+
+use rune_el::popup_menu::FieldMenuRequest;
+use super::shell_hooks::{LaunchArgs, SharedContent};

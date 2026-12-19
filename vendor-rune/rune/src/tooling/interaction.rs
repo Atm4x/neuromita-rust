@@ -21,6 +21,11 @@
 //! app's.
 
 mod cause;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64", feature = "devtools"),
+    test
+))]
+mod demangle;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
 #[cfg(target_arch = "wasm32")]
@@ -178,7 +183,7 @@ pub(crate) struct Tracker {
     rolled_since: Option<Instant>,
     frame: Frame,
     /// Signatures that were slow by the app's doing this session: the watchdog samples them sooner.
-    breached: rustc_hash::FxHashSet<u64>,
+    breached: rune_core::fx::FxHashSet<u64>,
     /// The last commit's memo-reused node ranges (start, len), while a frame is timed.
     pub reused: Vec<(usize, usize)>,
     sent: (Option<Instant>, u32),

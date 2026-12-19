@@ -37,7 +37,7 @@ fn a11y_value<S: 'static>(rt: &mut Runtime<S>, key: &str) -> Option<String> {
 
 #[test]
 fn type_sizes_stay_within_budgets() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
@@ -224,7 +224,7 @@ fn static_conceal_suppresses_trailing_newline_height_while_keeping_authored_copy
     assert_eq!(node_by_key(&rt, "all-hidden").text().unwrap().content, "");
     assert_eq!(elem_by_key(&rt, "all-hidden").text.as_deref(), Some("\n"));
     assert_eq!(a11y_value(&mut rt, "all-hidden").as_deref(), Some("\n"));
-    let web_json: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let web_json = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
     let hidden_item = web_json
         .iter()
         .find(|v| v["p"].as_str().is_some_and(|p| p.ends_with("all-hidden")))

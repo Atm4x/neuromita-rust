@@ -2,29 +2,51 @@
 //! (`platform::embed::prewarm()`).
 //!
 //! `App::run` and `run_windows` start [`crate::platform::embed::prewarm`] automatically inside
-//! `nativeInit` (after `capture_cache_dir_from_view` captures Android's cache directory and unless
+//! `nativeInit` (after `dirs::capture_from_view` captures Android's app directories and unless
 //! skipped by `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or `App::with_gpu`), and apps may still
 //! call it earlier ahead of `surfaceCreated` (mirroring Apple's `embed::prewarm()`). A single
 //! background worker creates a surfaceless shared `Gpu` (reusing `ANDROID_SHARED_GPU` if the UI
 //! thread already created one) and builds the default `Rgba8Unorm`
 //! [`WarmRenderer`](crate::render::warmup::WarmRenderer).
-//!
-//! - **Idempotent:** repeated calls to `begin_start` / `prewarm()` hit a lock-free atomic fast
-//!   path and spawn at most one worker.
-//! - **Zero deadlock:** [`PrewarmSlot`] never holds its mutex across GPU/renderer creation or
-//!   while dropping `G`/`R` values, so wgpu drop callbacks cannot invert locks.
-//! - **Panic-safe:** the worker catches unwinds and carries an RAII drop guard that transitions
-//!   in-flight stages out of `Building` and wakes every waiter on the `Condvar`.
-//! - **Coalescing without wrong-format stalls:** `take_renderer` waits for an in-flight worker
-//!   only when `target_format == DEFAULT_FORMAT` and the `Gpu` identity matches; any format or
-//!   device mismatch cancels immediately without blocking and drops the late result when done.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+mod slot;
+pub(crate) use slot::PrewarmSlot;
 
 /// Default render target format on Android (`Rgba8UnormSrgb` swapchain with default
 /// `srgb_blend = true` -> `Rgba8Unorm` blend target).
-pub(crate) const DEFAULT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub(crate) const DEFAULT_FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8Unorm;
+
+/// Resolves the effective [`crate::PrewarmEffects`] for an Android renderer attached to an adapter.
+///
+/// - Software CPU adapters (`DeviceType::Cpu`, e.g. SwiftShader) always skip speculative effect
+///   prewarming (`PrewarmEffects::NONE`), matching desktop `host_prewarm_effects`.
+/// - Apps that explicitly configured `App::prewarm_effects` / `WindowSpec::prewarm_effects`
+///   (including explicit opt-out via `false` / `PrewarmEffects::NONE`) keep their explicit choice
+///   on non-CPU adapters.
+/// - On Android hardware Vulkan (`Backend::Vulkan`, non-`Cpu`) when the app did not explicitly
+///   configure `prewarm_effects`, defaults to `PrewarmEffects::ALL.with(PrewarmEffects::SECONDARY)`
+///   so `Isolation`, `Affine`, `Mask`, `LayerBlur`, `BlurAtlas`, `ScrollFadeBlur`, and
+///   `BackdropBlur` warm off-thread after Frame 1 before startup `ShaderModule`s drop.
+/// - GLES fallback (`Backend::Gl`) preserves `requested` to avoid single-context EGL contention.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) const fn resolve_android_prewarm_effects(
+    requested: crate::PrewarmEffects,
+    explicit: bool,
+    backend: rune_gpu::Backend,
+    device_type: rune_gpu::DeviceType,
+) -> crate::PrewarmEffects {
+    if matches!(device_type, rune_gpu::DeviceType::Cpu) {
+        return crate::PrewarmEffects::NONE;
+    }
+    if explicit || !requested.is_empty() {
+        return requested;
+    }
+    if matches!(backend, rune_gpu::Backend::Vulkan) {
+        crate::PrewarmEffects::ALL.with(crate::PrewarmEffects::SECONDARY)
+    } else {
+        requested
+    }
+}
 
 /// Whether Android `App::run` should start `embed::prewarm()` before `surfaceCreated`.
 pub(crate) fn should_auto_prewarm(
@@ -46,262 +68,13 @@ pub(crate) fn should_auto_prewarm_specs(
     specs.iter().any(|spec| spec.wants_mobile_prewarm(env_cpu_first))
 }
 
-enum GpuStage {
-    Idle,
-    Building,
-    Ready,
-    Failed,
-}
-
-enum RendererStage<G, R> {
-    Idle,
-    Building { format: wgpu::TextureFormat, gpu: G },
-    Ready { format: wgpu::TextureFormat, gpu: G, renderer: R },
-    Done,
-}
-
-struct PrewarmState<G, R> {
-    gpu: GpuStage,
-    renderer: RendererStage<G, R>,
-    cancelled: bool,
-}
-
-/// Thread-safe, one-shot two-stage prewarm slot (`Gpu` -> `WarmRenderer`).
-pub(crate) struct PrewarmSlot<G, R> {
-    started: AtomicBool,
-    state: Mutex<PrewarmState<G, R>>,
-    cvar: Condvar,
-}
-
-impl<G, R> PrewarmSlot<G, R> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            started: AtomicBool::new(false),
-            state: Mutex::new(PrewarmState {
-                gpu: GpuStage::Idle,
-                renderer: RendererStage::Idle,
-                cancelled: false,
-            }),
-            cvar: Condvar::new(),
-        }
-    }
-
-    /// Transitions the slot from `Idle` to `Building` once. Subsequent calls return `false`
-    /// via a lock-free atomic check so repeat `embed::prewarm()` calls are near-free.
-    pub(crate) fn begin_start(&self) -> bool {
-        if self.started.load(Ordering::Acquire) {
-            return false;
-        }
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(s.gpu, GpuStage::Idle) || s.cancelled {
-            self.started.store(true, Ordering::Release);
-            return false;
-        }
-        s.gpu = GpuStage::Building;
-        self.started.store(true, Ordering::Release);
-        true
-    }
-
-    /// Marks the slot failed if spawning the prewarm background thread itself fails.
-    pub(crate) fn spawn_failed(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(s.gpu, GpuStage::Building) {
-            s.gpu = GpuStage::Failed;
-        }
-        s.renderer = RendererStage::Done;
-        self.cvar.notify_all();
-    }
-
-    /// Executes the two-stage background build with panic safety and zero locks held during
-    /// creation or drops.
-    pub(crate) fn run_worker(
-        &self,
-        build_gpu: impl FnOnce() -> Option<G>,
-        build_renderer: impl FnOnce(&G, wgpu::TextureFormat) -> Option<R>,
-    ) where
-        G: Clone,
-    {
-        struct WorkerGuard<'a, G, R> {
-            slot: &'a PrewarmSlot<G, R>,
-            finished: bool,
-        }
-        impl<G, R> Drop for WorkerGuard<'_, G, R> {
-            fn drop(&mut self) {
-                if self.finished {
-                    return;
-                }
-                let dropped_renderer = {
-                    let mut s = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if matches!(s.gpu, GpuStage::Building) {
-                        s.gpu = GpuStage::Failed;
-                    }
-                    let prev = std::mem::replace(&mut s.renderer, RendererStage::Done);
-                    self.slot.cvar.notify_all();
-                    prev
-                };
-                drop(dropped_renderer);
-            }
-        }
-
-        let mut guard = WorkerGuard { slot: self, finished: false };
-
-        let gpu = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_gpu))
-            .ok()
-            .flatten();
-        let Some(gpu) = gpu else {
-            return;
-        };
-
-        let proceed = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if s.cancelled {
-                s.gpu = GpuStage::Failed;
-                s.renderer = RendererStage::Done;
-                self.cvar.notify_all();
-                false
-            } else {
-                s.gpu = GpuStage::Ready;
-                s.renderer = RendererStage::Building {
-                    format: DEFAULT_FORMAT,
-                    gpu: gpu.clone(),
-                };
-                self.cvar.notify_all();
-                true
-            }
-        };
-        if !proceed {
-            guard.finished = true;
-            drop(gpu);
-            return;
-        }
-
-        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            build_renderer(&gpu, DEFAULT_FORMAT)
-        }))
-        .ok()
-        .flatten();
-
-        let (dropped_prev, dropped_built, dropped_gpu) = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = std::mem::replace(&mut s.renderer, RendererStage::Done);
-            let out = if !s.cancelled
-                && matches!(prev, RendererStage::Building { .. })
-                && let Some(renderer) = built
-            {
-                s.renderer = RendererStage::Ready {
-                    format: DEFAULT_FORMAT,
-                    gpu,
-                    renderer,
-                };
-                (prev, None, None)
-            } else {
-                (prev, built, Some(gpu))
-            };
-            self.cvar.notify_all();
-            out
-        };
-        guard.finished = true;
-        drop(dropped_prev);
-        drop(dropped_built);
-        drop(dropped_gpu);
-    }
-
-    /// Blocks only while the background worker is still building the surfaceless `Gpu`.
-    /// Returns immediately when prewarm was never started, already published a `Gpu`, or failed.
-    pub(crate) fn wait_gpu(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while matches!(s.gpu, GpuStage::Building) && !s.cancelled {
-            s = self.cvar.wait(s).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    /// Consumes the prewarmed renderer if it belongs to the same `Gpu` and matches
-    /// `target_format`, discarding cleanly otherwise.
-    ///
-    /// Waits for an in-flight prewarm ONLY when `target_format == DEFAULT_FORMAT` and the target
-    /// `Gpu` matches (avoiding duplicate parallel compilation of the same shader). Mismatches
-    /// cancel and return `None` immediately without blocking.
-    pub(crate) fn take_renderer(
-        &self,
-        same_gpu: impl Fn(&G) -> bool,
-        target_format: wgpu::TextureFormat,
-        gpu_lost: bool,
-    ) -> Option<R> {
-        if gpu_lost {
-            self.discard();
-            return None;
-        }
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match &s.renderer {
-                RendererStage::Ready { .. } => {
-                    let prev = std::mem::replace(&mut s.renderer, RendererStage::Done);
-                    drop(s);
-                    let RendererStage::Ready { format, gpu, renderer } = prev else {
-                        unreachable!();
-                    };
-                    let matched = format == target_format && same_gpu(&gpu);
-                    drop(gpu);
-                    return matched.then_some(renderer);
-                }
-                RendererStage::Building { format, gpu } => {
-                    if *format == target_format && same_gpu(gpu) {
-                        s = self.cvar.wait(s).unwrap_or_else(|e| e.into_inner());
-                    } else {
-                        s.cancelled = true;
-                        self.started.store(true, Ordering::Release);
-                        let prev = std::mem::replace(&mut s.renderer, RendererStage::Done);
-                        self.cvar.notify_all();
-                        drop(s);
-                        drop(prev);
-                        return None;
-                    }
-                }
-                RendererStage::Idle => {
-                    if matches!(s.gpu, GpuStage::Building) && !s.cancelled {
-                        if target_format == DEFAULT_FORMAT {
-                            s = self.cvar.wait(s).unwrap_or_else(|e| e.into_inner());
-                        } else {
-                            s.cancelled = true;
-                            self.started.store(true, Ordering::Release);
-                            s.renderer = RendererStage::Done;
-                            self.cvar.notify_all();
-                            return None;
-                        }
-                    } else {
-                        return None;
-                    }
-                }
-                RendererStage::Done => return None,
-            }
-        }
-    }
-
-    /// Cancels any in-flight prewarm and drops any retained `Gpu` / `WarmRenderer` handles
-    /// outside the mutex.
-    pub(crate) fn discard(&self) {
-        let dropped_renderer = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            s.cancelled = true;
-            self.started.store(true, Ordering::Release);
-            if matches!(s.gpu, GpuStage::Ready) {
-                s.gpu = GpuStage::Failed;
-            }
-            let renderer = std::mem::replace(&mut s.renderer, RendererStage::Done);
-            self.cvar.notify_all();
-            renderer
-        };
-        drop(dropped_renderer);
-    }
-}
-
 /// Probes Android surfaceless GPU creation one single-backend `wgpu::Instance` at a time in
 /// `backends` order (`VULKAN`, then `GL`), rejecting non-single-backend masks and adapter backend
 /// mismatches.
 pub(crate) fn select_android_prewarm_gpu<I, G>(
-    backends: &[wgpu::Backends],
-    mut get_instance: impl FnMut(wgpu::Backends) -> I,
-    mut make_gpu: impl FnMut(&I, wgpu::Backends) -> Result<(G, wgpu::Backend), String>,
+    backends: &[rune_gpu::Backends],
+    mut get_instance: impl FnMut(rune_gpu::Backends) -> I,
+    mut make_gpu: impl FnMut(&I, rune_gpu::Backends) -> Result<(G, rune_gpu::Backend), String>,
 ) -> Option<G> {
     for &backend in backends {
         if backend.bits().count_ones() != 1 {
@@ -359,12 +132,12 @@ pub(crate) struct AcquiredAndroidSurface<G, S, C> {
 ///   `current_backend` and probes only the remaining fallback backends (e.g. `[GL]`).
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn android_attach_recovery_backends(
-    backends: &[wgpu::Backends],
-    current_backend: wgpu::Backend,
+    backends: &[rune_gpu::Backends],
+    current_backend: rune_gpu::Backend,
     device_was_already_lost: bool,
     has_presented: bool,
-) -> &[wgpu::Backends] {
-    let mask = wgpu::Backends::from(current_backend);
+) -> &[rune_gpu::Backends] {
+    let mask = rune_gpu::Backends::from(current_backend);
     let Some(idx) = backends.iter().position(|&b| b == mask) else {
         return &[];
     };
@@ -390,19 +163,19 @@ pub(crate) fn android_attach_recovery_backends(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn acquire_android_gpu_and_surface_configured<I, S, G, C>(
     cached: Option<(G, CachedGpuOrigin)>,
-    backends: &[wgpu::Backends],
-    backend_of: impl Fn(&G) -> wgpu::Backend,
+    backends: &[rune_gpu::Backends],
+    backend_of: impl Fn(&G) -> rune_gpu::Backend,
     is_lost: impl Fn(&G) -> bool,
     mut make_surface_for_gpu: impl FnMut(&G) -> Result<S, String>,
     is_surface_supported: impl Fn(&G, &S) -> bool,
     mut discard_cached: impl FnMut(),
-    get_instance: impl FnMut(wgpu::Backends) -> I,
-    make_surface: impl FnMut(&I, wgpu::Backends) -> Result<S, String>,
-    make_gpu: impl FnMut(&I, &S, wgpu::Backends) -> Result<(G, wgpu::Backend, bool), String>,
+    get_instance: impl FnMut(rune_gpu::Backends) -> I,
+    make_surface: impl FnMut(&I, rune_gpu::Backends) -> Result<S, String>,
+    make_gpu: impl FnMut(&I, &S, rune_gpu::Backends) -> Result<(G, rune_gpu::Backend, bool), String>,
     mut configure_surface: impl FnMut(&G, &S) -> Result<C, String>,
     mut store_verified: impl FnMut(&G),
 ) -> Result<AcquiredAndroidSurface<G, S, C>, String> {
-    let mut probe_backends: &[wgpu::Backends] = backends;
+    let mut probe_backends: &[rune_gpu::Backends] = backends;
     let mut prior_errors: Vec<String> = Vec::new();
 
     if let Some((gpu, origin)) = cached {
@@ -590,8 +363,8 @@ mod android_runtime {
         cached_ptr: Option<usize>,
         native_window: *mut c_void,
         transparent: bool,
-        mut configure_surface: impl FnMut(&Gpu, &wgpu::Surface<'static>) -> Result<C, String>,
-    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, wgpu::Surface<'static>, C>, String> {
+        mut configure_surface: impl FnMut(&Gpu, &rune_gpu::Surface<'static>) -> Result<C, String>,
+    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, rune_gpu::Surface<'static>, C>, String> {
         acquire_android_gpu_and_surface_configured(
             cached,
             &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
@@ -616,7 +389,7 @@ mod android_runtime {
                 let gpu = Gpu::try_with_surface(
                     instance.clone(),
                     surface,
-                    wgpu::Features::empty(),
+                    rune_gpu::Features::empty(),
                     transparent,
                 )?;
                 let actual_backend = gpu.adapter.get_info().backend;
@@ -639,8 +412,8 @@ mod android_runtime {
     pub(crate) unsafe fn gpu_and_surface_configured<C>(
         native_window: *mut c_void,
         transparent: bool,
-        configure_surface: impl FnMut(&Gpu, &wgpu::Surface<'static>) -> Result<C, String>,
-    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, wgpu::Surface<'static>, C>, String> {
+        configure_surface: impl FnMut(&Gpu, &rune_gpu::Surface<'static>) -> Result<C, String>,
+    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, rune_gpu::Surface<'static>, C>, String> {
         if native_window.is_null() {
             return Err("null ANativeWindow pointer".to_owned());
         }
@@ -662,8 +435,8 @@ mod android_runtime {
         has_presented: bool,
         native_window: *mut c_void,
         transparent: bool,
-        configure_surface: impl FnMut(&Gpu, &wgpu::Surface<'static>) -> Result<C, String>,
-    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, wgpu::Surface<'static>, C>, String> {
+        configure_surface: impl FnMut(&Gpu, &rune_gpu::Surface<'static>) -> Result<C, String>,
+    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, rune_gpu::Surface<'static>, C>, String> {
         if native_window.is_null() {
             return Err("null ANativeWindow pointer".to_owned());
         }
@@ -695,7 +468,7 @@ mod android_runtime {
                             |instance, _| {
                                 let gpu = Gpu::try_for_display(
                                     instance.clone(),
-                                    wgpu::Features::empty(),
+                                    rune_gpu::Features::empty(),
                                 )?;
                                 let backend = gpu.adapter.get_info().backend;
                                 Ok((Arc::new(gpu), backend))
@@ -718,7 +491,7 @@ mod android_runtime {
 
     pub(crate) fn take_renderer(
         gpu: &Arc<Gpu>,
-        target_format: wgpu::TextureFormat,
+        target_format: rune_gpu::TextureFormat,
     ) -> Option<Renderer> {
         SLOT.take_renderer(|warm_gpu| Arc::ptr_eq(warm_gpu, gpu), target_format, gpu.is_lost())
             .map(Renderer::from_warm)

@@ -5,7 +5,7 @@
 //! commands, polyline points, keyframes, transform ops, clock ranges, and coordinate bounds).
 //! Shared cap numbers are sourced directly from `rune_image::SvgLimits`.
 
-use zeno::{Cap, Fill, Join, Transform};
+use rune_svg::{Cap, Fill, Join, Transform};
 
 use super::super::convex;
 use super::super::dash::{self, DashArray, MAX_DASH_VAL};
@@ -31,7 +31,6 @@ pub const MAX_POINTS_NUMBERS: usize = rune_image::SvgLimits::MAX_POINTS_NUMBERS;
 pub const MAX_KEYFRAMES: usize = rune_image::SvgLimits::MAX_KEYFRAMES;
 pub const MAX_TRANSFORM_OPS: usize = rune_image::SvgLimits::MAX_TRANSFORM_OPS;
 pub const MIN_VIEW_DIM: f32 = rune_image::SvgLimits::MIN_VIEW_DIM;
-pub const MAX_VIEW_DIM: f32 = rune_image::SvgLimits::MAX_VIEW_DIM;
 pub const MIN_DUR_SECS: f32 = rune_image::SvgLimits::MIN_DUR_SECS;
 pub const MAX_CLOCK_SECS: f32 = rune_image::SvgLimits::MAX_CLOCK_SECS;
 pub const MAX_REPEAT_COUNT: f32 = rune_image::SvgLimits::MAX_REPEAT_COUNT;
@@ -103,8 +102,8 @@ impl KeyVal {
 
 #[derive(Clone, Debug)]
 pub(super) enum TrackValues {
-    Scalar(Vec<KeyVal>),
-    Dash(Vec<DashArray>),
+    Scalar(Box<[KeyVal]>),
+    Dash(Box<[DashArray]>),
 }
 
 impl TrackValues {
@@ -131,9 +130,9 @@ pub(super) struct Track {
     pub(super) calc_mode: CalcMode,
     pub(super) values: TrackValues,
     /// Normalized `[0, 1]` keyTimes, always `values.len()` entries when `values.len() >= 2`.
-    pub(super) key_times: Vec<f32>,
+    pub(super) key_times: Box<[f32]>,
     /// Spline control points `(x1, y1, x2, y2)`, always `values.len() - 1` entries when `Spline`.
-    pub(super) key_splines: Vec<[f32; 4]>,
+    pub(super) key_splines: Box<[[f32; 4]]>,
 }
 
 /// Inherited paint state carried on `<g>` scopes (and resolved onto shapes).
@@ -185,7 +184,7 @@ pub(super) enum BaseGeom {
     Ellipse { cx: f32, cy: f32, rx: f32, ry: f32 },
     Rect { x: f32, y: f32, w: f32, h: f32, rx: Option<f32>, ry: Option<f32> },
     Line { x1: f32, y1: f32, x2: f32, y2: f32 },
-    Path(Vec<convex::El>),
+    Path(Box<[convex::El]>),
 }
 
 #[derive(Clone)]
@@ -215,12 +214,18 @@ pub(super) enum Op {
 #[derive(Clone)]
 pub(crate) struct CompiledAnim {
     pub(super) view_box: [f32; 4],
-    pub(super) ops: Vec<Op>,
-    pub(super) tracks: Vec<Track>,
-    pub(super) node_count: usize,
+    pub(super) ops: Box<[Op]>,
+    pub(super) tracks: Box<[Track]>,
+    pub(super) node_count: u16,
     /// True when at least one track repeats indefinitely (`repeatCount="indefinite"`).
     pub(super) has_indefinite: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<CompiledAnim>() <= 56);
+    assert!(std::mem::size_of::<Track>() <= 88);
+};
 
 /// Fast byte-level pre-check before touching the XML compiler.
 #[inline]
@@ -406,7 +411,13 @@ fn compile_inner(body: &str, view: f32) -> Option<CompileOutcome> {
         return Some(CompileOutcome::StaticOnly);
     }
     let has_indefinite = tracks.iter().any(|t| !t.is_set && t.repeat.is_none());
-    Some(CompileOutcome::Animated(CompiledAnim { view_box, ops, tracks, node_count: next_node_id as usize, has_indefinite }))
+    Some(CompileOutcome::Animated(CompiledAnim {
+        view_box,
+        ops: ops.into_boxed_slice(),
+        tracks: tracks.into_boxed_slice(),
+        node_count: next_node_id,
+        has_indefinite,
+    }))
 }
 
 struct StackEntry<'a> {
@@ -466,7 +477,7 @@ fn parse_geom(tag: &str, attrs: &[(&str, &str)]) -> Option<BaseGeom> {
                     return None;
                 }
             }
-            Some(BaseGeom::Path(parsed))
+            Some(BaseGeom::Path(parsed.into_boxed_slice()))
         }
         "polyline" | "polygon" => {
             let raw = find_attr(attrs, "points")?;
@@ -485,7 +496,7 @@ fn parse_geom(tag: &str, attrs: &[(&str, &str)]) -> Option<BaseGeom> {
             if tag == "polygon" {
                 els.push(convex::El::Close);
             }
-            Some(BaseGeom::Path(els))
+            Some(BaseGeom::Path(els.into_boxed_slice()))
         }
         _ => None,
     }

@@ -43,13 +43,23 @@ async fn explicit_prompt_set_requires_a_catalog_before_provider_invocation() {
     ))
     .await
     .unwrap();
-    app.presenter()
-        .settings
-        .characters
-        .for_character(CharacterId::Crazy)
-        .prompt_set
-        .set(Some("Default".into()))
-        .unwrap();
+    use neuromita::settings::SettingsError;
+
+    let settings = &app.presenter().settings.characters;
+    let before = settings.profile(CharacterId::Crazy).unwrap();
+    assert!(matches!(
+        settings.for_character(CharacterId::Crazy).prompt_set.set(Some("Default".into())),
+        Err(SettingsError::Validation(_))
+    ));
+    assert_eq!(settings.profile(CharacterId::Crazy).unwrap(), before);
+    let mut invalid = before.settings().clone();
+    invalid.prompt_set = Some("Default".into());
+    assert!(matches!(settings.save_profile(&before, invalid.clone()), Err(SettingsError::Validation(_))));
+    assert_eq!(settings.profile(CharacterId::Crazy).unwrap(), before);
+
+    // A low-level or persisted configuration can still refer to a missing catalog.
+    // Admission must independently reject it, not fall back to built-in prompts.
+    neuromita::api::PresetApi::save_profile(CharacterId::Crazy, before.revision(), invalid).unwrap();
     let result = app
         .presenter()
         .conversation
@@ -125,7 +135,7 @@ async fn factory_preset_is_saved_selected_generated_and_reloaded_through_present
         )
         .unwrap();
     app.presenter().presets.update(id, record).unwrap();
-    app.presenter().settings.presets.active.set(id).unwrap();
+    app.presenter().settings.presets.active.set(Some(id)).unwrap();
     let request = app
         .presenter()
         .conversation
@@ -143,7 +153,7 @@ async fn factory_preset_is_saved_selected_generated_and_reloaded_through_present
     assert!(stored.contains("FIXTURE_GEMINI_KEY"));
     assert!(!stored.contains("test-key"));
     let reopened = ApplicationLifecycle::start(setup()).await.unwrap();
-    assert_eq!(reopened.presenter().settings.presets.active.get(), id);
+    assert_eq!(reopened.presenter().settings.presets.active.get(), Some(id));
     assert!(
         reopened
             .presenter()
@@ -627,7 +637,10 @@ async fn conversation_retry_reuses_input_event_and_rejects_duplicate_or_stale_at
         ))
     ));
     let call = server.next().await;
-    assert_eq!(user_texts(&call.body), ["Retry me"]);
+    assert_eq!(user_texts(&call.body), [
+        "Retry me",
+        "Текущая задача — ответить на исходное сообщение с учётом известного контекста.",
+    ]);
     call.respond.send(Reply::Text("Recovered reply")).unwrap();
     assert!(matches!(
         finished(&retry).await.state,
@@ -1256,7 +1269,7 @@ async fn accepted_structured_segments_keep_emotions_and_order_in_canonical_timel
         context.view.messages().last().unwrap().content,
         "Hello How are you?"
     );
-    assert_eq!(context.history.events.last().unwrap().id, accepted.event_id);
+    assert_eq!(context.view.messages().last().unwrap().event_id, accepted.event_id);
 
     let second = app
         .presenter()
@@ -3254,7 +3267,6 @@ async fn selected_prompt_post_dsl_persists_only_accepted_changes() {
 async fn queued_prompt_snapshot_survives_hot_reload_and_freezes_post_dsl() {
     use neuromita::{
         prompts::PromptCatalog,
-        settings::{CharactersSettings, SettingsApi},
     };
     let _serial = CORE_TEST_MUTEX.lock().await;
     let mut server = GeminiServer::start().await;
@@ -3316,10 +3328,7 @@ async fn queued_prompt_snapshot_survives_hot_reload_and_freezes_post_dsl() {
     std::fs::write(set.join("Main/identity.txt"), "Changed [{player_name}]").unwrap();
     std::fs::write(set.join("PostScripts/main_rules.postscript"),
         "RULE rewrite\n MATCH TEXT \"hello\"\n ACTIONS\n REPLACE_MATCH WITH \"fresh\"\n END_ACTIONS\nEND_RULE").unwrap();
-    SettingsApi::edit::<CharactersSettings>(|settings| {
-        settings.crazy.prompt_set = Some("Alternative".into());
-    })
-    .unwrap();
+    app.presenter().settings.characters.for_character(CharacterId::Crazy).prompt_set.set(Some("Alternative".into())).unwrap();
     first_call.respond.send(Reply::Text("hello")).unwrap();
     assert!(matches!(
         finished(&first).await.state,
@@ -3348,10 +3357,7 @@ async fn queued_prompt_snapshot_survives_hot_reload_and_freezes_post_dsl() {
         finished(&next).await.state,
         RequestState::Finished(RequestOutcome::Success(_))
     ));
-    SettingsApi::edit::<CharactersSettings>(|settings| {
-        settings.crazy.prompt_set = Some("Default".into());
-    })
-    .unwrap();
+    app.presenter().settings.characters.for_character(CharacterId::Crazy).prompt_set.set(Some("Default".into())).unwrap();
     let changed = app
         .presenter()
         .conversation
@@ -3405,7 +3411,7 @@ async fn preset_is_frozen_at_admission_and_missing_preset_is_rejected_before_que
 
     use neuromita::{
         generation::PresetCatalog,
-        settings::{CharactersSettings, PresetId, PresetSelection, PresetSettings, SettingsApi},
+        settings::{PresetId, PresetSelection, SettingsApi},
     };
 
     let _serial = CORE_TEST_MUTEX.lock().await;
@@ -3446,14 +3452,8 @@ async fn preset_is_frozen_at_admission_and_missing_preset_is_rejected_before_que
         .reply(CharacterId::Crazy, "two".into())
         .unwrap();
 
-    SettingsApi::edit::<PresetSettings>(|settings| {
-        settings.active = PresetId(1);
-    })
-    .unwrap();
-    SettingsApi::edit::<CharactersSettings>(|settings| {
-        settings.crazy.presets.react = PresetSelection::Specific(PresetId(0));
-    })
-    .unwrap();
+    neuromita::api::PresetApi::select_active(None, Some(PresetId(1))).unwrap();
+    app.presenter().settings.characters.for_character(CharacterId::Crazy).react.set(PresetSelection::Specific(PresetId(0))).unwrap();
 
     first_call.respond.send(Reply::Text("first reply")).unwrap();
     assert!(matches!(
@@ -3491,18 +3491,9 @@ async fn preset_is_frozen_at_admission_and_missing_preset_is_rejected_before_que
         RequestState::Finished(RequestOutcome::Success(_))
     ));
 
-    SettingsApi::edit::<CharactersSettings>(|settings| {
-        settings.crazy.presets.reply = PresetSelection::Specific(PresetId(999));
-    })
-    .unwrap();
-    assert!(matches!(
-        app.presenter()
-            .chat
-            .reply(CharacterId::Crazy, "missing".into()),
-        Err(neuromita::presentation::PresenterError::Submit(
-            SubmitError::PresetUnavailable
-        ))
-    ));
+    let before = SettingsApi::snapshot_all().unwrap();
+    assert!(app.presenter().settings.characters.for_character(CharacterId::Crazy).reply.set(PresetSelection::Specific(PresetId(999))).is_err());
+    assert_eq!(SettingsApi::snapshot_all().unwrap().revision, before.revision);
     assert!(server.calls.try_recv().is_err());
 
     app.shutdown().await.unwrap();
@@ -3829,7 +3820,7 @@ async fn persistent_bootstrap_and_preset_presenter_survive_restart() {
         .reply
         .set(PresetSelection::Specific(id))
         .unwrap();
-    app.presenter().settings.presets.active.set(id).unwrap();
+    app.presenter().settings.presets.active.set(Some(id)).unwrap();
     app.shutdown().await.unwrap();
 
     assert!(directory.join("settings.json").exists());
@@ -3852,7 +3843,7 @@ async fn persistent_bootstrap_and_preset_presenter_survive_restart() {
     assert_eq!(restored.memories[0].content, "Player likes green tea");
     assert_eq!(app.presenter().presets.list()[0].0, id);
     assert_eq!(app.presenter().presets.list()[0].1.name, "second-model");
-    assert_eq!(app.presenter().settings.presets.active.get(), id);
+    assert_eq!(app.presenter().settings.presets.active.get(), Some(id));
     assert_eq!(
         app.presenter()
             .settings
@@ -3862,11 +3853,12 @@ async fn persistent_bootstrap_and_preset_presenter_survive_restart() {
             .get(),
         PresetSelection::Specific(id)
     );
-    app.presenter().presets.delete(id).unwrap();
+    assert!(app.presenter().presets.delete(id).is_err());
+    assert!(neuromita::api::PresetApi::delete(id).is_err());
     app.shutdown().await.unwrap();
     let app = ApplicationLifecycle::start(setup()).await.unwrap();
-    assert!(app.presenter().presets.list().is_empty());
-    assert_eq!(app.presenter().settings.presets.active.get(), id);
+    app.presenter().presets.require_configured(id).unwrap();
+    assert_eq!(app.presenter().settings.presets.active.get(), Some(id));
     app.shutdown().await.unwrap();
     server.shutdown().await;
     std::fs::remove_dir_all(&directory).unwrap();
@@ -3905,7 +3897,7 @@ async fn unconfigured_core_administers_settings_and_reloads_without_fallback() {
     assert!(view.messages.is_empty());
     assert!(matches!(
         view.model,
-        Err(PresetCatalogError::NotFound(PresetId(0)))
+        Err(PresetCatalogError::NoSelection)
     ));
     assert!(app.presenter().presets.require(PresetId(0)).is_err());
     let id = app
@@ -3926,7 +3918,7 @@ async fn unconfigured_core_administers_settings_and_reloads_without_fallback() {
         })
         .unwrap();
     app.presenter().presets.require(id).unwrap();
-    app.presenter().settings.presets.active.set(id).unwrap();
+    app.presenter().settings.presets.active.set(Some(id)).unwrap();
     app.presenter()
         .settings
         .characters
@@ -3971,11 +3963,13 @@ async fn unconfigured_core_administers_settings_and_reloads_without_fallback() {
             .get(),
         PresetSelection::Specific(id)
     );
-    app.presenter().presets.delete(id).unwrap();
-    assert_eq!(app.presenter().settings.presets.active.get(), id);
-    assert!(
-        matches!(app.presenter().conversation.snapshot(CharacterId::Crazy).await.unwrap().model, Err(PresetCatalogError::NotFound(value)) if value == id)
-    );
+    let (draft, _) = app.presenter().presets.create_unconfigured().unwrap();
+    assert!(app.presenter().settings.presets.active.set(Some(draft)).is_err());
+    app.presenter().presets.delete(draft).unwrap();
+    assert!(app.presenter().presets.delete(id).is_err());
+    assert_eq!(app.presenter().settings.presets.active.get(), Some(id));
+    assert!(matches!(app.presenter().conversation.snapshot(CharacterId::Crazy).await.unwrap().model,
+        Err(PresetCatalogError::MissingCredential(_))));
     app.shutdown().await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }

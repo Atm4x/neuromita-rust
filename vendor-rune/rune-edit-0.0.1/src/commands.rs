@@ -1,208 +1,13 @@
 //! Platform text-editing command dispatch (such as macOS `NSResponder::doCommandBySelector:`
 //! resolved from `~/Library/KeyBindings/DefaultKeyBinding.dict` and `StandardKeyBinding.dict`).
 
-use rune_text::TextFlow;
+mod selectors;
+
+use rune_text_types::EditFlowRef;
 
 use super::*;
 
-macro_rules! define_edit_cmds {
-    (
-        paired_moves { $( $(#[$p_doc:meta])* $p_var:ident => $p_stem:literal, )* }
-        extend_only_moves { $( $(#[$e_doc:meta])* $e_var:ident => $e_stem:literal, )* }
-        units { $( $(#[$u_doc:meta])* $u_var:ident => [$($u_stem:literal),+], )* }
-    ) => {
-        /// A standard text-editing command resolved by the host platform's keybinding system (such as
-        /// macOS AppKit `NSStandardKeyBindingResponding` selectors from `DefaultKeyBinding.dict`).
-        #[doc(hidden)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum EditCmd {
-            $( $(#[$p_doc])* $p_var { extend: bool }, )*
-            $( $(#[$e_doc])* $e_var { extend: bool }, )*
-            $( $(#[$u_doc])* $u_var, )*
-        }
-
-        impl EditCmd {
-            /// Maps a macOS AppKit `NSStandardKeyBindingResponding` selector name (from
-            /// `-[NSTextInputClient doCommandBySelector:]`) to an [`EditCmd`].
-            ///
-            /// Returns `None` for `noop:`, `cancelOperation:`, viewport-only scroll selectors
-            /// (`scrollPageUp:`, `scrollPageDown:`, `scrollToBeginningOfDocument:`,
-            /// `scrollToEndOfDocument:`), and unrecognized selectors.
-            pub fn from_macos_selector(selector: &str) -> Option<Self> {
-                let stem = selector.strip_suffix(':')?;
-                let (stem, extend) = match stem.strip_suffix("AndModifySelection") {
-                    Some(base) => (base, true),
-                    None => (stem, false),
-                };
-                match stem {
-                    $( $p_stem => Some(Self::$p_var { extend }), )*
-                    $( $e_stem if extend => Some(Self::$e_var { extend: true }), )*
-                    $( $($u_stem)|+ if !extend => Some(Self::$u_var), )*
-                    _ => None,
-                }
-            }
-
-            const fn move_extend(self) -> Option<bool> {
-                match self {
-                    $( Self::$p_var { extend } )|* | $( Self::$e_var { extend } )|* => Some(extend),
-                    _ => None,
-                }
-            }
-
-            /// Whether this command only moves the caret or updates selection and is safe on a read-only
-            /// text field.
-            pub const fn is_read_only_safe(self) -> bool {
-                self.move_extend().is_some()
-                    || matches!(self, Self::SelectAll | Self::SelectLine | Self::SelectParagraph | Self::SelectWord)
-            }
-
-            const fn preserves_column(self) -> bool {
-                matches!(self, Self::MoveUp { .. } | Self::MoveDown { .. } | Self::PageUp { .. } | Self::PageDown { .. })
-            }
-
-            const fn is_multi_caret_move(self) -> bool {
-                self.move_extend().is_some()
-                    && !matches!(self, Self::MoveToBeginningOfDocument { .. } | Self::MoveToEndOfDocument { .. })
-            }
-
-            const fn hidden_multiline_extend(self) -> bool {
-                matches!(self.move_extend(), Some(true))
-                    || matches!(self, Self::SelectLine | Self::SelectParagraph | Self::SelectWord)
-            }
-        }
-    };
-}
-
-define_edit_cmds! {
-    paired_moves {
-        /// Logical forward by one grapheme (`moveForward:` / `moveForwardAndModifySelection:`).
-        MoveForward => "moveForward",
-        /// Logical backward by one grapheme (`moveBackward:` / `moveBackwardAndModifySelection:`).
-        MoveBackward => "moveBackward",
-        /// Visual left by one grapheme (`moveLeft:` / `moveLeftAndModifySelection:`).
-        MoveLeft => "moveLeft",
-        /// Visual right by one grapheme (`moveRight:` / `moveRightAndModifySelection:`).
-        MoveRight => "moveRight",
-        /// Move up one visual line (`moveUp:` / `moveUpAndModifySelection:`).
-        MoveUp => "moveUp",
-        /// Move down one visual line (`moveDown:` / `moveDownAndModifySelection:`).
-        MoveDown => "moveDown",
-        /// Logical forward by one word (`moveWordForward:` / `moveWordForwardAndModifySelection:`).
-        MoveWordForward => "moveWordForward",
-        /// Logical backward by one word (`moveWordBackward:` / `moveWordBackwardAndModifySelection:`).
-        MoveWordBackward => "moveWordBackward",
-        /// Visual left by one word (`moveWordLeft:` / `moveWordLeftAndModifySelection:`).
-        MoveWordLeft => "moveWordLeft",
-        /// Visual right by one word (`moveWordRight:` / `moveWordRightAndModifySelection:`).
-        MoveWordRight => "moveWordRight",
-        /// Move to start of visual line (`moveToBeginningOfLine:` / `*AndModifySelection:`).
-        MoveToBeginningOfLine => "moveToBeginningOfLine",
-        /// Move to end of visual line (`moveToEndOfLine:` / `*AndModifySelection:`).
-        MoveToEndOfLine => "moveToEndOfLine",
-        /// Move to visual left end of line (`moveToLeftEndOfLine:` / `*AndModifySelection:`).
-        MoveToLeftEndOfLine => "moveToLeftEndOfLine",
-        /// Move to visual right end of line (`moveToRightEndOfLine:` / `*AndModifySelection:`).
-        MoveToRightEndOfLine => "moveToRightEndOfLine",
-        /// Move to start of hard paragraph (`moveToBeginningOfParagraph:` / `*AndModifySelection:`).
-        MoveToBeginningOfParagraph => "moveToBeginningOfParagraph",
-        /// Move to end of hard paragraph (`moveToEndOfParagraph:` / `*AndModifySelection:`).
-        MoveToEndOfParagraph => "moveToEndOfParagraph",
-        /// Move to start of document (`moveToBeginningOfDocument:` / `*AndModifySelection:`).
-        MoveToBeginningOfDocument => "moveToBeginningOfDocument",
-        /// Move to end of document (`moveToEndOfDocument:` / `*AndModifySelection:`).
-        MoveToEndOfDocument => "moveToEndOfDocument",
-        /// Move caret up one page (`pageUp:` / `pageUpAndModifySelection:`).
-        PageUp => "pageUp",
-        /// Move caret down one page (`pageDown:` / `pageDownAndModifySelection:`).
-        PageDown => "pageDown",
-    }
-    extend_only_moves {
-        /// Move forward to end of current or next hard paragraph (`moveParagraphForwardAndModifySelection:`).
-        MoveParagraphForward => "moveParagraphForward",
-        /// Move backward to start of current or previous hard paragraph (`moveParagraphBackwardAndModifySelection:`).
-        MoveParagraphBackward => "moveParagraphBackward",
-    }
-    units {
-        /// Delete one grapheme/code point backward (`deleteBackward:`).
-        DeleteBackward => ["deleteBackward", "deleteBackwardByDecomposingPreviousCharacter"],
-        /// Delete one grapheme forward (`deleteForward:`).
-        DeleteForward => ["deleteForward"],
-        /// Delete one word backward and save to kill buffer (`deleteWordBackward:`).
-        DeleteWordBackward => ["deleteWordBackward"],
-        /// Delete one word forward and save to kill buffer (`deleteWordForward:`).
-        DeleteWordForward => ["deleteWordForward"],
-        /// Delete to start of visual line and save to kill buffer (`deleteToBeginningOfLine:`).
-        DeleteToBeginningOfLine => ["deleteToBeginningOfLine"],
-        /// Delete to end of visual line and save to kill buffer (`deleteToEndOfLine:`).
-        DeleteToEndOfLine => ["deleteToEndOfLine"],
-        /// Delete to start of hard paragraph and save to kill buffer (`deleteToBeginningOfParagraph:`).
-        DeleteToBeginningOfParagraph => ["deleteToBeginningOfParagraph"],
-        /// Delete to end of hard paragraph (or trailing newline) and save to kill buffer (`deleteToEndOfParagraph:`).
-        DeleteToEndOfParagraph => ["deleteToEndOfParagraph"],
-        /// Transpose the two graphemes around (or before at line end) the caret (`transpose:`).
-        Transpose => ["transpose"],
-        /// Insert the last killed text from the kill buffer (`yank:`). Yanking into a secure field
-        /// inserts the existing kill buffer (sanitized and budget-checked, matching paste), while
-        /// kill commands in a secure field never record deleted secrets into the kill buffer.
-        Yank => ["yank"],
-        /// Select all text (`selectAll:`).
-        SelectAll => ["selectAll"],
-        /// Select the current visual line (`selectLine:`).
-        SelectLine => ["selectLine"],
-        /// Select the current hard paragraph (`selectParagraph:`).
-        SelectParagraph => ["selectParagraph"],
-        /// Select the word at the caret (`selectWord:`).
-        SelectWord => ["selectWord"],
-        /// Insert a newline or submit a single-line field (`insertNewline:` / `insertParagraphSeparator:`).
-        InsertNewline => ["insertNewline", "insertParagraphSeparator"],
-        /// Insert a literal newline without submitting (`insertNewlineIgnoringFieldEditor:`).
-        InsertNewlineIgnoringFieldEditor => ["insertNewlineIgnoringFieldEditor"],
-        /// Insert a soft line break (`insertLineBreak:`).
-        InsertLineBreak => ["insertLineBreak"],
-        /// Insert a tab / indent (`insertTab:` / `insertTabIgnoringFieldEditor:`).
-        InsertTab => ["insertTab", "insertTabIgnoringFieldEditor"],
-        /// Outdent list (`insertBacktab:`).
-        InsertBacktab => ["insertBacktab"],
-    }
-}
-
-/// Platform text-editing commands resolved for one key press (such as macOS AppKit
-/// `doCommandBySelector:` selectors from `DefaultKeyBinding.dict`).
-#[doc(hidden)]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct KeyCommands {
-    /// Recognized [`EditCmd`]s in invocation order.
-    pub cmds: Vec<EditCmd>,
-    /// True whenever the platform dispatched at least one non-`noop:` selector via
-    /// `doCommandBySelector:`, even if no selector mapped to an [`EditCmd`], so bogus Option
-    /// character text is never inserted into a focused text field.
-    pub from_selector: bool,
-}
-
-impl KeyCommands {
-    /// Translates macOS `doCommandBySelector:` selector names (in invocation order) into a
-    /// [`KeyCommands`] bundle, ignoring empty strings and `"noop:"`.
-    pub fn from_macos_selectors<S: AsRef<str>>(selectors: &[S]) -> Self {
-        let mut cmds = Vec::new();
-        let mut from_selector = false;
-        for selector in selectors {
-            let s = selector.as_ref();
-            if s.is_empty() || s == "noop:" {
-                continue;
-            }
-            from_selector = true;
-            if let Some(cmd) = EditCmd::from_macos_selector(s) {
-                cmds.push(cmd);
-            }
-        }
-        Self { cmds, from_selector }
-    }
-
-    /// True when no selector and no commands are present.
-    pub fn is_empty(&self) -> bool {
-        !self.from_selector && self.cmds.is_empty()
-    }
-}
+pub use selectors::{EditCmd, KeyCommands};
 
 /// Stores killed text in `kill_buffer` for a subsequent `EditCmd::Yank`. Skips secure
 /// fields so passwords never enter the kill buffer (while `Yank` still inserts an existing
@@ -222,7 +27,7 @@ impl TextEdit {
     pub fn apply_commands(
         &mut self,
         cmds: &[EditCmd],
-        mut layout: Option<TextFlow<'_>>,
+        mut layout: Option<EditFlowRef<'_>>,
         read_only: bool,
         mut kill_buffer: Option<&mut String>,
         page_lines: usize,
@@ -248,7 +53,7 @@ impl TextEdit {
     pub fn apply_command(
         &mut self,
         cmd: EditCmd,
-        layout: Option<TextFlow<'_>>,
+        layout: Option<EditFlowRef<'_>>,
         read_only: bool,
         mut kill_buffer: Option<&mut String>,
         page_lines: usize,
@@ -266,7 +71,7 @@ impl TextEdit {
         self.apply_command_single(cmd, layout, read_only, column, &mut kill_buffer, page_lines)
     }
 
-    fn multi_apply_move(&mut self, cmd: EditCmd, layout: Option<TextFlow<'_>>, primary_col: Column, page_lines: usize) {
+    fn multi_apply_move(&mut self, cmd: EditCmd, layout: Option<EditFlowRef<'_>>, primary_col: Column, page_lines: usize) {
         let mut secondary = std::mem::take(&mut self.secondary);
         let mut no_kill = None;
         let _outcome = self.apply_command_single(cmd, layout, true, primary_col, &mut no_kill, page_lines);
@@ -281,7 +86,7 @@ impl TextEdit {
         self.normalize_carets();
     }
 
-    fn cmd_key(&mut self, key: Key, mods: Mods, layout: Option<TextFlow<'_>>, read_only: bool) -> EditOutcome {
+    fn cmd_key(&mut self, key: Key, mods: Mods, layout: Option<EditFlowRef<'_>>, read_only: bool) -> EditOutcome {
         self.key_inner(&KeyEvent { key, mods }, layout, read_only)
     }
 
@@ -315,20 +120,28 @@ impl TextEdit {
         }
     }
 
-    fn kill_to_end(&self, a: usize, end: usize, only_newline: bool) -> usize {
-        if end > a {
+    pub(super) fn kill_to_end_range(&self, a: usize, end: usize, only_newline: bool) -> (usize, usize) {
+        let bytes = self.text.as_bytes();
+        let from = input::snap_mid_crlf(bytes, a);
+        let end = input::snap_mid_crlf(bytes, end);
+        let to = if end > from {
             end
-        } else if a < self.text.len() && (!only_newline || self.text.as_bytes()[a] == b'\n') {
-            next_char(&self.text, a)
+        } else if from < bytes.len()
+            && (!only_newline
+                || bytes[from] == b'\n'
+                || (bytes[from] == b'\r' && bytes.get(from + 1) == Some(&b'\n')))
+        {
+            next_char(&self.text, from)
         } else {
-            a
-        }
+            from
+        };
+        (from, to)
     }
 
     fn apply_command_single(
         &mut self,
         cmd: EditCmd,
-        layout: Option<TextFlow<'_>>,
+        layout: Option<EditFlowRef<'_>>,
         read_only: bool,
         column: Column,
         kill_buffer: &mut Option<&mut String>,
@@ -356,12 +169,16 @@ impl TextEdit {
             EditCmd::MoveDown { extend } => return self.cmd_key(Key::Down, shift(extend), layout, read_only),
             EditCmd::MoveWordLeft { extend } => return self.cmd_key(Key::Left, alt_shift(extend), layout, read_only),
             EditCmd::MoveWordRight { extend } => return self.cmd_key(Key::Right, alt_shift(extend), layout, read_only),
-            EditCmd::MoveForward { extend } => self.move_h((self.next_visible_char(self.focus), parley::Affinity::Downstream), extend, true, layout),
-            EditCmd::MoveBackward { extend } => self.move_h((self.prev_visible_char(self.focus), parley::Affinity::Downstream), extend, false, layout),
-            EditCmd::MoveWordForward { extend } => self.move_h((self.next_word(self.focus), parley::Affinity::Downstream), extend, true, layout),
-            EditCmd::MoveWordBackward { extend } => self.move_h((self.prev_word(self.focus), parley::Affinity::Downstream), extend, false, layout),
-            EditCmd::MoveToBeginningOfLine { extend } | EditCmd::MoveToLeftEndOfLine { extend } => self.set(self.line_edge(layout, false), extend),
-            EditCmd::MoveToEndOfLine { extend } | EditCmd::MoveToRightEndOfLine { extend } => self.set(self.line_edge(layout, true), extend),
+            EditCmd::MoveForward { extend } => self.move_h((self.next_visible_char(self.focus), Affinity::Downstream), extend, true, layout),
+            EditCmd::MoveBackward { extend } => self.move_h((self.prev_visible_char(self.focus), Affinity::Downstream), extend, false, layout),
+            EditCmd::MoveWordForward { extend } => self.move_h((self.next_word(self.focus), Affinity::Downstream), extend, true, layout),
+            EditCmd::MoveWordBackward { extend } => self.move_h((self.prev_word(self.focus), Affinity::Downstream), extend, false, layout),
+            EditCmd::MoveToBeginningOfLine { extend } | EditCmd::MoveToLeftEndOfLine { extend } => {
+                self.set_with_affinity(self.line_edge_with_affinity(layout, false), extend);
+            }
+            EditCmd::MoveToEndOfLine { extend } | EditCmd::MoveToRightEndOfLine { extend } => {
+                self.set_with_affinity(self.line_edge_with_affinity(layout, true), extend);
+            }
             EditCmd::MoveToBeginningOfParagraph { extend } => self.set(self.paragraph_start(self.focus), extend),
             EditCmd::MoveToEndOfParagraph { extend } => self.set(self.paragraph_end(self.focus), extend),
             EditCmd::MoveParagraphBackward { extend } => {
@@ -371,7 +188,11 @@ impl TextEdit {
             }
             EditCmd::MoveParagraphForward { extend } => {
                 let end = self.paragraph_end(self.focus);
-                let to = if end == self.focus && end < self.text.len() { self.paragraph_end((end + 1).min(self.text.len())) } else { end };
+                let to = if end == self.focus && end < self.text.len() {
+                    self.paragraph_end(next_char(&self.text, end))
+                } else {
+                    end
+                };
                 self.set(to, extend);
             }
             EditCmd::MoveToBeginningOfDocument { extend } | EditCmd::MoveToEndOfDocument { extend } => {
@@ -406,12 +227,12 @@ impl TextEdit {
             EditCmd::DeleteToEndOfLine => self.delete_kill_range(
                 true, EditKind::DeleteRun, kill_buffer,
                 |s| s.multi_delete_to_end(layout, false),
-                |s, a| (a, s.kill_to_end(a, s.line_edge(layout, true), true)),
+                |s, a| s.kill_to_end_range(a, s.line_edge(layout, true), true),
             ),
             EditCmd::DeleteToEndOfParagraph => self.delete_kill_range(
                 true, EditKind::DeleteRun, kill_buffer,
                 |s| s.multi_delete_to_end(layout, true),
-                |s, a| (a, s.kill_to_end(a, s.paragraph_end(a), false)),
+                |s, a| s.kill_to_end_range(a, s.paragraph_end(a), false),
             ),
             EditCmd::Transpose => self.transpose_at_caret(),
             EditCmd::Yank => {
@@ -460,12 +281,53 @@ impl TextEdit {
         out
     }
 
-    fn paragraph_start(&self, at: usize) -> usize {
+    pub(super) fn paragraph_start(&self, at: usize) -> usize {
         if self.is_masked() { 0 } else { input::str_line_edge(&self.text, at.min(self.text.len()), false) }
     }
 
     pub(super) fn paragraph_end(&self, at: usize) -> usize {
         if self.is_masked() { self.text.len() } else { input::str_line_edge(&self.text, at.min(self.text.len()), true) }
+    }
+
+    pub(super) fn paragraph_jump(&self, at: usize, down: bool, macos: bool) -> usize {
+        if self.is_masked() {
+            return if down { self.text.len() } else { 0 };
+        }
+        let b = self.text.as_bytes();
+        let at = at.min(b.len());
+        let crlf_end = |pos: usize| {
+            let nl = self.paragraph_end(pos);
+            if nl > pos && nl < b.len() && b[nl] == b'\n' && b[nl - 1] == b'\r' { nl - 1 } else { nl }
+        };
+        let after_break = |end: usize| {
+            if b.get(end) == Some(&b'\r') && b.get(end + 1) == Some(&b'\n') {
+                (end + 2).min(b.len())
+            } else {
+                (end + 1).min(b.len())
+            }
+        };
+        if !down {
+            let start = self.paragraph_start(at);
+            if at > start {
+                start
+            } else if start > 0 {
+                let prev = if start >= 2 && b[start - 2] == b'\r' { start - 2 } else { start - 1 };
+                self.paragraph_start(prev)
+            } else {
+                0
+            }
+        } else if macos {
+            let end = crlf_end(at);
+            if at < end {
+                end
+            } else if end < b.len() {
+                crlf_end(after_break(end))
+            } else {
+                end
+            }
+        } else {
+            after_break(crlf_end(at))
+        }
     }
 
     /// The UAX #29 word range around byte `at` of `self.text` (for `selectWord:`):
@@ -492,9 +354,8 @@ impl TextEdit {
         {
             return pill.start..pill.end;
         }
-        use unicode_segmentation::UnicodeSegmentation;
         let mut prev: Option<Range<usize>> = None;
-        for (i, w) in self.text.split_word_bound_indices() {
+        for (i, w) in rune_text_types::segmenter::split_word_bound_indices(&self.text) {
             let r = i..i + w.len();
             if r.start <= at && at < r.end {
                 if w.trim().is_empty()
@@ -530,7 +391,7 @@ impl TextEdit {
         range
     }
 
-    fn page_move(&mut self, layout: Option<TextFlow<'_>>, down: bool, extend: bool, column: Column, page_lines: usize) {
+    fn page_move(&mut self, layout: Option<EditFlowRef<'_>>, down: bool, extend: bool, column: Column, page_lines: usize) {
         let steps = page_lines.max(1);
         let n = self.text.len();
         let mut kept = column.goal();
@@ -595,11 +456,16 @@ impl TextEdit {
         if self.is_masked() || self.has_display_transforms() || !self.secondary.is_empty() || self.anchor != self.focus {
             return;
         }
-        let pos = self.focus;
+        let pos = input::snap_mid_crlf(self.text.as_bytes(), self.focus);
+        if pos != self.focus {
+            self.anchor = pos;
+            self.focus = pos;
+            self.affinity = Affinity::Downstream;
+        }
         if pos == 0 {
             return;
         }
-        let (a, b, c) = if pos < self.text.len() && !self.text[pos..].starts_with('\n') {
+        let (a, b, c) = if pos < self.text.len() && !self.text[pos..].starts_with(['\n', '\r']) {
             (prev_char(&self.text, pos), pos, next_char(&self.text, pos))
         } else {
             let p2 = prev_char(&self.text, pos);
@@ -608,7 +474,7 @@ impl TextEdit {
             }
             (prev_char(&self.text, p2), p2, pos)
         };
-        if self.text[a..c].contains('\n') || self.marks.iter().any(|m| m.mark.is_pill() && m.start < c && a < m.end) {
+        if self.text[a..c].contains(['\n', '\r']) || self.marks.iter().any(|m| m.mark.is_pill() && m.start < c && a < m.end) {
             return;
         }
         let mut swapped = String::with_capacity(c - a);

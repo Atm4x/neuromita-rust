@@ -1,13 +1,26 @@
 //! Effect execution, buffer-commit handoff, and topmost-first native teardown for
 //! [`super::PopupHost`].
 
+use crate::time::Instant;
+
 use super::super::machine::{PopupEffect, PopupEffects, PopupEvent, PopupState};
 use super::super::types::{
     MAX_POPUP_DEPTH, PopupAnchorRect, PopupDismissReason, PopupFallbackReason, PopupId,
     PopupNotification, PopupParent,
 };
 use super::content::PopupContent;
-use super::{PendingFrameWait, PopupHost, PresentOutcome, SubtreeFocus};
+use super::{
+    PendingFrameWait, PopupEntry, PopupHost, PresentOutcome, SubtreeFocus, expand_surface_rect,
+};
+
+/// Queues `id` once on `list` for a deferred present retry.
+fn defer(list: Option<&mut Vec<PopupId>>, id: PopupId) {
+    if let Some(list) = list
+        && !list.contains(&id)
+    {
+        list.push(id);
+    }
+}
 
 impl PopupHost {
     pub(super) fn apply_effects(
@@ -15,10 +28,9 @@ impl PopupHost {
         id: PopupId,
         effects: PopupEffects,
         mut deferred: Option<&mut Vec<PopupId>>,
+        now: Instant,
     ) {
-        let mut pending_ack: Option<u32> = None;
-        let mut pending_geom: Option<(f32, f32)> = None;
-        let mut pending_present: Option<(PopupAnchorRect, f32, u32)> = None;
+        let (mut pending_ack, mut pending_geom, mut pending_present) = (None, None, None);
 
         for effect in effects {
             match effect {
@@ -30,9 +42,7 @@ impl PopupHost {
                     rect,
                     scale_factor,
                     configure_serial,
-                } => {
-                    pending_present = Some((rect, scale_factor, configure_serial));
-                }
+                } => pending_present = Some((rect, scale_factor, configure_serial)),
                 PopupEffect::SendReposition { placement, token } => {
                     let scale = self
                         .entries
@@ -61,17 +71,11 @@ impl PopupHost {
                         .get(&id)
                         .and_then(|e| e.state.rect().map(|r| (r, e.state.is_mapped())))
                     {
-                        match self.present_mapped_surface(id, rect, scale_factor) {
+                        match self.present_mapped_surface(id, rect, scale_factor, now) {
                             Ok(PresentOutcome::Presented) => {}
                             Ok(
                                 PresentOutcome::Deferred | PresentOutcome::DeferredForFrameCallback,
-                            ) => {
-                                if let Some(list) = deferred.as_deref_mut()
-                                    && !list.contains(&id)
-                                {
-                                    list.push(id);
-                                }
-                            }
+                            ) => defer(deferred.as_deref_mut(), id),
                             Err(reason) => {
                                 self.fail_popup_surface(id, reason);
                                 return;
@@ -80,18 +84,7 @@ impl PopupHost {
                     }
                 }
                 PopupEffect::CascadeDismissChildren { reason } => {
-                    for child in self.direct_live_children_reverse(id) {
-                        if self.entries.get(&child).is_some_and(|e| e.state.is_open()) {
-                            let child_kids = self.direct_live_children(child).len();
-                            self.step_popup(
-                                child,
-                                PopupEvent::DismissRequested {
-                                    reason,
-                                    live_children: child_kids,
-                                },
-                            );
-                        }
-                    }
+                    self.dismiss_descendants(id, reason);
                 }
                 PopupEffect::DestroyNativePopup => self.finish_native_destroy(id),
                 PopupEffect::NotifyPlaced {
@@ -144,23 +137,32 @@ impl PopupHost {
                 .entries
                 .get(&id)
                 .map_or(scale_factor, |e| e.effective_scale(scale_factor));
-            match self.commit_configured_surface(id, serial, commit_rect, auth_scale) {
-                Ok(PresentOutcome::Presented) => {
-                    self.step_popup(
-                        id,
-                        PopupEvent::FrameCommitted {
-                            configure_serial: serial,
-                        },
-                    );
-                }
-                Ok(PresentOutcome::Deferred | PresentOutcome::DeferredForFrameCallback) => {
-                    if let Some(list) = deferred
-                        && !list.contains(&id)
-                    {
-                        list.push(id);
-                    }
-                }
-                Err(reason) => self.fail_popup_surface(id, reason),
+            if self.commit_and_ack(id, serial, commit_rect, auth_scale, now) {
+                defer(deferred, id);
+            }
+        }
+    }
+
+    /// Commits configure `serial` with a fresh frame and steps `FrameCommitted` once presented;
+    /// returns `true` when the present deferred.
+    fn commit_and_ack(
+        &mut self,
+        id: PopupId,
+        serial: u32,
+        rect: PopupAnchorRect,
+        scale_factor: f32,
+        now: Instant,
+    ) -> bool {
+        match self.present_surface(id, Some(serial), rect, scale_factor, now) {
+            Ok(PresentOutcome::Presented) => {
+                let configure_serial = serial;
+                self.step_popup_at(id, PopupEvent::FrameCommitted { configure_serial }, now);
+                false
+            }
+            Ok(PresentOutcome::Deferred | PresentOutcome::DeferredForFrameCallback) => true,
+            Err(reason) => {
+                self.fail_popup_surface(id, reason);
+                false
             }
         }
     }
@@ -179,31 +181,33 @@ impl PopupHost {
         id: PopupId,
         rect: PopupAnchorRect,
         scale_factor: f32,
+        now: Instant,
     ) -> bool {
         let need_runtime = self.backend.as_ref().needs_runtime();
-        let dark = self.system_dark;
-        let srgb = self.srgb_blend;
+        let (dark, srgb) = (self.system_dark, self.srgb_blend);
         let should_alloc = self
             .entries
             .get(&id)
             .is_some_and(|e| e.content.is_none() && need_runtime);
         let sender = should_alloc.then(|| self.ensure_action_queue().sender(id));
+        let bleed = self.effective_shadow_insets(id);
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
+        let surface_rect = expand_surface_rect(rect, bleed);
         if entry.content.is_none()
             && let Some(sender) = sender
         {
             entry.content = Some(Box::new(PopupContent::new_context(
                 sender,
-                (rect.width(), rect.height()),
+                (surface_rect.width(), surface_rect.height()),
                 scale_factor,
                 dark,
                 srgb,
             )));
         }
         if let Some(content) = entry.content.as_deref_mut() {
-            content.prepare(rect, scale_factor, dark, srgb);
+            content.prepare(surface_rect, scale_factor, dark, srgb, now);
         }
         true
     }
@@ -226,14 +230,16 @@ impl PopupHost {
         }
     }
 
-    fn commit_configured_surface(
+    /// Prepares `id`'s content and presents it, committing configure `serial` when given.
+    fn present_surface(
         &mut self,
         id: PopupId,
-        serial: u32,
+        serial: Option<u32>,
         rect: PopupAnchorRect,
         scale_factor: f32,
+        now: Instant,
     ) -> Result<PresentOutcome, PopupFallbackReason> {
-        if !self.prepare_entry_runtime(id, rect, scale_factor) {
+        if !self.prepare_entry_runtime(id, rect, scale_factor, now) {
             return Err(PopupFallbackReason::ParentPopupNotMapped);
         }
         let rt = self
@@ -241,10 +247,11 @@ impl PopupHost {
             .get_mut(&id)
             .and_then(|e| e.content.as_deref_mut())
             .map(PopupContent::core_mut);
-        let outcome =
-            self.backend
-                .as_mut()
-                .commit_configured(id, serial, rect, scale_factor, rt)?;
+        let backend = self.backend.as_mut();
+        let outcome = match serial {
+            Some(serial) => backend.commit_configured(id, serial, rect, scale_factor, rt)?,
+            None => backend.present_frame(id, rect, scale_factor, rt)?,
+        };
         self.record_present_outcome(id, outcome);
         Ok(outcome)
     }
@@ -254,38 +261,24 @@ impl PopupHost {
         id: PopupId,
         rect: PopupAnchorRect,
         scale_factor: f32,
+        now: Instant,
     ) -> Result<PresentOutcome, PopupFallbackReason> {
-        if !self.prepare_entry_runtime(id, rect, scale_factor) {
-            return Err(PopupFallbackReason::ParentPopupNotMapped);
-        }
-        let rt = self
-            .entries
-            .get_mut(&id)
-            .and_then(|e| e.content.as_deref_mut())
-            .map(PopupContent::core_mut);
-        let outcome = self
-            .backend
-            .as_mut()
-            .present_frame(id, rect, scale_factor, rt)?;
-        self.record_present_outcome(id, outcome);
-        Ok(outcome)
+        self.present_surface(id, None, rect, scale_factor, now)
     }
 
-    pub(super) fn flush_dirty_popups(&mut self, skip: &[PopupId]) {
-        enum PendingWork {
-            CommitConfigured {
-                id: PopupId,
-                serial: u32,
-                rect: PopupAnchorRect,
-                scale: f32,
-            },
-            Repaint {
-                id: PopupId,
-                rect: PopupAnchorRect,
-                scale: f32,
-            },
+    pub(super) fn flush_dirty_popups(&mut self, skip: &[PopupId], now: Instant) {
+        // Recover automatically if a noisy `FrameReady` event was evicted from a full mailbox
+        // while the backend's `wl_surface.frame` callback already completed.
+        for &id in &self.order {
+            if let Some(entry) = self.entries.get_mut(&id)
+                && entry.frame_wait == PendingFrameWait::AwaitingFrameCallback
+                && !self.backend.as_ref().is_frame_pending(id)
+            {
+                entry.frame_wait = PendingFrameWait::None;
+            }
         }
-        let work: Vec<PendingWork> = self
+        // `(id, configure serial to commit, rect, scale)`; a `None` serial repaints a mapped popup.
+        let work: Vec<(PopupId, Option<u32>, PopupAnchorRect, f32)> = self
             .order
             .iter()
             .copied()
@@ -299,69 +292,81 @@ impl PopupHost {
                     ..
                 } = entry.state
                 {
-                    return Some(PendingWork::CommitConfigured {
-                        id,
-                        serial: configure_serial,
-                        rect,
-                        scale: entry.effective_scale(scale_factor),
-                    });
+                    let scale = entry.effective_scale(scale_factor);
+                    return Some((id, Some(configure_serial), rect, scale));
                 }
                 if !entry.state.is_mapped() {
                     return None;
                 }
-                if !entry.content.as_deref().is_some_and(PopupContent::is_dirty) {
+                let is_dirty = entry.content.as_deref().is_some_and(PopupContent::is_dirty);
+                let motion_due = !is_dirty
+                    && entry.frame_wait != PendingFrameWait::AwaitingFrameCallback
+                    && !self.backend.as_ref().is_frame_pending(id)
+                    && entry
+                        .content
+                        .as_deref()
+                        .is_some_and(|c| c.motion_is_due(now));
+                if !is_dirty && !motion_due {
                     return None;
                 }
                 let rect = entry.state.rect()?;
-                let scale = entry.effective_scale(self.scale_factor);
-                Some(PendingWork::Repaint { id, rect, scale })
+                Some((id, None, rect, entry.effective_scale(self.scale_factor)))
             })
             .collect();
-        for item in work {
-            match item {
-                PendingWork::CommitConfigured {
-                    id,
-                    serial,
-                    rect,
-                    scale,
-                } => match self.commit_configured_surface(id, serial, rect, scale) {
-                    Ok(PresentOutcome::Presented) => {
-                        self.step_popup(
-                            id,
-                            PopupEvent::FrameCommitted {
-                                configure_serial: serial,
-                            },
-                        );
+        for (id, serial, rect, scale) in work {
+            if let Some(serial) = serial {
+                self.commit_and_ack(id, serial, rect, scale, now);
+            } else {
+                match self.present_mapped_surface(id, rect, scale, now) {
+                    Ok(_) => {
+                        let close = self
+                            .entries
+                            .get_mut(&id)
+                            .and_then(|e| e.content.as_deref_mut())
+                            .map(|c| (c.take_shell_close(), c.take_user_close_request()));
+                        if let Some((shell_close, user_close)) = close {
+                            if shell_close {
+                                self.dismiss(id, PopupDismissReason::Programmatic);
+                            } else if user_close {
+                                self.dismiss(id, PopupDismissReason::Escape);
+                            }
+                        }
                     }
-                    Ok(PresentOutcome::Deferred | PresentOutcome::DeferredForFrameCallback) => {}
                     Err(reason) => self.fail_popup_surface(id, reason),
-                },
-                PendingWork::Repaint { id, rect, scale } => {
-                    if let Err(reason) = self.present_mapped_surface(id, rect, scale) {
-                        self.fail_popup_surface(id, reason);
-                    }
                 }
             }
         }
+    }
+
+    /// True when open popup `id`'s native backing surface supports per-pixel alpha transparency
+    /// (macOS `NSPanel`, Wayland `wl_surface`, Win32 DirectComposition, or X11 32-bit ARGB visual),
+    /// or `false` when `id` is closed or backed by an opaque WSI fallback that clamped
+    /// `shadow_insets` to `0.0`.
+    pub fn popup_supports_transparency(&self, id: PopupId) -> bool {
+        self.entries.get(&id).is_some_and(|e| e.state.is_open())
+            && self.backend.as_ref().supports_transparency(id)
+    }
+
+    /// Effective symmetric logical shadow bleed (in points) active on open popup `id`'s backing
+    /// surface. Returns `0.0` when `id` is not open, when no insets were requested, or when an
+    /// opaque WSI fallback clamped requested insets to `0.0`.
+    pub fn effective_shadow_insets(&self, id: PopupId) -> f32 {
+        if !self.entries.get(&id).is_some_and(|e| e.state.is_open()) {
+            return 0.0;
+        }
+        self.backend.as_ref().effective_shadow_insets(id)
     }
 
     /// Latest committed rectangle translated into root parent-window content-local logical points
     /// by accumulating ancestor popup `(x, y)` configure offsets.
     pub fn root_relative_rect(&self, id: PopupId) -> Option<PopupAnchorRect> {
         let leaf = self.entries.get(&id)?;
-        let leaf_rect = leaf.state.rect()?;
-        let mut ox = leaf_rect.x();
-        let mut oy = leaf_rect.y();
-        let mut cursor = leaf.parent;
+        let rect = leaf.state.rect()?;
+        let (mut ox, mut oy, mut cursor) = (rect.x(), rect.y(), leaf.parent);
         for _ in 0..=MAX_POPUP_DEPTH {
             match cursor {
                 PopupParent::RootWindow => {
-                    return Some(PopupAnchorRect::new(
-                        ox,
-                        oy,
-                        leaf_rect.width(),
-                        leaf_rect.height(),
-                    ));
+                    return Some(PopupAnchorRect::new(ox, oy, rect.width(), rect.height()));
                 }
                 PopupParent::Popup(parent_id) => {
                     let parent = self.entries.get(&parent_id)?;
@@ -377,21 +382,24 @@ impl PopupHost {
 
     /// Handles a pointer button press observed outside all popup surfaces.
     pub fn handle_outside_click(&mut self) {
+        self.dismiss_open_where(PopupDismissReason::OutsideClick, |e| {
+            e.dismiss_on_outside_click
+        });
+    }
+
+    /// Dismisses every open popup matching `wants`, topmost first.
+    fn dismiss_open_where(&mut self, reason: PopupDismissReason, wants: fn(&PopupEntry) -> bool) {
         let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
         for id in ids {
-            if self
-                .entries
-                .get(&id)
-                .is_some_and(|e| e.state.is_open() && e.dismiss_on_outside_click)
-            {
-                self.dismiss(id, PopupDismissReason::OutsideClick);
+            if self.entries.get(&id).is_some_and(wants) {
+                self.dismiss(id, reason);
             }
         }
     }
 
     /// Handles a pointer button press at root parent-window content-local coordinates `(x, y)`.
     pub fn handle_parent_pointer_press(&mut self, x: f32, y: f32) {
-        let hit = self.order.iter().copied().rev().find(|&id| {
+        let hit = self.order.iter().copied().rfind(|&id| {
             self.root_relative_rect(id)
                 .is_some_and(|r| r.contains(x, y))
         });
@@ -404,17 +412,16 @@ impl PopupHost {
     /// Handles an Escape key press, dismissing the topmost open popup that opts into Escape
     /// dismissal. Returns `true` when a popup consumed Escape.
     pub fn handle_escape(&mut self) -> bool {
-        let target = self.order.iter().copied().rev().find(|id| {
+        let target = self.order.iter().copied().rfind(|id| {
             self.entries
                 .get(id)
                 .is_some_and(|e| e.state.is_open() && e.dismiss_on_escape)
         });
-        if let Some(id) = target {
-            self.dismiss(id, PopupDismissReason::Escape);
-            true
-        } else {
-            false
-        }
+        let Some(id) = target else {
+            return false;
+        };
+        self.dismiss(id, PopupDismissReason::Escape);
+        true
     }
 
     /// Notifies the host that its parent window gained or lost OS focus.
@@ -423,21 +430,15 @@ impl PopupHost {
             self.pending_parent_focus_restore = false;
             return;
         }
-        let _ = self.drain_backend_events();
+        let now = self.clock.now();
+        let _ = self.drain_backend_events(now);
         if self.owns_keyboard_focus() {
             return;
         }
         self.serials.invalidate_all();
-        let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
-        for id in ids {
-            if self
-                .entries
-                .get(&id)
-                .is_some_and(|e| e.state.is_open() && e.dismiss_on_parent_deactivate)
-            {
-                self.dismiss(id, PopupDismissReason::ParentDeactivated);
-            }
-        }
+        self.dismiss_open_where(PopupDismissReason::ParentDeactivated, |e| {
+            e.dismiss_on_parent_deactivate
+        });
     }
 
     /// Notifies the host that its parent window closed or was hidden; invalidates all serials
@@ -455,15 +456,14 @@ impl PopupHost {
         self.clear_pointer_focus_for_destroyed(id);
         self.backend.as_mut().destroy(id);
         let parent_and_focus = self.entries.get(&id).map(|e| {
-            let wanted = match e.state {
-                PopupState::Dismissing {
-                    restore_parent_focus,
-                    ..
-                } => {
-                    restore_parent_focus || e.subtree_focus == SubtreeFocus::RestoreParentOnDismiss
-                }
-                _ => e.subtree_focus == SubtreeFocus::RestoreParentOnDismiss,
-            };
+            let wanted = e.subtree_focus == SubtreeFocus::RestoreParentOnDismiss
+                || matches!(
+                    e.state,
+                    PopupState::Dismissing {
+                        restore_parent_focus: true,
+                        ..
+                    }
+                );
             (e.parent, wanted)
         });
         let finish_effects = self.step_state_only(id, PopupEvent::NativeDestroyed);

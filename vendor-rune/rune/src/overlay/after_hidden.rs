@@ -204,11 +204,9 @@ impl OverlayCore {
                 return;
             }
             if self.after_hidden.display.is_none() {
-                use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-                if let Ok(display) = event_loop.display_handle()
-                    && let RawDisplayHandle::Wayland(handle) = display.as_raw()
-                {
-                    self.after_hidden.display = Some(handle);
+                use winit::platform::wayland::ActiveEventLoopExtWayland;
+                if let Some(ptr) = event_loop.wayland_display_ptr() {
+                    self.after_hidden.display = Some(winit::raw_window_handle::WaylandDisplayHandle::new(ptr));
                 }
             }
             if crate::sync::lock_unpoisoned(&self.shared.native).1.outside == OverlaySupport::Unknown {
@@ -353,7 +351,11 @@ impl OverlayCore {
                 Effect::RunCallbacks => {
                     if app.run_after_hidden() {
                         self.clipboard.flush_core(app.rt_mut());
-                        self.open_popup(app);
+                        let closed = self.take_shell_close(app);
+                        if !closed {
+                            self.open_popup(app);
+                            self.open_file_dialog(app);
+                        }
                         app.rt_mut().schedule_pending_wakes();
                         self.take_window_requests(app.rt_mut());
                         self.dirty = true;

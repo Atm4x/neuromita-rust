@@ -18,15 +18,15 @@ const SIBLING: Color = Color { r: 0.18, g: 0.22, b: 0.3, a: 1.0 };
 const CARET_COLOR: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 const SEL_COLOR: Color = Color { r: 0.2, g: 0.4, b: 0.9, a: 0.35 };
 
-fn surface_config(width: u32, height: u32) -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+fn surface_config(width: u32, height: u32) -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width,
         height,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     }
@@ -512,7 +512,7 @@ fn quiet_idle_skip_still_repaints_on_caret_blink_and_in_place_pixels_and_env_cha
     assert_eq!(rt.core().paint.fast.idle_build_skips, 3);
 
     // Cross 530 ms deadline (0.30 + 0.25 = 0.55 s) with a dirty passive shape rev:
-    // caret blink toggles -> Hold build runs -> !unchanged -> splice updates chart in place!
+    // hard caret blink toggles in place without a full build -> !unchanged -> splice updates chart!
     rev.set(1);
     let anim = RuntimeCore::with_passive_shape_mode_in(
         &mut rt,
@@ -520,7 +520,12 @@ fn quiet_idle_skip_still_repaints_on_caret_blink_and_in_place_pixels_and_env_cha
         PassiveShapeMode::Hold,
         |r| r.frame(0.25),
     );
-    assert_eq!(rt.core().paint_count(), base_paints + 1, "due caret blink must run build");
+    assert_eq!(
+        rt.core().paint_count(),
+        base_paints,
+        "due hard caret blink must patch in place without running full build"
+    );
+    assert_eq!(rt.core().paint.fast.quiet_loop_patches, 1);
     assert!(!presented.as_ref().unwrap().unchanged(&rt, &cfg, anim, None));
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
     assert!(rt.core().paint.fast.last_repaint_spliced);
@@ -584,7 +589,7 @@ fn quiet_idle_skip_still_repaints_on_caret_blink_and_in_place_pixels_and_env_cha
     assert_eq!(rt.core().paint_count(), paints_px + 1, "srgb_blend change must repaint");
 
     // Invariant check.
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

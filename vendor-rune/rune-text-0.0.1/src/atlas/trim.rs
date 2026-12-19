@@ -51,25 +51,12 @@ fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
     floor: usize,
 ) {
     let cap = m.len().saturating_mul(2).max(floor);
-    if m.capacity() > cap {
+    if m.capacity() > crate::hash_usable_cap(cap) {
         m.shrink_to(cap);
     }
 }
 
-/// CPU heap residency snapshot for [`Atlas`] mask pages and its [`crate::outline::OutlineStore`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AtlasCpuResidency {
-    /// Total allocated CPU heap capacity across glyph mask pages and outline texels.
-    pub allocated_bytes: u64,
-    /// Bytes actively holding live shelf rows and outline texels (`used_bytes <= allocated_bytes`).
-    pub used_bytes: u64,
-    /// Bytes retained for live glyphs and device-loss recovery.
-    pub pinned_bytes: u64,
-    /// Excess post-eviction capacity immediately reclaimable by [`Atlas::trim_unused`].
-    pub evictable_bytes: u64,
-    /// Number of non-empty CPU backing buffers (mask pages + outline texel buffer).
-    pub allocations: u32,
-}
+pub use rune_paint::atlas::AtlasCpuResidency;
 
 fn page_cpu_residency(
     data: &[u8],
@@ -148,6 +135,81 @@ impl Atlas {
         }
     }
 
+    /// Minimum used rows on `page 0` (`512 × 2048 = 1 MiB` CPU shadow) before an idle,
+    /// low-density page 0 is compacted/reset on `ColdTrim` or `GiveBackUnused`.
+    pub(crate) const PAGE0_RECLAIM_MIN_ROWS: u32 = 512;
+
+    fn page_busy_for_reclaim(&self, page: usize) -> bool {
+        if self.fills.get(page).is_some_and(|q| !q.is_empty()) {
+            return true;
+        }
+        if page == 0 {
+            self.dirty.is_some()
+                || self.sparse.has_pending_work()
+                || self.sparse.external_data
+        } else {
+            self.pages.get(page - 1).is_some_and(|p| {
+                p.dirty.is_some()
+                    || p.sparse.has_pending_work()
+                    || p.sparse.external_data
+            })
+        }
+    }
+
+    /// Reclaims idle overflow pages (`page >= 1`) and sparsely populated idle `page 0` buffers on
+    /// `ColdTrim` (`trim_after_view_close`) and `GiveBackUnused` (`rest`).
+    ///
+    /// - Evicts any `Use::Idle` overflow page (`page >= 1`) with zero dirty rows, pending fills,
+    ///   or external writes, and pops all trailing empty `Use::Idle` overflow pages so their GPU
+    ///   textures and 4 MiB CPU shadows release immediately.
+    /// - Resets `Use::Idle` `page 0` when `used_rows >= 512`, live density is `< 12.5%`, and
+    ///   zero dirty rows, pending fills, or external writes exist.
+    pub(crate) fn reclaim_idle_pages(&mut self) -> bool {
+        let mut reclaimed = false;
+        for p in 1..self.page_count() {
+            let s = self.shelf(p);
+            if s.used == super::shelf::Use::Idle
+                && s.non_empty()
+                && !self.page_busy_for_reclaim(p)
+            {
+                self.evict_page(p);
+                reclaimed = true;
+            }
+        }
+        let mut popped = false;
+        while self.page_count() > 1 {
+            let last = self.page_count() - 1;
+            let s = self.shelf(last);
+            if s.used != super::shelf::Use::Idle
+                || s.non_empty()
+                || self.page_busy_for_reclaim(last)
+            {
+                break;
+            }
+            self.pages.pop();
+            if self.fills.len() > self.page_count() {
+                self.fills.truncate(self.page_count());
+            }
+            popped = true;
+            reclaimed = true;
+        }
+        let used_rows = self.page_used_rows(0);
+        let live = u64::from(self.shelf.live_texels.max(self.shelf.last_active_live_texels()));
+        let area = u64::from(used_rows).saturating_mul(u64::from(ATLAS_SIZE));
+        if self.shelf.used == super::shelf::Use::Idle
+            && self.shelf.non_empty()
+            && used_rows >= Self::PAGE0_RECLAIM_MIN_ROWS
+            && live.saturating_mul(8) < area
+            && !self.page_busy_for_reclaim(0)
+        {
+            self.evict_page(0);
+            reclaimed = true;
+        } else if popped {
+            self.sync_gauge();
+        }
+        reclaimed
+    }
+
     /// Shrinks post-eviction glyph atlas CPU shadow buffers, lookup tables, fill queues, and the
     /// GPU outline texel store using 2× hysteresis without evicting any live glyph, disturbing
     /// externally written pages, or forcing a GPU re-upload.
@@ -158,6 +220,7 @@ impl Atlas {
             self.dirty,
             &mut self.shelf.evicted,
         );
+        self.shelf.trim_unused();
         self.sparse.trim_unused();
         for page in &mut self.pages {
             shrink_page_data(
@@ -166,6 +229,7 @@ impl Atlas {
                 page.dirty,
                 &mut page.shelf.evicted,
             );
+            page.shelf.trim_unused();
             page.sparse.trim_unused();
         }
         shrink_map(&mut self.map, 64);
@@ -186,6 +250,7 @@ impl Atlas {
         if self.fills.capacity() > fills_cap {
             self.fills.shrink_to(fills_cap);
         }
+        self.trim_settled_outlines();
         self.sync_gauge();
         self.outlines.trim_unused();
     }
@@ -237,14 +302,19 @@ impl Atlas {
         self.pages = Vec::new();
         self.clock += 1;
         self.resets += 1;
+        self.missed_this_frame = false;
         self.shelf.reset(self.clock);
         if reset_backing {
             self.backing = AtlasBacking::Cpu;
         }
         self.sparse.clear_and_free();
         self.page0_gen = self.alloc_page_gen();
+        self.page0_rev = 0;
+        self.page0_drained_rev = 0;
         self.map = GlyphMap::default();
-        self.outline_fills = false;
+        self.gpu_only_counts = [0; super::MAX_OVERFLOW_PAGES];
+        self.set_outline_fills(false);
+        self.step_outline_epoch(super::fill::OutlineEpochEvent::Cleared);
         self.fills = Vec::new();
         self.icons = HashMap::new();
         self.sync_gauge();
@@ -260,3 +330,7 @@ impl Atlas {
         self.icons.keys().any(|k| k.icon == key)
     }
 }
+
+#[cfg(test)]
+#[path = "trim_tests.rs"]
+mod tests;

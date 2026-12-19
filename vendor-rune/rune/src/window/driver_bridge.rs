@@ -6,6 +6,7 @@ use std::sync::Arc;
 use winit::window::Window;
 
 use crate::frame::clock::FrameClock;
+use crate::overlay::runtime_hooks::shell_presenters::{FileDialogPresenter, PopupMenuPresenter};
 use crate::runtime::{AppDriver, RuntimeCore};
 use crate::time::Instant;
 
@@ -44,20 +45,32 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| rt.window_focus(app, focused));
     }
 
+    fn keys_lost(&mut self) {
+        self.driver(|rt, app| rt.keys_lost(app));
+    }
+
     fn set_live_visible(&mut self, visible: bool) {
         self.driver(|rt, app| rt.set_live_visible(app, visible));
     }
 
-    fn popup_answer(&mut self, popup: &mut crate::popup_menu::Presenter) -> bool {
+    fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
+        self.driver(|rt, app| rt.set_network_status(app, status))
+    }
+
+    fn popup_answer(&mut self, popup: &mut dyn PopupMenuPresenter) -> bool {
         self.driver(|rt, app| popup.answer_core(rt, app))
     }
 
-    fn popup_open(&mut self, popup: &mut crate::popup_menu::Presenter, window: Option<&Arc<Window>>, paints: bool) -> bool {
+    fn popup_open(&mut self, popup: &mut dyn PopupMenuPresenter, window: Option<&Arc<Window>>, paints: bool) -> bool {
         self.driver(|rt, app| popup.open_core(rt, app, window, paints))
     }
 
-    fn popup_cancel(&mut self, popup: &mut crate::popup_menu::Presenter) {
+    fn popup_cancel(&mut self, popup: &mut dyn PopupMenuPresenter) {
         self.driver(|rt, app| popup.cancel_core(rt, app));
+    }
+
+    fn file_dialog_cancel(&mut self, file_dialog: &mut dyn FileDialogPresenter) {
+        self.driver(|rt, app| file_dialog.cancel_core(rt, app));
     }
 
     fn has_pointer_map(&mut self) -> bool {
@@ -131,7 +144,43 @@ pub(crate) trait DriverBridge {
         suppress_logical: bool,
         commands: crate::edit::KeyCommands,
     ) -> bool {
-        self.driver(|rt, app| crate::input::host_events::keyboard_with_commands(rt, app, event, mods, unhandled, suppress_logical, commands))
+        self.driver(|rt, app| {
+            crate::input::host_events::keyboard_with_commands(
+                rt,
+                app,
+                event,
+                mods,
+                unhandled,
+                suppress_logical,
+                commands,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn keyboard_with_pre_mapped(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        mods: winit::keyboard::ModifiersState,
+        mapped_mods: crate::Mods,
+        pre_mapped_logical: Option<Option<crate::KeyEvent>>,
+        unhandled: Option<crate::runtime::Unhandled>,
+        suppress_logical: bool,
+        commands: crate::edit::KeyCommands,
+    ) -> bool {
+        self.driver(|rt, app| {
+            crate::input::host_events::keyboard_with_pre_mapped(
+                rt,
+                app,
+                event,
+                mods,
+                mapped_mods,
+                pre_mapped_logical,
+                unhandled,
+                suppress_logical,
+                commands,
+            )
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -139,7 +188,7 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| rt.physical_with_fallback(app, event, key))
     }
 
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn physical_with_modifier(&mut self, event: crate::PhysicalInput, key: Option<crate::KeyEvent>, logical_modifier: Option<crate::Modifier>) -> bool {
         self.driver(|rt, app| rt.physical_then_with_modifier(app, event, key, None, None, logical_modifier))
     }

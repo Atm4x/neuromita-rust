@@ -22,13 +22,16 @@ pub(crate) enum ClaimDispatch {
 /// when the compositor lacks the protocol.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn try_claim() -> ClaimDispatch {
+    if !super::has_any_controller() { return ClaimDispatch::Fallback; }
     CONTROLLERS.try_with(|map| {
         let mut map = map.borrow_mut();
         let Some(DisplaySlot::Live(controller)) = map.values_mut().next() else {
             return ClaimDispatch::Fallback;
         };
         controller.dispatch_pending();
-        if controller.state.machine.availability() == Availability::Dead { return ClaimDispatch::Skipped; }
+        if controller.is_dead() || controller.state.machine.availability() == Availability::Dead {
+            return ClaimDispatch::Skipped;
+        }
         let serial = latest_input(controller.display_ptr).map(|c| (c.seat, c.serial));
         let qh = controller.queue.handle();
         let effects = machine::step(&mut controller.state.machine, Event::RequestClaim { serial });
@@ -48,10 +51,12 @@ pub(crate) fn try_claim() -> ClaimDispatch {
 
 /// Hands the text `take_wanted` asked for to the peers (and our own paste) waiting on `source_id`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
 pub(crate) fn provide(source_id: SourceId, text: Option<String>) {
+    if !super::has_any_controller() { return; }
     CONTROLLERS.try_with(|map| {
         for slot in map.borrow_mut().values_mut() {
-            if let DisplaySlot::Live(controller) = slot {
+            if let DisplaySlot::Live(controller) = slot && !controller.is_dead() {
                 let qh = controller.queue.handle();
                 let effects = machine::step(&mut controller.state.machine, Event::Provide { source_id, text: text.clone() });
                 controller.state.apply_effects(effects, &qh, None, None, true);
@@ -66,7 +71,9 @@ pub(crate) fn provide(source_id: SourceId, text: Option<String>) {
 
 /// The lazy source whose text a peer asked for since the last call, if any.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
 pub(crate) fn take_wanted() -> Option<SourceId> {
+    if !super::has_any_controller() { return None; }
     CONTROLLERS.try_with(|map| {
         map.borrow_mut().values_mut().find_map(|slot| match slot {
             DisplaySlot::Live(controller) => controller.state.wanted.take(),

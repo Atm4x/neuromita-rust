@@ -81,7 +81,7 @@ fn still_pixels_node_and_ancestor_are_copied_when_unchanged() {
     assert_eq!(strict.paint_keep_mismatches(), 0);
     for key in ["toolbar", "plain", "tinted", "fitted", "nearest", "wrapped"] {
         let i = idx(&copy, key);
-        assert!(copy.core().paint.keep.recs[i].keep, "{key} should be keepable");
+        assert!(copy.core().paint.keep.recs[i].keep(), "{key} should be keepable");
     }
     // Toolbar + its 6 children (7 nodes) are copied on every spinner frame.
     assert!(
@@ -159,7 +159,7 @@ fn pixels_update_size_change_clear_and_reload_repaint_cleanly() {
         (y * page.width as usize + x) * 4
     };
     let img_page = copy.core().instances.iter().filter(|q| q.params[1] == KIND_IMAGE).nth(1).unwrap().params[0] as usize;
-    assert_eq!(&copy.core().images.pages[img_page].data[slot_off..slot_off + 4], &[0, 255, 0, 255]);
+    assert_eq!(&copy.core().images.pages[img_page].data()[slot_off..slot_off + 4], &[0, 255, 0, 255]);
 
     // Next frame copies the whole panel again.
     step(&mut strict, &mut copy, &mut fresh, "copy resumes after same-size update");
@@ -174,8 +174,8 @@ fn pixels_update_size_change_clear_and_reload_repaint_cleanly() {
     // 3. Clearing to empty: node stops emitting KIND_IMAGE and becomes unkeepable!
     mutable.set(0, 0, Vec::new());
     step(&mut strict, &mut copy, &mut fresh, "cleared to empty");
-    assert!(!copy.core().paint.keep.recs[idx(&copy, "mutable")].keep, "empty pixels must not be keepable");
-    assert!(!copy.core().paint.keep.recs[idx(&copy, "panel")].keep, "ancestor of empty pixels must not be keepable");
+    assert!(!copy.core().paint.keep.recs[idx(&copy, "mutable")].keep(), "empty pixels must not be keepable");
+    assert!(!copy.core().paint.keep.recs[idx(&copy, "panel")].keep(), "ancestor of empty pixels must not be keepable");
 
     // 4. Refilling after empty: must repaint immediately and display again!
     mutable.set(4, 4, [255, 255, 0, 255].repeat(16));
@@ -185,8 +185,8 @@ fn pixels_update_size_change_clear_and_reload_repaint_cleanly() {
         2,
         "refilled pixels must draw again immediately",
     );
-    assert!(copy.core().paint.keep.recs[idx(&copy, "mutable")].keep);
-    assert!(copy.core().paint.keep.recs[idx(&copy, "panel")].keep);
+    assert!(copy.core().paint.keep.recs[idx(&copy, "mutable")].keep());
+    assert!(copy.core().paint.keep.recs[idx(&copy, "panel")].keep());
     step(&mut strict, &mut copy, &mut fresh, "copy resumes after refill");
     assert!(copy.core().paint.keep.last_kept >= 3);
 }
@@ -251,9 +251,9 @@ fn empty_and_animated_pixels_stay_uncopyable_until_still() {
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
     rt.frame(0.05);
-    assert!(!rt.core().paint.keep.recs[idx(&rt, "loading")].keep, "empty loading pixels is unkeepable");
-    assert!(rt.core().paint.keep.recs[idx(&rt, "still")].keep, "still sibling stays keepable");
-    assert!(!rt.core().paint.keep.recs[idx(&rt, "anim")].keep, "animated pixels stays unkeepable");
+    assert!(!rt.core().paint.keep.recs[idx(&rt, "loading")].keep(), "empty loading pixels is unkeepable");
+    assert!(rt.core().paint.keep.recs[idx(&rt, "still")].keep(), "still sibling stays keepable");
+    assert!(!rt.core().paint.keep.recs[idx(&rt, "anim")].keep(), "animated pixels stays unkeepable");
 
     rt.core_mut().paint.keep.force_copy = true;
     #[cfg(not(target_arch = "wasm32"))]
@@ -266,7 +266,7 @@ fn empty_and_animated_pixels_stay_uncopyable_until_still() {
     // Once loading finishes, the image appears and becomes keepable.
     loading.set(4, 4, [200, 100, 50, 255].repeat(16));
     rt.frame(0.016);
-    assert!(rt.core().paint.keep.recs[idx(&rt, "loading")].keep, "loaded pixels becomes keepable");
+    assert!(rt.core().paint.keep.recs[idx(&rt, "loading")].keep(), "loaded pixels becomes keepable");
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
 
@@ -356,7 +356,7 @@ fn scroll_shifted_rows_with_pixels_copy_and_match_fresh() {
             for _ in 0..20 { rt.frame(dt); }
         }
         for key in ["r12", "img12", "wrap12"] {
-            assert!(copy.core().paint.keep.recs[idx(&copy, key)].keep, "scale={scale}: {key} should be keepable");
+            assert!(copy.core().paint.keep.recs[idx(&copy, key)].keep(), "scale={scale}: {key} should be keepable");
         }
         copy.core_mut().paint.keep.force_copy = true;
         let mut max_kept = 0usize;
@@ -526,8 +526,10 @@ fn keep_check_suppresses_pixels_toctou_without_masking_genuine_mismatches() {
     let run_check_expect_clean = |rt: &mut Runtime<State>, label: &str, expect_inst_diff: bool| {
         let o = rt.core().paint.keep.old[panel] as usize;
         let (now, was) = (rt.core().paint.keep.recs[panel], rt.core().paint.keep.prev[o]);
-        let now_imgs = now.images[0] as usize..now.images[1] as usize;
-        let was_imgs = was.images[0] as usize..was.images[1] as usize;
+        let now_ir = now.images(&rt.core().paint.keep.rec_extras);
+        let was_ir = was.images(&rt.core().paint.keep.prev_rec_extras);
+        let now_imgs = now_ir[0] as usize..now_ir[1] as usize;
+        let was_imgs = was_ir[0] as usize..was_ir[1] as usize;
         assert_ne!(
             rt.core().paint.keep.images[now_imgs],
             rt.core().paint.keep.prev_images[was_imgs.clone()],
@@ -538,8 +540,10 @@ fn keep_check_suppresses_pixels_toctou_without_masking_genuine_mismatches() {
             "{label}: expected can_hold to fail after generation moved",
         );
         let bytes = bytemuck::cast_slice::<Instance, u8>;
-        let inst_diff = bytes(&rt.core().instances[now.inst[0] as usize..now.inst[1] as usize])
-            != bytes(&rt.core().paint.keep.instances[was.inst[0] as usize..was.inst[1] as usize]);
+        let now_inst = now.inst(&rt.core().paint.keep.rec_extras);
+        let was_inst = was.inst(&rt.core().paint.keep.prev_rec_extras);
+        let inst_diff = bytes(&rt.core().instances[now_inst[0] as usize..now_inst[1] as usize])
+            != bytes(&rt.core().paint.keep.instances[was_inst[0] as usize..was_inst[1] as usize]);
         assert_eq!(inst_diff, expect_inst_diff, "{label}: unexpected instance diff state");
 
         // Simulate the TOCTOU: `keep_or_paint` accepted `can_hold` before the worker mutated
@@ -581,10 +585,14 @@ fn keep_check_suppresses_pixels_toctou_without_masking_genuine_mismatches() {
 
     // 5. Genuine `held images` mismatch while `can_hold` is STILL true must still fail/panic.
     let o = rt.core().paint.keep.old[panel] as usize;
-    let was_imgs = rt.core().paint.keep.prev[o].images[0] as usize..rt.core().paint.keep.prev[o].images[1] as usize;
+    let was_ir = rt.core().paint.keep.prev[o].images(&rt.core().paint.keep.prev_rec_extras);
+    let was_imgs = was_ir[0] as usize..was_ir[1] as usize;
     assert!(rt.core().paint.keep.prev_images[was_imgs].iter().all(|h| rt.core().images.can_hold(h)));
-    let saved_now_end = rt.core().paint.keep.recs[panel].images[1];
-    rt.core_mut().paint.keep.recs[panel].images[1] -= 1;
+    let saved_now_end = rt.core().paint.keep.recs[panel].images(&rt.core().paint.keep.rec_extras)[1];
+    {
+        let k = &mut rt.core_mut().paint.keep;
+        k.recs[panel].range_mut(&mut k.rec_extras, RANGE_IMAGES).unwrap()[1] -= 1;
+    }
     rt.core_mut().paint.keep.verify[panel] = o as u32;
     rt.core_mut().paint.keep.verify_shift[panel] = None;
     let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -594,12 +602,15 @@ fn keep_check_suppresses_pixels_toctou_without_masking_genuine_mismatches() {
     let msg = err.downcast_ref::<String>().map_or("", String::as_str);
     assert!(msg.contains("held images"), "unexpected panic message: {msg}");
     assert_eq!(rt.paint_keep_mismatches(), 1);
-    rt.core_mut().paint.keep.recs[panel].images[1] = saved_now_end;
+    {
+        let k = &mut rt.core_mut().paint.keep;
+        k.recs[panel].range_mut(&mut k.rec_extras, RANGE_IMAGES).unwrap()[1] = saved_now_end;
+    }
 
     // 6. Genuine `instances` mismatch when fresh paint placed the OLD generation (`held images`
     //    matches), even if a worker bumps `stream` *after* paint finishes, must still report.
     rt.core_mut().paint.keep.allow_check_mismatch = true;
-    let inst_idx = rt.core().paint.keep.recs[panel].inst[0] as usize;
+    let inst_idx = rt.core().paint.keep.recs[panel].inst_start as usize;
     let saved_rect = rt.core().instances[inst_idx].rect;
     rt.core_mut().instances[inst_idx].rect[0] += 1.0;
     stream.set(4, 4, [123, 45, 67, 255].repeat(16));
@@ -613,7 +624,7 @@ fn keep_check_suppresses_pixels_toctou_without_masking_genuine_mismatches() {
     stream.set(4, 4, [90, 80, 70, 255].repeat(16));
     rt.frame(dt);
     let o = rt.core().paint.keep.old[panel] as usize;
-    let hit_idx = rt.core().paint.keep.recs[panel].hits[0] as usize;
+    let hit_idx = rt.core().paint.keep.recs[panel].hits(&rt.core().paint.keep.rec_extras)[0] as usize;
     rt.core_mut().hit.hits[hit_idx].1[0] += 2.0;
     rt.core_mut().paint.keep.verify[panel] = o as u32;
     rt.core_mut().paint.keep.verify_shift[panel] = None;
@@ -680,7 +691,10 @@ fn scroll_shifted_check_suppresses_pixels_toctou_and_keeps_genuine_mismatch() {
     rt.frame(dt);
     let o = rt.core().paint.keep.old[r10] as usize;
     rt.core_mut().paint.keep.allow_check_mismatch = true;
-    rt.core_mut().paint.keep.recs[r10].images[1] -= 1;
+    {
+        let k = &mut rt.core_mut().paint.keep;
+        k.recs[r10].range_mut(&mut k.rec_extras, RANGE_IMAGES).unwrap()[1] -= 1;
+    }
     shift::check_shifted(rt.core_mut(), r10, o, plan);
     assert_eq!(rt.core().paint.keep.verify_mismatches, 1);
 }

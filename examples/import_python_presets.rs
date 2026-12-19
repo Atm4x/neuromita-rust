@@ -1,4 +1,4 @@
-use neuromita::settings::{PythonPresetStage, PythonSchemaDirectoryReview};
+use neuromita::preset_transfer::{PythonPresetStage, PythonSchemaDirectoryReview};
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

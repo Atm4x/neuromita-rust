@@ -169,14 +169,14 @@ fn arm_damage_culled_matches_cull_runs_and_reuses_scratch_capacity() {
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
     rt.frame(0.0);
 
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("cull-scratch-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -847,7 +847,7 @@ fn cached_units_rebuilds_cleanly_on_structural_and_viewport_changes() {
     assert!(scratch.cull_instances(&mut active, &insts, (640, 480), &rects).is_none());
     assert!(scratch.units_key.is_none());
 
-    // 6. Restoring valid balanced instances rebuilds cleanly; >25% dirty blocks also full-rebuilds.
+    // 6. Restoring valid balanced instances rebuilds cleanly; dirty non-layer blocks patch in place.
     insts[135] = Instance::end_layer();
     scratch.cull_instances(&mut active, &insts, (640, 480), &rects).expect("recover");
     assert_eq!(scratch.full_rebuilds, 6);
@@ -857,6 +857,6 @@ fn cached_units_rebuilds_cleanly_on_structural_and_viewport_changes() {
         }
     }
     scratch.cull_instances(&mut active, &insts, (640, 480), &rects).expect("many dirty blocks");
-    assert_eq!(scratch.full_rebuilds, 7);
+    assert_eq!(scratch.full_rebuilds, 6);
     assert_eq!(scratch.units, units(&insts, (640, 480)).unwrap());
 }

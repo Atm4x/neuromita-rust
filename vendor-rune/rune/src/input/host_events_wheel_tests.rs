@@ -39,11 +39,11 @@ fn send_wheel_for_platform(
     is_win_or_linux: bool,
 ) {
     let points = 40.0;
-    let (dx, dy) = crate::runtime::wheel_delta(delta, scale, false, points);
+    let (dx, dy) = crate::runtime::wheel_delta(to_wheel_scroll_delta(delta), scale, false, points);
     let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
-    let ticks = match delta {
-        MouseScrollDelta::LineDelta(_, y) => Some(y),
-        MouseScrollDelta::PixelDelta(_) => None,
+    let (ticks, ticks_x) = match delta {
+        MouseScrollDelta::LineDelta(x, y) => (CompactOptF32::some(y), CompactOptF32::some(x)),
+        MouseScrollDelta::PixelDelta(_) => (CompactOptF32::NONE, CompactOptF32::NONE),
     };
     let notch = line_delta_is_notch(delta, is_macos, is_win_or_linux);
     let _ = wheel_core(
@@ -51,7 +51,7 @@ fn send_wheel_for_platform(
         WheelInput {
             dx,
             dy,
-            ticks,
+            ticks, ticks_x,
             unrouted_dy: None,
             page: false,
             mods: crate::Mods::default(),
@@ -257,11 +257,11 @@ fn macos_host_wheel_path_eases_fractional_lines_and_keeps_trackpad_pixel_deltas_
 #[test]
 fn web_firefox_line_delta_notches_ease_on_wheel_curve_and_pixel_deltas_stay_direct() {
     let send_web = |rt: &mut RuntimeCore, delta: MouseScrollDelta, is_mac: bool| {
-        let (dx, dy) = crate::runtime::wheel_delta(delta, 1.0, false, 40.0);
+        let (dx, dy) = crate::runtime::wheel_delta(to_wheel_scroll_delta(delta), 1.0, false, 40.0);
         let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
         let notch = line_delta_is_notch(delta, is_mac, !is_mac);
         let input = WheelInput {
-            dx, dy, ticks: None, unrouted_dy: None, page: false, mods: crate::Mods::default(),
+            dx, dy, ticks: CompactOptF32::NONE, ticks_x: CompactOptF32::NONE, unrouted_dy: None, page: false, mods: crate::Mods::default(),
             phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: false,
         };
         web_wheel(rt, input, false, false)
@@ -272,7 +272,7 @@ fn web_firefox_line_delta_notches_ease_on_wheel_curve_and_pixel_deltas_stay_dire
     rt.frame(0.0);
     rt.pointer_move(100.0, 100.0);
     let (redraw, used) = send_web(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -3.0), false);
-    assert!(redraw && used.is_none());
+    assert!(redraw && used == Some(true));
     assert!(rt.frame(DT), "Firefox 3-line detent must schedule WheelCurve easing");
     assert_eq!(scroll_offset(&rt, "board").0, 0.0, "ease begins from rest on its first frame");
     assert!(rt.frame(DT));
@@ -454,7 +454,7 @@ fn app_wheel_line_and_glide_apply_to_notches_while_touchpad_and_pinch_keep_defau
     assert_eq!(scroll_offset(&rt, "board"), (114.0, 60.0));
 
     // 5. Off macOS, Ctrl + mouse wheel pinch still zooms by 1.2x (+0.2) per notch regardless of
-    //    wheel_line; on macOS, Ctrl + wheel scrolls instead of synthesizing pinch_wheel (#5231).
+    //    wheel_line; on macOS, Ctrl + LineDelta scrolls instead of synthesizing pinch_wheel.
     let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
     let ctrl_outcome = wheel_from_delta(
         rt.core_mut(),
@@ -473,7 +473,6 @@ fn app_wheel_line_and_glide_apply_to_notches_while_touchpad_and_pinch_keep_defau
         assert_eq!(rt.state.magnified.len(), 1);
         assert!((rt.state.magnified[0] - 0.2).abs() < 1e-4, "expected +0.2 pinch delta, got {:?}", rt.state.magnified);
     }
-
     // 6. With default wheel_glide(true) + wheel_line(60.0), a whole notch eases and lands at 60 pt.
     let mut rt_glide = crate::App::new(crate::AppSpec::new("wheel-glide", (200.0, 200.0), || (), board_view))
         .wheel_line(60.0)
@@ -559,6 +558,9 @@ fn shift_keeps_pixel_delta_vertical_in_on_wheel_and_turns_line_delta() {
         2.0,
         shift,
     );
+    // Advance past WheelLock RUN_IDLE (0.5 s) so the prior touchpad PixelDelta sequence does not
+    // latch DeltaKind::Precise onto the subsequent discrete mouse-wheel LineDelta.
+    rt.frame(1.0);
     // Mouse-wheel LineDelta with Shift still turns horizontal where SHIFT_TURNS_WHEEL is true.
     wheel_from_delta(
         rt.core_mut(),
@@ -624,11 +626,12 @@ fn windows_wheel_metadata_preserves_ticks_unrouted_dy_and_page_across_shift_and_
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, shift, 3);
     // 3. Shift + native horizontal wheel keeps unrouted_dy == None and ticks == Some(0.0).
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(-1.0, 0.0), GesturePhase::Moved, 2.0, shift, 1);
-    rt.frame(0.5); // Fresh wheel run so fractional detent classifies as notch == false.
+    rt.frame(1.0); // Past WheelLock RUN_IDLE (0.5 s) so fractional detent classifies as notch == false.
     // 4. Fractional high-resolution detent under Shift keeps exact ticks and notch == false.
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -0.25), GesturePhase::Moved, 2.0, shift, 3);
     // 5. PixelDelta (trackpad) has ticks == None, unrouted_dy == None, page == false even with Shift.
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -48.0)), GesturePhase::Moved, 2.0, shift, 3);
+    rt.frame(1.0); // Past WheelLock RUN_IDLE (0.5 s) so subsequent notched detents keep notch/ticks.
     // 6. Ctrl + Shift stays vertical (no Shift swap).
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, ctrl_shift, 3);
     // 7. WHEEL_PAGESCROLL (u32::MAX) without Shift uses vertical scroller height (120 * 0.875 = 105 view pt).
@@ -636,7 +639,7 @@ fn windows_wheel_metadata_preserves_ticks_unrouted_dy_and_page_across_shift_and_
     // 8. WHEEL_PAGESCROLL with Shift routes width (300 * 0.875 = 262.5) to dx and height (-105) to unrouted_dy.
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, shift, u32::MAX);
     // 9. Native horizontal LineDelta with identical (-50, 0) stays distinct from Shift-routed vertical and never sets page == true.
-    assert!(!rt.core().resolve_windows_wheel_points(MouseScrollDelta::LineDelta(-1.0, 0.0), u32::MAX, true).2);
+    assert!(!rt.core().resolve_windows_wheel_points(crate::runtime::WheelScrollDelta::Line(-1.0, 0.0), u32::MAX, true).2);
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(-1.0, 0.0), GesturePhase::Moved, 2.0, shift, 3);
     // 10. Explicit wheel_line override disables WHEEL_PAGESCROLL expansion (page == false).
     rt.core_mut().set_wheel_line(Some(60.0));
@@ -647,16 +650,16 @@ fn windows_wheel_metadata_preserves_ticks_unrouted_dy_and_page_across_shift_and_
     assert_eq!(ev.len(), 10);
     let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
 
-    assert!(near(ev[0].dx, 0.0) && near(ev[0].dy, -50.0) && ev[0].ticks == Some(-1.0) && ev[0].unrouted_dy.is_none() && !ev[0].page);
-    assert!(near(ev[1].dx, -50.0) && near(ev[1].dy, 0.0) && ev[1].ticks == Some(-1.0) && ev[1].unrouted_dy.is_some_and(|d| near(d, -50.0)) && !ev[1].page);
-    assert!(near(ev[2].dx, -(50.0 / 3.0)) && near(ev[2].dy, 0.0) && ev[2].ticks == Some(0.0) && ev[2].unrouted_dy.is_none() && !ev[2].page);
-    assert!(near(ev[3].dx, -12.5) && near(ev[3].dy, 0.0) && ev[3].ticks == Some(-0.25) && ev[3].unrouted_dy.is_some_and(|d| near(d, -12.5)) && !ev[3].page && !ev[3].notch);
-    assert!(near(ev[4].dx, 0.0) && near(ev[4].dy, -12.0) && ev[4].ticks.is_none() && ev[4].unrouted_dy.is_none() && !ev[4].page && ev[4].precise);
-    assert!(near(ev[5].dx, 0.0) && near(ev[5].dy, -50.0) && ev[5].ticks == Some(-1.0) && ev[5].unrouted_dy.is_none() && !ev[5].page);
-    assert!(near(ev[6].dx, 0.0) && near(ev[6].dy, -105.0) && ev[6].ticks == Some(-1.0) && ev[6].unrouted_dy.is_none() && ev[6].page);
-    assert!(near(ev[7].dx, -262.5) && near(ev[7].dy, 0.0) && ev[7].ticks == Some(-1.0) && ev[7].unrouted_dy.is_some_and(|d| near(d, -105.0)) && ev[7].page);
-    assert!(near(ev[8].dx, -50.0) && near(ev[8].dy, 0.0) && ev[8].ticks == Some(0.0) && ev[8].unrouted_dy.is_none() && !ev[8].page);
-    assert!(near(ev[9].dx, -30.0) && near(ev[9].dy, 0.0) && ev[9].ticks == Some(-1.0) && ev[9].unrouted_dy.is_some_and(|d| near(d, -30.0)) && !ev[9].page);
+    assert!(near(ev[0].dx, 0.0) && near(ev[0].dy, -50.0) && ev[0].ticks == Some(-1.0) && ev[0].ticks_x == Some(0.0) && ev[0].unrouted_dy.is_none() && !ev[0].page);
+    assert!(near(ev[1].dx, -50.0) && near(ev[1].dy, 0.0) && ev[1].ticks == Some(-1.0) && ev[1].ticks_x == Some(0.0) && ev[1].unrouted_dy.is_some_and(|d| near(d, -50.0)) && !ev[1].page);
+    assert!(near(ev[2].dx, -(50.0 / 3.0)) && near(ev[2].dy, 0.0) && ev[2].ticks == Some(0.0) && ev[2].ticks_x == Some(-1.0) && ev[2].unrouted_dy.is_none() && !ev[2].page);
+    assert!(near(ev[3].dx, -12.5) && near(ev[3].dy, 0.0) && ev[3].ticks == Some(-0.25) && ev[3].ticks_x == Some(0.0) && ev[3].unrouted_dy.is_some_and(|d| near(d, -12.5)) && !ev[3].page && !ev[3].notch);
+    assert!(near(ev[4].dx, 0.0) && near(ev[4].dy, -12.0) && ev[4].ticks.is_none() && ev[4].ticks_x.is_none() && ev[4].unrouted_dy.is_none() && !ev[4].page && ev[4].precise);
+    assert!(near(ev[5].dx, 0.0) && near(ev[5].dy, -50.0) && ev[5].ticks == Some(-1.0) && ev[5].ticks_x == Some(0.0) && ev[5].unrouted_dy.is_none() && !ev[5].page);
+    assert!(near(ev[6].dx, 0.0) && near(ev[6].dy, -105.0) && ev[6].ticks == Some(-1.0) && ev[6].ticks_x == Some(0.0) && ev[6].unrouted_dy.is_none() && ev[6].page);
+    assert!(near(ev[7].dx, -262.5) && near(ev[7].dy, 0.0) && ev[7].ticks == Some(-1.0) && ev[7].ticks_x == Some(0.0) && ev[7].unrouted_dy.is_some_and(|d| near(d, -105.0)) && ev[7].page);
+    assert!(near(ev[8].dx, -50.0) && near(ev[8].dy, 0.0) && ev[8].ticks == Some(0.0) && ev[8].ticks_x == Some(-1.0) && ev[8].unrouted_dy.is_none() && !ev[8].page);
+    assert!(near(ev[9].dx, -30.0) && near(ev[9].dy, 0.0) && ev[9].ticks == Some(-1.0) && ev[9].ticks_x == Some(0.0) && ev[9].unrouted_dy.is_some_and(|d| near(d, -30.0)) && !ev[9].page);
 }
 
 #[test]
@@ -703,33 +706,89 @@ fn wheel_from_delta_and_web_helpers_populate_metadata_with_zoom() {
     let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
 
     if crate::runtime::SHIFT_TURNS_WHEEL {
-        assert!(near(ev[0].dx, -30.0) && near(ev[0].dy, 0.0) && ev[0].ticks == Some(-1.0) && ev[0].unrouted_dy.is_some_and(|d| near(d, -30.0)) && !ev[0].page);
+        assert!(near(ev[0].dx, -30.0) && near(ev[0].dy, 0.0) && ev[0].ticks == Some(-1.0) && ev[0].ticks_x == Some(0.0) && ev[0].unrouted_dy.is_some_and(|d| near(d, -30.0)) && !ev[0].page);
     } else {
-        assert!(near(ev[0].dx, 0.0) && near(ev[0].dy, -30.0) && ev[0].ticks == Some(-1.0) && ev[0].unrouted_dy.is_none() && !ev[0].page);
+        assert!(near(ev[0].dx, 0.0) && near(ev[0].dy, -30.0) && ev[0].ticks == Some(-1.0) && ev[0].ticks_x == Some(0.0) && ev[0].unrouted_dy.is_none() && !ev[0].page);
     }
-    assert!(near(ev[1].dx, -30.0) && near(ev[1].dy, 0.0) && ev[1].ticks == Some(0.0) && ev[1].unrouted_dy.is_none() && !ev[1].page);
+    assert!(near(ev[1].dx, -30.0) && near(ev[1].dy, 0.0) && ev[1].ticks == Some(0.0) && ev[1].ticks_x == Some(-1.0) && ev[1].unrouted_dy.is_none() && !ev[1].page);
 
-    assert!(near(ev[2].dx, 0.0) && near(ev[2].dy, -87.5) && ev[2].ticks == Some(-1.0) && ev[2].unrouted_dy.is_none() && ev[2].page);
-    assert!(near(ev[3].dx, -175.0) && near(ev[3].dy, 0.0) && ev[3].ticks == Some(-1.0) && ev[3].unrouted_dy.is_some_and(|d| near(d, -87.5)) && ev[3].page);
-    assert!(near(ev[4].dx, -175.0) && near(ev[4].dy, 0.0) && ev[4].ticks == Some(0.0) && ev[4].unrouted_dy.is_none() && ev[4].page);
+    assert!(near(ev[2].dx, 0.0) && near(ev[2].dy, -87.5) && ev[2].ticks == Some(-1.0) && ev[2].ticks_x == Some(0.0) && ev[2].unrouted_dy.is_none() && ev[2].page);
+    assert!(near(ev[3].dx, -175.0) && near(ev[3].dy, 0.0) && ev[3].ticks == Some(-1.0) && ev[3].ticks_x == Some(0.0) && ev[3].unrouted_dy.is_some_and(|d| near(d, -87.5)) && ev[3].page);
+    assert!(near(ev[4].dx, -175.0) && near(ev[4].dy, 0.0) && ev[4].ticks == Some(0.0) && ev[4].ticks_x == Some(-1.0) && ev[4].unrouted_dy.is_none() && ev[4].page);
 
-    assert!(near(ev[5].dx, -60.0) && near(ev[5].dy, 0.0) && ev[5].ticks == Some(-3.0) && ev[5].unrouted_dy.is_some_and(|d| near(d, -60.0)) && !ev[5].page && ev[5].notch);
-    assert!(near(ev[6].dx, 0.0) && near(ev[6].dy, -60.0) && ev[6].ticks == Some(-3.0) && ev[6].unrouted_dy.is_none() && !ev[6].page && ev[6].notch);
-    assert!(near(ev[7].dx, -20.0) && near(ev[7].dy, 0.0) && ev[7].ticks.is_none() && ev[7].unrouted_dy.is_some_and(|d| near(d, -20.0)) && !ev[7].page && ev[7].precise);
-    assert!(near(ev[8].dx, -20.0) && near(ev[8].dy, 0.0) && ev[8].ticks.is_none() && ev[8].unrouted_dy.is_none() && !ev[8].page && ev[8].precise);
+    assert!(near(ev[5].dx, -60.0) && near(ev[5].dy, 0.0) && ev[5].ticks == Some(-3.0) && ev[5].ticks_x == Some(0.0) && ev[5].unrouted_dy.is_some_and(|d| near(d, -60.0)) && !ev[5].page && ev[5].notch);
+    assert!(near(ev[6].dx, 0.0) && near(ev[6].dy, -60.0) && ev[6].ticks == Some(-3.0) && ev[6].ticks_x == Some(0.0) && ev[6].unrouted_dy.is_none() && !ev[6].page && ev[6].notch);
+    assert!(near(ev[7].dx, -20.0) && near(ev[7].dy, 0.0) && ev[7].ticks.is_none() && ev[7].ticks_x.is_none() && ev[7].unrouted_dy.is_some_and(|d| near(d, -20.0)) && !ev[7].page && ev[7].precise);
+    assert!(near(ev[8].dx, -20.0) && near(ev[8].dy, 0.0) && ev[8].ticks.is_none() && ev[8].ticks_x.is_none() && ev[8].unrouted_dy.is_none() && !ev[8].page && ev[8].precise);
+}
+
+#[test]
+fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
+    #[derive(Default)]
+    struct S { pinches: Vec<crate::MagnifyEvent> }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().size(200.0, 200.0).hit()
+            .on_magnify(|s: &mut S, ev, _| { s.pinches.push(ev); true })
+    }
+    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(50.0, 50.0);
+
+    // One forward notch zooms in by Chrome's 1.2x step (+0.2), independent of OS scroll lines.
+    wheel(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, 1.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
+    // One backward notch zooms out by 1/1.2x (-1/6) so forward + backward round-trips cleanly.
+    wheel(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
+    // Pixel-precise Ctrl+wheel keeps dy / 200.0 (at scale 2.0, physical 40 -> 20 pt -> 0.1).
+    wheel(rt.core_mut(), MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 40.0)), GesturePhase::Moved, 2.0, ModifiersState::CONTROL);
+    // Horizontal line-delta wheel does not pinch.
+    wheel(rt.core_mut(), MouseScrollDelta::LineDelta(1.0, 0.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
+    let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
+    let pinch_in = |dx, dy, ticks, page, precise, notch| WheelInput { dx, dy, ticks: CompactOptF32::from_option(ticks), ticks_x: CompactOptF32::NONE, unrouted_dy: None, page, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: true };
+    if cfg!(target_os = "macos") {
+        rt.frame(0.0);
+        assert!(rt.state.pinches.is_empty(), "macOS Ctrl+wheel must not synthesize pinch_wheel");
+        for (input, want) in [
+            (pinch_in(0.0, 40.0, Some(1.0), false, false, true), WheelOutcome::Pinched),
+            (pinch_in(0.0, -40.0, Some(-1.0), false, false, true), WheelOutcome::Pinched),
+            (pinch_in(0.0, 20.0, None, false, true, false), WheelOutcome::Pinched),
+            (pinch_in(40.0, 0.0, Some(0.0), false, false, true), WheelOutcome::Scrolled),
+        ] {
+            assert_eq!(wheel_core(rt.core_mut(), input), want);
+        }
+    }
+    // Line-delta Ctrl+wheel is independent of scroll-line pixel distance (e.g. WHEEL_PAGESCROLL or 0 lines).
+    assert_eq!(wheel_core(rt.core_mut(), pinch_in(0.0, 700.0, Some(1.0), true, false, true)), WheelOutcome::Pinched);
+    assert_eq!(wheel_core(rt.core_mut(), pinch_in(0.0, 0.0, Some(1.0), false, false, true)), WheelOutcome::Pinched);
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.pinches.len(), 5);
+    let (fwd, back, px, page, zero_lines) = (
+        rt.state.pinches[0],
+        rt.state.pinches[1],
+        rt.state.pinches[2],
+        rt.state.pinches[3],
+        rt.state.pinches[4],
+    );
+    assert!(fwd.wheel && back.wheel && px.wheel && page.wheel && zero_lines.wheel);
+    assert_eq!((fwd.ticks, back.ticks, px.ticks, page.ticks, zero_lines.ticks), (Some(1.0), Some(-1.0), None, Some(1.0), Some(1.0)));
+    assert!((fwd.delta - 0.2).abs() < 1e-5, "forward notch delta should be +0.2, got {}", fwd.delta);
+    assert!(((1.0 + fwd.delta) * (1.0 + back.delta) - 1.0).abs() < 1e-5, "forward + backward must round-trip: fwd={}, back={}", fwd.delta, back.delta);
+    assert!((px.delta - 0.1).abs() < 1e-5, "PixelDelta keeps dy / 200.0, got {}", px.delta);
+    assert!((page.delta - 0.2).abs() < 1e-5, "page-scroll dy does not inflate Ctrl+wheel zoom, got {}", page.delta);
+    assert!((zero_lines.delta - 0.2).abs() < 1e-5, "zero scroll lines still zooms by 1.2x per tick, got {}", zero_lines.delta);
 }
 
 #[test]
 fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify() {
     #[derive(Default)]
     struct S {
-        magnified: Vec<(f32, bool)>,
+        magnified: Vec<(f32, bool, Option<f32>)>,
     }
     fn view(_: &S, _: &mut Cx<S>) -> El {
         col()
             .size(200.0, 200.0)
             .on_magnify(|s: &mut S, ev, _| {
-                s.magnified.push((ev.delta, ev.wheel));
+                s.magnified.push((ev.delta, ev.wheel, ev.ticks));
                 true
             })
             .child(
@@ -738,7 +797,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
                     .size(200.0, 200.0)
                     .scroll_xy()
                     .child(el().size(2000.0, 2000.0).on_magnify(|s: &mut S, ev, _| {
-                        s.magnified.push((ev.delta, ev.wheel));
+                        s.magnified.push((ev.delta, ev.wheel, ev.ticks));
                         true
                     })),
             )
@@ -789,7 +848,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
             WheelInput {
                 dx: 0.0,
                 dy: -60.0,
-                ticks: Some(-1.0),
+                ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0),
                 unrouted_dy: None,
                 page: false,
                 mods: ctrl_alt,
@@ -807,7 +866,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
         WheelOutcome::Scrolled,
     );
     let web_ctrl_alt = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, ctrl_alt, true, 60.0);
-    assert_eq!(web_wheel(rt.core_mut(), web_ctrl_alt, false, false), (true, None));
+    assert_eq!(web_wheel(rt.core_mut(), web_ctrl_alt, false, false), (true, Some(true)));
     rt.frame(DT);
     assert!(rt.state.magnified.is_empty(), "Ctrl+Option+wheel must never fire on_magnify");
     assert_eq!(scroll_offset(&rt, "board"), (312.0, 0.0));
@@ -819,7 +878,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
             WheelInput {
                 dx: 0.0,
                 dy: -60.0,
-                ticks: Some(-1.0),
+                ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0),
                 unrouted_dy: None,
                 page: false,
                 mods: ctrl,
@@ -838,16 +897,18 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
 
     // 4. Plain Ctrl+wheel (without Option) triggers on_magnify on non-macOS hosts and pinch-enabled
     //    paths (wheel_core with pinch: true, wheel_precise_step, web_wheel), and scrolls on macOS.
-    let native_ctrl = wheel_from_delta(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, 1.0), GesturePhase::Moved, 2.0, ctrl);
-    rt.frame(0.0);
+    let native_ctrl_line = wheel_from_delta(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, 1.0), GesturePhase::Moved, 2.0, ctrl);
+    let native_ctrl_px = wheel_from_delta(rt.core_mut(), MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 48.0)), GesturePhase::Moved, 2.0, ctrl);
+    rt.frame(DT);
     if cfg!(target_os = "macos") {
-        assert_eq!(native_ctrl, WheelOutcome::Scrolled);
+        assert_eq!((native_ctrl_line, native_ctrl_px), (WheelOutcome::Scrolled, WheelOutcome::Scrolled));
         assert!(rt.state.magnified.is_empty());
-        assert_eq!(scroll_offset(&rt, "board"), (312.0, 0.0));
+        assert_eq!(scroll_offset(&rt, "board"), (288.0, 0.0));
     } else {
-        assert_eq!(native_ctrl, WheelOutcome::Pinched);
-        assert_eq!(rt.state.magnified.len(), 1);
-        assert!((rt.state.magnified[0].0 - 0.2).abs() < 1e-4 && rt.state.magnified[0].1);
+        assert_eq!((native_ctrl_line, native_ctrl_px), (WheelOutcome::Pinched, WheelOutcome::Pinched));
+        assert_eq!(rt.state.magnified.len(), 2);
+        assert!((rt.state.magnified[0].0 - 0.2).abs() < 1e-4 && rt.state.magnified[0].1 && rt.state.magnified[0].2 == Some(1.0));
+        assert!((rt.state.magnified[1].0 - 0.12).abs() < 1e-4 && rt.state.magnified[1].1 && rt.state.magnified[1].2.is_none());
         assert_eq!(scroll_offset(&rt, "board"), (372.0, 0.0));
     }
 
@@ -859,7 +920,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
             WheelInput {
                 dx: 0.0,
                 dy: 60.0,
-                ticks: Some(1.0),
+                ticks: CompactOptF32::some(1.0), ticks_x: CompactOptF32::some(0.0),
                 unrouted_dy: None,
                 page: false,
                 mods: ctrl,
@@ -881,7 +942,8 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
     rt.frame(0.0);
     assert_eq!(scroll_offset(&rt, "board"), offset_before_pinch);
     assert_eq!(rt.state.magnified.len(), 3);
-    assert!(rt.state.magnified.iter().all(|&(d, w)| d > 0.0 && w));
+    assert!(rt.state.magnified.iter().all(|&(d, w, _)| d > 0.0 && w));
+    assert_eq!([rt.state.magnified[0].2, rt.state.magnified[1].2, rt.state.magnified[2].2], [Some(1.0), None, Some(1.0)]);
 
     // 5. True trackpad pinch (PinchGesture -> magnify) still triggers on_magnify even with Option
     //    or Ctrl+Option held.
@@ -894,7 +956,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
         rt.frame(0.0);
     }
     assert_eq!(rt.state.magnified.len(), 6);
-    assert!(rt.state.magnified.iter().all(|&(_, w)| !w));
+    assert!(rt.state.magnified.iter().all(|&(_, w, t)| !w && t.is_none()));
     assert!((rt.state.magnified[1].0 - 0.15).abs() < 1e-5);
     assert!((rt.state.magnified[4].0 - 0.15).abs() < 1e-5);
 }

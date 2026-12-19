@@ -37,7 +37,7 @@ pub(crate) fn read_variables_snapshot(
     character: CharacterId,
 ) -> Result<CharacterVariablesSnapshot, TimelineError> {
     let (selection, anchor, world) = timeline.selected_world_snapshot()?;
-    let values = super::projection::character_variables_at(&world, character)?;
+    let values = crate::timeline::character_projection::character_variables_at(&world, character)?;
     let context_epoch = timeline.admission(character, selection)?.context_epoch;
     Ok(CharacterVariablesSnapshot {
         character,
@@ -58,7 +58,7 @@ pub(crate) fn edit_variables_snapshot(
         return Err(TimelineError::ConcurrentWrite);
     }
     if !incoming.is_empty() {
-        super::projection::validate_character_variables(incoming)
+        crate::timeline::character_projection::validate_character_variables(incoming)
             .map_err(TimelineError::Invalid)?;
     }
     let current = read_variables_snapshot(timeline, character)?;
@@ -82,7 +82,7 @@ pub(crate) fn edit_variables_snapshot(
         }
     }
     if !merged.is_empty() {
-        super::projection::validate_character_variables(&merged).map_err(TimelineError::Invalid)?;
+        crate::timeline::character_projection::validate_character_variables(&merged).map_err(TimelineError::Invalid)?;
     }
     if !added.is_empty() {
         timeline.append_character_variable_changes(

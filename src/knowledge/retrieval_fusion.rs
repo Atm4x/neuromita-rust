@@ -44,20 +44,7 @@ pub struct RetrievalBucket {
     pub hits: Vec<RetrievalHit>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FusionMode {
-    Union,
-    VectorOnly,
-    Intersect {
-        min_methods: usize,
-        require_vector: bool,
-    },
-    TwoStage,
-    Rrf {
-        k: usize,
-    },
-}
+pub use crate::retrieval_contract::FusionMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FusionConfig {

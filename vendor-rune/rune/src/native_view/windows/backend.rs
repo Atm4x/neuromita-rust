@@ -4,32 +4,33 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroIsize;
 use std::ptr;
 use std::rc::{Rc, Weak};
 
-use windows_sys::Win32::Foundation::{HMODULE, HWND};
-use windows_sys::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, DeleteObject, HGDIOBJ, SetWindowRgn,
+use rune_win32::Win32::Foundation::{HMODULE, HWND};
+use rune_win32::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HGDIOBJ, RGN_DIFF, RGN_ERROR,
+    SetWindowRgn,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GW_CHILD, GWL_EXSTYLE, GetParent, GetWindow,
     GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
     SWP_NOZORDER, SetParent, SetWindowPos, ShowWindow, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     WS_EX_NOPARENTNOTIFY, WS_EX_TRANSPARENT, WS_VISIBLE,
 };
-use winit::raw_window_handle::{HandleError, RawWindowHandle, Win32WindowHandle, WindowHandle};
+use winit::raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle};
 
 use crate::platform::win32::is_live_hwnd;
 
 use super::super::NativeViewId;
 use super::super::focus::{FocusDir, FocusInbox};
 use super::focus::{enter_container, is_hwnd_inside};
-use super::plan::{RoundRegionSpec, SlotDiff, WinAppliedState, inert_ex_style};
+use super::plan::{RoundRegionSpec, SlotDiff, WinAppliedState, WinClipRegion, inert_ex_style};
 use super::wndproc::{
     CLIP_CLASS, CONTAINER_CLASS, ParkingWindow, SlotWndState, ensure_classes, get_window_long_ptr,
     register_hwnd, resize_direct_children, set_window_long_ptr, unregister_hwnd,
@@ -64,7 +65,11 @@ pub(crate) struct Backend {
     clip_hwnd: HWND,
     container_hwnd: HWND,
     attached_parent: Cell<Option<HWND>>,
+    dcomp_visual: Cell<*mut std::ffi::c_void>,
+    dcomp_device: Cell<*mut std::ffi::c_void>,
+    dcomp_gen: Cell<u64>,
     last_region: Cell<Option<RoundRegionSpec>>,
+    last_clip_region: RefCell<Option<WinClipRegion>>,
     state: Rc<SlotWndState>,
     // Declared last so `clip_hwnd` is destroyed in `Drop::drop` before the parking window drops.
     parking: Option<Rc<ParkingWindow>>,
@@ -139,7 +144,11 @@ impl Backend {
             clip_hwnd,
             container_hwnd,
             attached_parent: Cell::new(None),
+            dcomp_visual: Cell::new(ptr::null_mut()),
+            dcomp_device: Cell::new(ptr::null_mut()),
+            dcomp_gen: Cell::new(0),
             last_region: Cell::new(None),
+            last_clip_region: RefCell::new(None),
             state,
             parking: Some(parking),
         }
@@ -155,7 +164,11 @@ impl Backend {
             clip_hwnd: ptr::null_mut(),
             container_hwnd: ptr::null_mut(),
             attached_parent: Cell::new(None),
+            dcomp_visual: Cell::new(ptr::null_mut()),
+            dcomp_device: Cell::new(ptr::null_mut()),
+            dcomp_gen: Cell::new(0),
             last_region: Cell::new(None),
+            last_clip_region: RefCell::new(None),
             state,
             parking: None,
         }
@@ -172,10 +185,76 @@ impl Backend {
     }
 
     pub(crate) fn in_window(&self) -> bool {
+        if current_thread_id() != self.owner_thread {
+            return false;
+        }
+        if self.dcomp_gen.get() != 0 && !self.dcomp_visual.get().is_null() {
+            return true;
+        }
         if !self.is_backed() {
             return false;
         }
         self.attached_parent.get().is_some_and(|parent| self.is_in_parent(parent))
+    }
+
+    #[inline]
+    pub(crate) fn dcomp_visual(&self) -> Option<*mut std::ffi::c_void> {
+        if current_thread_id() != self.owner_thread || self.dcomp_gen.get() == 0 {
+            return None;
+        }
+        let ptr = self.dcomp_visual.get();
+        (!ptr.is_null()).then_some(ptr)
+    }
+
+    #[inline]
+    pub(crate) fn dcomp_device(&self) -> Option<*mut std::ffi::c_void> {
+        if current_thread_id() != self.owner_thread || self.dcomp_gen.get() == 0 {
+            return None;
+        }
+        let ptr = self.dcomp_device.get();
+        (!ptr.is_null()).then_some(ptr)
+    }
+
+    #[inline]
+    pub(crate) fn dcomp_generation(&self) -> u64 {
+        if current_thread_id() != self.owner_thread {
+            return 0;
+        }
+        self.dcomp_gen.get()
+    }
+
+    pub(super) fn set_dcomp_binding(
+        &self,
+        visual: *mut std::ffi::c_void,
+        device: *mut std::ffi::c_void,
+        generation: u64,
+    ) -> bool {
+        if current_thread_id() != self.owner_thread
+            || visual.is_null()
+            || device.is_null()
+            || generation == 0
+        {
+            self.clear_dcomp_binding();
+            return false;
+        }
+        self.dcomp_visual.set(visual);
+        self.dcomp_device.set(device);
+        self.dcomp_gen.set(generation);
+        true
+    }
+
+    pub(super) fn clear_dcomp_binding(&self) {
+        self.dcomp_visual.set(ptr::null_mut());
+        self.dcomp_device.set(ptr::null_mut());
+        self.dcomp_gen.set(0);
+    }
+
+    /// Clears the DirectComposition binding only if its current generation equals `expected_gen`,
+    /// so tearing down an old window's host never wipes a newer binding after reparenting.
+    pub(super) fn clear_dcomp_binding_if_gen(&self, expected_gen: u64) {
+        if expected_gen != 0 && self.dcomp_gen.get() == expected_gen {
+            self.clear_dcomp_binding();
+        }
     }
 
     pub(crate) fn has_subviews(&self) -> bool {
@@ -184,6 +263,11 @@ impl Backend {
         }
         // SAFETY: `container_hwnd` is a live thread-owned window verified by `is_backed()`.
         unsafe { !GetWindow(self.container_hwnd, GW_CHILD).is_null() }
+    }
+
+    #[inline]
+    pub(crate) fn supports_tab_focus(&self) -> bool {
+        true
     }
 
     pub(crate) fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
@@ -198,6 +282,16 @@ impl Backend {
         // verified both liveness and thread ownership); `WindowHandle` borrows `&self`, and
         // `alive` is cleared before teardown.
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
+    }
+
+    pub(crate) fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        if !self.is_backed() {
+            return Err(HandleError::Unavailable);
+        }
+        let raw = RawDisplayHandle::Windows(WindowsDisplayHandle::new());
+        // SAFETY: `WindowsDisplayHandle` carries no raw pointer and `is_backed()` verified thread
+        // ownership and window liveness; `DisplayHandle` borrows `&self`.
+        Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
 
     pub(super) fn set_inbox(&self, inbox: Weak<FocusInbox>) {
@@ -288,8 +382,12 @@ impl Backend {
 
     /// Applies `inert` hit-test/input gating, inner container placement, child resizing, and
     /// rounded-corner `HRGN` (`SetWindowRgn`) for `next`. Outer `clip_hwnd` positioning, show,
-    /// and Z-order are applied atomically in `NativeViews::sync` via `DeferWindowPos`.
-    pub(super) fn apply_inner_and_style(&self, prev: Option<WinAppliedState>, next: WinAppliedState) {
+    /// occlusion region, and Z-order are coordinated in `NativeViews::sync`.
+    pub(super) fn apply_inner_and_style(
+        &self,
+        prev: Option<&WinAppliedState>,
+        next: &WinAppliedState,
+    ) {
         if !self.is_backed() {
             return;
         }
@@ -361,6 +459,79 @@ impl Backend {
         }
     }
 
+    /// Whether `clip_hwnd`'s last successfully applied occlusion region matches `spec`.
+    pub(super) fn clip_region_matches(&self, spec: Option<&WinClipRegion>) -> bool {
+        self.last_clip_region.borrow().as_ref() == spec
+    }
+
+    /// Applies or clears the non-modal occlusion cutout `HRGN` on `clip_hwnd` (`SetWindowRgn`),
+    /// subtracting each occluding overlay with `CombineRgn(..., RGN_DIFF)` so both painting and
+    /// mouse hit-testing pass through the cutout to Rune's parent window.
+    ///
+    /// On any GDI allocation or combination failure, cleans up temporary regions and leaves
+    /// `last_clip_region` unchanged so an incomplete region is never installed or cached.
+    pub(super) fn apply_clip_region(&self, spec: Option<&WinClipRegion>, redraw: bool) {
+        if !self.is_backed() {
+            return;
+        }
+        if self.last_clip_region.borrow().as_ref() == spec {
+            return;
+        }
+        let redraw_flag = i32::from(redraw);
+        match spec {
+            Some(r) => {
+                // SAFETY: allocates GDI `HRGN`s in `clip_hwnd`-local physical pixels and subtracts
+                // each occluder via `CombineRgn(..., RGN_DIFF)`. Temporary hole regions are always
+                // freed with `DeleteObject`; on any allocation or combine error we free `base` and
+                // bail out without updating `last_clip_region`. Windows assumes ownership of `base`
+                // on `SetWindowRgn` success (`!= 0`), and we delete `base` on failure (`0`).
+                unsafe {
+                    let base = CreateRectRgn(0, 0, r.width, r.height);
+                    if base.is_null() {
+                        return;
+                    }
+                    for c in &r.cutouts {
+                        let hole = if c.ellipse > 0 {
+                            CreateRoundRectRgn(
+                                c.left,
+                                c.top,
+                                c.right.saturating_add(1),
+                                c.bottom.saturating_add(1),
+                                c.ellipse,
+                                c.ellipse,
+                            )
+                        } else {
+                            CreateRectRgn(c.left, c.top, c.right, c.bottom)
+                        };
+                        if hole.is_null() {
+                            DeleteObject(base as HGDIOBJ);
+                            return;
+                        }
+                        let res = CombineRgn(base, base, hole, RGN_DIFF);
+                        DeleteObject(hole as HGDIOBJ);
+                        if res == RGN_ERROR {
+                            DeleteObject(base as HGDIOBJ);
+                            return;
+                        }
+                    }
+                    if SetWindowRgn(self.clip_hwnd, base, redraw_flag) == 0 {
+                        DeleteObject(base as HGDIOBJ);
+                    } else {
+                        *self.last_clip_region.borrow_mut() = Some(r.clone());
+                    }
+                }
+            }
+            None => {
+                // SAFETY: passing null `HRGN` resets `clip_hwnd` back to its full rectangular
+                // region; Windows frees any previously owned region automatically.
+                let ok = unsafe { SetWindowRgn(self.clip_hwnd, ptr::null_mut(), redraw_flag) != 0 };
+                if ok {
+                    *self.last_clip_region.borrow_mut() = None;
+                }
+            }
+        }
+    }
+
     pub(super) fn enter_in_window(&self, parent: HWND, dir: FocusDir) -> bool {
         if !self.is_backed() || !self.state.hit_enabled.get() || !self.is_in_parent(parent) {
             return false;
@@ -386,7 +557,7 @@ impl Backend {
             return false;
         }
         // SAFETY: `GetFocus` queries the current thread's focused `HWND`.
-        let focused = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        let focused = unsafe { rune_win32::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
         is_hwnd_inside(focused, self.clip_hwnd, true)
     }
 }
@@ -396,6 +567,7 @@ impl Drop for Backend {
         self.alive.set(false);
         *self.state.inbox.borrow_mut() = None;
         self.attached_parent.set(None);
+        self.clear_dcomp_binding();
         if current_thread_id() == self.owner_thread {
             if self.state.clip_alive.get() && is_live_hwnd(self.clip_hwnd) {
                 // SAFETY: `clip_alive` confirms `clip_hwnd` has not received `WM_NCDESTROY`

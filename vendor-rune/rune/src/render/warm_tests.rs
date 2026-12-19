@@ -12,11 +12,11 @@ mod lost {
         let _prewarm = crate::render::lock_prewarm_for_test();
         discard();
         let gpu = Gpu::test_noop();
-        let renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+        let renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
         assert!(!gpu.is_lost());
         gpu.device.destroy();
         // wgpu loses a destroyed device once its queues drain, when the device next maintains itself.
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
         assert!(gpu.is_lost(), "the device's lost callback marks it");
         park(gpu, renderer, PARKED);
         assert!(take().is_none(), "a lost device waits for no surface");
@@ -31,37 +31,41 @@ mod warm_renderer {
     fn warm_renderer_transfers_across_threads_and_rejects_surfaces() {
         let Some(gpu) = Gpu::test_headless_or_noop() else { return };
         let device = gpu.device.clone();
-        let warm = std::thread::spawn(move || Renderer::new_warm(&device, wgpu::TextureFormat::Bgra8Unorm))
+        let warm = std::thread::spawn(move || Renderer::new_warm(&device, rune_gpu::TextureFormat::Bgra8Unorm))
             .join()
             .expect("warm thread");
         let renderer = Renderer::from_warm(warm);
-        assert_eq!(renderer.format(), wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(renderer.format(), rune_gpu::TextureFormat::Bgra8Unorm);
 
         #[cfg(not(target_os = "macos"))]
         {
             let warm = renderer.into_warm().expect("new renderer has no native surface renderer");
-            let mut renderer = std::thread::spawn(move || Renderer::from_warm(warm))
-                .join()
-                .expect("attach thread");
-            let draw = crate::native_surface::SurfaceDraw {
-                surface: crate::native_surface::NativeSurface::new(),
-                fit: crate::native_surface::SurfaceFit::Fill,
-                place: crate::native_surface::SurfacePlace::CENTRED,
-                filter: crate::native_surface::ImageFilter::Linear,
-                before_instance: 0,
-                rect: [0.0, 0.0, 16.0, 16.0],
-                radii: [0.0; 4],
-                clip: crate::render::NO_CLIP,
-                fade: [0; 4],
-                opacity: 1.0,
-            };
-            renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[draw], (16, 16));
-            assert!(renderer.into_warm().is_none(), "renderer with native surfaces must not convert to WarmRenderer");
-
-            let mut direct = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
-            let surface = crate::native_surface::NativeSurface::new();
-            assert!(direct.surface_texture(&gpu.device, &gpu.queue, &surface).unwrap().is_none());
-            assert!(direct.into_warm().is_none(), "renderer with surface_importer must not convert to WarmRenderer");
+            #[cfg_attr(not(feature = "media"), allow(unused_mut))]
+            let mut renderer = std::thread::spawn(move || Renderer::from_warm(warm)).join().expect("attach thread");
+            #[cfg(feature = "media")]
+            {
+                use crate::native_surface::{ByteFrame, ColorInfo, Format, ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace};
+                let surface = NativeSurface::new();
+                let draw = SurfaceDraw {
+                    surface: surface.clone(), fit: SurfaceFit::Fill, place: SurfacePlace::CENTRED,
+                    filter: ImageFilter::Linear, before_instance: 0, rect: [0.0, 0.0, 16.0, 16.0],
+                    radii: [0.0; 4], clip: crate::render::NO_CLIP, fade: [0; 4], opacity: 1.0,
+                };
+                renderer.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 16));
+                surface
+                    .push_bytes(
+                        ByteFrame::new(1, 1, Format::Bgra, ColorInfo::default(), [vec![255; 4], Vec::new()]),
+                        1,
+                    )
+                    .unwrap();
+                renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[draw], (16, 16));
+                assert!(renderer.into_warm().is_none(), "renderer with native surfaces must not convert to WarmRenderer");
+                let mut direct = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
+                assert!(direct.surface_texture(&gpu.device, &gpu.queue, &NativeSurface::new()).unwrap().is_none());
+                assert!(direct.into_warm().is_none(), "renderer with surface_importer must not convert to WarmRenderer");
+            }
+            #[cfg(not(feature = "media"))]
+            assert!(renderer.into_warm().is_some(), "renderer without media stays convertible to WarmRenderer");
         }
     }
 }
@@ -923,5 +927,51 @@ mod shutdown_machine {
         );
         assert_eq!(slot.take(), Some(55));
         assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
+    }
+
+    /// A worker panic inside `make()` must transition `Running -> NotStarted` and wake `take()`
+    /// cleanly without deadlocking, and `start_warm_outcome` preserves `NoHardwareAdapter`.
+    #[test]
+    fn worker_panic_unwinds_cleanly_and_start_warm_outcome_preserves_no_hardware_adapter() {
+        let t0 = crate::time::now();
+        let (_clock, slot) = watched_slot::<u32>(t0);
+        let started = Signal::new();
+        let started_w = Arc::clone(&started);
+        WarmSlot::start_warm_outcome(Arc::clone(&slot), Duration::from_secs(30), true, move || {
+            started_w.fire();
+            panic!("simulated driver panic during prewarm");
+        });
+        started.wait();
+        assert_eq!(slot.take(), None, "take() must wake and return None after worker panic");
+        assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
+        assert!(matches!(slot.state(), State::NotStarted { draining: 0 }));
+
+        // Hardware-only prewarm reporting NoHardwareAdapter leaves slot clean for software retry.
+        let (_clock2, slot2) = watched_slot::<u32>(t0);
+        let done_hw = Signal::new();
+        let done_hw_w = Arc::clone(&done_hw);
+        let hw_outcome = Arc::new(std::sync::Mutex::new(None));
+        let hw_outcome_w = Arc::clone(&hw_outcome);
+        WarmSlot::start_warm_outcome(Arc::clone(&slot2), Duration::from_secs(30), true, || {
+            crate::render::warm_machine::BuildOutcome::NoHardwareAdapter
+        });
+        WarmSlot::warm_then_checked(
+            Arc::clone(&slot2),
+            Duration::from_secs(30),
+            true,
+            || crate::render::warm_machine::BuildOutcome::NoHardwareAdapter,
+            Some,
+            move |outcome| {
+                *hw_outcome_w.lock().unwrap() = Some(outcome);
+                done_hw_w.fire();
+            },
+        )
+        .expect("spawn hardware_only warm_then_checked");
+        done_hw.wait();
+        assert_eq!(
+            *hw_outcome.lock().unwrap(),
+            Some(crate::render::warm_machine::WarmOutcome::NoHardwareAdapter),
+        );
+        assert_eq!(slot2.wait_until_zero_workers(Duration::from_secs(10)), 0);
     }
 }

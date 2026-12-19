@@ -83,10 +83,6 @@ impl InstalledWorkerResource {
         }
     }
 
-    pub fn recorded_packages(root: &Path) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
-        store::active_packages(root)
-    }
-
     pub fn models_for_package(root: &Path, package: &WorkerPackage) -> Result<Vec<Self>, NativeHttpsError> {
         if !store::installed(root, package)? { return Ok(Vec::new()); }
         let worker = package.worker_dir(root)?;
@@ -232,7 +228,7 @@ mod tests {
             let json = fs::read_to_string(store::model_directory(&dir, id).unwrap().join("resource.json")).unwrap();
             assert!(!json.contains("archive_sha256") && !json.contains("package_id"));
         }
-        assert_eq!(InstalledWorkerResource::recorded_packages(root).unwrap(), vec![package.clone()]);
+        assert_eq!(store::active_packages(root).unwrap(), vec![package.clone()]);
         assert_eq!(InstalledWorkerResource::services_for_package(root, &package).unwrap().len(), 2);
     }
 }

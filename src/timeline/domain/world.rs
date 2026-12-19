@@ -70,6 +70,10 @@ impl CharacterWorldProjection {
         }
     }
 
+    pub fn count(&self) -> usize {
+        self.events.len()
+    }
+
     pub fn events(&self) -> Vec<ProjectedWorldEvent> {
         self.events.clone()
     }

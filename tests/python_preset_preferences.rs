@@ -1,4 +1,4 @@
-use neuromita::settings::{PythonPresetStage, PythonPresetStageError};
+use neuromita::preset_transfer::{PythonPresetStage, PythonPresetStageError};
 use serde_json::{Value, json};
 
 fn inputs() -> (Vec<u8>, Vec<u8>) {
@@ -178,7 +178,7 @@ fn repeated_review_attachment_fails_explicitly_without_publishing() {
 
 #[test]
 fn offline_two_file_activation_does_not_apply_reviewed_selection_or_order() {
-    use neuromita::settings::PresetActivation;
+    use neuromita::preset_transfer::PresetActivation;
 
     let root = std::env::temp_dir().join(format!("neuromita-pref-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
@@ -219,7 +219,7 @@ fn python_order_is_persisted_in_canonical_catalog_and_survives_offline_activatio
     use neuromita::generation::{
         EnvironmentPresetCredentials, JsonPresetRepository, PresetCatalog, PresetId,
     };
-    use neuromita::settings::PresetActivation;
+    use neuromita::preset_transfer::PresetActivation;
     use std::{collections::BTreeMap, sync::Arc};
     let (presets, templates) = inputs();
     let staged = PythonPresetStage::prepare(&presets, &templates).unwrap();

@@ -37,8 +37,9 @@ fn assert_rgba_near(actual: [u8; 4], expected: [u8; 4], tol: u8, label: &str) {
 
 #[test]
 fn size_invariants_preserved() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain strictly 192 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 192, "Node must remain strictly 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<MaskUniforms>(), 160, "MaskUniforms ABI must remain 160 bytes");
 }
@@ -145,7 +146,7 @@ fn stop_normalization_clamping_hard_stops_and_eval_alpha() {
         ],
     );
     let mask = e.vis.mask.as_deref().expect("normalized mask");
-    assert_eq!(mask.stops, vec![(0.0, 1.0), (0.5, 1.0), (0.5, 0.25), (0.75, 0.0), (1.0, 0.0)]);
+    assert_eq!(&*mask.stops, &[(0.0, 1.0), (0.5, 1.0), (0.5, 0.25), (0.75, 0.0), (1.0, 0.0)][..]);
 
     // Cap at MAX_MASK_STOPS (16).
     let many: Vec<(f32, f32)> = (0..24).map(|k| (k as f32 / 23.0, (k % 2) as f32)).collect();
@@ -155,8 +156,8 @@ fn stop_normalization_clamping_hard_stops_and_eval_alpha() {
     // Edge fade helpers (non-overlapping and overlapping).
     let fx = el().mask_fade_x(0.1, 0.2);
     assert_eq!(
-        fx.vis.mask.as_deref().unwrap().stops,
-        vec![(0.0, 0.0), (0.1, 1.0), (0.8, 1.0), (1.0, 0.0)],
+        &*fx.vis.mask.as_deref().unwrap().stops,
+        &[(0.0, 0.0), (0.1, 1.0), (0.8, 1.0), (1.0, 0.0)][..],
     );
     let fx_overlap = el().mask_fade_x(0.75, 0.75);
     let ov = &fx_overlap.vis.mask.as_deref().unwrap().stops;
@@ -342,12 +343,11 @@ fn scaled_subtree_capture_translates_mask_box_and_hash() {
 #[test]
 fn mask_layer_wgsl_validates_in_naga() {
     let src = source();
-    let module = naga::front::wgsl::parse_str(&src).expect("parse mask_layer WGSL");
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    );
-    validator.validate(&module).expect("validate mask_layer WGSL");
+    rune_wgsl::parse_and_validate_with_caps(
+        &src,
+        rune_wgsl::WgslCapabilities::empty(),
+    )
+    .expect("validate mask_layer WGSL");
 }
 
 #[test]

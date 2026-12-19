@@ -1,6 +1,6 @@
 use super::*;
 use super::super::test_fixtures::{inline_bad, inline_good, link_rows};
-use serde_json::json;
+use rune_json::json;
 
 #[path = "a11y_roles_tests.rs"]
 mod roles;
@@ -81,7 +81,7 @@ fn inline_link_help_mirrors_as_description_on_runs_and_focus_proxy() {
     assert_eq!(item_links[3].description, None);
     assert_eq!(item_links[4].description.as_deref(), Some("Open Enter"));
 
-    let json_items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let json_items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
     let runs = json_items[0]["u"].as_array().expect("inline link runs");
     let link_runs: Vec<_> = runs.iter().filter(|r| r.get("h").is_some()).collect();
     assert_eq!(link_runs.len(), 5);
@@ -103,7 +103,7 @@ fn inline_link_help_mirrors_as_description_on_runs_and_focus_proxy() {
     let mut mirror = A11yMirror::default();
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     rt.frame(0.0);
-    let f0: serde_json::Value = serde_json::from_str(
+    let f0: Value = rune_json::parse_owned(
         rt.core().web_a11y_focus(&mut mirror).expect("focus proxy update for link 0"),
     ).unwrap();
     assert_eq!(f0["o"], "link");
@@ -112,7 +112,7 @@ fn inline_link_help_mirrors_as_description_on_runs_and_focus_proxy() {
 
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     rt.frame(0.0);
-    let f1: serde_json::Value = serde_json::from_str(
+    let f1: Value = rune_json::parse_owned(
         rt.core().web_a11y_focus(&mut mirror).expect("focus proxy update for link 1"),
     ).unwrap();
     assert_eq!(f1["o"], "link");
@@ -577,19 +577,19 @@ fn web_mirror_focus_proxy_and_export_use_help_as_fallback_name() {
     let mut mirror = A11yMirror::default();
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     rt.frame(0.0);
-    let f1: serde_json::Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus 1")).unwrap();
+    let f1: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus 1")).unwrap();
     assert_eq!(f1["t"], "Rotate");
     assert_eq!(f1.get("d"), None);
 
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     rt.frame(0.0);
-    let f2: serde_json::Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus 2")).unwrap();
+    let f2: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus 2")).unwrap();
     assert_eq!(f2["t"], "Turn");
     assert_eq!(f2["d"], "Rotate");
 
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     rt.frame(0.0);
-    let f3: serde_json::Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus 3")).unwrap();
+    let f3: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus 3")).unwrap();
     assert_eq!(f3["t"], "Delete");
     assert_eq!(f3["d"], "Moves it to the Trash");
 
@@ -602,4 +602,184 @@ fn web_mirror_focus_proxy_and_export_use_help_as_fallback_name() {
     assert!(!exp("blank-btn").attrs.contains("aria-label"), "{}", exp("blank-btn").attrs);
     assert!(!exp("cut-btn").attrs.contains("aria-label"), "{}", exp("cut-btn").attrs);
     assert!(!exp("text-btn").attrs.contains("aria-label"), "{}", exp("text-btn").attrs);
+}
+
+#[test]
+fn mirrors_updates_and_clears_sort_shortcut_and_cell_spans_in_web_a11y() {
+    struct State {
+        sorted: Option<bool>,
+        shortcut: Option<&'static str>,
+        row_span: Option<usize>,
+        col_span: Option<usize>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut hdr = crate::el()
+            .key("hdr")
+            .role("columnheader")
+            .label("Name")
+            .sorted(s.sorted)
+            .focusable(true)
+            .size(120.0, 24.0);
+        if let Some(sc) = s.shortcut {
+            hdr = hdr.shortcut_hint(sc);
+        }
+        let mut save = crate::el()
+            .key("save")
+            .role("button")
+            .label("Save")
+            .focusable(true)
+            .on_press(|_: &mut State| {})
+            .size(80.0, 28.0);
+        if let Some(sc) = s.shortcut {
+            save = save.shortcut_hint(sc);
+        }
+        let mut merged = crate::el()
+            .key("merged")
+            .role("cell")
+            .label("Wages")
+            .row_index(1)
+            .column_index(1)
+            .focusable(true)
+            .size(160.0, 48.0);
+        if let Some(r) = s.row_span {
+            merged = merged.row_span(r);
+        }
+        if let Some(c) = s.col_span {
+            merged = merged.column_span(c);
+        }
+        let plain = crate::el()
+            .key("plain")
+            .role("cell")
+            .label("Total")
+            .row_index(1)
+            .column_index(4)
+            .row_span(0)
+            .column_span(1)
+            .size(80.0, 24.0);
+        let blank_sc = crate::el()
+            .key("blank-sc")
+            .role("button")
+            .label("Plain")
+            .shortcut_hint("   ")
+            .size(80.0, 24.0);
+        crate::col()
+            .key("root")
+            .size(400.0, 200.0)
+            .child(
+                crate::col()
+                    .key("tbl")
+                    .role("table")
+                    .label("Summary")
+                    .row_count(4)
+                    .column_count(4)
+                    .child(hdr)
+                    .child(merged)
+                    .child(plain),
+            )
+            .child(save)
+            .child(blank_sc)
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            sorted: Some(true),
+            shortcut: Some("Ctrl+S"),
+            row_span: Some(2),
+            col_span: Some(3),
+        },
+        view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let find = |items: &[Value], key: &str| -> Value {
+        let suffix = format!("/{key}");
+        items
+            .iter()
+            .find(|v| v["p"].as_str().is_some_and(|p| p.ends_with(&suffix)))
+            .unwrap_or_else(|| panic!("missing {key} in {items:?}"))
+            .clone()
+    };
+
+    // 1. Initial MirrorAria & JSON: all 4 attributes set; default span=1/0 & blank shortcut omitted.
+    let raw_items = rt.web_a11y_items();
+    let raw_merged = raw_items.iter().find(|it| it.path.ends_with("/merged")).expect("merged item");
+    assert_eq!(raw_merged.aria.row_span, std::num::NonZeroU32::new(2));
+    assert_eq!(raw_merged.aria.column_span, std::num::NonZeroU32::new(3));
+    let raw_hdr = raw_items.iter().find(|it| it.path.ends_with("/hdr")).expect("hdr item");
+    assert_eq!(raw_hdr.aria.sorted, Some(true));
+    assert_eq!(raw_hdr.aria.shortcut.as_deref(), Some("Control+S"));
+
+    let items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("a11y_json array");
+    let hdr = find(&items, "hdr");
+    assert_eq!((hdr.get("so"), hdr.get("ks")), (Some(&json!("ascending")), Some(&json!("Control+S"))));
+    let save = find(&items, "save");
+    assert_eq!((save.get("ks"), save.get("so")), (Some(&json!("Control+S")), None));
+    let merged = find(&items, "merged");
+    assert_eq!((merged.get("rs"), merged.get("cs")), (Some(&json!(2)), Some(&json!(3))));
+    let plain = find(&items, "plain");
+    assert_eq!((plain.get("so"), plain.get("ks"), plain.get("rs"), plain.get("cs")), (None, None, None, None));
+    assert_eq!(find(&items, "blank-sc").get("ks"), None);
+
+    // Seed patch cache and verify focus proxy exposes all 4 attributes.
+    let mut mirror = A11yMirror::default();
+    let initial_patch: Value =
+        rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
+    assert!(initial_patch["u"].as_array().is_some_and(|u| !u.is_empty()));
+
+    rt.update(|_, tx| tx.focus("hdr", true));
+    rt.frame(0.0);
+    let focus_hdr: Value =
+        rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus hdr")).unwrap();
+    assert_eq!((focus_hdr.get("so"), focus_hdr.get("ks")), (Some(&json!("ascending")), Some(&json!("Control+S"))));
+
+    rt.update(|_, tx| tx.focus("merged", true));
+    rt.frame(0.0);
+    let focus_merged: Value =
+        rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus merged")).unwrap();
+    assert_eq!((focus_merged.get("rs"), focus_merged.get("cs")), (Some(&json!(2)), Some(&json!(3))));
+
+    // 2. Updating all 4 attributes emits incremental upserts with new values and updates focus proxy.
+    rt.update(|s, _| {
+        s.sorted = Some(false);
+        s.shortcut = Some("⇧⌘K");
+        s.row_span = Some(3);
+        s.col_span = Some(4);
+    });
+    rt.frame(1.0 / 60.0);
+    let update_patch: Value =
+        rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("update patch")).unwrap();
+    let upserts = update_patch["u"].as_array().expect("update upserts");
+    let hdr_u = find(upserts, "hdr");
+    assert_eq!((hdr_u.get("so"), hdr_u.get("ks")), (Some(&json!("descending")), Some(&json!("Shift+Meta+K"))));
+    assert_eq!(find(upserts, "save").get("ks"), Some(&json!("Shift+Meta+K")));
+    let merged_u = find(upserts, "merged");
+    assert_eq!((merged_u.get("rs"), merged_u.get("cs")), (Some(&json!(3)), Some(&json!(4))));
+
+    let focus_merged_u: Value =
+        rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("updated focus merged")).unwrap();
+    assert_eq!((focus_merged_u.get("rs"), focus_merged_u.get("cs")), (Some(&json!(3)), Some(&json!(4))));
+
+    // 3. Clearing all 4 attributes to None / default span 1 emits incremental upserts omitting them.
+    rt.update(|s, tx| {
+        s.sorted = None;
+        s.shortcut = None;
+        s.row_span = Some(1);
+        s.col_span = None;
+        tx.focus("hdr", true);
+    });
+    rt.frame(2.0 / 60.0);
+    let clear_patch: Value =
+        rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("clear patch")).unwrap();
+    let cleared = clear_patch["u"].as_array().expect("clear upserts");
+    let hdr_c = find(cleared, "hdr");
+    assert_eq!((hdr_c.get("so"), hdr_c.get("ks")), (None, None));
+    assert_eq!(find(cleared, "save").get("ks"), None);
+    let merged_c = find(cleared, "merged");
+    assert_eq!((merged_c.get("rs"), merged_c.get("cs")), (None, None));
+
+    let focus_hdr_c: Value =
+        rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("cleared focus hdr")).unwrap();
+    assert_eq!((focus_hdr_c.get("so"), focus_hdr_c.get("ks")), (None, None));
 }

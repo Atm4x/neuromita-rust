@@ -1,11 +1,11 @@
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use neuromita::{
-    api::{CharacterApi, ChatApi},
+    api::{CharacterApi, ChatApi, GameApi},
     app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
     character::CharacterId,
     games::{
-        GameApi, GameError, GamePolicy, UserGameCommand,
+        GameError, GamePolicy, UserGameCommand,
         chess::{ChessDifficulty, ChessUserCommand},
         seabattle::{Coordinate, Orientation},
     },
@@ -110,8 +110,11 @@ async fn finish(handle: &RequestHandle) -> Arc<neuromita::request::RequestSnapsh
         .unwrap()
 }
 
+static CORE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn owner_transactions_reject_partial_stale_and_cancelled_model_moves() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
     let (app, mut calls) = start(GamePolicy {
         enabled: true,
         auto_reactions: false,
@@ -228,6 +231,7 @@ async fn owner_transactions_reject_partial_stale_and_cancelled_model_moves() {
 
 #[tokio::test]
 async fn live_minigame_permissions_gate_owner_and_model_starts_without_closing_matches() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (app, mut calls) = start(GamePolicy { enabled: true, auto_reactions: false }).await;
     let character = CharacterId::Crazy;
@@ -285,5 +289,144 @@ async fn live_minigame_permissions_gate_owner_and_model_starts_without_closing_m
     drop(client);
     timeout(Duration::from_secs(5),async {while link.connected_sessions()!=0 {tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
     GameApi::start(character,false).await.unwrap();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn presenter_and_static_api_share_game_owner_and_exact_revision() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
+    let (app, _calls) = start(GamePolicy { enabled: true, auto_reactions: false }).await;
+    let character = CharacterId::Crazy;
+    let games = &app.presenter().games;
+    let opened = games.command_at(character, None, UserGameCommand::Start { auto_reactions: false }).await.unwrap();
+    let initial = opened.receipt.key.unwrap();
+    assert_eq!(GameApi::view(character).await.unwrap().key, Some(initial));
+    let placed = GameApi::place_ship(character, Coordinate::parse("A1").unwrap(), 4, Orientation::Horizontal).await.unwrap();
+    let current = placed.receipt.key.unwrap();
+    assert_eq!(games.view(character).await.unwrap().key, Some(current));
+    assert!(matches!(games.command_at(character, Some(initial), UserGameCommand::Close).await, Err(GameError::StaleState)));
+    assert_eq!(GameApi::view(character).await.unwrap().key, Some(current));
+    assert!(games.command_at(character, Some(current), UserGameCommand::Close).await.unwrap().receipt.view.is_none());
+    assert!(GameApi::view(character).await.unwrap().view.is_none());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn desktop_game_position_rejects_empty_aba_foreign_branch_and_stale_chess() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
+    use neuromita::{character::CharacterError, presentation::ChessAction, timeline::domain::BranchId};
+    let (app, _calls) = start(GamePolicy { enabled: true, auto_reactions: false }).await;
+    let games = &app.presenter().games;
+    let chess = &app.presenter().characters;
+    let id = CharacterId::Crazy;
+    let empty = games.view(id).await.unwrap().position();
+    let foreign = neuromita::games::GamePosition { branch: BranchId::new(), ..empty };
+    let start_chess = || ChessAction::Start { player_white: true, difficulty: ChessDifficulty::Easy };
+    let start_sea = || UserGameCommand::Start { auto_reactions: false };
+    assert!(matches!(chess.chess_action_at(id, start_chess(), foreign).await, Err(CharacterError::InvalidGame(GameError::StaleState))));
+    assert!(matches!(games.command_at_position(id, foreign, start_sea()).await, Err(GameError::StaleState)));
+    assert_eq!(games.view(id).await.unwrap().position(), empty);
+    let first = chess.chess_action_at(id, start_chess(), empty).await.unwrap();
+    assert!(first.chess.is_some());
+    let at = first.position();
+    let moved = chess.chess_action_at(id, ChessAction::Move { from: "e2".into(), to: "e4".into(), promotion: "q".into() }, at).await.unwrap();
+    assert_ne!(moved.position(), at);
+    assert!(matches!(chess.chess_action_at(id, ChessAction::Close, at).await, Err(CharacterError::InvalidGame(GameError::StaleState))));
+    assert!(matches!(chess.chess_action_at(id, start_chess(), empty).await, Err(CharacterError::InvalidGame(GameError::StaleState))));
+    assert_eq!(games.view(id).await.unwrap().position(), moved.position());
+    assert!(games.view(CharacterId::Kind).await.unwrap().key.is_none());
+    let closed = chess.chess_action_at(id, ChessAction::Close, moved.position()).await.unwrap();
+    assert_eq!(closed.position().branch, empty.branch);
+    assert!(closed.key.is_none());
+    assert_ne!(closed.position(), empty);
+    assert!(matches!(games.command_at_position(id, empty, start_sea()).await, Err(GameError::StaleState)));
+    let sea = games.command_at_position(id, closed.position(), start_sea()).await.unwrap().receipt;
+    assert!(sea.view.is_some());
+    let toggled = games.command_at_position(id, sea.position(), UserGameCommand::SetAutoReactions(true)).await.unwrap().receipt;
+    assert!(toggled.position().auto_reactions);
+    assert!(matches!(games.command_at_position(id, sea.position(), UserGameCommand::Close).await, Err(GameError::StaleState)));
+    assert_eq!(games.view(id).await.unwrap().position(), toggled.position());
+    games.command_at_position(id, toggled.position(), UserGameCommand::Close).await.unwrap();
+    app.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "rune-ui")]
+#[allow(dead_code)]
+#[path = "../src/bin/desktop-common/contracts.rs"]
+mod contracts;
+#[cfg(feature = "rune-ui")]
+#[allow(dead_code)]
+#[path = "../src/bin/desktop-common/game_tasks.rs"]
+mod game_tasks;
+
+#[cfg(feature = "rune-ui")]
+#[tokio::test]
+async fn desktop_game_transport_keeps_target_and_recovers_current_snapshot() {
+    let _serial = CORE_TEST_MUTEX.lock().await;
+    use contracts::{Update, game::{Action, Completion, Observation, Request, Scope, WatchOwner}};
+    use neuromita::{games::GameId, presentation::ChessAction};
+    use std::cell::RefCell;
+    use uuid::Uuid;
+    let (app, _calls) = start(GamePolicy { enabled: true, auto_reactions: false }).await;
+    let presenter = app.presenter();
+    let mut tasks = game_tasks::GameTasks::new(presenter, app.game_link().cloned());
+    let scope = Scope { kind: GameId::Chess, character: CharacterId::Crazy, binding: Uuid::new_v4() };
+    let updates = RefCell::new(Vec::new());
+    let publish = |update| updates.borrow_mut().push(update);
+    let take = |scope, ticket| {
+        let updates = updates.replace(Vec::new());
+        assert_eq!(updates.len(), 1);
+        let Update::Game(actual, Observation::Completed { ticket: actual_ticket, result }) = updates.into_iter().next().unwrap() else { panic!("expected completion") };
+        assert_eq!(actual, scope);
+        assert_eq!(actual_ticket, ticket);
+        result
+    };
+    let first_watch = WatchOwner::default();
+    let inspect = Uuid::new_v4();
+    tasks.execute(Request { scope, ticket: inspect, action: Action::Inspect(first_watch.lease()) }, &publish).await;
+    let Completion::Applied { snapshot, warning: None } = take(scope, inspect) else { panic!("inspect failed") };
+    presenter.selection.select(presenter.selection.snapshot(), CharacterId::Kind).await.unwrap();
+    let start = || ChessAction::Start { player_white: true, difficulty: ChessDifficulty::Easy };
+    let ticket = Uuid::new_v4();
+    tasks.execute(Request { scope, ticket, action: Action::Chess { at: snapshot.position, action: start() } }, &publish).await;
+    let Completion::Applied { snapshot: chess, .. } = take(scope, ticket) else { panic!("start failed") };
+    assert!(chess.chess.is_some());
+    assert!(presenter.games.view(CharacterId::Kind).await.unwrap().key.is_none());
+    assert_eq!(presenter.games.view(CharacterId::Crazy).await.unwrap().position(), chess.position);
+    tasks.execute(Request { scope, ticket, action: Action::Chess { at: snapshot.position, action: start() } }, &publish).await;
+    let Completion::Failed { current: Some(current), .. } = take(scope, ticket) else { panic!("stale start admitted") };
+    assert_eq!(current.position, chess.position);
+    let next = Scope { character: CharacterId::Kind, binding: Uuid::new_v4(), ..scope };
+    let next_watch = WatchOwner::default();
+    tasks.execute(Request { scope: next, ticket, action: Action::Inspect(next_watch.lease()) }, &publish).await;
+    assert!(matches!(take(next, ticket), Completion::Applied { snapshot, .. } if snapshot.position.key.is_none()));
+    tasks.execute(Request { scope, ticket, action: Action::Chess { at: chess.position, action: ChessAction::Close } }, &publish).await;
+    assert!(matches!(take(scope, ticket), Completion::Failed { current: None, .. }));
+    assert_eq!(presenter.games.view(CharacterId::Crazy).await.unwrap().position(), chess.position);
+    presenter.games.command(CharacterId::Kind, UserGameCommand::Start { auto_reactions: false }).await.unwrap();
+    tasks.refresh(&publish).await;
+    let changed = updates.replace(Vec::new());
+    assert_eq!(changed.len(), 1);
+    assert!(matches!(&changed[0], Update::Game(actual, Observation::Snapshot(snapshot)) if *actual == next && snapshot.sea_battle.is_some()));
+    tasks.refresh(&publish).await;
+    assert!(updates.borrow().is_empty());
+    // Dropping the UI watch must retire polling without needing another queue command.
+    let sea_scope = Scope { kind: GameId::SeaBattle, binding: Uuid::new_v4(), ..next };
+    let sea_watch = WatchOwner::default();
+    tasks.execute(Request { scope: sea_scope, ticket, action: Action::Inspect(sea_watch.lease()) }, &publish).await;
+    let Completion::Applied { snapshot, .. } = take(sea_scope, ticket) else { panic!("sea inspect failed") };
+    drop(next_watch);
+    drop(sea_watch);
+    // Already admitted commands retain their binding and execute even after closing the UI.
+    tasks.execute(Request { scope: sea_scope, ticket, action: Action::SeaBattle { at: snapshot.position, action: UserGameCommand::Close } }, &publish).await;
+    assert!(matches!(take(sea_scope, ticket), Completion::Applied { snapshot, .. } if snapshot.position.key.is_none()));
+    assert!(presenter.games.view(CharacterId::Kind).await.unwrap().key.is_none());
+    tasks.refresh(&publish).await;
+    assert!(updates.borrow().is_empty(), "closed chess watch must not publish the changed game");
+    let retired_watch = WatchOwner::default();
+    let retired_lease = retired_watch.lease();
+    drop(retired_watch);
+    tasks.execute(Request { scope: next, ticket, action: Action::Inspect(retired_lease) }, &publish).await;
+    assert!(updates.borrow().is_empty(), "retired queued inspect must not query or publish");
     app.shutdown().await.unwrap();
 }

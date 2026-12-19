@@ -77,7 +77,7 @@ fn drop_cancels_in_flight_worker_and_joins_before_returning() {
     let exited_w = Arc::clone(&worker_exited);
 
     let mut state = PinnedState::default();
-    assert!(state.spawn(wgpu::TextureFormat::Bgra8Unorm, move |cancel, sent| {
+    assert!(state.spawn(rune_gpu::TextureFormat::Bgra8Unorm, move |cancel, sent| {
         let _mark = ExitMark(exited_w);
         let built = compile_slots(7, &cancel, |index| {
             slots_w.fetch_add(1, Ordering::AcqRel);
@@ -132,7 +132,7 @@ fn drop_joins_previously_cancelled_draining_workers() {
     let e2 = Arc::clone(&exited2);
 
     let mut state = PinnedState::default();
-    assert!(state.spawn(wgpu::TextureFormat::Bgra8Unorm, move |cancel, _sent| {
+    assert!(state.spawn(rune_gpu::TextureFormat::Bgra8Unorm, move |cancel, _sent| {
         let _mark = ExitMark(e1);
         s1_tx.send(()).ok();
         while !cancel.load(Ordering::Acquire) {
@@ -142,7 +142,7 @@ fn drop_joins_previously_cancelled_draining_workers() {
     s1_rx.recv().expect("worker 1 started");
 
     // Replacing the active worker cancels worker 1 into `draining` without blocking.
-    assert!(state.spawn(wgpu::TextureFormat::Rgba16Float, move |cancel, _sent| {
+    assert!(state.spawn(rune_gpu::TextureFormat::Rgba16Float, move |cancel, _sent| {
         let _mark = ExitMark(e2);
         s2_tx.send(()).ok();
         while !cancel.load(Ordering::Acquire) {
@@ -161,7 +161,7 @@ fn drop_joins_previously_cancelled_draining_workers() {
 fn drop_ignores_worker_panic_without_propagating() {
     let (started_tx, started_rx) = mpsc::channel();
     let mut state = PinnedState::default();
-    assert!(state.spawn(wgpu::TextureFormat::Bgra8Unorm, move |_cancel, _sent| {
+    assert!(state.spawn(rune_gpu::TextureFormat::Bgra8Unorm, move |_cancel, _sent| {
         started_tx.send(()).ok();
         panic!("simulated pinned-pipeline compile panic");
     }));
@@ -174,23 +174,160 @@ fn drop_ignores_worker_panic_without_propagating() {
 fn scatter_dxbc_slots_places_triangle_by_slot_not_raw_kind() {
     use super::super::{
         PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE, PINNED_SLOT_IMAGE_FAST,
-        PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_SHADOW, PINNED_SLOT_TRIANGLE, PINNED_SLOTS,
+        PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_RECT_FAST, PINNED_SLOT_RECT_OPAQUE,
+        PINNED_SLOT_SHADOW, PINNED_SLOT_TRIANGLE, PINNED_SLOTS,
     };
 
-    let full = super::scatter_dxbc_slots(vec![Some("rect"), Some("shadow"), Some("glyph"), Some("tri")]);
+    let full = super::scatter_dxbc_slots(vec![
+        Some("rect"),
+        Some("shadow"),
+        Some("glyph"),
+        Some("tri"),
+        Some("glyph_atlas"),
+        Some("image"),
+        Some("layer"),
+    ]);
     assert_eq!(full.len(), PINNED_SLOTS);
     assert_eq!(full[PINNED_SLOT_RECT], Some("rect"));
     assert_eq!(full[PINNED_SLOT_SHADOW], Some("shadow"));
     assert_eq!(full[PINNED_SLOT_GLYPH], Some("glyph"));
+    assert_eq!(full[PINNED_SLOT_IMAGE], Some("image"));
+    assert_eq!(full[PINNED_SLOT_GLYPH_ATLAS], Some("glyph_atlas"));
+    assert_eq!(full[PINNED_SLOT_LAYER], Some("layer"));
     assert_eq!(full[PINNED_SLOT_TRIANGLE], Some("tri"));
-    // Non-DX12 slots (including slot 6 = Layer != kind 6 = Triangle) remain `None`.
-    assert_eq!(full[PINNED_SLOT_IMAGE], None);
+    // Vulkan-only `image_fast` remains `None` on DX12.
     assert_eq!(full[PINNED_SLOT_IMAGE_FAST], None);
-    assert_eq!(full[PINNED_SLOT_GLYPH_ATLAS], None);
-    assert_eq!(full[PINNED_SLOT_LAYER], None);
+    assert_eq!(full[PINNED_SLOT_RECT_OPAQUE], None);
+    assert_eq!(full[PINNED_SLOT_RECT_FAST], None);
 
-    // Cold/stale triangle slot leaves slot 7 `None` while preserving core slots.
-    let stale_tri = super::scatter_dxbc_slots(vec![Some("rect"), Some("shadow"), Some("glyph"), None]);
-    assert_eq!(stale_tri[PINNED_SLOT_RECT], Some("rect"));
-    assert_eq!(stale_tri[PINNED_SLOT_TRIANGLE], None);
+    // Cold/stale triangle, glyph-atlas, image, and layer slots leave their slots `None` while
+    // preserving core slots.
+    let stale = super::scatter_dxbc_slots(vec![
+        Some("rect"),
+        Some("shadow"),
+        Some("glyph"),
+        None,
+        None,
+        None,
+        None,
+    ]);
+    assert_eq!(stale[PINNED_SLOT_RECT], Some("rect"));
+    assert_eq!(stale[PINNED_SLOT_SHADOW], Some("shadow"));
+    assert_eq!(stale[PINNED_SLOT_GLYPH], Some("glyph"));
+    assert_eq!(stale[PINNED_SLOT_IMAGE], None);
+    assert_eq!(stale[PINNED_SLOT_GLYPH_ATLAS], None);
+    assert_eq!(stale[PINNED_SLOT_LAYER], None);
+    assert_eq!(stale[PINNED_SLOT_TRIANGLE], None);
+}
+
+#[test]
+fn dxbc_pinned_specs_select_dedicated_layer_and_image_slots() {
+    use super::super::{
+        DXBC_PINNED, DXBC_PINNED_KINDS, PINNED_SLOT_IMAGE, PINNED_SLOT_IMAGE_FAST,
+        PINNED_SLOT_LAYER, PINNED_SLOT_TRIANGLE, pinned_classic_wgsl, pinned_spec_wgsl_blake3,
+        pinned_wgsl,
+    };
+    use crate::Kind;
+
+    assert_eq!(DXBC_PINNED.len(), 7);
+    assert_eq!(DXBC_PINNED_KINDS, [0, 1, 2, 6, 2, 7, 8]);
+
+    let image_idx = crate::dxbc::pinned_spec_index(PINNED_SLOT_IMAGE)
+        .expect("PINNED_SLOT_IMAGE must map to a dedicated DXBC_PINNED spec");
+    let layer_idx = crate::dxbc::pinned_spec_index(PINNED_SLOT_LAYER)
+        .expect("PINNED_SLOT_LAYER must map to a dedicated DXBC_PINNED spec");
+    let tri_idx = crate::dxbc::pinned_spec_index(PINNED_SLOT_TRIANGLE)
+        .expect("PINNED_SLOT_TRIANGLE must map to a dedicated DXBC_PINNED spec");
+    assert_eq!(crate::dxbc::pinned_spec_index(PINNED_SLOT_IMAGE_FAST), None);
+
+    assert_eq!(image_idx, 5);
+    assert_eq!(layer_idx, 6);
+    assert_ne!(layer_idx, tri_idx, "slot 6 Layer must not collide with Kind::Triangle (6)");
+
+    let image_spec = DXBC_PINNED[image_idx];
+    assert_eq!(image_spec.slot, PINNED_SLOT_IMAGE);
+    assert_eq!(image_spec.kind, Kind::Image.as_u32());
+    assert!(image_spec.classic, "DXBC image fragment should compile from outline-free Classic WGSL");
+    assert_eq!(image_spec.tag, "k7");
+
+    let layer_spec = DXBC_PINNED[layer_idx];
+    assert_eq!(layer_spec.slot, PINNED_SLOT_LAYER);
+    assert_eq!(layer_spec.kind, Kind::Layer.as_u32());
+    assert!(layer_spec.classic, "DXBC layer fragment should compile from outline-free Classic WGSL");
+    assert_eq!(layer_spec.tag, "k8");
+
+    // Verify each spec hashes its outline-free Classic WGSL rather than Windfoil WGSL.
+    let hash_lf = |src: String| {
+        let lf = if src.contains('\r') { src.replace("\r\n", "\n") } else { src };
+        rune_core::blake3::hash(lf.as_bytes()).to_hex().to_string()
+    };
+    let image_hash = pinned_spec_wgsl_blake3(image_spec).expect("image spec WGSL hash");
+    let layer_hash = pinned_spec_wgsl_blake3(layer_spec).expect("layer spec WGSL hash");
+    assert_ne!(image_hash, layer_hash);
+    assert_eq!(image_hash, hash_lf(pinned_classic_wgsl(Kind::Image.as_u32()).expect("classic image wgsl")));
+    assert_eq!(layer_hash, hash_lf(pinned_classic_wgsl(Kind::Layer.as_u32()).expect("classic layer wgsl")));
+    assert_ne!(image_hash, hash_lf(pinned_wgsl(Kind::Image.as_u32()).expect("windfoil image wgsl")));
+    assert_ne!(layer_hash, hash_lf(pinned_wgsl(Kind::Layer.as_u32()).expect("windfoil layer wgsl")));
+}
+
+#[test]
+fn pinned_state_shared_drop_joins_when_last_and_skips_when_sibling_active() {
+    use super::super::coord::{PinnedCoordinator, PinnedKey, PinnedWork, PublishOutcome, SubmitOutcome};
+
+    struct ExitMark(Arc<AtomicBool>);
+    impl Drop for ExitMark {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let coord = Arc::new(PinnedCoordinator::<Vec<Option<rune_gpu::RenderPipeline>>>::new());
+    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let (started_tx, started_rx) = mpsc::channel();
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_w = Arc::clone(&exited);
+
+    let SubmitOutcome::InFlight(j1) = coord.submit(
+        key,
+        || None,
+        move || PinnedWork {
+            build: Box::new(move |cancel| {
+                let _mark = ExitMark(exited_w);
+                started_tx.send(()).ok();
+                while !cancel.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                None
+            }),
+            publish: Box::new(|_| PublishOutcome::Published(None)),
+            post_publish: Box::new(|| {}),
+        },
+    ) else {
+        panic!("expected InFlight");
+    };
+    started_rx.recv().expect("worker started");
+
+    let SubmitOutcome::InFlight(j2) = coord.submit(
+        key,
+        || None,
+        || panic!("second PinnedState must attach to existing build"),
+    ) else {
+        panic!("expected shared InFlight");
+    };
+
+    let mut s1 = PinnedState::default();
+    let mut s2 = PinnedState::default();
+    s1.attach_shared(key.format, Arc::clone(&coord), j1);
+    s2.attach_shared(key.format, Arc::clone(&coord), j2);
+    assert!(s1.is_building());
+    assert!(s2.is_building());
+
+    // Dropping the first renderer's PinnedState detaches without cancelling or stalling.
+    drop(s1);
+    assert!(!exited.load(Ordering::Acquire), "shared worker must keep running for s2");
+
+    // Dropping the final renderer's PinnedState cancels and joins the shared worker.
+    drop(s2);
+    assert!(exited.load(Ordering::Acquire), "last PinnedState::drop must join shared worker");
+    assert!(coord.is_idle());
 }

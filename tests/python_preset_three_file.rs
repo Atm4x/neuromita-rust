@@ -1,8 +1,11 @@
-use neuromita::generation::PresetId;
-use neuromita::settings::{
-    AppSettings, PresetActivation, PresetActivationError, PresetRecovery, PythonPresetStage,
-    PythonSchemaDirectoryReview, PythonUnmappedPolicy, SettingsTransfer, StoredSettings,
-};
+fn assert_selected(active: &std::path::Path) {
+    let catalog: serde_json::Value = serde_json::from_slice(&std::fs::read(active.join("presets.json")).unwrap()).unwrap();
+    assert_eq!(catalog["assignments"]["active"], 18);
+    let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(active.join("settings.json")).unwrap()).unwrap();
+    assert!(settings["settings"].get("presets").is_none());
+}
+use neuromita::preset_transfer::{PresetActivation, PresetActivationError, PresetRecovery, PythonPresetStage, PythonSchemaDirectoryReview};
+use neuromita::settings::{AppSettings, PythonUnmappedPolicy, SettingsTransfer, StoredSettings};
 use serde_json::json;
 use std::{
     fs,
@@ -71,12 +74,15 @@ fn activates_three_documents_and_only_changes_selected_preset_and_revision() {
     let mut after = SettingsTransfer::decode(&fs::read(active.join("settings.json")).unwrap())
         .unwrap()
         .into_stored();
-    assert_eq!(after.settings.presets.active, PresetId(18));
+    assert_selected(&active);
     assert_eq!(after.revision, before.revision + 1);
-    after.settings.presets.active = before.settings.presets.active;
     after.revision = before.revision;
     assert_eq!(after, before);
-    for name in ["presets.json", "preset-credentials.json"] {
+    let catalog = |dir: &std::path::Path| serde_json::from_slice::<serde_json::Value>(&fs::read(dir.join("presets.json")).unwrap()).unwrap();
+    let mut reviewed = catalog(&review);
+    reviewed["assignments"]["active"] = serde_json::json!(18);
+    assert_eq!(catalog(&active), reviewed);
+    for name in ["preset-credentials.json"] {
         assert_eq!(
             fs::read(active.join(name)).unwrap(),
             fs::read(review.join(name)).unwrap()
@@ -162,7 +168,7 @@ fn composite_python_import_merges_supported_fields_and_selected_preset_atomicall
         .unwrap()
         .into_stored();
     assert_eq!(after.revision, before.revision + 1);
-    assert_eq!(after.settings.presets.active, PresetId(18));
+    assert_selected(&active);
     assert_eq!(
         after.settings.interface.language,
         neuromita::settings::Language::English
@@ -216,7 +222,7 @@ fn composite_import_unknown_fields_require_explicit_approval_before_any_write() 
     let after = SettingsTransfer::decode(&fs::read(active.join("settings.json")).unwrap())
         .unwrap()
         .into_stored();
-    assert_eq!(after.settings.presets.active, PresetId(18));
+    assert_selected(&active);
     assert_eq!(
         after.settings.interface.language,
         neuromita::settings::Language::English
@@ -262,7 +268,7 @@ fn legacy_preference_only_activation_does_not_import_other_python_keys() {
         after.settings.reminders.enabled,
         before.settings.reminders.enabled
     );
-    assert_eq!(after.settings.presets.active, PresetId(18));
+    assert_selected(&active);
 }
 
 #[test]
@@ -513,7 +519,7 @@ fn schema_bound_three_file_activation_requires_matching_source_and_inventory() {
     let updated = SettingsTransfer::decode(&fs::read(active.join("settings.json")).unwrap())
         .unwrap()
         .into_stored();
-    assert_eq!(updated.settings.presets.active, PresetId(18));
+    assert_selected(&active);
     assert_eq!(updated.revision, 8);
     assert!(!active.join("python-source-schema-inventory.json").exists());
 }
@@ -545,7 +551,7 @@ fn schema_bound_reviewed_settings_uses_exact_three_file_receipt() {
     let updated = SettingsTransfer::decode(&fs::read(active.join("settings.json")).unwrap())
         .unwrap()
         .into_stored();
-    assert_eq!(updated.settings.presets.active, PresetId(18));
+    assert_selected(&active);
     assert_eq!(
         updated.settings.interface.language,
         neuromita::settings::Language::English
@@ -641,7 +647,7 @@ fn schema_bound_import_of_supported_settings_succeeds_without_omission_receipt()
     let after = SettingsTransfer::decode(&fs::read(active.join("settings.json")).unwrap())
         .unwrap()
         .into_stored();
-    assert_eq!(after.settings.presets.active, PresetId(18));
+    assert_selected(&active);
     assert_eq!(
         after.settings.interface.language,
         neuromita::settings::Language::English

@@ -64,9 +64,9 @@ fn round_trip_preserves_valid_playback_and_inactive_image_gaps() {
         outlines: None,
         images: [
             // Inactive emptied ImageAtlas page retains its width with empty pixel data.
-            Image { width: 1024, data: Cow::Borrowed(&[]), dirty: None },
-            Image { width: 0, data: Cow::Borrowed(&[]), dirty: None },
-            Image { width: 2, data: Cow::Borrowed(&px), dirty: None },
+            Image::untracked(1024, Cow::Borrowed(&[])),
+            Image::untracked(0, Cow::Borrowed(&[])),
+            Image::untracked(2, Cow::Borrowed(&px)),
         ]
         .into_iter()
         .collect(),
@@ -79,7 +79,17 @@ fn round_trip_preserves_valid_playback_and_inactive_image_gaps() {
         smoothing: None,
         atlas_resets: 0,
         fade_stops: [0.0; 2],
+        backdrop_filters: &[],
+        backdrop_filter_offset: 0,
+        effect_backdrops: &[],
+        root_instances: &instances,
+        root_index_offset: 0,
+        origin: [0.0; 2],
+        in_layer: false,
+        effects_unchanged: false,
+        cpu_effects: false,
         degraded: false,
+        dither: false,
     };
 
     let encoded = encode(&scene);
@@ -339,7 +349,7 @@ fn encode_handles_extreme_image_width_without_overflow_and_decode_rejects_it() {
         instances: &[],
         glyph_pages: std::iter::empty().collect(),
         outlines: None,
-        images: [Image { width: u32::MAX, data: Cow::Borrowed(&[]), dirty: None }]
+        images: [Image::untracked(u32::MAX, Cow::Borrowed(&[]))]
             .into_iter()
             .collect(),
         size: (8, 8),
@@ -351,7 +361,17 @@ fn encode_handles_extreme_image_width_without_overflow_and_decode_rejects_it() {
         smoothing: None,
         atlas_resets: 0,
         fade_stops: [0.0; 2],
+        backdrop_filters: &[],
+        backdrop_filter_offset: 0,
+        effect_backdrops: &[],
+        root_instances: &[],
+        root_index_offset: 0,
+        origin: [0.0; 2],
+        in_layer: false,
+        effects_unchanged: false,
+        cpu_effects: false,
         degraded: false,
+        dither: false,
     };
     let encoded = encode(&scene);
     assert!(Recording::decode(&encoded).is_none());

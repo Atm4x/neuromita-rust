@@ -90,6 +90,7 @@ pub fn indexed_speech_choices(
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UnifiedHubEntry {
     pub service: String,
+    #[serde(serialize_with = "serialize_catalog_identity")]
     pub identity: crate::ai_runtime::model_identity::AiModelIdentity,
     pub title: String,
     pub description: String,
@@ -99,6 +100,18 @@ pub struct UnifiedHubEntry {
     pub worker_ready: bool,
     pub installations: Vec<IndexedInstallationView>,
     pub dependency: Option<String>,
+}
+
+fn serialize_catalog_identity<S: serde::Serializer>(
+    identity: &crate::ai_contract::model_identity::AiModelIdentity,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
+    let mut fields = serializer.serialize_struct("AiModelIdentity", 3)?;
+    fields.serialize_field("model_id", &identity.model_id)?;
+    fields.serialize_field("implementation", &identity.implementation)?;
+    fields.serialize_field("source", &identity.source)?;
+    fields.end()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -451,6 +464,14 @@ mod tests {
             },
             vendor: None,
         }
+    }
+
+    #[test]
+    fn catalog_identity_keeps_explicit_null_for_unresolved_source() {
+        let mut catalog = UnifiedHubCatalog::project(&[native_voice(&"a".repeat(64), true)]);
+        catalog.entries[0].identity.source = None;
+        let encoded = serde_json::to_value(&catalog.entries[0]).unwrap();
+        assert_eq!(encoded["identity"].get("source"), Some(&serde_json::Value::Null));
     }
 
     #[test]

@@ -147,14 +147,14 @@ pub(crate) struct BackdropInputs {
     /// Whether the window was created transparent (always `true` for overlays).
     pub transparent: bool,
     /// Active DX12 swap-chain presentation path (`Gpu::dx12_swapchain_kind()`).
-    pub swapchain: wgpu::Dx12SwapchainKind,
+    pub swapchain: rune_gpu::Dx12SwapchainKind,
     /// Active surface composite alpha mode, or `None` when no GPU surface is configured.
-    pub alpha_mode: Option<wgpu::CompositeAlphaMode>,
+    pub alpha_mode: Option<rune_gpu::CompositeAlphaMode>,
     /// `true` while drawing through the CPU painter (`SurfaceMode::Cpu` / `HandingOver` /
     /// `GpuJob::SoftwareDeferred` / `CpuFirst::Only`).
     pub cpu_painter: bool,
     /// Active GPU adapter type, or `None` when no GPU device is attached.
-    pub device_type: Option<wgpu::DeviceType>,
+    pub device_type: Option<rune_gpu::DeviceType>,
 }
 
 /// Pure eligibility rule for Windows 11 `DWMWA_SYSTEMBACKDROP_TYPE`.
@@ -183,17 +183,17 @@ pub(crate) const fn host_supports_dwm(inputs: BackdropInputs) -> bool {
     if build < MIN_BACKDROP_BUILD {
         return false;
     }
-    if !matches!(inputs.swapchain, wgpu::Dx12SwapchainKind::DxgiFromVisual) {
+    if !matches!(inputs.swapchain, rune_gpu::Dx12SwapchainKind::DxgiFromVisual) {
         return false;
     }
     if inputs.cpu_painter {
         return false;
     }
-    if matches!(inputs.device_type, Some(wgpu::DeviceType::Cpu) | None) {
+    if matches!(inputs.device_type, Some(rune_gpu::DeviceType::Cpu) | None) {
         return false;
     }
     if inputs.transparent {
-        matches!(inputs.alpha_mode, Some(wgpu::CompositeAlphaMode::PreMultiplied))
+        matches!(inputs.alpha_mode, Some(rune_gpu::CompositeAlphaMode::PreMultiplied))
     } else {
         inputs.alpha_mode.is_some()
     }
@@ -240,6 +240,7 @@ pub(crate) const fn dwm_backdrop_value(backdrop: WindowBackdrop) -> i32 {
         WindowBackdrop::Mica => DWMSBT_MAINWINDOW,
         WindowBackdrop::MicaAlt => DWMSBT_TABBEDWINDOW,
         WindowBackdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
+        _ => DWMSBT_NONE,
     }
 }
 
@@ -282,8 +283,8 @@ pub(crate) struct RealBackdropSeam;
 #[allow(unsafe_code)]
 impl BackdropSeam for RealBackdropSeam {
     fn set_system_backdrop(&mut self, hwnd: isize, value: i32) -> i32 {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute};
+        use rune_win32::Win32::Foundation::HWND;
+        use rune_win32::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute};
         // SAFETY: `hwnd` is a live top-level window handle owned by this thread; `value` is a
         // 4-byte `DWM_SYSTEMBACKDROP_TYPE` (`i32`) matching `DWMWA_SYSTEMBACKDROP_TYPE`.
         unsafe {
@@ -297,9 +298,9 @@ impl BackdropSeam for RealBackdropSeam {
     }
 
     fn set_immersive_dark_mode(&mut self, hwnd: isize, dark: bool) -> i32 {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::core::BOOL;
-        use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+        use rune_win32::Win32::Foundation::HWND;
+        use rune_win32::core::BOOL;
+        use rune_win32::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
         let enabled: BOOL = i32::from(dark);
         // SAFETY: `hwnd` is a live top-level window handle owned by this thread; `enabled` is a
         // 4-byte Win32 `BOOL` matching `DWMWA_USE_IMMERSIVE_DARK_MODE`.
@@ -314,8 +315,8 @@ impl BackdropSeam for RealBackdropSeam {
     }
 
     fn set_nc_rendering_policy(&mut self, hwnd: isize, policy: i32) -> i32 {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::Graphics::Dwm::{DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute};
+        use rune_win32::Win32::Foundation::HWND;
+        use rune_win32::Win32::Graphics::Dwm::{DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute};
         // SAFETY: `hwnd` is a live top-level window handle owned by this thread; `policy` is a
         // 4-byte `DWMNCRENDERINGPOLICY` (`i32`) matching `DWMWA_NCRENDERING_POLICY`.
         unsafe {

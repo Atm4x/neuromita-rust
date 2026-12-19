@@ -5,42 +5,102 @@ use std::sync::Arc;
 
 use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
-use rustc_hash::FxHashSet;
 
-use super::{
-    Executor, FallbackPose, MAX_PENDING_HOST_FRAMES, PendingHostFrame, PresentBridge,
-    SelectedTargets,
-};
+use super::latch::used;
+use super::{Executor, FallbackPose, PresentBridge, SelectedTargets};
 use crate::composite::{
-    composite_presented_instances_with_captures, splice_presented_overlay_hits,
+    composite_presented_instances_with_captures, splice_presented_overlay_hits_with_scratch,
 };
-use crate::content::RetainedLayerContent;
-use crate::content::RetainedLayerSpec;
+use crate::content::{RetainedLayerContent, RetainedLayerSpec};
 use crate::feedback::PresenterFeedback;
 use crate::frame::{FrameStatus, FrameTiming, PresentCadenceStats, PresentedFrame};
 use crate::query::{
-    HitOutcome, HitQuery, HitRejectReason, HitResult, HitStalenessPolicy, HitTimestampTrust,
-    PointerQueryKind,
+    HitOutcome, HitQuery, HitRejectReason, HitTimestampTrust, PointerQueryKind,
 };
-use crate::types::CompositingMode;
-use crate::types::{FrameId, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
+use crate::types::{CompositingMode, FrameId, ResourceFence, RetainedLayerId};
 
-/// Maximum retired (non-live) layer IDs retained in `PresentBridge::layer_gens` before pruning.
-const MAX_RETIRED_LAYER_GENS: usize = 512;
-/// Maximum retired (non-live) target IDs retained in `PresentBridge::target_gens` before pruning.
-const MAX_RETIRED_TARGET_GENS: usize = 4_096;
-use rune_core::time::{Instant, now};
+macro_rules! dispatch_exec {
+    ($exec:expr, $p:ident => $body:expr) => {
+        dispatch_exec!($exec, $p => $body, $p => $body)
+    };
+    ($exec:expr, $p:ident => $inline:expr, $t:ident => $threaded:expr) => {
+        match $exec {
+            Executor::Inline($p) => $inline,
+            #[cfg(not(target_arch = "wasm32"))]
+            Executor::Threaded($t) => $threaded,
+        }
+    };
+}
+
+mod feedback;
+mod teardown;
+
+/// Compact 128-bit + length fingerprint of the saved non-retained base stream and splice slots.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct BaseStreamFingerprint {
+    hash_a: u64,
+    hash_b: u64,
+    inst_len: usize,
+    marks_len: Option<usize>,
+    overlay_len: usize,
+    surface_len: usize,
+    shader_len: usize,
+    mask_len: usize,
+    contents_len: usize,
+}
+
+#[inline]
+fn mix_u64(hash_a: &mut u64, hash_b: &mut u64, v: u64) {
+    *hash_a ^= v;
+    *hash_a = hash_a.wrapping_mul(0x1000_0000_01b3);
+    *hash_b = hash_b
+        .rotate_left(13)
+        .wrapping_add(v.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ (*hash_a >> 17);
+}
+
+#[inline]
+pub(crate) fn mix_bytes(hash_a: &mut u64, hash_b: &mut u64, bytes: &[u8]) {
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        mix_u64(hash_a, hash_b, w);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        mix_u64(hash_a, hash_b, u64::from_ne_bytes(tail));
+    }
+    mix_u64(hash_a, hash_b, bytes.len() as u64);
+}
 
 impl PresentBridge {
     /// Computes the live pose to preserve when `spec.id` falls back to standard paint.
+    #[inline]
     pub fn fallback_pose_for(&self, spec: &RetainedLayerSpec) -> FallbackPose {
+        if !used() {
+            return FallbackPose {
+                translation: Vec2::ZERO,
+                opacity: 1.0,
+                scroll_delta: Vec2::ZERO,
+                force_isolated: false,
+                has_active_motion: false,
+            };
+        }
+        self.fallback_pose_for_cold(spec)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fallback_pose_for_cold(&self, spec: &RetainedLayerSpec) -> FallbackPose {
         let base_scroll = self
-            .contents
-            .iter()
-            .find(|c| c.layer_id == spec.id)
+            .content_for(spec.id)
             .or_else(|| self.prev_contents.get(&spec.id))
-            .map(|c| c.base_scroll_offset)
-            .unwrap_or_else(|| spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset));
+            .map_or_else(
+                || spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset),
+                |c| c.base_scroll_offset,
+            );
         if let Some(frame) = self.latest_frame()
             && let Some(sample) = frame.layer(spec.id)
         {
@@ -53,27 +113,83 @@ impl PresentBridge {
                 ),
                 force_isolated: spec.force_isolated
                     || matches!(sample.compositing, CompositingMode::IsolatedGroup { .. }),
+                has_active_motion: sample.has_active_motion,
             };
         }
-        if let Some(prev) = self.last_fallback_poses.get(&spec.id).copied() {
-            return FallbackPose {
-                translation: spec.translation,
-                opacity: spec.opacity,
-                scroll_delta: prev.scroll_delta,
-                force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
-            };
-        }
+        let scroll_delta = self
+            .last_fallback_poses
+            .get(&spec.id)
+            .map_or(Vec2::ZERO, |prev| prev.scroll_delta);
         FallbackPose {
             translation: spec.translation,
             opacity: spec.opacity,
-            scroll_delta: Vec2::ZERO,
+            scroll_delta,
             force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
+            has_active_motion: false,
+        }
+    }
+
+    pub(super) fn compute_base_fingerprint(&self) -> BaseStreamFingerprint {
+        let (mut ha, mut hb) = (0xcbf2_9ce4_8422_2325_u64, 0x517c_c1b7_2722_0a95_u64);
+        mix_bytes(&mut ha, &mut hb, bytemuck::cast_slice::<Instance, u8>(&self.base_instances));
+        mix_u64(&mut ha, &mut hb, 0x1111_1111_1111_1111);
+        if let Some(marks) = self.base_marks.as_deref() {
+            for &m in marks {
+                mix_u64(&mut ha, &mut hb, u64::from(m));
+            }
+        }
+        mix_u64(&mut ha, &mut hb, 0x2222_2222_2222_2222);
+        for r in &self.base_overlay_hits {
+            let lo = u64::from(r[0].to_bits()) | (u64::from(r[1].to_bits()) << 32);
+            let hi = u64::from(r[2].to_bits()) | (u64::from(r[3].to_bits()) << 32);
+            mix_u64(&mut ha, &mut hb, lo);
+            mix_u64(&mut ha, &mut hb, hi);
+        }
+        mix_u64(&mut ha, &mut hb, 0x3333_3333_3333_3333);
+        for &v in &self.base_surface_offsets {
+            mix_u64(&mut ha, &mut hb, u64::from(v));
+        }
+        mix_u64(&mut ha, &mut hb, 0x4444_4444_4444_4444);
+        for &v in &self.base_shader_offsets {
+            mix_u64(&mut ha, &mut hb, u64::from(v));
+        }
+        mix_u64(&mut ha, &mut hb, 0x5555_5555_5555_5555);
+        for &v in &self.base_mask_offsets {
+            mix_u64(&mut ha, &mut hb, u64::from(v));
+        }
+        mix_u64(&mut ha, &mut hb, 0x6666_6666_6666_6666);
+        for c in &self.contents {
+            mix_u64(&mut ha, &mut hb, c.layer_id.0);
+            mix_u64(&mut ha, &mut hb, c.key.0);
+            mix_u64(&mut ha, &mut hb, c.z_slot as u64);
+            mix_u64(&mut ha, &mut hb, c.surface_slot as u64);
+            mix_u64(&mut ha, &mut hb, c.overlay_slot as u64);
+            mix_u64(&mut ha, &mut hb, c.content_hash);
+            mix_u64(&mut ha, &mut hb, c.overlay_local_rects.len() as u64);
+            for r in &c.overlay_local_rects {
+                let lo = u64::from(r.x.to_bits()) | (u64::from(r.y.to_bits()) << 32);
+                let hi = u64::from(r.w.to_bits()) | (u64::from(r.h.to_bits()) << 32);
+                mix_u64(&mut ha, &mut hb, lo);
+                mix_u64(&mut ha, &mut hb, hi);
+            }
+        }
+        BaseStreamFingerprint {
+            hash_a: ha,
+            hash_b: hb,
+            inst_len: self.base_instances.len(),
+            marks_len: self.base_marks.as_ref().map(Vec::len),
+            overlay_len: self.base_overlay_hits.len(),
+            surface_len: self.base_surface_offsets.len(),
+            shader_len: self.base_shader_offsets.len(),
+            mask_len: self.base_mask_offsets.len(),
+            contents_len: self.contents.len(),
         }
     }
 
     /// Saves the non-retained base streams and composites `frame` into `instances` (+ `marks` +
     /// live `.hit()` `overlay_hits`).
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn save_base_and_composite(
         &mut self,
         frame: &PresentedFrame,
@@ -85,6 +201,44 @@ impl PresentBridge {
         shader_offsets: impl Iterator<Item = u32>,
         mask_offsets: impl Iterator<Item = u32>,
     ) {
+        if !used() {
+            return;
+        }
+        self.save_base_and_composite_cold(
+            frame,
+            instances,
+            marks,
+            overlay_hits,
+            track_marks,
+            surface_offsets,
+            shader_offsets,
+            mask_offsets,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    fn save_base_and_composite_cold(
+        &mut self,
+        frame: &PresentedFrame,
+        instances: &mut Vec<Instance>,
+        marks: &mut Vec<u32>,
+        overlay_hits: &mut Vec<[f32; 4]>,
+        track_marks: bool,
+        surface_offsets: impl Iterator<Item = u32>,
+        shader_offsets: impl Iterator<Item = u32>,
+        mask_offsets: impl Iterator<Item = u32>,
+    ) {
+        let was_has_base_stream = self.has_base_stream;
+        let prev_fp = if was_has_base_stream {
+            self.saved_base_fingerprint
+                .take()
+                .or_else(|| Some(self.compute_base_fingerprint()))
+        } else {
+            self.prev_base_fingerprint.take()
+        };
+        let prev_marks_some = self.base_marks.is_some();
         core::mem::swap(&mut self.base_instances, instances);
         core::mem::swap(&mut self.base_overlay_hits, overlay_hits);
         self.has_base_stream = true;
@@ -101,26 +255,54 @@ impl PresentBridge {
         self.base_mask_offsets.clear();
         self.base_mask_offsets.extend(mask_offsets);
 
-        composite_presented_instances_with_captures(
-            &self.base_instances,
-            self.base_marks.as_deref(),
-            frame,
-            &self.contents,
-            instances,
-            track_marks.then_some(marks),
-            &mut self.shifts,
-            Some(&mut self.spliced_captures),
-        );
-        splice_presented_overlay_hits(&self.base_overlay_hits, frame, &self.contents, overlay_hits);
-        self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
-        self.note_rearm_commit_advanced();
-        self.last_composited_frame_id = Some(frame.frame_id);
+        let cur_fp = self.compute_base_fingerprint();
+        self.saved_base_fingerprint = Some(cur_fp);
+        let base_unchanged = !self.last_commit_had_ops && prev_fp == Some(cur_fp);
+        let can_skip_splice = !was_has_base_stream
+            && base_unchanged
+            && self.saved_composited_valid
+            && self.last_composited_frame_id == Some(frame.frame_id)
+            && prev_marks_some == track_marks;
+        if !can_skip_splice {
+            self.composite_and_splice(frame, instances, marks, overlay_hits, track_marks);
+        }
+        self.saved_composited_lens = Some((
+            instances.len(),
+            track_marks.then_some(marks.len()),
+            overlay_hits.len(),
+        ));
+        self.saved_composited_valid = true;
+        if !base_unchanged {
+            self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
+            self.note_rearm_commit_advanced();
+        }
         self.update_gauge();
     }
 
-    /// Re-composites `frame` straight from the saved `base_instances` and retained `Arc<[Instance]>`
+    /// Re-composites `frame` straight from the saved `base_instances` and retained `Arc<Vec<Instance>>`
     /// slices without running `view()`, layout, or `build()`.
+    #[inline]
     pub fn recomposite_from_base(
+        &mut self,
+        frame: &PresentedFrame,
+        instances: &mut Vec<Instance>,
+        marks: &mut Vec<u32>,
+        overlay_hits: &mut Vec<[f32; 4]>,
+        track_marks: bool,
+    ) -> bool {
+        used()
+            && self.recomposite_from_base_cold(
+                frame,
+                instances,
+                marks,
+                overlay_hits,
+                track_marks,
+            )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn recomposite_from_base_cold(
         &mut self,
         frame: &PresentedFrame,
         instances: &mut Vec<Instance>,
@@ -141,6 +323,25 @@ impl PresentBridge {
                 return false;
             }
         }
+        self.composite_and_splice(frame, instances, marks, overlay_hits, track_marks);
+        self.saved_composited_lens = Some((
+            instances.len(),
+            track_marks.then_some(marks.len()),
+            overlay_hits.len(),
+        ));
+        self.saved_composited_valid =
+            self.saved_base_fingerprint.is_some() && self.base_marks.is_some() == track_marks;
+        true
+    }
+
+    fn composite_and_splice(
+        &mut self,
+        frame: &PresentedFrame,
+        instances: &mut Vec<Instance>,
+        marks: &mut Vec<u32>,
+        overlay_hits: &mut Vec<[f32; 4]>,
+        track_marks: bool,
+    ) {
         composite_presented_instances_with_captures(
             &self.base_instances,
             self.base_marks.as_deref(),
@@ -150,309 +351,131 @@ impl PresentBridge {
             track_marks.then_some(marks),
             &mut self.shifts,
             Some(&mut self.spliced_captures),
+            &mut self.capture_pool.scratch_composite_plan,
+            &mut self.capture_pool.scratch_content_index,
         );
-        splice_presented_overlay_hits(&self.base_overlay_hits, frame, &self.contents, overlay_hits);
+        splice_presented_overlay_hits_with_scratch(
+            &self.base_overlay_hits,
+            frame,
+            &self.contents,
+            overlay_hits,
+            &mut self.capture_pool.scratch_composite_plan,
+            &mut self.capture_pool.scratch_content_index,
+        );
         self.last_composited_frame_id = Some(frame.frame_id);
-        true
     }
 
     #[inline]
     pub fn last_composited_frame_id(&self) -> Option<FrameId> {
+        if !used() {
+            return None;
+        }
         self.last_composited_frame_id
     }
 
-    /// Records predicted scanout target (`presents_at` matching `FrameEncoded::presents_at()`) and
-    /// correlates `(frame_seq, drawable_seq)` with the currently composited [`FrameId`].
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn note_host_frame_encoded(
-        &mut self,
-        frame_seq: Option<u64>,
-        drawable_seq: Option<u64>,
-        presents_at: Option<Instant>,
-    ) {
-        let Some(present_frame_id) = self.last_composited_frame_id else {
-            return;
-        };
-        self.note_host_frame_encoded_for_id(present_frame_id, frame_seq, drawable_seq, presents_at);
-    }
-
-    /// Records predicted scanout target and `(frame_seq, drawable_seq)` correlation for the
-    /// exact `present_frame_id` latched when this frame was prepared (never re-querying latest).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn note_host_frame_encoded_for_id(
-        &mut self,
-        present_frame_id: FrameId,
-        frame_seq: Option<u64>,
-        drawable_seq: Option<u64>,
-        presents_at: Option<Instant>,
-    ) {
-        // Stamp predicted scanout deadline at most once per FrameId so re-presenting an unchanged
-        // settled frame does not push its display deadline forward to a future vsync.
-        if let Some(target) = presents_at
-            && self.last_target_stamped_frame_id != Some(present_frame_id)
-        {
-            let target_s = self.secs_for_instant(target);
-            if self.set_frame_target_present(present_frame_id, target_s) {
-                self.last_target_stamped_frame_id = Some(present_frame_id);
-            }
-        }
-        if frame_seq.is_none() && drawable_seq.is_none() {
-            return;
-        }
-        if self.pending_present.len() >= MAX_PENDING_HOST_FRAMES {
-            self.pending_present.pop_front();
-        }
-        self.pending_present.push_back(PendingHostFrame {
-            frame_seq,
-            drawable_seq,
-            present_frame_id,
-        });
-    }
-
-    /// Stamps `frame_id`'s predicted scanout deadline directly from [`crate::timing::encoded::FrameEncoded`].
-    pub fn record_frame_encoded(
-        &mut self,
-        frame_id: FrameId,
-        encoded: &crate::timing::encoded::FrameEncoded,
-    ) -> bool {
-        match encoded.presents_at() {
-            Some(target) => {
-                let target_s = self.secs_for_instant(target);
-                self.set_frame_target_present(frame_id, target_s)
-            }
-            None => false,
-        }
-    }
-
-    /// Feeds [`crate::timing::presented::FramePresented`] feedback into the presenter for `frame_id`.
-    ///
-    /// Leaves the frame `Submitted` when `presented.presented_at()` is `None` (matching `#4728`
-    /// semantics for swap chains like DXGI that can omit overwritten timestamps).
-    pub fn record_frame_presented(
-        &mut self,
-        frame_id: FrameId,
-        presented: &crate::timing::presented::FramePresented,
-    ) -> bool {
-        match presented.presented_at() {
-            Some(actual) => {
-                let actual_s = self.secs_for_instant(actual);
-                self.confirm_presented(frame_id, actual_s)
-            }
-            None => false,
-        }
-    }
-
-    /// Applies a completed platform drawable outcome (`Presented(Some(at))`, `Presented(None)`, or
-    /// explicit compositor `Discarded`) by matching `drawable_seq` in `pending_present`.
-    /// Matches a [`crate::timing::presented::FramePresented`] by its correlated [`crate::timing::encoded::FrameEncoded::seq`].
-    pub fn record_frame_presented_by_seq(
-        &mut self,
-        presented: &crate::timing::presented::FramePresented,
-    ) -> bool {
-        let Some(pos) = self
-            .pending_present
-            .iter()
-            .position(|p| p.frame_seq == Some(presented.seq()))
-        else {
-            return false;
-        };
-        let Some(entry) = self.pending_present.remove(pos) else {
-            return false;
-        };
-        self.record_frame_presented(entry.present_frame_id, presented)
-    }
-
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn apply_drawable_outcome(
-        &mut self,
-        drawable_seq: u64,
-        outcome: crate::timing::presented::PresentedOutcome,
-    ) -> bool {
-        let Some(pos) = self
-            .pending_present
-            .iter()
-            .position(|p| p.drawable_seq == Some(drawable_seq))
-        else {
-            return false;
-        };
-        let Some(entry) = self.pending_present.remove(pos) else {
-            return false;
-        };
-        match outcome {
-            crate::timing::presented::PresentedOutcome::Presented(Some(actual)) => {
-                let actual_s = self.secs_for_instant(actual);
-                self.confirm_presented(entry.present_frame_id, actual_s)
-            }
-            crate::timing::presented::PresentedOutcome::Presented(None) => {
-                // Keep `Submitted` status; retire GPU fences for completed slot without discarding.
-                self.retire_gpu_frame(entry.present_frame_id);
-                false
-            }
-            crate::timing::presented::PresentedOutcome::Discarded => {
-                // Only discard a FrameId when no sibling drawable for that same settled FrameId is
-                // still pending and it has not already been confirmed on screen.
-                let has_sibling_pending = self
-                    .pending_present
-                    .iter()
-                    .any(|p| p.present_frame_id == entry.present_frame_id);
-                let already_confirmed =
-                    self.frame_status(entry.present_frame_id) == Some(FrameStatus::Confirmed);
-                if has_sibling_pending || already_confirmed {
-                    false
-                } else {
-                    self.mark_discarded(entry.present_frame_id)
-                }
-            }
-        }
-    }
-
-    pub fn set_frame_target_present(&mut self, frame_id: FrameId, target_present_s: f64) -> bool {
-        match &mut self.executor {
-            Executor::Inline(p) => p.set_frame_target_present(frame_id, target_present_s),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t
-                .set_frame_target_present(frame_id, target_present_s)
-                .is_ok(),
-        }
-    }
-
-    pub fn confirm_presented(&mut self, frame_id: FrameId, actual_present_s: f64) -> bool {
-        match &mut self.executor {
-            Executor::Inline(p) => p.confirm_presented(frame_id, actual_present_s),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => {
-                let ok = t.confirm_presented(frame_id, actual_present_s).is_ok();
-                if ok {
-                    let _ = t.sync();
-                }
-                ok
-            }
-        }
-    }
-
-    pub fn mark_discarded(&mut self, frame_id: FrameId) -> bool {
-        match &mut self.executor {
-            Executor::Inline(p) => p.mark_discarded(frame_id),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => {
-                let ok = t.mark_discarded(frame_id).is_ok();
-                if ok {
-                    let _ = t.sync();
-                }
-                ok
-            }
-        }
-    }
-
-    pub fn retire_gpu_frame(&mut self, frame_id: FrameId) {
-        match &mut self.executor {
-            Executor::Inline(p) => p.retire_gpu_frame(frame_id),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => {
-                t.retire_gpu_frame(frame_id).ok();
-            }
+    /// Applies `.confirmed_only()` to `query` while [`Self::uses_confirmed_only_hits`] is `true`.
+    #[inline]
+    pub fn effective_hit_query(&self, query: &HitQuery) -> HitQuery {
+        if used() && self.uses_confirmed_only_hits() {
+            query.confirmed_only()
+        } else {
+            *query
         }
     }
 
     /// Selects the exact eligible [`PresentedFrame`] shown at `query.event_time_s` together with
     /// its timestamp trust and live [`TargetRegistry`].
+    #[inline]
     pub fn select_frame_for_query(
         &self,
         query: &HitQuery,
     ) -> Result<(Arc<PresentedFrame>, HitTimestampTrust, SelectedTargets<'_>), HitRejectReason>
     {
-        match &self.executor {
-            Executor::Inline(p) => {
-                let (frame, trust, targets) = p.select_frame_for_query(query)?;
-                Ok((frame, trust, SelectedTargets::Borrowed(targets)))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => {
-                let (frame, trust, targets) = t.select_frame_for_query(query)?;
-                Ok((frame, trust, SelectedTargets::Shared(targets)))
-            }
+        if !used() {
+            return Err(HitRejectReason::NoPresentedFrame);
         }
+        self.select_frame_for_query_cold(query)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn select_frame_for_query_cold(
+        &self,
+        query: &HitQuery,
+    ) -> Result<(Arc<PresentedFrame>, HitTimestampTrust, SelectedTargets<'_>), HitRejectReason>
+    {
+        let effective = self.effective_hit_query(query);
+        let query = &effective;
+        dispatch_exec!(
+            &self.executor,
+            p => p.select_frame_for_query(query)
+                .map(|(f, tr, tg)| (f, tr, SelectedTargets::Borrowed(tg))),
+            t => t.select_frame_for_query(query)
+                .map(|(f, tr, tg)| (f, tr, SelectedTargets::Shared(tg)))
+        )
     }
 
     /// Returns `true` when any higher-z normal UI / overlay occluder rect blocks `point` over `id`.
     #[inline]
     pub fn is_occluded_by_overlay(&self, id: RetainedLayerId, point: Vec2) -> bool {
-        self.contents
-            .iter()
-            .find(|c| c.layer_id == id)
-            .is_some_and(|c| c.is_occluded_at(point))
+        used()
+            && self
+                .content_for(id)
+                .is_some_and(|c| c.is_occluded_at(point))
     }
 
     /// Resolves a pointer query against the exact [`PresentedFrame`] shown at `query.event_time_s`,
     /// yielding whenever a higher-z normal UI element / popover / modal in `overlay_occluders`
     /// covers `query.point` above the hit retained layer.
+    #[inline]
     pub fn hit_test_presented(&self, query: &HitQuery) -> HitOutcome {
-        if matches!(query.kind, PointerQueryKind::CapturedMove { .. }) {
-            return match &self.executor {
-                Executor::Inline(p) => p.hit_test(query),
-                #[cfg(not(target_arch = "wasm32"))]
-                Executor::Threaded(t) => t.hit_test(query),
-            };
+        if !used() {
+            return HitOutcome::Rejected(HitRejectReason::NoPresentedFrame);
         }
-        let (frame, trust, targets) = match self.select_frame_for_query(query) {
+        self.hit_test_presented_cold(query)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn hit_test_presented_cold(&self, query: &HitQuery) -> HitOutcome {
+        if matches!(query.kind, PointerQueryKind::CapturedMove { .. }) {
+            let effective = self.effective_hit_query(query);
+            return dispatch_exec!(&self.executor, p => p.hit_test(&effective));
+        }
+        let (frame, trust, targets) = match self.select_frame_for_query_cold(query) {
             Ok(v) => v,
             Err(reason) => return HitOutcome::Rejected(reason),
         };
-        let targets = targets.as_ref();
-        if query.staleness == HitStalenessPolicy::RejectStaleTargets
-            && let Some((target, expected)) = query.expected_target
-            && let Err(reason) = targets.check_target(target, expected)
-        {
-            return HitOutcome::Rejected(reason);
-        }
-        for entry in &frame.hit_order {
-            if !entry.clipped_rect.contains(query.point) {
-                continue;
-            }
-            if self.is_occluded_by_overlay(entry.layer, query.point) {
-                continue;
-            }
-            if query.staleness == HitStalenessPolicy::RejectStaleTargets {
-                if let Err(reason) = targets.check_layer(entry.layer, entry.layer_generation) {
-                    return HitOutcome::Rejected(reason);
-                }
-                if let Err(reason) = targets.check_target(entry.target, entry.target_generation) {
-                    return HitOutcome::Rejected(reason);
-                }
-            }
-            return HitOutcome::Hit(HitResult {
-                target: entry.target,
-                target_generation: entry.target_generation,
-                layer: entry.layer,
-                layer_generation: entry.layer_generation,
-                frame_id: frame.frame_id,
-                scene_gen: frame.scene_gen,
-                surface_gen: frame.surface_gen,
-                device_gen: frame.device_gen,
-                dpi_scale: frame.dpi_scale,
-                window_point: query.point,
-                local_point: Vec2::new(
-                    query.point.x - entry.local_origin.x,
-                    query.point.y - entry.local_origin.y,
-                ),
-                trust,
-            });
-        }
-        HitOutcome::Miss {
-            frame_id: frame.frame_id,
+        crate::hit::select::hit_test_frame_entries(
+            &frame,
             trust,
-        }
+            query,
+            targets.as_ref(),
+            |layer, pt| self.is_occluded_by_overlay(layer, pt),
+        )
     }
 
     /// Returns the captured [`RetainedLayerContent`] owning `id`, if any.
     #[inline]
     pub fn content_for(&self, id: RetainedLayerId) -> Option<&RetainedLayerContent> {
+        if !used() {
+            return None;
+        }
         self.contents.iter().find(|c| c.layer_id == id)
     }
 
     /// Returns the captured [`RetainedLayerContent`] directly referencing `node_id`, if any.
     #[inline]
     pub fn content_for_node(&self, node_id: NodeId) -> Option<&RetainedLayerContent> {
+        if !used() {
+            return None;
+        }
+        self.content_for_node_cold(node_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn content_for_node_cold(&self, node_id: NodeId) -> Option<&RetainedLayerContent> {
         self.contents.iter().find(|c| {
             c.root_node == node_id
                 || c.targets.iter().any(|t| t.node_id == node_id)
@@ -465,17 +488,36 @@ impl PresentBridge {
     /// `event_time_s`, where `content_delta` includes presenter translation minus scroll delta,
     /// `root_translation` is presenter translation alone, and `outer_clip` is the layer's live
     /// screen clip (`[0.0; 4]` when invisible or clipped outside the viewport).
+    #[inline]
     pub fn presented_content_pose(
         &self,
         content: &RetainedLayerContent,
         event_time_s: f64,
     ) -> Option<(Vec2, Vec2, [f32; 4])> {
-        let query = HitQuery::hover(Vec2::ZERO, event_time_s);
+        if !used() {
+            return None;
+        }
+        self.presented_content_pose_cold(content, event_time_s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn presented_content_pose_cold(
+        &self,
+        content: &RetainedLayerContent,
+        event_time_s: f64,
+    ) -> Option<(Vec2, Vec2, [f32; 4])> {
+        let confirmed_only = self.uses_confirmed_only_hits();
+        let query = if confirmed_only {
+            HitQuery::hover(Vec2::ZERO, event_time_s).confirmed_only()
+        } else {
+            HitQuery::hover(Vec2::ZERO, event_time_s)
+        };
         let frame = self
-            .select_frame_for_query(&query)
+            .select_frame_for_query_cold(&query)
             .map(|(f, _, _)| f)
             .ok()
-            .or_else(|| self.latest_frame())?;
+            .or_else(|| (!confirmed_only).then(|| self.latest_frame_cold()).flatten())?;
         let sample = frame.layer(content.layer_id)?;
         let content_delta = Vec2::new(
             sample.snapped_translation.x
@@ -499,10 +541,20 @@ impl PresentBridge {
 
     /// Returns the `(dx, dy)` logical-point offset currently presented for `node_id` at
     /// `event_time_s`, if `node_id` belongs to a live retained layer.
+    #[inline]
     pub fn presented_node_offset(&self, node_id: NodeId, event_time_s: f64) -> Option<Vec2> {
-        let content = self.content_for_node(node_id)?;
+        if !used() {
+            return None;
+        }
+        self.presented_node_offset_cold(node_id, event_time_s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn presented_node_offset_cold(&self, node_id: NodeId, event_time_s: f64) -> Option<Vec2> {
+        let content = self.content_for_node_cold(node_id)?;
         let (content_delta, root_translation, _) =
-            self.presented_content_pose(content, event_time_s)?;
+            self.presented_content_pose_cold(content, event_time_s)?;
         if content.root_node == node_id && content.painted_coverage.fixed_viewport_box {
             Some(root_translation)
         } else {
@@ -512,277 +564,143 @@ impl PresentBridge {
 
     #[inline]
     pub fn latest_frame(&self) -> Option<Arc<PresentedFrame>> {
-        match &self.executor {
-            Executor::Inline(p) => p.latest_frame(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.latest_frame(),
+        if !used() {
+            return None;
         }
+        self.latest_frame_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn latest_frame_cold(&self) -> Option<Arc<PresentedFrame>> {
+        dispatch_exec!(&self.executor, p => p.latest_frame())
+    }
+
+    #[inline]
+    pub fn frame(&self, frame_id: FrameId) -> Option<Arc<PresentedFrame>> {
+        if !used() {
+            return None;
+        }
+        self.frame_cold(frame_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn frame_cold(&self, frame_id: FrameId) -> Option<Arc<PresentedFrame>> {
+        dispatch_exec!(&self.executor, p => p.frame(frame_id))
     }
 
     #[inline]
     pub fn frame_status(&self, frame_id: FrameId) -> Option<FrameStatus> {
-        match &self.executor {
-            Executor::Inline(p) => p.frame_status(frame_id),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.frame_status(frame_id),
+        if !used() {
+            return None;
         }
+        self.frame_status_cold(frame_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn frame_status_cold(&self, frame_id: FrameId) -> Option<FrameStatus> {
+        dispatch_exec!(&self.executor, p => p.frame_status(frame_id))
     }
 
     #[inline]
     pub fn frame_timing(&self, frame_id: FrameId) -> Option<FrameTiming> {
-        match &self.executor {
-            Executor::Inline(p) => p.frame_timing(frame_id),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.frame_timing(frame_id),
+        if !used() {
+            return None;
         }
+        self.frame_timing_cold(frame_id)
     }
 
-    pub fn stats(&self) -> PresentCadenceStats {
-        match &self.executor {
-            Executor::Inline(p) => p.stats().clone(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.stats(),
+    #[cold]
+    #[inline(never)]
+    fn frame_timing_cold(&self, frame_id: FrameId) -> Option<FrameTiming> {
+        dispatch_exec!(&self.executor, p => p.frame_timing(frame_id))
+    }
+
+    #[inline]
+    pub fn history_evictions(&self) -> u64 {
+        if !used() {
+            return 0;
         }
+        self.history_evictions_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn history_evictions_cold(&self) -> u64 {
+        dispatch_exec!(&self.executor, p => p.history_evictions())
+    }
+
+    #[inline]
+    pub fn stats(&self) -> PresentCadenceStats {
+        if !used() {
+            return PresentCadenceStats::default();
+        }
+        self.stats_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stats_cold(&self) -> PresentCadenceStats {
+        dispatch_exec!(&self.executor, p => p.stats().clone(), t => t.stats())
     }
 
     #[inline]
     pub fn has_fence_backpressure(&self) -> bool {
-        match &self.executor {
-            Executor::Inline(p) => p.has_fence_backpressure(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.has_fence_backpressure(),
-        }
+        used() && self.has_fence_backpressure_cold()
     }
 
+    #[cold]
+    #[inline(never)]
+    fn has_fence_backpressure_cold(&self) -> bool {
+        dispatch_exec!(&self.executor, p => p.has_fence_backpressure())
+    }
+
+    #[inline]
     pub fn drain_feedback(&mut self) -> Vec<PresenterFeedback> {
+        if !used() {
+            return Vec::new();
+        }
+        self.drain_feedback_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_feedback_cold(&mut self) -> Vec<PresenterFeedback> {
         let mut out: Vec<PresenterFeedback> = self.local_feedback.drain(..).collect();
         if self.local_feedback.capacity() > 64 {
             self.local_feedback.shrink_to(16);
         }
-        let inner = match &mut self.executor {
-            Executor::Inline(p) => p.drain_feedback(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.drain_feedback(),
-        };
-        out.extend(inner);
+        out.extend(dispatch_exec!(&mut self.executor, p => p.drain_feedback()));
         out
     }
 
+    #[inline]
     pub fn drain_released_fences(&mut self) -> Vec<ResourceFence> {
-        match &mut self.executor {
-            Executor::Inline(p) => p.drain_released_fences(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.drain_released_fences(),
+        if !used() {
+            return Vec::new();
         }
+        self.drain_released_fences_cold()
     }
 
+    #[cold]
+    #[inline(never)]
+    fn drain_released_fences_cold(&mut self) -> Vec<ResourceFence> {
+        dispatch_exec!(&mut self.executor, p => p.drain_released_fences())
+    }
+
+    #[inline]
     pub fn drain_released_fences_batch(&mut self, max_count: usize) -> Vec<ResourceFence> {
-        match &mut self.executor {
-            Executor::Inline(p) => p.drain_released_fences_batch(max_count),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.drain_released_fences_batch(max_count),
+        if !used() {
+            return Vec::new();
         }
+        self.drain_released_fences_batch_cold(max_count)
     }
 
-    /// Trims transient buffers during rest; returns `true` when the bridge is completely idle and
-    /// holds zero retained layers, pending confirmations, or undrained feedback/fences so
-    /// `PaintState::present` can drop back to `None` (joining any background thread cleanly).
-    pub fn rest(&mut self, idle_rest: bool) -> bool {
-        self.clear_lazy_pose_arm();
-        self.reset_pose_to_full_quiet();
-        self.prev_contents.clear();
-        if self.prev_contents.capacity() > 16 {
-            self.prev_contents.shrink_to(0);
-        }
-        if self.frame_captures.capacity() > 16 {
-            self.frame_captures.shrink_to(0);
-        }
-        if self.drained_z_slots.capacity() > 16 {
-            self.drained_z_slots.shrink_to(0);
-        }
-        self.chrome_paint_spans.clear();
-        if self.chrome_paint_spans.capacity() > 16 {
-            self.chrome_paint_spans.shrink_to(0);
-        }
-        if !self.has_base_stream && self.base_instances.capacity() > 256 {
-            self.base_instances = Vec::new();
-        }
-        if !self.has_base_stream && self.base_overlay_hits.capacity() > 64 {
-            self.base_overlay_hits = Vec::new();
-        }
-        if self.base_surface_offsets.is_empty() && self.base_surface_offsets.capacity() > 32 {
-            self.base_surface_offsets = Vec::new();
-        }
-        if self.base_shader_offsets.is_empty() && self.base_shader_offsets.capacity() > 32 {
-            self.base_shader_offsets = Vec::new();
-        }
-        if self.base_mask_offsets.is_empty() && self.base_mask_offsets.capacity() > 32 {
-            self.base_mask_offsets = Vec::new();
-        }
-        if self.spliced_captures.is_empty() && self.spliced_captures.capacity() > 32 {
-            self.spliced_captures = Vec::new();
-        }
-        if self.last_fallback_poses.is_empty() && self.last_fallback_poses.capacity() > 16 {
-            self.last_fallback_poses.shrink_to(0);
-        }
-        self.prune_retired_generations(true);
-        // Tear down the background executor and release the bridge once all retained layers have
-        // unmounted, settled, and unpinned all fences — even if the app never polled feedback.
-        if idle_rest
-            && self.contents.is_empty()
-            && self.last_fallback_poses.is_empty()
-            && !self.is_animating()
-            && !self.has_pending_confirmations()
-            && self.active_fence_count() == 0
-        {
-            self.manual_active = false;
-            self.local_feedback.clear();
-            self.shutdown();
-            return true;
-        }
-        self.update_gauge();
-        false
-    }
-
-    /// Shuts down the active executor, joining any native presenter thread cleanly.
-    pub fn shutdown(&mut self) {
-        self.shutdown_executor_only();
-        self.pending_present.clear();
-        self.open_capture = None;
-        self.frame_captures.clear();
-        self.drained_z_slots.clear();
-        self.chrome_paint_spans.clear();
-        self.contents.clear();
-        self.prev_contents.clear();
-        self.base_instances = Vec::new();
-        self.base_marks = None;
-        self.base_overlay_hits = Vec::new();
-        self.spliced_captures.clear();
-        self.last_fallback_poses.clear();
-        self.committed.clear();
-        self.committed_order.clear();
-        self.prune_retired_generations(true);
-        self.clear_lazy_pose_arm();
-        self.reset_pose_to_full_quiet();
-        self.has_base_stream = false;
-        self.last_composited_frame_id = None;
-        self.last_target_stamped_frame_id = None;
-        self.glyph_pages = 0;
-        self.gauge.set(0);
-    }
-
-    /// Prunes retired layer/target generation entries that are neither live nor tracked on the
-    /// fallback path while advancing `layer_gen_floor` / `target_gen_floor` past every pruned
-    /// generation so re-inserted IDs never collide with stale `PresentedFrame` history entries.
-    pub(super) fn prune_retired_generations(&mut self, force: bool) {
-        let live_layers = self.committed.len() + self.last_fallback_poses.len();
-        if force || self.layer_gens.len() > live_layers.saturating_add(MAX_RETIRED_LAYER_GENS) {
-            let committed = &self.committed;
-            let fallbacks = &self.last_fallback_poses;
-            let floor = &mut self.layer_gen_floor;
-            self.layer_gens.retain(|id, generation| {
-                let keep = committed.contains_key(id) || fallbacks.contains_key(id);
-                if !keep {
-                    let next = generation.0.saturating_add(1).max(1);
-                    if next > floor.0 {
-                        *floor = TargetGeneration(next);
-                    }
-                }
-                keep
-            });
-            let min_cap = (self.layer_gens.len() * 2).max(16);
-            if self.layer_gens.capacity() > min_cap.saturating_mul(2).max(64) {
-                self.layer_gens.shrink_to(min_cap);
-            }
-        }
-
-        let live_target_count: usize = self.committed.values().map(|m| m.hit_regions.len()).sum();
-        if force
-            || self.target_gens.len() > live_target_count.saturating_add(MAX_RETIRED_TARGET_GENS)
-        {
-            let mut live_targets: FxHashSet<TargetId> =
-                FxHashSet::with_capacity_and_hasher(live_target_count, Default::default());
-            for meta in self.committed.values() {
-                for r in &meta.hit_regions {
-                    live_targets.insert(r.target);
-                }
-            }
-            for content in &self.contents {
-                for t in &content.targets {
-                    live_targets.insert(t.target);
-                }
-            }
-            let floor = &mut self.target_gen_floor;
-            self.target_gens.retain(|id, generation| {
-                let keep = live_targets.contains(id);
-                if !keep {
-                    let next = generation.0.saturating_add(1).max(1);
-                    if next > floor.0 {
-                        *floor = TargetGeneration(next);
-                    }
-                }
-                keep
-            });
-            let min_cap = (self.target_gens.len() * 2).max(64);
-            if self.target_gens.capacity() > min_cap.saturating_mul(2).max(256) {
-                self.target_gens.shrink_to(min_cap);
-            }
-        }
-    }
-
-    #[doc(hidden)]
-    #[inline]
-    pub fn gen_table_lens(&self) -> (usize, usize) {
-        (self.layer_gens.len(), self.target_gens.len())
-    }
-
-    pub(super) fn shutdown_executor_only(&mut self) {
-        match &mut self.executor {
-            Executor::Inline(p) => p.shutdown(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.shutdown(),
-        }
-    }
-
-    /// Approximate Rust heap bytes held directly by this bridge.
-    pub fn approx_heap_bytes(&self) -> usize {
-        let contents: usize = self
-            .contents
-            .iter()
-            .map(RetainedLayerContent::approx_heap_bytes)
-            .sum();
-        let prev: usize = self
-            .prev_contents
-            .values()
-            .map(RetainedLayerContent::approx_heap_bytes)
-            .sum();
-        let base = self.base_instances.capacity() * core::mem::size_of::<Instance>()
-            + self
-                .base_marks
-                .as_ref()
-                .map_or(0, |m| m.capacity() * core::mem::size_of::<u32>());
-        let aux = self.base_surface_offsets.capacity() * 4
-            + self.base_shader_offsets.capacity() * 4
-            + self.base_mask_offsets.capacity() * 4
-            + self.spliced_captures.capacity()
-                * core::mem::size_of::<(usize, usize, usize, usize)>()
-            + self.pending_present.capacity() * core::mem::size_of::<PendingHostFrame>()
-            + self.layer_gens.capacity()
-                * core::mem::size_of::<(RetainedLayerId, TargetGeneration)>()
-            + self.target_gens.capacity() * core::mem::size_of::<(TargetId, TargetGeneration)>();
-        contents + prev + base + aux
-    }
-
-    pub(super) fn update_gauge(&mut self) {
-        if procwatch::gauges_enabled() {
-            let bytes = self.approx_heap_bytes();
-            self.gauge.set(bytes);
-        }
-    }
-
-    /// Current wall clock seconds relative to `epoch` when not running under a virtual clock.
-    #[inline]
-    pub fn wall_now_s(&self) -> f64 {
-        now().saturating_duration_since(self.epoch).as_secs_f64()
+    #[cold]
+    #[inline(never)]
+    fn drain_released_fences_batch_cold(&mut self, max_count: usize) -> Vec<ResourceFence> {
+        dispatch_exec!(&mut self.executor, p => p.drain_released_fences_batch(max_count))
     }
 }

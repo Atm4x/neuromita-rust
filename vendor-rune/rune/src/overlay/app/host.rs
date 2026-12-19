@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{AfterHiddenSlot, AfterPresentedSlot, OverlayApp, TypedOverlayApp};
+use super::{AfterCommittedSlot, AfterHiddenSlot, AfterPresentedSlot, OverlayApp, TypedOverlayApp};
 use crate::OverlaySpec;
 use crate::el::Tx;
 use crate::overlay::{
@@ -11,7 +11,7 @@ use crate::overlay::{
 };
 use crate::runtime::{Env, Runtime};
 use crate::text::TextSystem;
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 
 /// App-wide runtime defaults inherited by overlays unless overridden on `OverlaySpec`.
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +46,7 @@ pub(crate) struct OverlayDefaults {
     pub app: AppOverlayDefaults,
     pub emoji_family: Option<String>,
     pub prewarm_effects: crate::PrewarmEffects,
+    pub prewarm_shaders: Vec<crate::ShaderSpec>,
     pub gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
 }
 
@@ -66,8 +67,14 @@ impl OverlayDefaults {
             app,
             emoji_family,
             prewarm_effects,
+            prewarm_shaders: Vec::new(),
             gpu_loss_latch,
         }
+    }
+
+    pub(crate) fn with_prewarm_shaders(mut self, specs: Vec<crate::ShaderSpec>) -> Self {
+        self.prewarm_shaders = specs;
+        self
     }
 
     pub(super) fn bare_from_spec<S: 'static>(spec: &AppSpec<S>, app: AppOverlayDefaults) -> Self {
@@ -84,6 +91,7 @@ pub(crate) type OverlayBuilder =
 pub(crate) fn make_pending_overlay<T: 'static>(
     build: impl FnOnce() -> (OverlaySpec<T>, T) + Send + 'static,
 ) -> (OverlayBuilder, OverlayHandle<T>) {
+    crate::overlay::runtime_hooks::register_overlay();
     let (shared, handle) = OverlayHandle::<T>::pending();
     let builder: OverlayBuilder = Box::new(move |defaults| {
         if shared.core.is_closed() {
@@ -120,6 +128,7 @@ pub(super) struct InheritedOverlaySettings {
     wheel_line: bool,
     trackpad_momentum: bool,
     in_window_popup_menus: bool,
+    prewarm_shaders: bool,
 }
 
 /// Non-generic overlay host stored in `App::overlays` and `Windows::hosts`.
@@ -176,13 +185,18 @@ pub(super) fn build_parts<T: 'static>(
         frame_latency,
         wide_color,
         wide_color_blend,
+        wide_color_depth,
         vsync,
+        present_mode,
         keyboard_dispatch,
         pointer_dispatch,
         on_materials,
         animate_reveal,
+        suspend_during_file_dialog,
         release_after,
+        rest_after,
         renderer,
+        pointer_edge,
         sizing,
         min_size,
         max_size,
@@ -193,6 +207,7 @@ pub(super) fn build_parts<T: 'static>(
         on_outside_press,
         wayland_layer,
         wayland_surface,
+        prewarm_shaders,
         scenes,
     } = spec;
     let inherited = InheritedOverlaySettings {
@@ -202,6 +217,7 @@ pub(super) fn build_parts<T: 'static>(
         wheel_line: wheel_line.is_none(),
         trackpad_momentum: trackpad_momentum.is_none(),
         in_window_popup_menus: in_window_popup_menus.is_none(),
+        prewarm_shaders: prewarm_shaders.is_none(),
     };
     runtime.font_smoothing = font_smoothing.unwrap_or(defaults.app.font_smoothing);
     runtime.wheel_glide = wheel_glide.unwrap_or(defaults.app.wheel_glide);
@@ -216,8 +232,9 @@ pub(super) fn build_parts<T: 'static>(
         in_window_popup_menus.unwrap_or(defaults.app.in_window_popup_menus);
 
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
-    let mut rt = Runtime::with_text(state, view, size, Env::default(), text);
+    let mut rt = Runtime::with_text_hosted(state, view, size, Env::default(), text);
     rt.configure(runtime);
+    rt.core_mut().set_host_trackpad_momentum(cfg!(target_os = "macos"));
     rt.track_marks = compositor.is_some();
     rt.on_key = on_key;
     // App and overlay may use different state types. Downcast the function pointer
@@ -247,17 +264,23 @@ pub(super) fn build_parts<T: 'static>(
         at,
         interactive,
         options,
+        pointer_edge,
         on_created,
         macos_level,
         macos_color_space,
         window_backdrop,
         animate_reveal,
+        suspend_during_file_dialog,
         release_after,
     );
+    core.rest_after = rest_after;
     core.frame_latency = frame_latency;
     core.wide_color = wide_color;
     core.wide_color_blend = wide_color_blend;
+    core.wide_color_depth = wide_color_depth;
+    rt.core_mut().set_wide_color_depth(wide_color_depth);
     core.vsync = vsync;
+    core.present_mode = present_mode;
     core.keyboard_dispatch = keyboard_dispatch;
     core.pointer_dispatch = pointer_dispatch;
     core.on_materials = on_materials;
@@ -270,6 +293,7 @@ pub(super) fn build_parts<T: 'static>(
     core.wayland_layer = wayland_layer;
     core.sync_runtime_sizing(rt.core_mut());
     core.prewarm_effects = defaults.prewarm_effects;
+    core.prewarm_shaders = prewarm_shaders.unwrap_or_else(|| defaults.prewarm_shaders.clone());
     core.terminal_loss
         .set_latch(defaults.gpu_loss_latch.clone());
     core.outside_namespace = outside_namespace;
@@ -280,6 +304,7 @@ pub(super) fn build_parts<T: 'static>(
 
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
     let after_presented_slot = AfterPresentedSlot::new(shared.clone());
+    let after_committed_slot = AfterCommittedSlot::new(shared.clone());
     let typed = TypedOverlayApp {
         rt,
         compositor,
@@ -289,6 +314,7 @@ pub(super) fn build_parts<T: 'static>(
         shared,
         after_hidden_slot,
         after_presented_slot,
+        after_committed_slot,
         scenes,
     };
     (core, typed, inherited)
@@ -301,6 +327,7 @@ impl OverlayHost {
         app: &AppSpec<S>,
         app_defaults: AppOverlayDefaults,
     ) -> (Self, OverlayHandle<T>) {
+        crate::overlay::runtime_hooks::register_overlay();
         let defaults = OverlayDefaults::bare_from_spec(app, app_defaults);
         let (shared, handle) = OverlayHandle::<T>::pending();
         let host = Self::from_shared(spec, state, &defaults, shared);
@@ -313,6 +340,7 @@ impl OverlayHost {
         defaults: &OverlayDefaults,
         shared: Arc<Shared<T>>,
     ) -> Self {
+        crate::overlay::runtime_hooks::register_overlay();
         let (core, typed, inherited) = build_parts(spec, state, defaults, shared);
         OverlayHost {
             core,
@@ -335,6 +363,13 @@ impl OverlayHost {
         self.core.prewarm_effects = effects;
     }
 
+    pub(crate) fn inherit_prewarm_shaders(&mut self, specs: &[crate::ShaderSpec]) {
+        if self.inherited.prewarm_shaders {
+            self.core.prewarm_shaders.clear();
+            self.core.prewarm_shaders.extend_from_slice(specs);
+        }
+    }
+
     pub(crate) fn set_gpu_loss_latch(
         &mut self,
         latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
@@ -348,5 +383,31 @@ impl OverlayHost {
             self.staged_requests.as_ref().and_then(|r| r.visibility),
             Some(requests::Visibility::Show(_))
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prewarm_shaders(&self) -> &[crate::ShaderSpec] {
+        &self.core.prewarm_shaders
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_updates_for_test(&mut self) {
+        let _ = self.app.drain_updates();
+        self.core.take_window_requests(self.app.rt_mut());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_gpu_for_test(
+        &mut self,
+        gpu: Arc<crate::render::Gpu>,
+        renderer: crate::render::Renderer,
+    ) {
+        self.core.gpu = Some(gpu);
+        self.core.renderer = Some(renderer);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn renderer_for_test(&mut self) -> Option<&mut crate::render::Renderer> {
+        self.core.renderer.as_mut()
     }
 }

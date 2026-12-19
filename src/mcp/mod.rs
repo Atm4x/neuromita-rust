@@ -5,7 +5,7 @@ mod handler;
 pub use handler::run_stdio;
 use http_body_util::BodyExt;
 use hyper::{Request, body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -29,8 +29,9 @@ pub struct McpRuntime {
 }
 
 impl McpRuntime {
-    pub fn start(
+    pub(crate) fn start(
         core: std::net::SocketAddr,
+        diagnostic_key: uuid::Uuid,
         mut settings: watch::Receiver<Arc<crate::settings::SettingsSnapshot>>,
         stop: CancellationToken,
     ) -> Self {
@@ -66,6 +67,7 @@ impl McpRuntime {
                                             listener,
                                             path,
                                             core,
+                                            diagnostic_key,
                                             configured.clone(),
                                             worker_stop,
                                         )),
@@ -132,10 +134,21 @@ impl Drop for McpRuntime {
     }
 }
 
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn http1_builder(header_timeout: Duration) -> hyper::server::conn::http1::Builder {
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_timeout);
+    builder
+}
+
 async fn serve(
     listener: TcpListener,
     path: String,
     core: std::net::SocketAddr,
+    diagnostic_key: uuid::Uuid,
     settings: crate::settings::McpSettings,
     stop: CancellationToken,
 ) -> std::io::Result<()> {
@@ -148,6 +161,7 @@ async fn serve(
                 core,
                 allow_write: settings.allow_write,
                 allow_content: settings.allow_content,
+                diagnostic_key: settings.allow_content.then_some(diagnostic_key),
                 core_debug: true,
                 timeout: Duration::from_secs(60),
             })
@@ -181,7 +195,11 @@ async fn serve(
                     });
                     tokio::select! {
                         _ = cancel.cancelled() => {},
-                        _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(socket), handler) => {},
+                        result = http1_builder(HTTP_HEADER_TIMEOUT).serve_connection(TokioIo::new(socket), handler) => {
+                            if let Err(error) = result {
+                                tracing::debug!(error = %error, "MCP HTTP connection closed");
+                            }
+                        },
                     }
                 });
             }
@@ -190,4 +208,74 @@ async fn serve(
     clients.abort_all();
     while clients.join_next().await.is_some() {}
     Ok(())
+}
+
+#[cfg(test)]
+mod http_deadline_tests {
+    use super::*;
+    use std::{
+        convert::Infallible,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn idle_and_partial_http_headers_expire_before_dispatch() {
+        for prefix in [
+            b"".as_slice(),
+            b"POST /mcp HTTP/1.1\r\nHost: local".as_slice(),
+        ] {
+            let (mut peer, socket) = tokio::io::duplex(1024);
+            peer.write_all(prefix).await.unwrap();
+            let calls = AtomicUsize::new(0);
+            let handler = service_fn(|_: Request<Incoming>| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Ok::<_, Infallible>(hyper::Response::new(
+                        http_body_util::Empty::<bytes::Bytes>::new(),
+                    ))
+                }
+            });
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                http1_builder(Duration::from_millis(100))
+                    .serve_connection(TokioIo::new(socket), handler),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(error.is_timeout(), "{error}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn header_deadline_does_not_limit_dispatched_response_time() {
+        let (mut peer, socket) = tokio::io::duplex(1024);
+        let header_timeout = Duration::from_millis(100);
+        let handler = service_fn(|_: Request<Incoming>| async move {
+            tokio::time::sleep(header_timeout * 3).await;
+            Ok::<_, Infallible>(hyper::Response::new(http_body_util::Full::new(
+                bytes::Bytes::from_static(b"completed"),
+            )))
+        });
+        let exchange = async {
+            peer.write_all(b"GET /mcp HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            peer.read_to_end(&mut response).await.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+            assert!(response.ends_with(b"completed"));
+        };
+        let (served, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                http1_builder(header_timeout).serve_connection(TokioIo::new(socket), handler),
+                exchange
+            )
+        })
+        .await
+        .unwrap();
+        served.unwrap();
+    }
 }

@@ -4,15 +4,17 @@
 
 #![allow(unsafe_code)]
 
-pub use objc2_core_foundation::CFRetained;
-pub use objc2_core_video::CVPixelBuffer;
-pub use objc2_io_surface::IOSurfaceRef;
+pub use rune_objc::cf::CfRef as CFRetained;
+pub use rune_objc::core_video::CVPixelBuffer;
+pub use rune_objc::io_surface::IOSurface as IOSurfaceRef;
 
 use super::*;
-use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFString, CFType};
-use objc2_core_video::*;
-use objc2_metal::{MTLPixelFormat, MTLTextureType};
-use std::ptr::{NonNull, null_mut};
+use rune_objc::cf::{
+    CFBoolean, CFData, CFDataGetTypeID, CFDictionary, CFEqual, CFGetTypeID, CFString, CFStringRef,
+    CFType,
+};
+use rune_objc::core_video::*;
+use rune_objc::metal::MTLPixelFormat;
 
 /// A retained, immutable CVPixelBuffer, normally supplied by VideoToolbox's output callback.
 ///
@@ -58,7 +60,7 @@ impl PixelBuffer {
     /// unless a [`ProducerFence`] is attached ([`Self::with_producer_fence`]), and the surface
     /// must not be overwritten until [`Self::on_release`] fires.
     pub fn new(buffer: CFRetained<CVPixelBuffer>) -> Result<Self, String> {
-        if CVPixelBufferGetIOSurface(Some(&buffer)).is_none() {
+        if buffer.iosurface().is_none() {
             return Err("CVPixelBuffer must be IOSurface-backed for zero-copy import".into());
         }
         let pb = Self::from_retained(buffer);
@@ -71,7 +73,7 @@ impl PixelBuffer {
     /// Useful when container or decoder metadata (such as GStreamer caps) provides authoritative
     /// matrix/transfer/gamut values or when `buffer` carries untagged/custom attachments.
     pub fn new_with_color(buffer: CFRetained<CVPixelBuffer>, color: ColorInfo) -> Result<Self, String> {
-        if CVPixelBufferGetIOSurface(Some(&buffer)).is_none() {
+        if buffer.iosurface().is_none() {
             return Err("CVPixelBuffer must be IOSurface-backed for zero-copy import".into());
         }
         let pb = Self::from_retained(buffer).with_color(color);
@@ -86,17 +88,10 @@ impl PixelBuffer {
     /// [`ProducerFence`] is attached, and `surface` must not be overwritten until
     /// [`Self::on_release`] fires.
     pub fn from_io_surface(surface: &IOSurfaceRef, color: ColorInfo) -> Result<Self, String> {
-        let mut out = null_mut();
-        check(
-            // SAFETY: `surface` is a live typed `&IOSurfaceRef` and `out` is a valid out-pointer.
-            unsafe { CVPixelBufferCreateWithIOSurface(None, surface, None, NonNull::from(&mut out)) },
-            "CVPixelBufferCreateWithIOSurface",
-        )?;
-        // SAFETY: `CVPixelBufferCreateWithIOSurface` succeeded and transferred ownership of a
-        // uniquely owned retained `CVPixelBuffer` in `out`.
-        let buffer = Self::from_retained(unsafe {
-            CFRetained::from_raw(NonNull::new(out).ok_or("null pixel buffer")?)
-        });
+        // SAFETY: `surface` is a live typed `&IOSurface` and `attributes` is `None`.
+        let cv = unsafe { CVPixelBuffer::create_with_iosurface(surface, None) }
+            .map_err(|status| format!("CVPixelBufferCreateWithIOSurface: CoreVideo status {status}"))?;
+        let buffer = Self::from_retained(cv);
         buffer.set_color(color);
         buffer.info()?;
         Ok(buffer)
@@ -107,9 +102,11 @@ impl PixelBuffer {
     /// `raw` must be a live CVPixelBufferRef. Decoding/writes must be finished, and its pixels
     /// and attachments must not be modified until every clone and GPU use has been released.
     pub unsafe fn from_raw(raw: *mut std::ffi::c_void) -> Result<Self, String> {
-        let ptr = NonNull::new(raw.cast::<CVPixelBuffer>()).ok_or("null CVPixelBuffer")?;
-        // SAFETY: caller guarantees `raw` is a live, immutable `CVPixelBufferRef`; `retain` takes an owned reference.
-        Ok(Self::from_retained(unsafe { CFRetained::retain(ptr) }))
+        // SAFETY: caller guarantees `raw` is null or a live, immutable `CVPixelBufferRef`;
+        // `from_get_rule` calls `CFRetain` without consuming the caller's retain.
+        let cv = unsafe { CFRetained::from_get_rule(raw.cast::<CVPixelBuffer>()) }
+            .ok_or("null CVPixelBuffer")?;
+        Ok(Self::from_retained(cv))
     }
     /// Wrap an IOSurface without copying. The new CVPixelBuffer retains the surface.
     ///
@@ -148,6 +145,10 @@ impl PixelBuffer {
     /// Effective color metadata (explicit [`Self::with_color`] override or CoreVideo attachments).
     pub fn color(&self) -> Result<ColorInfo, String> {
         self.info().map(|(_, _, color)| color)
+    }
+    #[cfg(test)]
+    pub(crate) fn cv_pixel_buffer(&self) -> &CVPixelBuffer {
+        &self.buffer
     }
     /// Runs `f` once after this handle, every clone made after this call, CoreVideo's metal
     /// texture mapping, and every GPU command buffer referencing them have been released —
@@ -208,10 +209,10 @@ impl PixelBuffer {
     pub(crate) fn needs_gpu_wait(&self) -> bool {
         self.fence.as_ref().is_some_and(fence::MetalFence::needs_gpu_wait)
     }
-    pub(crate) fn encode_native_wait(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
+    pub(crate) fn encode_native_wait(&self, encoder: &mut rune_gpu::CommandEncoder) -> bool {
         self.fence.as_ref().is_some_and(|f| f.encode_native_wait(encoder))
     }
-    pub(crate) fn stage_wgpu_wait(&self, queue: &wgpu::Queue) -> bool {
+    pub(crate) fn stage_wgpu_wait(&self, queue: &rune_gpu::Queue) -> bool {
         self.fence.as_ref().is_some_and(|f| f.stage_wgpu_wait(queue))
     }
     pub fn on_release(mut self, f: impl FnOnce() + Send + 'static) -> Self {
@@ -225,7 +226,7 @@ impl PixelBuffer {
         self.release.as_ref().map(release::ReleaseProbe::new)
     }
     fn set_color(&self, color: ColorInfo) {
-        // SAFETY: `self.buffer` is a live owned `CVPixelBuffer` and the CoreVideo attachment keys and values are static `CFString` constants.
+        // SAFETY: `self.buffer` is a live owned `CVPixelBuffer` and the CoreVideo attachment keys and values are static `CFStringRef` constants.
         unsafe {
             self.buffer.set_attachment(
                 kCVImageBufferYCbCrMatrixKey,
@@ -234,7 +235,7 @@ impl PixelBuffer {
                     Matrix::Bt709 => kCVImageBufferYCbCrMatrix_ITU_R_709_2,
                     Matrix::Bt2020 => kCVImageBufferYCbCrMatrix_ITU_R_2020,
                 }
-                .as_ref(),
+                .cast(),
                 CVAttachmentMode::ShouldPropagate,
             );
             self.buffer.set_attachment(
@@ -246,7 +247,7 @@ impl PixelBuffer {
                     Transfer::Pq => kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
                     Transfer::Hlg => kCVImageBufferTransferFunction_ITU_R_2100_HLG,
                 }
-                .as_ref(),
+                .cast(),
                 CVAttachmentMode::ShouldPropagate,
             );
             self.buffer.set_attachment(
@@ -256,7 +257,7 @@ impl PixelBuffer {
                     ColorGamut::Bt2020 => kCVImageBufferColorPrimaries_ITU_R_2020,
                     _ => kCVImageBufferColorPrimaries_ITU_R_709_2,
                 }
-                .as_ref(),
+                .cast(),
                 CVAttachmentMode::ShouldPropagate,
             );
         }
@@ -264,7 +265,7 @@ impl PixelBuffer {
     #[allow(non_upper_case_globals)] // CoreVideo's public fourcc names.
     pub(crate) fn info(&self) -> Result<([u32; 2], Format, ColorInfo), String> {
         let b = &self.buffer;
-        let format = match CVPixelBufferGetPixelFormatType(b) {
+        let format = match b.pixel_format_type() {
             kCVPixelFormatType_32BGRA => Format::Bgra,
             kCVPixelFormatType_64RGBAHalf => Format::Rgba16Float,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => Format::Nv12Video,
@@ -277,12 +278,12 @@ impl PixelBuffer {
                 ));
             }
         };
-        let size = [CVPixelBufferGetWidth(b) as u32, CVPixelBufferGetHeight(b) as u32];
+        let size = [b.width() as u32, b.height() as u32];
         if size.contains(&0) || size.iter().any(|v| *v > 16384) {
             return Err("invalid video dimensions".into());
         }
         if format.biplanar_bpc().is_some()
-            && (!size[0].is_multiple_of(2) || !size[1].is_multiple_of(2) || CVPixelBufferGetPlaneCount(b) != 2)
+            && (!size[0].is_multiple_of(2) || !size[1].is_multiple_of(2) || b.plane_count() != 2)
         {
             return Err("NV12/P010 requires two planes and even dimensions".into());
         }
@@ -291,8 +292,8 @@ impl PixelBuffer {
         }
         // An absent matrix follows the common SD/HD convention; explicit unsupported colour
         // metadata is rejected instead of silently treating unknown tags as SDR/709.
-        // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferYCbCrMatrixKey` is a static `CFString` constant.
-        let matrix = unsafe { b.attachment(kCVImageBufferYCbCrMatrixKey, null_mut()) };
+        // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferYCbCrMatrixKey` is a static `CFStringRef` constant.
+        let matrix = unsafe { b.copy_attachment(kCVImageBufferYCbCrMatrixKey, None) };
         let matrix = match matrix {
             None => {
                 if size[1] <= 576 {
@@ -301,12 +302,12 @@ impl PixelBuffer {
                     Matrix::Bt709
                 }
             }
-            // SAFETY: `kCVImageBufferYCbCrMatrix_ITU_R_601_4` is an immutable static `CFString` constant.
-            Some(v) if unsafe { cf_equal(&v, kCVImageBufferYCbCrMatrix_ITU_R_601_4) } => Matrix::Bt601,
-            // SAFETY: `kCVImageBufferYCbCrMatrix_ITU_R_709_2` is an immutable static `CFString` constant.
-            Some(v) if unsafe { cf_equal(&v, kCVImageBufferYCbCrMatrix_ITU_R_709_2) } => Matrix::Bt709,
-            // SAFETY: `kCVImageBufferYCbCrMatrix_ITU_R_2020` is an immutable static `CFString` constant.
-            Some(v) if unsafe { cf_equal(&v, kCVImageBufferYCbCrMatrix_ITU_R_2020) } => Matrix::Bt2020,
+            // SAFETY: `kCVImageBufferYCbCrMatrix_ITU_R_601_4` is an immutable static `CFStringRef` constant.
+            Some(v) if unsafe { cf_equal_ref(&v, kCVImageBufferYCbCrMatrix_ITU_R_601_4) } => Matrix::Bt601,
+            // SAFETY: `kCVImageBufferYCbCrMatrix_ITU_R_709_2` is an immutable static `CFStringRef` constant.
+            Some(v) if unsafe { cf_equal_ref(&v, kCVImageBufferYCbCrMatrix_ITU_R_709_2) } => Matrix::Bt709,
+            // SAFETY: `kCVImageBufferYCbCrMatrix_ITU_R_2020` is an immutable static `CFStringRef` constant.
+            Some(v) if unsafe { cf_equal_ref(&v, kCVImageBufferYCbCrMatrix_ITU_R_2020) } => Matrix::Bt2020,
             // ITU-T H.264 Table E-5 and ITU-T H.273 Table 4 define matrix_coefficients 5
             // (BT.470BG / BT.601-7 625) as functionally the same as 6 (SMPTE 170M /
             // BT.601-7 525), both using Kr = 0.299 and Kb = 0.114 (BT.601). CoreVideo has no
@@ -322,60 +323,60 @@ impl PixelBuffer {
             Some(v) if cf_equal(&v, &CFString::from_str("YCbCrMatrix#9")) => Matrix::Bt2020,
             _ => return Err("unsupported YCbCr matrix; use BT.601, BT.709 or BT.2020".into()),
         };
-        // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferTransferFunctionKey` is a static `CFString` constant.
-        let transfer = unsafe { b.attachment(kCVImageBufferTransferFunctionKey, null_mut()) };
+        // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferTransferFunctionKey` is a static `CFStringRef` constant.
+        let transfer = unsafe { b.copy_attachment(kCVImageBufferTransferFunctionKey, None) };
         let transfer = match transfer {
             None => match format {
                 Format::Bgra => Transfer::Srgb,
                 Format::Rgba16Float => Transfer::Linear,
                 Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => Transfer::Bt709,
             },
-            // SAFETY: `kCVImageBufferTransferFunction_sRGB` is an immutable static `CFString` constant.
-            Some(v) if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_sRGB) } => Transfer::Srgb,
+            // SAFETY: `kCVImageBufferTransferFunction_sRGB` is an immutable static `CFStringRef` constant.
+            Some(v) if unsafe { cf_equal_ref(&v, kCVImageBufferTransferFunction_sRGB) } => Transfer::Srgb,
             // ITU-R BT.2020-2 Table 4 / H.273 transfer code 14 shares the BT.709 10-bit SDR OETF.
-            // SAFETY: these `kCVImageBufferTransferFunction_*` statics are immutable `CFString` constants.
             Some(v)
+                // SAFETY: these `kCVImageBufferTransferFunction_*` statics are immutable `CFStringRef` constants.
                 if unsafe {
-                    cf_equal(&v, kCVImageBufferTransferFunction_ITU_R_709_2)
-                        || cf_equal(&v, kCVImageBufferTransferFunction_ITU_R_2020)
+                    cf_equal_ref(&v, kCVImageBufferTransferFunction_ITU_R_709_2)
+                        || cf_equal_ref(&v, kCVImageBufferTransferFunction_ITU_R_2020)
                 } =>
             {
                 Transfer::Bt709
             }
-            // SAFETY: `kCVImageBufferTransferFunction_Linear` is an immutable static `CFString` constant.
-            Some(v) if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_Linear) } => Transfer::Linear,
+            // SAFETY: `kCVImageBufferTransferFunction_Linear` is an immutable static `CFStringRef` constant.
+            Some(v) if unsafe { cf_equal_ref(&v, kCVImageBufferTransferFunction_Linear) } => Transfer::Linear,
             // SMPTE ST 2084 (PQ) / H.273 transfer code 16.
-            // SAFETY: `kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ` is an immutable static `CFString` constant.
             Some(v)
-                if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) }
+                // SAFETY: `kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ` is an immutable static `CFStringRef` constant.
+                if unsafe { cf_equal_ref(&v, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) }
                     || cf_equal(&v, &CFString::from_str("TransferFunction#16")) =>
             {
                 Transfer::Pq
             }
             // ARIB STD-B67 / ITU-R BT.2100 (HLG) / H.273 transfer code 18.
-            // SAFETY: `kCVImageBufferTransferFunction_ITU_R_2100_HLG` is an immutable static `CFString` constant.
             Some(v)
-                if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_ITU_R_2100_HLG) }
+                // SAFETY: `kCVImageBufferTransferFunction_ITU_R_2100_HLG` is an immutable static `CFStringRef` constant.
+                if unsafe { cf_equal_ref(&v, kCVImageBufferTransferFunction_ITU_R_2100_HLG) }
                     || cf_equal(&v, &CFString::from_str("TransferFunction#18")) =>
             {
                 Transfer::Hlg
             }
             _ => return Err("unsupported transfer function; use sRGB, BT.709, BT.2020, Linear, PQ or HLG".into()),
         };
-        // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferColorPrimariesKey` is a static `CFString` constant.
-        let primaries = unsafe { b.attachment(kCVImageBufferColorPrimariesKey, null_mut()) };
+        // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferColorPrimariesKey` is a static `CFStringRef` constant.
+        let primaries = unsafe { b.copy_attachment(kCVImageBufferColorPrimariesKey, None) };
         let gamut = match primaries {
             None => ColorGamut::Srgb,
-            // SAFETY: `kCVImageBufferColorPrimaries_P3_D65` is an immutable static `CFString` constant.
-            Some(v) if unsafe { cf_equal(&v, kCVImageBufferColorPrimaries_P3_D65) } => ColorGamut::DisplayP3,
-            // SAFETY: `kCVImageBufferColorPrimaries_ITU_R_2020` is an immutable static `CFString` constant.
-            Some(v) if unsafe { cf_equal(&v, kCVImageBufferColorPrimaries_ITU_R_2020) } => ColorGamut::Bt2020,
-            // SAFETY: these `kCVImageBufferColorPrimaries_*` statics are immutable `CFString` constants.
+            // SAFETY: `kCVImageBufferColorPrimaries_P3_D65` is an immutable static `CFStringRef` constant.
+            Some(v) if unsafe { cf_equal_ref(&v, kCVImageBufferColorPrimaries_P3_D65) } => ColorGamut::DisplayP3,
+            // SAFETY: `kCVImageBufferColorPrimaries_ITU_R_2020` is an immutable static `CFStringRef` constant.
+            Some(v) if unsafe { cf_equal_ref(&v, kCVImageBufferColorPrimaries_ITU_R_2020) } => ColorGamut::Bt2020,
             Some(v)
+                // SAFETY: these `kCVImageBufferColorPrimaries_*` statics are immutable `CFStringRef` constants.
                 if unsafe {
-                    cf_equal(&v, kCVImageBufferColorPrimaries_ITU_R_709_2)
-                        || cf_equal(&v, kCVImageBufferColorPrimaries_SMPTE_C)
-                        || cf_equal(&v, kCVImageBufferColorPrimaries_EBU_3213)
+                    cf_equal_ref(&v, kCVImageBufferColorPrimaries_ITU_R_709_2)
+                        || cf_equal_ref(&v, kCVImageBufferColorPrimaries_SMPTE_C)
+                        || cf_equal_ref(&v, kCVImageBufferColorPrimaries_EBU_3213)
                 } =>
             {
                 ColorGamut::Srgb
@@ -399,17 +400,17 @@ impl PixelBuffer {
         }
         let b = &self.buffer;
         // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferContentLightLevelInfoKey` is an
-        // immutable static `CFString` constant.
-        let max_cll = unsafe { b.attachment(kCVImageBufferContentLightLevelInfoKey, null_mut()) }
-            .and_then(|v| v.downcast_ref::<CFData>().map(CFData::to_vec))
+        // immutable static `CFStringRef` constant.
+        let max_cll = unsafe { b.copy_attachment(kCVImageBufferContentLightLevelInfoKey, None) }
+            .and_then(|v| cf_data_to_vec(&v))
             .and_then(|bytes| hdr::parse_content_light_level_info(&bytes));
         if max_cll.is_some() {
             return max_cll;
         }
         // SAFETY: `b` is a live `CVPixelBuffer` and
-        // `kCVImageBufferMasteringDisplayColorVolumeKey` is an immutable static `CFString` constant.
-        unsafe { b.attachment(kCVImageBufferMasteringDisplayColorVolumeKey, null_mut()) }
-            .and_then(|v| v.downcast_ref::<CFData>().map(CFData::to_vec))
+        // `kCVImageBufferMasteringDisplayColorVolumeKey` is an immutable static `CFStringRef` constant.
+        unsafe { b.copy_attachment(kCVImageBufferMasteringDisplayColorVolumeKey, None) }
+            .and_then(|v| cf_data_to_vec(&v))
             .and_then(|bytes| hdr::parse_mastering_display_max_nits(&bytes))
     }
     /// Test source only: create a Metal-compatible IOSurface and fill it before publishing.
@@ -431,12 +432,15 @@ impl PixelBuffer {
         if frame.planes[0].len() != expected[0] || frame.planes[1].len() != expected[1] {
             return Err("invalid plane length".into());
         }
-        let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
-        // SAFETY: `kCVPixelBufferIOSurfacePropertiesKey` and `kCVPixelBufferMetalCompatibilityKey` are immutable static `CFString` constants.
+        // SAFETY: empty key/value slices contain no invalid CoreFoundation pointers.
+        let empty = unsafe { CFDictionary::from_pairs(&[], &[]) };
+        let metal_compat = CFBoolean::from_bool(true);
+        // SAFETY: `kCVPixelBufferIOSurfacePropertiesKey` and `kCVPixelBufferMetalCompatibilityKey`
+        // are immutable static `CFStringRef` constants; `empty` and `metal_compat` are live CF objects.
         let attrs = unsafe {
-            CFDictionary::<CFString, CFType>::from_slices(
-                &[kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey],
-                &[AsRef::<CFType>::as_ref(&*empty), CFBoolean::new(true).as_ref()],
+            CFDictionary::from_pairs(
+                &[kCVPixelBufferIOSurfacePropertiesKey.cast(), kCVPixelBufferMetalCompatibilityKey.cast()],
+                &[empty.as_type_ref(), metal_compat.as_type_ref()],
             )
         };
         let format = match frame.format {
@@ -447,25 +451,23 @@ impl PixelBuffer {
             Format::P010Video => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
             Format::P010Full => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
         };
-        let mut raw = null_mut();
-        // SAFETY: `w`, `h`, and `attrs` are valid, and `raw` is a valid aligned out-pointer.
-        let status = unsafe { CVPixelBufferCreate(None, w, h, format, Some(attrs.as_opaque()), NonNull::from(&mut raw)) };
-        check(status, "CVPixelBufferCreate")?;
-        // SAFETY: `CVPixelBufferCreate` returned 0 and transferred ownership of a retained `CVPixelBuffer` in `raw`.
-        let buffer = Self::from_retained(unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null created pixel buffer")?) });
+        // SAFETY: `w`, `h`, and `attrs` are valid CoreVideo pixel-buffer attributes.
+        let cv = unsafe { CVPixelBuffer::create(w, h, format, Some(&attrs)) }
+            .map_err(|status| format!("CVPixelBufferCreate: CoreVideo status {status}"))?;
+        let buffer = Self::from_retained(cv);
         // SAFETY: `buffer` is uniquely owned and locked for CPU writes; `frame.planes` lengths match `w`/`h` (checked above)
         // and each plane's non-null base address and stride >= row_bytes are verified before copying.
         unsafe {
-            check(CVPixelBufferLockBaseAddress(&buffer.buffer, CVPixelBufferLockFlags(0)), "lock synthetic buffer")?;
+            check(buffer.buffer.lock_base_address(CVPixelBufferLockFlags(0)), "lock synthetic buffer")?;
             let mut copy_err = None;
             for plane in 0..if biplanar { 2 } else { 1 } {
                 let (ptr, stride) = if biplanar {
                     (
-                        CVPixelBufferGetBaseAddressOfPlane(&buffer.buffer, plane),
-                        CVPixelBufferGetBytesPerRowOfPlane(&buffer.buffer, plane),
+                        buffer.buffer.base_address_of_plane(plane),
+                        buffer.buffer.bytes_per_row_of_plane(plane).unwrap_or(0),
                     )
                 } else {
-                    (CVPixelBufferGetBaseAddress(&buffer.buffer), CVPixelBufferGetBytesPerRow(&buffer.buffer))
+                    (buffer.buffer.base_address(), buffer.buffer.bytes_per_row())
                 };
                 // For 4:2:0 biplanar formats both planes share row width `w * bpc`:
                 // plane 0 is `w` luma samples of `bpc` bytes; plane 1 is `w / 2` CbCr pairs of `2 * bpc` bytes.
@@ -483,7 +485,7 @@ impl PixelBuffer {
                     );
                 }
             }
-            CVPixelBufferUnlockBaseAddress(&buffer.buffer, CVPixelBufferLockFlags(0));
+            let _ = buffer.buffer.unlock_base_address(CVPixelBufferLockFlags(0));
             if let Some(err) = copy_err {
                 return Err(err);
             }
@@ -495,7 +497,7 @@ impl PixelBuffer {
 
 pub(crate) struct Importer {
     cache: CFRetained<CVMetalTextureCache>,
-    device: wgpu::Device,
+    device: rune_gpu::Device,
     /// Whether `device` is Rune's native Metal backend's rather than wgpu-hal's.
     #[cfg_attr(not(feature = "metal-backend"), allow(dead_code))]
     native: bool,
@@ -528,7 +530,7 @@ impl Drop for PlaneOwner {
         let cache = self.cache.take();
         if let Some(cache) = cache {
             // Worker/completion threads may lack an Objective-C autorelease pool.
-            objc2::rc::autoreleasepool(|_| {
+            rune_objc::autoreleasepool(|| {
                 drop(texture);
                 cache.flush(0);
             });
@@ -540,40 +542,31 @@ impl Drop for PlaneOwner {
     }
 }
 impl Importer {
-    pub fn new(device: &wgpu::Device) -> Result<Self, String> {
-        let mut raw = null_mut();
-        let mut create = |metal: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>| {
-            // SAFETY: `metal` is a live `MTLDevice` and `raw` is a valid out-pointer.
-            check(unsafe { CVMetalTextureCache::create(None, None, metal, None, NonNull::from(&mut raw)) }, "CVMetalTextureCacheCreate")
-        };
-        // SAFETY: only borrows the underlying `MTLDevice` to create the `CVMetalTextureCache`; no HAL state is mutated.
-        let native = if let Some(metal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
-            create(metal.raw_device())?;
-            false
-        } else {
-            #[cfg(feature = "metal-backend")]
-            let Some(metal) = rune_gpu::metal::raw_device(device) else {
+    pub fn new(device: &rune_gpu::Device) -> Result<Self, String> {
+        #[cfg(not(feature = "metal-backend"))]
+        {
+            let _ = device;
+            Err("NativeSurface needs Metal (enable `metal-backend`)".into())
+        }
+        #[cfg(feature = "metal-backend")]
+        {
+            let Some(metal) = device.try_raw_metal_device() else {
                 return Err("NativeSurface needs a Metal device".into());
             };
-            #[cfg(not(feature = "metal-backend"))]
-            return Err("NativeSurface needs wgpu's Metal backend".into());
-            #[cfg(feature = "metal-backend")]
-            {
-                create(metal)?;
-                true
-            }
-        };
-        // SAFETY: `CVMetalTextureCache::create` returned 0 and transferred ownership of a retained `CVMetalTextureCache` in `raw`.
-        let cache = unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null texture cache")?) };
-        Ok(Self {
-            cache,
-            device: device.clone(),
-            native,
-            pending_wake: std::sync::atomic::AtomicBool::new(false),
-            evicted: Vec::new(),
-            #[cfg(test)]
-            live_planes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        })
+            // SAFETY: `metal` is a live `MTLDevice` and cache/texture attributes are `None`.
+            let cache = unsafe { CVMetalTextureCache::create(metal, None, None) }
+                .map_err(|status| format!("CVMetalTextureCacheCreate: CoreVideo status {status}"))?;
+            let native = true;
+            Ok(Self {
+                cache,
+                device: device.clone(),
+                native,
+                pending_wake: std::sync::atomic::AtomicBool::new(false),
+                evicted: Vec::new(),
+                #[cfg(test)]
+                live_planes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })
+        }
     }
     pub fn mark_wake(&self) {
         self.pending_wake.store(true, Ordering::Release);
@@ -597,11 +590,11 @@ impl Importer {
     }
     pub fn import(
         &self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         buffer: &PixelBuffer,
         format: Format,
         size: [u32; 2],
-    ) -> Result<fence::ImportStep<[wgpu::Texture; 2]>, String> {
+    ) -> Result<fence::ImportStep<[rune_gpu::Texture; 2]>, String> {
         if let Some(acq) = &buffer.fence {
             match acq.strategy() {
                 fence::WaitStrategy::ReadyNow => {}
@@ -614,28 +607,26 @@ impl Importer {
                 fence::WaitStrategy::GpuWait => {}
             }
         }
-        let plane = |index: usize, width: u32, height: u32, metal_format, format| -> Result<wgpu::Texture, String> {
-            let mut raw = null_mut();
-            check(
-                // SAFETY: `self.cache` and `buffer.buffer` are live, `width`/`height`/`index` match `buffer.info()`, and `raw` is a valid out-pointer.
-                unsafe {
-                    CVMetalTextureCache::create_texture_from_image(
-                        None,
-                        &self.cache,
-                        &buffer.buffer,
-                        None,
-                        metal_format,
-                        width as usize,
-                        height as usize,
-                        index,
-                        NonNull::from(&mut raw),
-                    )
-                },
-                "CVMetalTextureCacheCreateTextureFromImage (buffer must be IOSurface-backed)",
-            )?;
-            // SAFETY: `create_texture_from_image` returned 0 and transferred ownership of a retained `CVMetalTexture` in `raw`.
-            let cv = unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null CVMetalTexture")?) };
-            let texture = CVMetalTextureGetTexture(&cv).ok_or("null MTLTexture")?;
+        let plane = |index: usize, width: u32, height: u32, metal_format, format| -> Result<rune_gpu::Texture, String> {
+            // SAFETY: `self.cache` and `buffer.buffer` are live, `width`/`height`/`index` match
+            // `buffer.info()`, and `texture_attributes` is `None`.
+            let cv = unsafe {
+                self.cache.create_texture_from_image(
+                    buffer.buffer.as_image_buffer(),
+                    None,
+                    metal_format,
+                    width as usize,
+                    height as usize,
+                    index,
+                )
+            }
+            .map_err(|status| {
+                format!(
+                    "CVMetalTextureCacheCreateTextureFromImage (buffer must be IOSurface-backed): CoreVideo status {status}"
+                )
+            })?;
+            let owned = cv.texture().ok_or("null MTLTexture")?;
+            let (cv, texture) = owned.into_parts();
             let owner = PlaneOwner {
                 texture: Some(cv),
                 cache: buffer.has_release().then(|| self.cache.clone()),
@@ -647,49 +638,37 @@ impl Importer {
             self.live_planes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let desc = pipeline::descriptor(width, height, format);
             #[cfg(feature = "metal-backend")]
-            if self.native {
-                return Ok(rune_gpu::metal::texture_from_raw(texture, &desc, std::sync::Arc::new(owner)));
+            {
+                Ok(self.device.texture_from_metal(texture, &desc, std::sync::Arc::new(owner)))
             }
-            // SAFETY: `texture` comes from this Metal device's `CVMetalTextureCache` with matching format/dimensions,
-            // and `owner` keeps the `CVMetalTexture` and `PixelBuffer` alive until dropped.
-            let hal = unsafe {
-                wgpu::hal::metal::Device::texture_from_raw(
-                    texture,
-                    format,
-                    MTLTextureType::Type2D,
-                    1,
-                    1,
-                    wgpu::hal::CopyExtent { width, height, depth: 1 },
-                    Some(Box::new(move || drop(owner))),
-                )
-            };
-            // SAFETY: the raw texture comes from this device's CV cache and exactly matches `desc`.
-            Ok(unsafe {
-                self.device.create_texture_from_hal::<wgpu::hal::api::Metal>(hal, &desc, wgpu::TextureUses::RESOURCE)
-            })
+            #[cfg(not(feature = "metal-backend"))]
+            {
+                let _ = (texture, owner, desc);
+                Err("NativeSurface requires `metal-backend` on Apple devices".into())
+            }
         };
         let textures = match format {
             Format::Bgra => {
-                let a = plane(0, size[0], size[1], MTLPixelFormat::BGRA8Unorm, wgpu::TextureFormat::Bgra8Unorm)?;
+                let a = plane(0, size[0], size[1], MTLPixelFormat::BGRA8Unorm, rune_gpu::TextureFormat::Bgra8Unorm)?;
                 [a.clone(), a]
             }
             Format::Rgba16Float => {
-                let a = plane(0, size[0], size[1], MTLPixelFormat::RGBA16Float, wgpu::TextureFormat::Rgba16Float)?;
+                let a = plane(0, size[0], size[1], MTLPixelFormat::RGBA16Float, rune_gpu::TextureFormat::Rgba16Float)?;
                 [a.clone(), a]
             }
             Format::Nv12Video | Format::Nv12Full => [
-                plane(0, size[0], size[1], MTLPixelFormat::R8Unorm, wgpu::TextureFormat::R8Unorm)?,
-                plane(1, size[0] / 2, size[1] / 2, MTLPixelFormat::RG8Unorm, wgpu::TextureFormat::Rg8Unorm)?,
+                plane(0, size[0], size[1], MTLPixelFormat::R8Unorm, rune_gpu::TextureFormat::R8Unorm)?,
+                plane(1, size[0] / 2, size[1] / 2, MTLPixelFormat::RG8Unorm, rune_gpu::TextureFormat::Rg8Unorm)?,
             ],
             Format::P010Video | Format::P010Full => {
-                if !self.native && !self.device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
+                if !self.native && !self.device.features().contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
                     return Err(
-                        "10-bit P010 import requires wgpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices".into(),
+                        "10-bit P010 import requires rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices".into(),
                     );
                 }
                 [
-                    plane(0, size[0], size[1], MTLPixelFormat::R16Unorm, wgpu::TextureFormat::R16Unorm)?,
-                    plane(1, size[0] / 2, size[1] / 2, MTLPixelFormat::RG16Unorm, wgpu::TextureFormat::Rg16Unorm)?,
+                    plane(0, size[0], size[1], MTLPixelFormat::R16Unorm, rune_gpu::TextureFormat::R16Unorm)?,
+                    plane(1, size[0] / 2, size[1] / 2, MTLPixelFormat::RG16Unorm, rune_gpu::TextureFormat::Rg16Unorm)?,
                 ]
             }
         };
@@ -699,8 +678,28 @@ impl Importer {
 fn check(status: i32, operation: &str) -> Result<(), String> {
     if status == 0 { Ok(()) } else { Err(format!("{operation}: CoreVideo status {status}")) }
 }
+/// # Safety
+/// `string` must be null or a valid `CFStringRef`.
+unsafe fn cf_equal_ref(value: &CFType, string: CFStringRef) -> bool {
+    if string.is_null() {
+        return false;
+    }
+    // SAFETY: `value` is a live `CFType`; caller guarantees `string` is a valid `CFStringRef`.
+    unsafe { CFEqual(std::ptr::from_ref(value).cast(), string.cast()) != 0 }
+}
 fn cf_equal(value: &CFType, string: &CFString) -> bool {
-    value == AsRef::<CFType>::as_ref(string)
+    // SAFETY: both `value` and `string` are live non-null CoreFoundation objects.
+    unsafe { cf_equal_ref(value, std::ptr::from_ref(string)) }
+}
+fn cf_data_to_vec(value: &CFType) -> Option<Vec<u8>> {
+    let ptr = std::ptr::from_ref(value).cast();
+    // SAFETY: `value` is a live non-null `CFType`; `CFDataGetTypeID` has no preconditions.
+    if unsafe { CFGetTypeID(ptr) != CFDataGetTypeID() } {
+        return None;
+    }
+    // SAFETY: verified above that `value`'s runtime `CFTypeID` matches `CFData`.
+    let data = unsafe { &*ptr.cast::<CFData>() };
+    Some(data.to_vec())
 }
 
 #[cfg(test)]

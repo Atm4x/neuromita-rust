@@ -13,13 +13,13 @@ impl AnimationStore {
     /// now on where they would have `secs` sooner: motion they started holds its first pose
     /// that much longer. Each live track moves once, however often `ids` lists it.
     pub fn delay(&mut self, ids: &mut [TrackId], secs: f64) {
-        if secs <= 0.0 { return; }
+        if !secs.is_finite() || secs <= 0.0 { return; }
         ids.sort_unstable_by_key(|id| id.index);
         let mut last = NONE;
         for id in ids.iter() {
             let t = id.index_usize();
-            let m = self.t_meta[t];
-            if id.index == last || !m.alive || m.generation != id.generation { continue; }
+            let Some(&m) = self.t_meta.get(t) else { continue };
+            if id.index == last || !m.is_alive() || m.generation != id.generation { continue; }
             last = id.index;
             self.rebase(t, secs * f64::from(self.clock_scale(self.t_clock[t])));
         }

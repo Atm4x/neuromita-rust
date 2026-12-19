@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use objc2_core_foundation::CFRetained;
-use objc2_core_video::{
+use rune_objc::CfRef;
+use rune_objc::core_video::{
     CVDisplayLink, CVGetCurrentHostTime, CVGetHostClockFrequency, CVOptionFlags, CVReturn,
     CVTimeStamp, CVTimeStampFlags,
 };
@@ -16,10 +16,11 @@ use winit::window::Window;
 
 use super::callback::Callback;
 use super::timing::{cv_period_ns, nominal_period_ns, target_time};
-use crate::platform::display_link_machine::ThermalState;
+use crate::platform::display_link_machine::{ThermalState, tick_is_fresh_for_scroll};
 use crate::platform::promotion::{
-    CaDisplayLink, FrameRateRange, PromotionHint, ca_period_ns, current_media_time,
-    media_target_time, media_tick_age, resolve_ca_target_secs,
+    CaDisplayLink, CaTickResolution, FrameRateRange, PromotionHint, ca_actual_interval_ns,
+    ca_period_ns, current_media_time, promotion_hint_range, resolve_ca_target_secs,
+    resolve_ca_tick,
 };
 use crate::time::Instant;
 
@@ -30,7 +31,7 @@ pub(super) enum NativeBackend {
     /// macOS 12–13 (or headless views without `NSView`): background-thread `CVDisplayLink`
     /// fallback paired with `PromotionHint`.
     Cv {
-        link: CFRetained<CVDisplayLink>,
+        link: CfRef<CVDisplayLink>,
         promotion: PromotionHint,
     },
 }
@@ -53,17 +54,43 @@ impl NativeBackend {
         }
     }
 
-    pub(super) fn sync_promotion(&mut self, running: bool, desired: Option<FrameRateRange>) {
+    pub(super) fn sync_promotion(&mut self, active: bool, desired: Option<FrameRateRange>) {
+        let desired = active.then_some(desired).flatten();
         match self {
-            Self::Ca(ca) if running => ca.set_desired_range(desired),
-            Self::Cv { promotion, .. } => promotion.sync(desired),
-            Self::Ca(_) => {}
+            Self::Ca(ca) => ca.set_desired_range(desired),
+            Self::Cv { promotion, .. } => {
+                // `PromotionHint` is a sidecar `CADisplayLink` used only to vote > 60 Hz ProMotion
+                // beside `CVDisplayLink`; sub-60 Hz ranges only pace callbacks on `CaDisplayLink`
+                // and must not allocate a sidecar link on 60 Hz displays.
+                promotion.sync(promotion_hint_range(desired));
+            }
+        }
+    }
+
+    /// Re-asserts an active `CAFrameRateRange` vote on `CADisplayLink` (for example on window
+    /// focus gain) by bouncing through `CAFrameRateRangeDefault` when `desired.is_some()` so both
+    /// `CaLinkState` and QuartzCore perform a real transition into `NSDisplayLink1`.
+    pub(super) fn reassert_promotion(&mut self, active: bool, desired: Option<FrameRateRange>) {
+        let desired = active.then_some(desired).flatten();
+        match self {
+            Self::Ca(ca) => {
+                if desired.is_some() {
+                    ca.set_desired_range(None);
+                }
+                ca.set_desired_range(desired);
+            }
+            Self::Cv { promotion, .. } => {
+                promotion.sync(promotion_hint_range(desired));
+            }
         }
     }
 
     pub(super) fn stop(&mut self) {
         match self {
-            Self::Ca(ca) => ca.set_paused(true),
+            Self::Ca(ca) => {
+                ca.set_paused(true);
+                ca.set_desired_range(None);
+            }
             Self::Cv { link, promotion } => {
                 link.stop();
                 promotion.sync(None);
@@ -118,24 +145,15 @@ impl NativeBackend {
 }
 
 pub(super) fn host_clock_frequency() -> f64 {
-    CVGetHostClockFrequency()
+    // SAFETY: `CVGetHostClockFrequency` is a thread-safe CoreVideo function with no preconditions.
+    unsafe { CVGetHostClockFrequency() }
 }
 
 pub(super) fn create_cv_link(
     callback: &Callback,
-) -> Result<CFRetained<CVDisplayLink>, (&'static str, i32)> {
-    let mut raw = std::ptr::null_mut();
-    // SAFETY: valid out pointer; the Create Rule transfers one retained reference on status == 0.
-    let status = unsafe { CVDisplayLink::create_with_active_cg_displays(NonNull::from(&mut raw)) };
-    if status != 0 {
-        return Err(("creation", status));
-    }
-    let Some(raw) = NonNull::new(raw) else {
-        return Err(("creation", -1));
-    };
-    // SAFETY: `create_with_active_cg_displays` succeeded (`status == 0`), so non-null `raw` is a
-    // +1 retained `CVDisplayLink` per the Create Rule.
-    let link = unsafe { CFRetained::from_raw(raw) };
+) -> Result<CfRef<CVDisplayLink>, (&'static str, i32)> {
+    let link = CVDisplayLink::create_with_active_cg_displays()
+        .map_err(|status| ("creation", status))?;
     // SAFETY: `tick` matches `CVDisplayLinkOutputCallback`, and `callback` stays at a stable heap
     // address (accessed only through interior-mutable atomics) until `detach_cv_link` stops
     // `link`, clears its output callback, and releases `link`.
@@ -153,7 +171,7 @@ pub(super) fn detach_cv_link(link: &CVDisplayLink) {
     // CoreVideo joins any active callback thread before we detach `tick` and free `Box<Callback>`.
     link.stop();
     // SAFETY: passing `None` and null user info detaches the output callback so CoreVideo cannot
-    // invoke `tick` with a dangling `Callback` pointer while releasing `CFRetained<CVDisplayLink>`.
+    // invoke `tick` with a dangling `Callback` pointer while releasing `CfRef<CVDisplayLink>`.
     unsafe {
         link.set_output_callback(None, std::ptr::null_mut());
     }
@@ -162,19 +180,14 @@ pub(super) fn detach_cv_link(link: &CVDisplayLink) {
 /// Reads macOS Low Power Mode and thermal pressure (`NSProcessInfo`), applying to both
 /// built-in and external displays.
 pub(super) fn power_state() -> (bool, ThermalState) {
-    use objc2_foundation::{NSObjectProtocol, NSProcessInfo, NSProcessInfoThermalState};
-    let info = NSProcessInfo::processInfo();
-    let low_power =
-        info.respondsToSelector(objc2::sel!(isLowPowerModeEnabled)) && info.isLowPowerModeEnabled();
-    let thermal = if info.respondsToSelector(objc2::sel!(thermalState)) {
-        match info.thermalState() {
-            NSProcessInfoThermalState::Fair => ThermalState::Fair,
-            NSProcessInfoThermalState::Serious => ThermalState::Serious,
-            NSProcessInfoThermalState::Critical => ThermalState::Critical,
-            _ => ThermalState::Nominal,
-        }
-    } else {
-        ThermalState::Nominal
+    use rune_objc::foundation::{NSProcessInfo, NSProcessInfoThermalState};
+    let info = NSProcessInfo::process_info();
+    let low_power = info.is_low_power_mode_enabled();
+    let thermal = match info.thermal_state() {
+        NSProcessInfoThermalState::Fair => ThermalState::Fair,
+        NSProcessInfoThermalState::Serious => ThermalState::Serious,
+        NSProcessInfoThermalState::Critical => ThermalState::Critical,
+        _ => ThermalState::Nominal,
     };
     (low_power, thermal)
 }
@@ -189,12 +202,16 @@ unsafe extern "C-unwind" fn tick(
 ) -> CVReturn {
     // SAFETY: CoreVideo borrows the boxed context until DisplayLink::drop stops the link.
     let callback = unsafe { &*context.cast::<Callback>() };
+    if callback.is_stopped() {
+        return 0;
+    }
     // SAFETY: CoreVideo provides a valid timestamp for this callback invocation.
     let output = unsafe { output.as_ref() };
     if let Some(ns) = cv_period_ns(output.videoRefreshPeriod, output.videoTimeScale) {
         callback.period_ns.store(ns, Ordering::Relaxed);
     }
-    let host_now = CVGetCurrentHostTime();
+    // SAFETY: `CVGetCurrentHostTime` is a thread-safe CoreVideo function with no preconditions.
+    let host_now = unsafe { CVGetCurrentHostTime() };
     let target = if output.flags & CVTimeStampFlags::HostTimeValid.0 != 0 {
         output.hostTime
     } else {
@@ -217,10 +234,24 @@ pub(super) fn on_ca_tick(
     target_timestamp: f64,
     duration: f64,
 ) {
+    if callback.is_stopped() {
+        return;
+    }
     if let Some(ns) = ca_period_ns(timestamp, target_timestamp, duration) {
         callback.period_ns.store(ns, Ordering::Relaxed);
     }
+    callback.actual_period_ns.store(
+        ca_actual_interval_ns(timestamp, target_timestamp).unwrap_or(0),
+        Ordering::Relaxed,
+    );
     let media_now = current_media_time();
+    let target_lagged = target_timestamp.is_finite()
+        && target_timestamp > 0.0
+        && media_now.is_finite()
+        && target_timestamp <= media_now;
+    callback
+        .target_lagged
+        .store(target_lagged, Ordering::Relaxed);
     let fallback_ns = callback.period_ns.load(Ordering::Relaxed);
     let target_secs = resolve_ca_target_secs(
         target_timestamp,
@@ -260,48 +291,77 @@ pub(super) fn create_backend(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_tick(
     backend: Option<&NativeBackend>,
     now: Instant,
     raw_target: u64,
     raw_fired: u64,
     host_frequency: f64,
-    is_fresh: impl FnOnce(Duration) -> bool,
-) -> (Option<Instant>, bool) {
+    hw_period: Duration,
+    was_coasting: bool,
+    precise_scroll: bool,
+    ca_phase_shift: &mut bool,
+) -> CaTickResolution {
     if raw_target == 0 {
-        return (None, false);
+        return CaTickResolution {
+            target: None,
+            stale: false,
+            phase_shifted: false,
+            tick_age_us: 0,
+            raw_lead_us: 0,
+        };
     }
     match backend {
-        Some(NativeBackend::Ca(_)) => {
-            let media_now = current_media_time();
-            let age = media_tick_age(media_now, f64::from_bits(raw_fired));
-            if is_fresh(age) {
-                (
-                    Some(media_target_time(
-                        now,
-                        media_now,
-                        f64::from_bits(raw_target),
-                    )),
-                    false,
-                )
-            } else {
-                (None, true)
-            }
-        }
+        Some(NativeBackend::Ca(_)) => resolve_ca_tick(
+            now,
+            current_media_time(),
+            raw_target,
+            raw_fired,
+            hw_period,
+            was_coasting,
+            precise_scroll,
+            ca_phase_shift,
+        ),
         Some(NativeBackend::Cv { .. }) | None => {
-            let host_now = CVGetCurrentHostTime();
+            // SAFETY: `CVGetCurrentHostTime` is a thread-safe CoreVideo function with no preconditions.
+            let host_now = unsafe { CVGetCurrentHostTime() };
             let age = if raw_fired != 0 && host_now >= raw_fired {
                 Duration::from_secs_f64((host_now - raw_fired) as f64 / host_frequency)
             } else {
                 Duration::ZERO
             };
-            if is_fresh(age) {
-                (
-                    Some(target_time(now, host_now, raw_target, host_frequency)),
-                    false,
-                )
+            let target = target_time(now, host_now, raw_target, host_frequency);
+            let lead = target.saturating_duration_since(now);
+            let tick_age_us = age.as_micros().min(u128::from(u32::MAX)) as u32;
+            let raw_lead_us = if host_frequency.is_finite() && host_frequency > 0.0 {
+                let delta_us = if raw_target >= host_now {
+                    (raw_target - host_now) as f64 / host_frequency * 1_000_000.0
+                } else {
+                    -((host_now - raw_target) as f64 / host_frequency * 1_000_000.0)
+                };
+                delta_us
+                    .round()
+                    .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
             } else {
-                (None, true)
+                0
+            };
+            if tick_is_fresh_for_scroll(age, lead, hw_period, was_coasting, precise_scroll) {
+                CaTickResolution {
+                    target: Some(target),
+                    stale: false,
+                    phase_shifted: false,
+                    tick_age_us,
+                    raw_lead_us,
+                }
+            } else {
+                CaTickResolution {
+                    target: None,
+                    stale: true,
+                    phase_shifted: false,
+                    tick_age_us,
+                    raw_lead_us,
+                }
             }
         }
     }

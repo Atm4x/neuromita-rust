@@ -13,7 +13,7 @@
 edition = "2024"
 name = "rune-kit"
 version = "0.0.1"
-build = "build.rs"
+build = false
 autolib = false
 autobins = false
 autoexamples = false
@@ -24,25 +24,34 @@ readme = "README.md"
 license = "MIT"
 
 [features]
-default = ["syntax"]
-frame-profile = ["rune/frame-profile"]
-markdown = ["dep:pulldown-cmark"]
+ansi-log = ["rune-kit-core/ansi-log"]
+chart = ["rune-kit-core/chart"]
+code-editor = ["rune-kit-core/code-editor"]
+default = [
+    "syntax",
+    "studio",
+]
+frame-profile = ["rune-kit-core/frame-profile"]
+markdown = ["rune-kit-core/markdown"]
 math = [
     "markdown",
-    "dep:miniz_oxide",
-    "dep:skrifa",
-    "dep:tiny-skia",
-    "dep:wasmi",
-    "dep:js-sys",
-    "dep:wasm-bindgen",
-    "dep:web-sys",
+    "rune-kit-core/math",
 ]
+media-viewer = ["rune-kit-core/media-viewer"]
 mermaid = [
     "markdown",
-    "dep:rune-mermaid",
+    "rune-kit-core/mermaid",
 ]
-serde = ["rune-headless/serde"]
-syntax = ["dep:rune-highlights"]
+node-graph = ["rune-kit-core/node-graph"]
+number-pad = ["rune-kit-core/number-pad"]
+serde = ["rune-kit-core/serde"]
+sortable = ["rune-kit-core/sortable"]
+studio = ["rune-kit-core/studio"]
+swipe-row = ["rune-kit-core/swipe-row"]
+syntax = ["rune-kit-core/syntax"]
+timeline = ["rune-kit-core/timeline"]
+wheel-picker = ["rune-kit-core/wheel-picker"]
+zoom-pan = ["rune-kit-core/zoom-pan"]
 
 [lib]
 name = "rune_kit"
@@ -134,14 +143,22 @@ path = "examples/tree.rs"
 [[test]]
 name = "a11y"
 path = "tests/a11y/main.rs"
+required-features = ["studio"]
+
+[[test]]
+name = "code_editor_gutter_scratch"
+path = "tests/code_editor_gutter_scratch.rs"
+required-features = ["code-editor"]
 
 [[test]]
 name = "integration"
 path = "tests/integration/main.rs"
+required-features = ["studio"]
 
 [[test]]
 name = "labels"
 path = "tests/labels.rs"
+required-features = ["studio"]
 
 [[test]]
 name = "markdown"
@@ -161,98 +178,33 @@ name = "rest_memory"
 path = "tests/rest_memory.rs"
 required-features = ["markdown"]
 
-[dependencies.icu_normalizer]
-version = "2"
-features = ["compiled_data"]
+[[test]]
+name = "runtime_markdown_renderers"
+path = "tests/runtime_markdown_renderers.rs"
+required-features = ["markdown"]
+
+[dependencies.rune-kit-core]
+path = '..\rune-kit-core'
 default-features = false
 
-[dependencies.miniz_oxide]
-version = "0.9"
-features = ["with-alloc"]
-optional = true
-default-features = false
-
-[dependencies.procwatch]
+[dev-dependencies.procwatch]
 path = '..\procwatch'
-
-[dependencies.pulldown-cmark]
-version = "0.13"
-optional = true
-default-features = false
-
-[dependencies.rune]
-path = '..\rune'
-default-features = false
-
-[dependencies.rune-headless]
-path = '..\rune-headless'
-
-[dependencies.rune-highlights]
-path = '..\rune-highlights'
-optional = true
-
-[dependencies.rune-mermaid]
-path = '..\rune-mermaid'
-optional = true
-
-[dependencies.rune-motion]
-path = '..\rune-motion'
-
-[dependencies.skrifa]
-version = "0.44"
-optional = true
-
-[dependencies.tiny-skia]
-version = "0.12"
-features = [
-    "std",
-    "simd",
-]
-optional = true
-default-features = false
-
-[dependencies.unicode-segmentation]
-version = "1.13"
-
-[dev-dependencies.resvg]
-version = "0.50"
-default-features = false
 
 [dev-dependencies.rune]
 path = '..\rune'
 default-features = true
 
+[dev-dependencies.rune-codecs]
+path = '..\rune-codecs'
+default-features = false
+
+[dev-dependencies.rune-svg]
+path = '..\rune-svg'
+features = ["svg"]
+default-features = false
+
 [dev-dependencies.rune-theme-opencode]
 path = '..\..\themes\opencode'
-
-[dev-dependencies.serde_json]
-version = "1"
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
-version = "0.3"
-optional = true
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
-version = "0.2"
-optional = true
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
-version = "0.3"
-features = [
-    "Blob",
-    "BlobPropertyBag",
-    "ErrorEvent",
-    "MessageEvent",
-    "Url",
-    "Window",
-    "Worker",
-]
-optional = true
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.wasmi]
-version = "1.1"
-optional = true
-default-features = false
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -289,3 +241,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

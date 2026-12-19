@@ -10,13 +10,15 @@ use super::mf::{self, Picture};
 use crate::lock::lock;
 use crate::native_surface::windows::{DecodedPlanes, VideoFences, device_generation, presenting_device};
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, LUID};
-use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Device, ID3D12Fence, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIResource1;
-use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
-use windows::core::Interface;
+use rune_gpu::win_com::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D12_FENCE_FLAG_NONE, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC, DxWrapper, HResult, ID3D11Device,
+    ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D, ID3D12Device, ID3D12Fence,
+    ID3D12Resource, IDXGIResource1, SendCom, hr_message,
+};
+use crate::win_com::mf::IMFDXGIDeviceManager;
+use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, LUID};
 
 /// Pictures a player's ring holds: the few the decoder runs ahead, the one on screen, one the GPU
 /// may still be reading and a spare.
@@ -25,7 +27,7 @@ pub(super) const RING: usize = 6;
 /// The D3D11 device decoders share, on the adapter of Rune's D3D12 device.
 pub(super) struct Device {
     pub device: ID3D11Device,
-    pub context: ID3D11DeviceContext4,
+    pub context: Arc<Mutex<SendCom<ID3D11DeviceContext4>>>,
     device5: ID3D11Device5,
     /// Rune's device, which opens the ring's textures and owns the fences.
     pub d3d12: ID3D12Device,
@@ -40,6 +42,7 @@ static DEVICE: Mutex<Option<Arc<Device>>> = Mutex::new(None);
 /// The decoders' D3D11 device, made on first use and kept; None when Rune draws without D3D12
 /// or the adapter can't make one (decoding then runs on the CPU).
 pub(super) fn device() -> Result<Arc<Device>, String> {
+    crate::native_surface::register_removed_device_hook(release_removed_device);
     // The generation first: a device made after this read makes the result stale at once.
     let generation = device_generation();
     let d3d12 = presenting_device().ok_or("no D3D12 device draws a window")?;
@@ -53,25 +56,34 @@ pub(super) fn device() -> Result<Arc<Device>, String> {
         if device.d3d12.as_raw() == d3d12.as_raw() {
             // Only the count moved (another window noted the same device).
             let current = Arc::new(Device { device: device.device.clone(), context: device.context.clone(), device5: device.device5.clone(), d3d12, luid, generation });
-            *slot = Some(current.clone());
+            let prev = slot.replace(current.clone());
+            drop(slot);
+            drop(prev);
             return Ok(current);
         }
         // Rune replaced a lost device. Whatever lost it (a removed device, a driver update, a
         // TDR) leaves the decoders' D3D11 device unusable too, so everything is made again.
     }
     let device = Arc::new(make(d3d12, luid, generation)?);
-    *slot = Some(device.clone());
+    let prev = slot.replace(device.clone());
+    drop(slot);
+    drop(prev);
     Ok(device)
 }
 
 /// Drops the kept decoder device once Rune's device under it is removed: it holds that device.
 /// Decoders still holding their own reference let go as they see the loss (`lost_since`).
-pub(crate) fn release_removed_device() {
-    let mut slot = lock(&DEVICE);
-    // SAFETY: a plain query on a device this slot holds.
-    if slot.as_ref().is_some_and(|d| unsafe { d.d3d12.GetDeviceRemovedReason() }.is_err()) {
-        *slot = None;
-    }
+fn release_removed_device() {
+    let removed = {
+        let mut slot = lock(&DEVICE);
+        // SAFETY: a plain query on a device this slot holds.
+        if slot.as_ref().is_some_and(|d| unsafe { d.d3d12.GetDeviceRemovedReason() }.is_err()) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    drop(removed);
 }
 
 /// Rune's device was replaced since `generation`, or the one it presents with is removed.
@@ -82,7 +94,10 @@ pub(super) fn lost_since(generation: u64) -> bool {
 
 fn make(d3d12: ID3D12Device, luid: LUID, generation: u64) -> Result<Device, String> {
     let d3d11 = rune_gpu::d3d11_interop::create_d3d11_device_for_luid(luid, true, true)?;
-    Ok(Device { device: d3d11.device, context: d3d11.context, device5: d3d11.device5, d3d12, luid, generation })
+    // SAFETY: `d3d11.context` is created with `multithread = true` and every direct access is
+    // serialized through the surrounding `Mutex` shared via `Arc`.
+    let context = Arc::new(Mutex::new(unsafe { SendCom::from_wrapper(d3d11.context) }));
+    Ok(Device { device: d3d11.device, context, device5: d3d11.device5, d3d12, luid, generation })
 }
 
 impl Device {
@@ -90,9 +105,17 @@ impl Device {
     pub(super) fn manager(&self, lib: &mf::Library) -> Result<IMFDXGIDeviceManager, String> {
         let (manager, token) = lib.device_manager()?;
         // SAFETY: hands the manager a reference to the live device.
-        unsafe { manager.ResetDevice(&self.device, token) }.map_err(|e| e.message())?;
+        unsafe { manager.ResetDevice(&self.device, token) }.map_err(hr_message)?;
         Ok(manager)
     }
+}
+
+/// `{what}: {message}` for a failed Direct3D/DXGI call, outlined off the per-picture paths
+/// (`Layer::blit`/`Layer::present`) and slot setup.
+#[cold]
+#[inline(never)]
+pub(super) fn hr_err_cold(what: &str, err: &HResult) -> String {
+    format!("{what}: {}", hr_message(*err))
 }
 
 /// A slot's `value` once its picture is known never to reach Rune (`Ring::unread`), or before
@@ -148,7 +171,7 @@ impl Ring {
         let shared = rune_gpu::d3d11_interop::create_shared_fence(&device.d3d12, &device.device5)?;
         // SAFETY: plain non-shared D3D12 fence on Rune's live device.
         let release: ID3D12Fence = unsafe { device.d3d12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
-            .map_err(|e| format!("fence: {}", e.message()))?;
+            .map_err(|e| hr_err_cold("fence", &e))?;
         let fences = Arc::new(VideoFences { ready: shared.d3d12, release });
         Ok(Self { device, slots: Vec::with_capacity(RING), fences, ready: shared.d3d11, value: 0, crop: picture.crop })
     }
@@ -192,9 +215,19 @@ impl Ring {
     pub(super) fn copy(&mut self, i: usize, source: &ID3D11Texture2D, index: u32) -> (Arc<DecodedPlanes>, u64) {
         let (x, y, w, h) = self.crop;
         let area = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+        self.value += 1;
+        let value = self.value;
+        let slot = &mut self.slots[i];
+        slot.value = value;
+        let ctx = lock(&self.device.context);
         // SAFETY: both textures are NV12 on this device; the box lies inside the source.
-        unsafe { self.device.context.CopySubresourceRegion(&self.slots[i].texture, 0, 0, 0, 0, source, index, Some(&area)) };
-        self.signal(i)
+        unsafe { ctx.CopySubresourceRegion(&slot.texture, 0, 0, 0, 0, source, index, Some(&area)) };
+        // SAFETY: a signal after the copy on the immediate context; the flush sends both to the GPU.
+        unsafe {
+            ctx.Signal(&self.ready, value).ok();
+            ctx.Flush();
+        }
+        (slot.planes.clone(), value)
     }
 
     /// Uploads packed NV12 planes (a software decoder's picture) into slot `i`.
@@ -204,20 +237,19 @@ impl Ring {
         let mut packed = Vec::with_capacity(frame.planes[0].len() + frame.planes[1].len());
         packed.extend_from_slice(&frame.planes[0]);
         packed.extend_from_slice(&frame.planes[1]);
-        // SAFETY: `packed` holds `height * 1.5` rows of `w` bytes, the texture's layout.
-        unsafe { self.device.context.UpdateSubresource(&self.slots[i].texture, 0, None, packed.as_ptr().cast(), w as u32, 0) };
-        self.signal(i)
-    }
-
-    fn signal(&mut self, i: usize) -> (Arc<DecodedPlanes>, u64) {
         self.value += 1;
-        self.slots[i].value = self.value;
-        // SAFETY: a signal after the copy on the immediate context; the flush sends both to the GPU.
+        let value = self.value;
+        let slot = &mut self.slots[i];
+        slot.value = value;
+        let ctx = lock(&self.device.context);
+        // SAFETY: `packed` holds `height * 1.5` rows of `w` bytes, the texture's layout.
+        unsafe { ctx.UpdateSubresource(&slot.texture, 0, None, packed.as_ptr().cast(), w as u32, 0) };
+        // SAFETY: a signal after the upload on the immediate context; the flush sends both to the GPU.
         unsafe {
-            self.device.context.Signal(&self.ready, self.value).ok();
-            self.device.context.Flush();
+            ctx.Signal(&self.ready, value).ok();
+            ctx.Flush();
         }
-        (self.slots[i].planes.clone(), self.value)
+        (slot.planes.clone(), value)
     }
 }
 
@@ -238,13 +270,13 @@ fn slot(device: &Device, fences: &Arc<VideoFences>, w: u32, h: u32) -> Result<Sl
     // SAFETY: a texture of `desc` shared through an NT handle that's closed once D3D12 opened it.
     unsafe {
         let mut texture = None;
-        device.device.CreateTexture2D(&desc, None, Some(&mut texture)).map_err(|e| format!("video texture: {}", e.message()))?;
+        device.device.CreateTexture2D(&desc, None, Some(&mut texture)).map_err(|e| hr_err_cold("video texture", &e))?;
         let texture = texture.ok_or("video texture")?;
-        let handle = texture.cast::<IDXGIResource1>().and_then(|r| r.CreateSharedHandle(None, GENERIC_ALL.0, None)).map_err(|e| format!("share video texture: {}", e.message()))?;
+        let handle = texture.cast::<IDXGIResource1>().and_then(|r| r.CreateSharedHandle(None, GENERIC_ALL, None)).map_err(|e| hr_err_cold("share video texture", &e))?;
         let mut resource: Option<ID3D12Resource> = None;
         let opened = device.d3d12.OpenSharedHandle(handle, &mut resource);
-        CloseHandle(handle).ok();
-        opened.map_err(|e| format!("open video texture: {}", e.message()))?;
+        CloseHandle(handle);
+        opened.map_err(|e| hr_err_cold("open video texture", &e))?;
         let planes = Arc::new(DecodedPlanes {
             resource: resource.ok_or("open video texture")?,
             size: [w, h],

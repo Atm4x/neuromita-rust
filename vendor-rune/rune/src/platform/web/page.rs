@@ -22,10 +22,14 @@ struct Page {
     /// The app to start once the running one has gone.
     next: Option<(Quitting, Start)>,
     router: Option<std::rc::Rc<dyn Fn(&str) -> bool>>,
+    url_wake: Option<rune_window::event_loop::EventLoopProxy<super::Wake>>,
     host: Option<ActiveHost>,
 }
 
-thread_local! { static PAGE: RefCell<Page> = RefCell::default(); }
+thread_local! {
+    static PAGE: RefCell<Page> = RefCell::default();
+    static URL_SYNC: RefCell<crate::platform::web_history::UrlSyncHub> = RefCell::default();
+}
 
 const BUSY: &str = "a Rune app is already running on this page; call its AppHandle::quit before starting another";
 
@@ -93,14 +97,41 @@ pub(super) fn vacate() {
     let next = PAGE.with_borrow_mut(|page| {
         page.live = None;
         page.router = None;
+        page.url_wake = None;
         page.host = None;
         page.next.take()
     });
+    URL_SYNC.with_borrow_mut(crate::platform::web_history::UrlSyncHub::clear);
+    crate::platform::web_history::clear_live_page_url();
     if let Some((_, start)) = next {
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             if let Err(e) = start() { super::error(&e, None, false, false); }
         });
     }
+}
+
+/// Drops all page-level host hooks, queued follow-up apps, and URL sync registrations without
+/// spawning a replacement app (used by fatal panic teardown and `rune::web::shutdown()`).
+pub(super) fn clear_for_shutdown() {
+    PAGE.try_with(|cell| {
+        if let Ok(mut page) = cell.try_borrow_mut() {
+            page.live = None;
+            page.router = None;
+            page.url_wake = None;
+            page.host = None;
+            page.next = None;
+        }
+    })
+    .ok();
+    URL_SYNC
+        .try_with(|cell| {
+            if let Ok(mut hub) = cell.try_borrow_mut() {
+                hub.clear();
+            }
+        })
+        .ok();
+    super::memory::clear_all();
+    crate::platform::web_history::clear_live_page_url();
 }
 
 /// The running app's `App::same_tab_router`, which routed `href` when it returns true.
@@ -109,43 +140,252 @@ pub(super) fn route(href: &str) -> bool {
     router.is_some_and(|route| route(href))
 }
 
+/// Installs the active browser event-loop proxy used to schedule deferred URL sync passes when a
+/// programmatic `push_url` / `replace_url` runs while a host's `Running` cell is borrowed.
+pub(super) fn set_url_wake(proxy: rune_window::event_loop::EventLoopProxy<super::Wake>) {
+    PAGE.with_borrow_mut(|page| {
+        page.url_wake = Some(proxy);
+    });
+}
+
+fn wake_url_sync() {
+    let proxy = PAGE.with_borrow(|page| page.url_wake.clone());
+    if let Some(proxy) = proxy {
+        proxy.send_event(super::Wake::SyncUrl).ok();
+    }
+}
+
+/// Wakes the active web event loop so a newly pushed external surface frame draws promptly.
+#[cfg(all(target_os = "unknown", feature = "web-video"))]
+pub(super) fn wake_app() {
+    let proxy = PAGE.with_borrow(|page| page.url_wake.clone());
+    if let Some(proxy) = proxy {
+        proxy.send_event(super::Wake::App).ok();
+    }
+}
+
+/// Registers a live web host's (primary app or sibling island) URL sync hook so programmatic
+/// `rune::web::push_url` / `rune::web::replace_url` calls synchronize every mounted view.
+pub(super) fn register_url_sync(
+    sync: impl Fn(&str) -> crate::platform::web_history::UrlSyncOutcome + 'static,
+) -> u64 {
+    URL_SYNC.with_borrow_mut(|hub| hub.register(sync))
+}
+
+/// Removes a host's URL sync registration when its `LocationWatch` drops.
+pub(super) fn unregister_url_sync(id: u64) {
+    URL_SYNC.with_borrow_mut(|hub| hub.unregister(id));
+}
+
+/// Updates the shared live page URL cell synchronously and fans out `href` to every live host
+/// (primary + sibling islands). When any host is currently borrowed (reentrant call inside a
+/// handler), schedules `Wake::SyncUrl` so it catches up once its borrow unwinds.
+pub(super) fn sync_url(href: &str) {
+    let deferred = URL_SYNC.with(|hub| {
+        crate::platform::web_history::UrlSyncHub::dispatch_cell(hub, href)
+    });
+    if deferred {
+        wake_url_sync();
+    }
+}
+
+/// Latches `href` for deferred synchronization when a location event arrived while a host's
+/// `Running` cell was already borrowed.
+pub(super) fn defer_url_sync(href: &str) {
+    let deferred = URL_SYNC.with(|hub| {
+        crate::platform::web_history::UrlSyncHub::defer_cell(hub, href)
+    });
+    if deferred {
+        wake_url_sync();
+    }
+}
+
+/// Flushes any deferred URL synchronization once the browser event loop is idle.
+pub(super) fn flush_url_sync() {
+    let still_deferred = URL_SYNC.with(crate::platform::web_history::UrlSyncHub::flush_cell);
+    if still_deferred {
+        wake_url_sync();
+    }
+}
+
 /// What Rune changed on the page, to put back when the app ends.
+/// Fixed-capacity stack UTF-8 formatting buffer for short CSS property values without heap churn.
+pub(super) struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    pub(super) const fn new() -> Self {
+        Self { buf: [0; N], len: 0 }
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+pub(super) fn fmt_px(v: f32) -> StackBuf<64> {
+    use std::fmt::Write as _;
+    let mut buf = StackBuf::new();
+    write!(buf, "{v}px").ok();
+    buf
+}
+
+pub(super) fn fmt_translate_y(top: f32) -> StackBuf<96> {
+    use std::fmt::Write as _;
+    let mut buf = StackBuf::new();
+    write!(buf, "translate3d(0,{top}px,0)").ok();
+    buf
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        if bytes.len() > avail {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+const DOCUMENT_CANVAS_CSS: &str = "position:absolute;left:0;top:0;width:100%;display:block;transform:translate3d(0,0,0);will-change:transform;pointer-events:auto;touch-action:pan-y pinch-zoom;outline:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent";
+const OVERLAY_CANVAS_CSS: &str = "position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;pointer-events:none";
+const FULLSCREEN_CANVAS_CSS: &str = "position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent";
+
+/// Inline scroll/overscroll longhands locked on `document.documentElement` and `document.body` for
+/// full-window apps. Saved and restored per-longhand with priority (never via `cssText`) so
+/// independent `overflow-x`/`overflow-y`, `!important` flags, and `:root` custom properties stay
+/// intact. Only `overscroll-behavior-y` is locked; `overscroll-behavior-x` stays unlocked per #7153
+/// so horizontal Back/Forward browser navigation continues to work.
+const SCROLL_LOCK_PROPS: [(&str, &str); 3] = [
+    ("overflow-x", "hidden"),
+    ("overflow-y", "hidden"),
+    ("overscroll-behavior-y", "none"),
+];
+
+const MARGIN_PROPS: [(&str, &str); 4] = [
+    ("margin-top", "0"),
+    ("margin-right", "0"),
+    ("margin-bottom", "0"),
+    ("margin-left", "0"),
+];
+
+type SavedProp = (String, String);
+
+fn save_and_apply_props<const N: usize>(
+    style: &web_sys::CssStyleDeclaration,
+    props: [(&str, &str); N],
+) -> [SavedProp; N] {
+    let saved = props.map(|(name, _)| {
+        (style.get_property_value(name).unwrap_or_default(), style.get_property_priority(name))
+    });
+    for (name, value) in props {
+        style.set_property(name, value).ok();
+    }
+    saved
+}
+
+fn restore_props<const N: usize>(
+    style: &web_sys::CssStyleDeclaration,
+    props: [(&str, &str); N],
+    saved: [SavedProp; N],
+) {
+    for ((name, _), (value, priority)) in props.into_iter().zip(saved) {
+        if value.is_empty() {
+            style.remove_property(name).ok();
+        } else {
+            style.set_property_with_priority(name, &value, &priority).ok();
+        }
+    }
+}
+
+/// Applies fixed full-viewport click-through overlay styling without locking scrolling or title.
+pub(super) fn style_overlay_canvas(canvas: &web_sys::HtmlCanvasElement) {
+    canvas.style().set_css_text(OVERLAY_CANVAS_CSS);
+}
+
+fn document_root(document: &web_sys::Document) -> Option<web_sys::HtmlElement> {
+    wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(document.document_element()?).ok()
+}
+
 #[derive(Default)]
 pub(super) struct Borrowed {
     canvas_style: Option<(web_sys::HtmlCanvasElement, String)>,
-    canvas_attrs: Option<(web_sys::HtmlCanvasElement, Vec<(&'static str, Option<String>)>)>,
-    body: Option<String>,
+    canvas_attrs: Option<(web_sys::HtmlCanvasElement, [Option<String>; CANVAS_ATTRIBUTES.len()])>,
+    root_scroll: Option<[SavedProp; SCROLL_LOCK_PROPS.len()]>,
+    body_margin: Option<[SavedProp; MARGIN_PROPS.len()]>,
+    body_scroll: Option<[SavedProp; SCROLL_LOCK_PROPS.len()]>,
     title: Option<String>,
 }
 
 /// The attributes Rune and winit set on a canvas.
-const CANVAS_ATTRIBUTES: [&str; 5] = ["tabindex", "alt", "width", "height", "data-rune-canvas"];
+const CANVAS_ATTRIBUTES: [&str; 6] = ["tabindex", "alt", "width", "height", "data-rune-canvas", "data-rune-cpu"];
 
 impl Borrowed {
     /// Remembers a canvas the page owns, before Rune styles it.
     pub(super) fn canvas(&mut self, canvas: &web_sys::HtmlCanvasElement) {
-        let attributes = CANVAS_ATTRIBUTES.iter().map(|&name| (name, canvas.get_attribute(name))).collect();
+        let attributes = CANVAS_ATTRIBUTES.map(|name| canvas.get_attribute(name));
         self.canvas_style = Some((canvas.clone(), canvas.style().css_text()));
         self.canvas_attrs = Some((canvas.clone(), attributes));
     }
 
-    /// Remembers the body's inline style and the title, before Rune takes over the viewport.
-    pub(super) fn viewport(&mut self, document: &web_sys::Document) {
-        self.body = document.body().map(|body| body.style().css_text());
-        self.title = Some(document.title());
+    /// Styles a document-flow canvas and saves `document.body`'s inline margin longhands and title.
+    pub(super) fn style_document_canvas(&mut self, canvas: &web_sys::HtmlCanvasElement, title: &str) {
+        // The browser scrolls the page over a canvas that is part of the document, not fixed
+        // to the screen; the bridge clips and translates it to `page.top`.
+        canvas.set_attribute("tabindex", "-1").ok();
+        canvas.style().set_css_text(DOCUMENT_CANVAS_CSS);
+        if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+            self.title = Some(document.title());
+            document.set_title(title);
+            if let Some(body) = document.body() {
+                self.body_margin = Some(save_and_apply_props(&body.style(), MARGIN_PROPS));
+            }
+        }
     }
 
-    /// Restores the borrowed canvas inline style, body style, and document title while keeping
-    /// canvas attributes (such as `data-rune-canvas`) until [`Self::give_back`]. Calling this
-    /// before fatal `runegpufallback` dispatch ensures host fallback styles are never clobbered
-    /// when the event loop exits.
+    /// Styles a full-viewport canvas and locks `document.documentElement` and `document.body`
+    /// scroll/overscroll/margin longhands while saving prior values and priorities for exit.
+    pub(super) fn style_fullscreen_canvas(&mut self, canvas: &web_sys::HtmlCanvasElement, title: &str) {
+        // No border/padding: physical input and resize coordinates must match pixels.
+        canvas.style().set_css_text(FULLSCREEN_CANVAS_CSS);
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+        self.title = Some(document.title());
+        document.set_title(title);
+        if let Some(root) = document_root(&document) {
+            self.root_scroll = Some(save_and_apply_props(&root.style(), SCROLL_LOCK_PROPS));
+        }
+        if let Some(body) = document.body() {
+            let style = body.style();
+            self.body_margin = Some(save_and_apply_props(&style, MARGIN_PROPS));
+            self.body_scroll = Some(save_and_apply_props(&style, SCROLL_LOCK_PROPS));
+        }
+    }
+
+    /// Restores the borrowed canvas inline style, root/body longhands (with priorities), and
+    /// document title while keeping canvas attributes (such as `data-rune-canvas`) until
+    /// [`Self::give_back`]. Calling this before fatal `runegpufallback` dispatch ensures host
+    /// fallback styles are never clobbered when the event loop exits.
     pub(super) fn give_back_styles(&mut self) {
         if let Some((canvas, css)) = self.canvas_style.take() {
             canvas.style().set_css_text(&css);
         }
         let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
-        if let (Some(css), Some(body)) = (self.body.take(), document.body()) {
-            body.style().set_css_text(&css);
+        if let (Some(saved), Some(root)) = (self.root_scroll.take(), document_root(&document)) {
+            restore_props(&root.style(), SCROLL_LOCK_PROPS, saved);
+        }
+        if let Some(body) = document.body() {
+            let style = body.style();
+            if let Some(saved) = self.body_margin.take() {
+                restore_props(&style, MARGIN_PROPS, saved);
+            }
+            if let Some(saved) = self.body_scroll.take() {
+                restore_props(&style, SCROLL_LOCK_PROPS, saved);
+            }
         }
         if let Some(title) = self.title.take() {
             document.set_title(&title);
@@ -155,7 +395,7 @@ impl Borrowed {
     pub(super) fn give_back(mut self) {
         self.give_back_styles();
         if let Some((canvas, attributes)) = self.canvas_attrs.take() {
-            for (name, value) in attributes {
+            for (name, value) in CANVAS_ATTRIBUTES.into_iter().zip(attributes) {
                 match value { Some(value) => canvas.set_attribute(name, &value).ok(), None => canvas.remove_attribute(name).ok() };
             }
         }

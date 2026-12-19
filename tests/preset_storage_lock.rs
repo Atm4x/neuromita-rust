@@ -3,7 +3,7 @@ use std::{num::NonZeroUsize, sync::Arc};
 use neuromita::{
     app::{ApplicationConfig, RuntimeLimits},
     generation::{GenerationProvider, ResponseGenerator, gemini::GeminiProvider},
-    settings::{PresetActivation, PresetActivationError, PresetRecovery},
+    preset_transfer::{PresetActivation, PresetActivationError, PresetRecovery},
 };
 
 struct TemporaryRoot(std::path::PathBuf);

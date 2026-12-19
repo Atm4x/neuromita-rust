@@ -20,6 +20,7 @@ fn contract_table_matches_target_semantics() {
     assert!(!GpuFrameContract::MACOS.gpu_release_fence);
     assert!(GpuFrameContract::MACOS.oriented);
     assert!(GpuFrameContract::MACOS.producer_acquire_fence);
+    assert_eq!(GpuFrameContract::IOS, GpuFrameContract::MACOS);
 
     assert!(GpuFrameContract::LINUX.supported);
     assert!(!GpuFrameContract::LINUX.zero_copy);
@@ -42,6 +43,13 @@ fn contract_table_matches_target_semantics() {
     assert!(GpuFrameContract::ANDROID.oriented);
     assert!(GpuFrameContract::ANDROID.producer_acquire_fence);
 
+    assert!(GpuFrameContract::WEB.supported);
+    assert!(!GpuFrameContract::WEB.zero_copy);
+    assert!(GpuFrameContract::WEB.release_callback_on_skip);
+    assert!(!GpuFrameContract::WEB.gpu_release_fence);
+    assert!(GpuFrameContract::WEB.oriented);
+    assert!(!GpuFrameContract::WEB.producer_acquire_fence);
+
     assert!(!GpuFrameContract::UNSUPPORTED.supported);
     assert!(!GpuFrameContract::UNSUPPORTED.zero_copy);
     assert!(!GpuFrameContract::UNSUPPORTED.release_callback_on_skip);
@@ -49,28 +57,36 @@ fn contract_table_matches_target_semantics() {
     assert!(!GpuFrameContract::UNSUPPORTED.oriented);
     assert!(!GpuFrameContract::UNSUPPORTED.producer_acquire_fence);
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     assert_eq!(GpuFrameContract::current(), GpuFrameContract::MACOS);
+    #[cfg(target_os = "ios")]
+    assert_eq!(GpuFrameContract::current(), GpuFrameContract::IOS);
     #[cfg(target_os = "linux")]
     assert_eq!(GpuFrameContract::current(), GpuFrameContract::LINUX);
     #[cfg(target_os = "windows")]
     assert_eq!(GpuFrameContract::current(), GpuFrameContract::WINDOWS);
     #[cfg(target_os = "android")]
     assert_eq!(GpuFrameContract::current(), GpuFrameContract::ANDROID);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    assert_eq!(GpuFrameContract::current(), GpuFrameContract::WEB);
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "ios",
         target_os = "linux",
         target_os = "windows",
-        target_os = "android"
+        target_os = "android",
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
     )))]
     assert_eq!(GpuFrameContract::current(), GpuFrameContract::UNSUPPORTED);
 }
 
 #[cfg(not(any(
     target_os = "macos",
+    target_os = "ios",
     target_os = "linux",
     target_os = "windows",
-    target_os = "android"
+    target_os = "android",
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
 )))]
 #[test]
 fn unsupported_targets_have_zero_sized_option_gpu_frame() {
@@ -157,7 +173,7 @@ fn disarm_if_unique_drops_callback_only_when_unshared() {
     assert_eq!(shared_hits.load(Ordering::SeqCst), 1, "last sibling fires guard once");
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "windows"))]
 mod platform {
     use super::*;
 
@@ -172,7 +188,7 @@ mod platform {
         Orient::TRANSVERSE,
     ];
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn make_test_frame(width: u32, height: u32) -> GpuFrame {
         let pb = macos::PixelBuffer::from_bytes(&synthetic(width, height, 1)).unwrap();
         GpuFrame::from(pb)
@@ -399,7 +415,7 @@ mod platform {
         assert_eq!(hits.load(Ordering::SeqCst), 1, "dropping extracted handle fires once");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     #[allow(unsafe_code)]
     fn macos_null_iosurface_rejected_and_prior_release_disarmed() {

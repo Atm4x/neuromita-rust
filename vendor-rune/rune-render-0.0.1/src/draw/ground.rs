@@ -27,9 +27,9 @@ pub struct GroundFill {
 /// Target geometry and format metadata for a cleared render pass.
 #[derive(Clone, Copy, Debug)]
 pub struct PassTarget {
-    pub renderer_format: wgpu::TextureFormat,
-    pub pass_format: wgpu::TextureFormat,
-    pub tex_format: wgpu::TextureFormat,
+    pub renderer_format: rune_gpu::TextureFormat,
+    pub pass_format: rune_gpu::TextureFormat,
+    pub tex_format: rune_gpu::TextureFormat,
     pub viewport: (u32, u32),
     pub tex_size: (u32, u32),
     pub plain_tex: bool,
@@ -39,8 +39,8 @@ pub struct PassTarget {
 /// `srgb_blend == true`, while `*Srgb` and linear wide-colour / 10-bit targets (`Rgba16Float`,
 /// `Rgb10a2Unorm`) pair strictly with `srgb_blend == false` (linear light).
 #[inline]
-pub const fn format_matches_blend(format: wgpu::TextureFormat, srgb_blend: bool) -> bool {
-    use wgpu::TextureFormat as F;
+pub const fn format_matches_blend(format: rune_gpu::TextureFormat, srgb_blend: bool) -> bool {
+    use rune_gpu::TextureFormat as F;
     match format {
         F::Bgra8Unorm | F::Rgba8Unorm => srgb_blend,
         F::Bgra8UnormSrgb | F::Rgba8UnormSrgb | F::Rgba16Float | F::Rgb10a2Unorm => !srgb_blend,
@@ -57,13 +57,7 @@ pub fn ground_of(
     viewport: (u32, u32),
     srgb_blend: bool,
 ) -> Option<GroundFill> {
-    if viewport.0 == 0 || viewport.1 == 0 {
-        return None;
-    }
-    let i = first?;
-    if i.params[1] != KIND_RECT {
-        return None;
-    }
+    let i = first.filter(|i| viewport.0 > 0 && viewport.1 > 0 && i.params[1] == KIND_RECT)?;
     // No border (`params[0] == 0`), no corner radii (`radii == 0`), non-negative softness `<= 0.5`
     // (keeps `base_vs` `grow = 1.0 + params.z * 2.0 >= 1.0` and `soft = max(params.z, 0.5) == 0.5`),
     // no band window / slant / per-side borders (`uv == 0`), no fade or rounded clip (`fade == 0`),
@@ -75,25 +69,18 @@ pub fn ground_of(
         && i.uv == [0.0; 4]
         && i.fade == [0; 4]
         && i.fill[3] == 1.0
-        && i.fill[0].is_finite()
-        && i.fill[1].is_finite()
-        && i.fill[2].is_finite();
+        && i.fill[..3].iter().all(|c| c.is_finite());
     if !plain {
         return None;
     }
 
     let (w, h) = (viewport.0 as f32, viewport.1 as f32);
     let [rx, ry, rw, rh] = i.rect;
-    let finite_rect = rx.is_finite()
-        && ry.is_finite()
-        && rw.is_finite()
-        && rh.is_finite()
+    let finite_rect = i.rect.iter().all(|v| v.is_finite())
         && rw > 0.0
         && rh > 0.0
-        && rx.abs() <= MAX_GROUND_COORD
-        && ry.abs() <= MAX_GROUND_COORD
-        && rw <= 2.0 * MAX_GROUND_COORD
-        && rh <= 2.0 * MAX_GROUND_COORD;
+        && rx.abs().max(ry.abs()) <= MAX_GROUND_COORD
+        && rw.max(rh) <= 2.0 * MAX_GROUND_COORD;
     if !finite_rect || !(rx <= 0.0 && ry <= 0.0 && rx + rw >= w && ry + rh >= h) {
         return None;
     }
@@ -107,26 +94,13 @@ pub fn ground_of(
         && (w - 0.5 - cx).abs() - hx <= -0.5
         && (0.5 - cy).abs() - hy <= -0.5
         && (h - 0.5 - cy).abs() - hy <= -0.5;
-    if !full_sdf {
-        return None;
-    }
 
     // Verify `clip_alpha_stops` evaluates to `1.0` at every pixel centre `[0.5, w - 0.5] x
     // [0.5, h - 0.5]` and that `i.clip` stays finite for `base_vs`.
     let [cx0, cy0, cx1, cy1] = i.clip;
-    let unclipped = cx0.is_finite()
-        && cy0.is_finite()
-        && cx1.is_finite()
-        && cy1.is_finite()
-        && cx0 <= 0.0
-        && cy0 <= 0.0
-        && cx1 >= w
-        && cy1 >= h;
-    if !unclipped {
-        return None;
-    }
-
-    Some(GroundFill {
+    let unclipped =
+        i.clip.iter().all(|v| v.is_finite()) && cx0 <= 0.0 && cy0 <= 0.0 && cx1 >= w && cy1 >= h;
+    (full_sdf && unclipped).then_some(GroundFill {
         fill: i.fill,
         viewport,
         srgb_blend,
@@ -136,15 +110,11 @@ pub fn ground_of(
 /// Returns whether `clear` matches `ground` bit-for-bit (`f64::to_bits` exact equality, so
 /// `+0.0` and `-0.0` stay distinct on floating-point targets such as `Rgba16Float`).
 #[inline]
-pub fn clear_matches_ground(clear: wgpu::Color, ground: [f32; 4]) -> bool {
-    clear.r.is_finite()
-        && clear.g.is_finite()
-        && clear.b.is_finite()
-        && clear.a.is_finite()
-        && clear.r.to_bits() == f64::from(ground[0]).to_bits()
-        && clear.g.to_bits() == f64::from(ground[1]).to_bits()
-        && clear.b.to_bits() == f64::from(ground[2]).to_bits()
-        && clear.a.to_bits() == f64::from(ground[3]).to_bits()
+pub fn clear_matches_ground(clear: rune_gpu::Color, ground: [f32; 4]) -> bool {
+    [clear.r, clear.g, clear.b, clear.a]
+        .into_iter()
+        .zip(ground)
+        .all(|(c, g)| c.is_finite() && c.to_bits() == f64::from(g).to_bits())
 }
 
 /// Pure decision function for skipping `instances[0]` on a render pass that opens with `load`.
@@ -155,13 +125,13 @@ pub fn cleared_ground_range(
     target: PassTarget,
     has_active_surfaces: bool,
     vertex_entry_is_vs: bool,
-    load: &wgpu::LoadOp<wgpu::Color>,
+    load: &rune_gpu::LoadOp<rune_gpu::Color>,
     range: Range<u32>,
 ) -> Range<u32> {
     if has_active_surfaces || !vertex_entry_is_vs || range.start != 0 || range.end == 0 {
         return range;
     }
-    let (wgpu::LoadOp::Clear(clear), Some(ground)) = (load, ground) else {
+    let (rune_gpu::LoadOp::Clear(clear), Some(ground)) = (load, ground) else {
         return range;
     };
     // `wgpu::TextureView` does not expose its view format, so require exact texture-to-pass format
@@ -189,12 +159,12 @@ impl Renderer {
     #[inline]
     pub fn cleared_range(
         &self,
-        view: &wgpu::TextureView,
-        load: &wgpu::LoadOp<wgpu::Color>,
-        format: wgpu::TextureFormat,
+        view: &rune_gpu::TextureView,
+        load: &rune_gpu::LoadOp<rune_gpu::Color>,
+        format: rune_gpu::TextureFormat,
         range: Range<u32>,
     ) -> Range<u32> {
-        let has_active_surfaces = self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing());
+        let has_active_surfaces = self.has_active_surfaces();
         let tex = view.texture();
         let [vw, vh] = self.target_frame(None).1;
         let target = PassTarget {
@@ -203,7 +173,7 @@ impl Renderer {
             tex_format: tex.format(),
             viewport: (vw, vh),
             tex_size: (tex.width(), tex.height()),
-            plain_tex: tex.dimension() == wgpu::TextureDimension::D2
+            plain_tex: tex.dimension() == rune_gpu::TextureDimension::D2
                 && tex.sample_count() == 1
                 && tex.mip_level_count() == 1,
         };

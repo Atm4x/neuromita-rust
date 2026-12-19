@@ -3,7 +3,7 @@
 //! `preserve_focus_on_press(true)` buttons.
 
 use crate::edit::{Ime, TextEdit};
-use crate::{Autofill, Cx, El, Env, InputMode, Key, KeyEvent, Runtime, TextStyle, TouchPhase, col, el, text_input};
+use crate::{Autocapitalize, Autofill, Cx, El, Env, InputMode, Key, KeyEvent, Runtime, TextStyle, TouchPhase, col, el, text_input};
 
 use super::editor::*;
 use super::input::{IME_ACTION_DONE, TextInputAction, apply_text_input, commit_text_event, composing_text_event, map_editor_action};
@@ -34,6 +34,7 @@ fn sync_host<S: 'static>(rt: &mut Runtime<S>, host: &mut State) -> Vec<Effect> {
     machine::step(
         host,
         Event::FrameDone {
+            drew: true,
             animating: false,
             wake_after_secs: None,
             editor: snap.config,
@@ -64,6 +65,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x2_0001,
             ime_options: base,
             autofill: None,
+            accepts_content: false,
         }),
     );
     // Single-line text field gets IME_ACTION_DONE.
@@ -73,6 +75,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x01,
             ime_options: base | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
 
@@ -83,6 +86,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x21,
             ime_options: base | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     assert_eq!(
@@ -91,6 +95,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x11,
             ime_options: base | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     assert_eq!(
@@ -99,6 +104,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x02,
             ime_options: base | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     assert_eq!(
@@ -107,6 +113,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x2002,
             ime_options: base | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     assert_eq!(
@@ -115,6 +122,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x03,
             ime_options: base | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     // Search always uses IME_ACTION_SEARCH (whether single_line is set or not).
@@ -124,6 +132,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x01,
             ime_options: base | IME_ACTION_SEARCH,
             autofill: None,
+            accepts_content: false,
         }),
     );
     assert_eq!(
@@ -132,6 +141,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x01,
             ime_options: base | IME_ACTION_SEARCH,
             autofill: None,
+            accepts_content: false,
         }),
     );
 
@@ -142,6 +152,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x81,
             ime_options: base | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     // Multi-line secret note/key preserves multi-line + password + NO_PERSONALIZED_LEARNING.
@@ -151,6 +162,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x2_0081,
             ime_options: base | IME_FLAG_NO_PERSONALIZED_LEARNING,
             autofill: None,
+            accepts_content: false,
         }),
     );
     // Secret numeric PIN pad uses TYPE_CLASS_NUMBER | TYPE_NUMBER_VARIATION_PASSWORD (0x12).
@@ -160,6 +172,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x12,
             ime_options: base | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     // Secret decimal preserves both number password and decimal flag (0x2012).
@@ -169,6 +182,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x2012,
             ime_options: base | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
 
@@ -347,6 +361,7 @@ fn password_field_raises_password_keyboard_accepts_committed_text_and_drops_pree
         input_type: 0x81,
         ime_options: base_options() | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
         autofill: None,
+        accepts_content: false,
     };
     assert_eq!(
         sync_host(&mut rt, &mut host),
@@ -428,6 +443,7 @@ fn switching_between_field_kinds_restarts_input_and_none_mode_hides_keyboard() {
             input_type: expected_type,
             ime_options: expected_opts,
             autofill: None,
+            accepts_content: false,
         };
         assert_eq!(
             sync_host(&mut rt, &mut host),
@@ -478,6 +494,7 @@ fn tapping_already_focused_field_reshows_keyboard_without_restarting() {
         input_type: 0x21,
         ime_options: base_options() | IME_ACTION_DONE,
         autofill: None,
+        accepts_content: false,
     };
     assert_eq!(
         sync_host(&mut rt, &mut host),
@@ -519,6 +536,7 @@ fn tapping_already_focused_field_reshows_keyboard_without_restarting() {
         input_type: 0x81,
         ime_options: base_options() | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
         autofill: None,
+        accepts_content: false,
     };
     assert_eq!(
         sync_host(&mut rt, &mut host),
@@ -695,6 +713,7 @@ fn android_autofill_change_restarts_ime_and_samples_scaled_bounds() {
     let e1: Vec<_> = machine::step(
         &mut host,
         Event::FrameDone {
+            drew: true,
             animating: false,
             wake_after_secs: None,
             editor: plain_snap.config,
@@ -717,6 +736,7 @@ fn android_autofill_change_restarts_ime_and_samples_scaled_bounds() {
         machine::step(
             &mut host,
             Event::FrameDone {
+                drew: true,
                 animating: false,
                 wake_after_secs: None,
                 editor: otp_snap.config,
@@ -736,6 +756,7 @@ fn android_autofill_change_restarts_ime_and_samples_scaled_bounds() {
         input_type: otp_cfg.input_type,
         ime_options: otp_cfg.ime_options,
         autofill: Some(Autofill::Off),
+        accepts_content: false,
     };
     assert!(off_cfg.autofill_off());
     assert_eq!(
@@ -748,4 +769,155 @@ fn android_autofill_change_restarts_ime_and_samples_scaled_bounds() {
     let pw_cfg = active_editor_config(rt.core()).unwrap();
     assert_eq!(pw_cfg.autofill, Some(Autofill::CurrentPassword));
     assert_eq!(pw_cfg.autofill_hint(), Some("password"));
+}
+
+#[test]
+fn android_autocapitalize_and_autocorrect_flags_and_bit_collision_guard() {
+    let modes = [
+        InputMode::Text,
+        InputMode::Email,
+        InputMode::Url,
+        InputMode::Search,
+        InputMode::Numeric,
+        InputMode::Decimal,
+        InputMode::Tel,
+        InputMode::None,
+    ];
+    for mode in modes {
+        for single in [false, true] {
+            for secure in [false, true] {
+                assert_eq!(
+                    editor_config_with_content(mode, single, secure, None, false, None, None),
+                    editor_config(mode, single, secure, None),
+                );
+            }
+        }
+    }
+
+    for (cap, bit) in [
+        (Autocapitalize::None, 0),
+        (Autocapitalize::Characters, TYPE_TEXT_FLAG_CAP_CHARACTERS),
+        (Autocapitalize::Words, TYPE_TEXT_FLAG_CAP_WORDS),
+        (Autocapitalize::Sentences, TYPE_TEXT_FLAG_CAP_SENTENCES),
+    ] {
+        let single =
+            editor_config_with_content(InputMode::Text, true, false, None, false, Some(cap), None)
+                .unwrap();
+        assert_eq!(single.input_type, TYPE_CLASS_TEXT | bit);
+        let multi =
+            editor_config_with_content(InputMode::Text, false, false, None, false, Some(cap), None)
+                .unwrap();
+        assert_eq!(multi.input_type, TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_MULTI_LINE | bit);
+    }
+
+    let off =
+        editor_config_with_content(InputMode::Text, true, false, None, false, None, Some(false))
+            .unwrap();
+    assert_eq!(off.input_type, TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+    assert_eq!(off.input_type & TYPE_TEXT_FLAG_AUTO_CORRECT, 0);
+
+    let on = editor_config_with_content(
+        InputMode::Text,
+        true,
+        false,
+        None,
+        false,
+        Some(Autocapitalize::Words),
+        Some(true),
+    )
+    .unwrap();
+    assert_eq!(on.input_type, TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_CAP_WORDS | TYPE_TEXT_FLAG_AUTO_CORRECT);
+    assert_eq!(on.input_type & TYPE_TEXT_FLAG_NO_SUGGESTIONS, 0);
+
+    // Non-text classes share bit positions with TYPE_TEXT_FLAG_CAP_* (e.g. DECIMAL == 0x2000).
+    for (mode, expected) in [
+        (InputMode::Numeric, TYPE_CLASS_NUMBER),
+        (InputMode::Decimal, TYPE_CLASS_NUMBER | TYPE_NUMBER_FLAG_DECIMAL),
+        (InputMode::Tel, TYPE_CLASS_PHONE),
+    ] {
+        for cap in [
+            Autocapitalize::None,
+            Autocapitalize::Characters,
+            Autocapitalize::Words,
+            Autocapitalize::Sentences,
+        ] {
+            for corr in [None, Some(false), Some(true)] {
+                let cfg = editor_config_with_content(
+                    mode, true, false, None, false, Some(cap), corr,
+                )
+                .unwrap();
+                assert_eq!(cfg.input_type, expected, "{mode:?} must ignore {cap:?}/{corr:?}");
+            }
+        }
+    }
+
+    // Secure fields always ignore autocapitalize and autocorrect overrides.
+    for mode in modes {
+        if matches!(mode, InputMode::None) {
+            assert_eq!(
+                editor_config_with_content(
+                    mode, true, false, None, false, Some(Autocapitalize::Words), Some(true),
+                ),
+                None,
+            );
+            continue;
+        }
+        let base = editor_config(mode, true, true, None).unwrap();
+        let overridden = editor_config_with_content(
+            mode, true, true, None, false, Some(Autocapitalize::Characters), Some(true),
+        )
+        .unwrap();
+        assert_eq!(overridden, base, "secure {mode:?} must stay unchanged");
+    }
+}
+
+#[test]
+fn android_runtime_dynamic_autocap_and_autocorrect_restart_ime() {
+    struct Form {
+        field: TextEdit,
+        cap: Option<Autocapitalize>,
+        corr: Option<bool>,
+    }
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        let mut f = text_input(&s.field, TextStyle::new(16.0, 400.0))
+            .key("field")
+            .size(260.0, 40.0)
+            .single_line()
+            .on_edit(|st: &mut Form| &mut st.field);
+        if let Some(cap) = s.cap {
+            f = f.autocapitalize(cap);
+        }
+        if let Some(corr) = s.corr {
+            f = f.autocorrect(corr);
+        }
+        col().size(320.0, 120.0).child(f)
+    }
+
+    let mut host = attach_resumed_host();
+    let mut rt = Runtime::new(
+        Form { field: TextEdit::default(), cap: Some(Autocapitalize::None), corr: Some(false) },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+    tap_key(&mut rt, 1, "field", 0.0);
+    let initial = active_editor_config(rt.core()).unwrap();
+    assert_eq!(initial.input_type, TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+    let _ = sync_host(&mut rt, &mut host);
+
+    rt.update(|s, _| {
+        s.cap = Some(Autocapitalize::Sentences);
+        s.corr = Some(true);
+    });
+    rt.frame(0.016);
+    let updated = active_editor_config(rt.core()).unwrap();
+    assert_eq!(
+        updated.input_type,
+        TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_CAP_SENTENCES | TYPE_TEXT_FLAG_AUTO_CORRECT,
+    );
+    assert_eq!(
+        sync_host(&mut rt, &mut host),
+        [Effect::SetIme { editor: Some(updated), restart: true }],
+    );
 }

@@ -6,9 +6,26 @@ use std::ops::Range;
 
 use super::{
     DisplayMap, canonicalize_concealed, canonicalize_replacements, is_canonical_concealed,
-    is_canonical_replacements,
+    is_canonical_replacements, sort_drop_overlaps,
 };
-use crate::{TextEdit, next_char, prev_backspace, prev_char};
+use crate::TextEdit;
+
+mod nav;
+
+#[cfg(test)]
+std::thread_local! {
+    static PREEDIT_MAP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_preedit_map_builds() {
+    PREEDIT_MAP_BUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn preedit_map_builds() -> usize {
+    PREEDIT_MAP_BUILDS.with(std::cell::Cell::get)
+}
 
 /// One raw model byte-range replacement `at..at + del -> ins` bytes, recorded in forward order
 /// when an undo step's edits differ from its single whole-text diff span (e.g. multi-caret edits,
@@ -111,6 +128,79 @@ fn shift_raw_transforms(
     }
 }
 
+/// Clamps replacement ranges to UTF-8 char boundaries of `text`, matching
+/// [`canonicalize_replacements`] without cloning replacement strings when reading a [`TextEdit`]
+/// whose public `text` was mutated directly.
+fn canonical_replacement_refs<'a>(
+    text: &str,
+    replacements: &'a [(Range<usize>, String)],
+) -> Vec<(Range<usize>, &'a str)> {
+    let len = text.len();
+    let out: Vec<(Range<usize>, &'a str)> = replacements
+        .iter()
+        .filter_map(|(r, rep)| {
+            let s = text.floor_char_boundary(r.start.min(len));
+            let e = text.floor_char_boundary(r.end.min(len));
+            (s < e).then_some((s..e, rep.as_str()))
+        })
+        .collect();
+    sort_drop_overlaps(out)
+}
+
+fn owned_replacement(entry: &(Range<usize>, String)) -> (&Range<usize>, &str) {
+    (&entry.0, entry.1.as_str())
+}
+
+fn borrowed_replacement<'slice, 's>(
+    entry: &'slice (Range<usize>, &'s str),
+) -> (&'slice Range<usize>, &'s str) {
+    (&entry.0, entry.1)
+}
+
+fn merge_canonical_transforms<'slice, 's, R>(
+    concealed: &[Range<usize>],
+    replacements: &'slice [R],
+    get_rep: fn(&'slice R) -> (&'slice Range<usize>, &'s str),
+) -> Vec<(Range<usize>, &'s str)> {
+    fn push_merged<'a>(out: &mut Vec<(Range<usize>, &'a str)>, r: Range<usize>, s: &'a str) {
+        if s.is_empty()
+            && let Some((prev, prev_s)) = out.last_mut()
+            && prev_s.is_empty()
+            && r.start <= prev.end
+        {
+            prev.end = prev.end.max(r.end);
+        } else {
+            out.push((r, s));
+        }
+    }
+    let mut merged: Vec<(Range<usize>, &'s str)> =
+        Vec::with_capacity(concealed.len() + replacements.len());
+    let mut ci = 0usize;
+    let mut ri = 0usize;
+    while ci < concealed.len() && ri < replacements.len() {
+        let c = &concealed[ci];
+        let (r, rep) = get_rep(&replacements[ri]);
+        if c.end <= r.start {
+            push_merged(&mut merged, c.clone(), "");
+            ci += 1;
+        } else if r.end <= c.start {
+            push_merged(&mut merged, r.clone(), rep);
+            ri += 1;
+        } else {
+            // `r` overlaps `c`; concealed takes precedence.
+            ri += 1;
+        }
+    }
+    for c in &concealed[ci..] {
+        push_merged(&mut merged, c.clone(), "");
+    }
+    for entry in &replacements[ri..] {
+        let (r, rep) = get_rep(entry);
+        push_merged(&mut merged, r.clone(), rep);
+    }
+    merged
+}
+
 impl TextEdit {
     /// Canonical sorted, disjoint byte ranges of `self.text` currently concealed from visual
     /// layout, caret stops, and accessibility. Empty by default.
@@ -130,11 +220,11 @@ impl TextEdit {
     pub fn set_concealed(&mut self, ranges: impl IntoIterator<Item = Range<usize>>) {
         if self.secure {
             self.concealed.clear();
-            self.plain_map.forget();
+            self.forget_display_maps();
             return;
         }
         self.concealed = canonicalize_concealed(&self.text, ranges);
-        self.plain_map.forget();
+        self.forget_display_maps();
     }
 
     /// Builder form of [`set_concealed`](Self::set_concealed).
@@ -146,7 +236,7 @@ impl TextEdit {
     /// Remove all concealed ranges.
     pub fn clear_concealed(&mut self) {
         self.concealed.clear();
-        self.plain_map.forget();
+        self.forget_display_maps();
     }
 
     /// Canonical sorted, disjoint `(model_range, replacement_text)` entries drawn in place of
@@ -177,11 +267,11 @@ impl TextEdit {
     ) {
         if self.secure {
             self.replacements.clear();
-            self.plain_map.forget();
+            self.forget_display_maps();
             return;
         }
         self.replacements = canonicalize_replacements(&self.text, replacements);
-        self.plain_map.forget();
+        self.forget_display_maps();
     }
 
     /// Builder form of [`set_replacements`](Self::set_replacements).
@@ -196,7 +286,7 @@ impl TextEdit {
     /// Remove all replacement text ranges.
     pub fn clear_replacements(&mut self) {
         self.replacements.clear();
-        self.plain_map.forget();
+        self.forget_display_maps();
     }
 
     /// Whether this field draws strictly left-to-right in logical byte order (bypassing UAX #9
@@ -218,50 +308,52 @@ impl TextEdit {
         self
     }
 
+    /// Whether `self.concealed` and `self.replacements` are sorted, in bounds, and aligned to
+    /// UTF-8 char boundaries of `self.text` (a direct write to `self.text` can make them stale
+    /// before [`sync_invariants`](Self::sync_invariants) runs).
+    #[inline]
+    fn transforms_are_canonical(&self) -> bool {
+        is_canonical_concealed(&self.text, &self.concealed)
+            && is_canonical_replacements(&self.text, &self.replacements)
+    }
+
     /// Sorted, disjoint `(model_range, display_str)` entries merging `self.concealed` and
     /// `self.replacements`. Concealed ranges take precedence over overlapping replacements (so
     /// folding a block hides any replacements inside it), adjacent zero-width entries merge,
     /// and touching non-empty replacements remain distinct atomic units.
+    ///
+    /// When a direct write to `self.text` left either list out of bounds or mid-scalar, clamps
+    /// and normalizes against `&self.text` to match [`sync_invariants`](Self::sync_invariants)
+    /// without mutating `self`.
     pub(crate) fn active_transforms(&self) -> Vec<(Range<usize>, &str)> {
         if self.secure || (self.concealed.is_empty() && self.replacements.is_empty()) {
             return Vec::new();
         }
-        fn push_merged<'a>(out: &mut Vec<(Range<usize>, &'a str)>, r: Range<usize>, s: &'a str) {
-            if s.is_empty()
-                && let Some((prev, prev_s)) = out.last_mut()
-                && prev_s.is_empty()
-                && r.start <= prev.end
-            {
-                prev.end = prev.end.max(r.end);
-            } else {
-                out.push((r, s));
-            }
+        let c_canon = is_canonical_concealed(&self.text, &self.concealed);
+        let r_canon = is_canonical_replacements(&self.text, &self.replacements);
+        if c_canon && r_canon {
+            return merge_canonical_transforms(
+                &self.concealed,
+                &self.replacements,
+                owned_replacement,
+            );
         }
-        let mut merged: Vec<(Range<usize>, &str)> =
-            Vec::with_capacity(self.concealed.len() + self.replacements.len());
-        let mut ci = 0usize;
-        let mut ri = 0usize;
-        while ci < self.concealed.len() && ri < self.replacements.len() {
-            let c = &self.concealed[ci];
-            let (r, rep) = &self.replacements[ri];
-            if c.end <= r.start {
-                push_merged(&mut merged, c.clone(), "");
-                ci += 1;
-            } else if r.end <= c.start {
-                push_merged(&mut merged, r.clone(), rep.as_str());
-                ri += 1;
-            } else {
-                // `r` overlaps `c`; concealed takes precedence.
-                ri += 1;
-            }
+        let canon_c =
+            (!c_canon).then(|| canonicalize_concealed(&self.text, self.concealed.iter().cloned()));
+        let concealed = canon_c.as_deref().unwrap_or(&self.concealed);
+        if r_canon {
+            merge_canonical_transforms(concealed, &self.replacements, owned_replacement)
+        } else {
+            let canon_r = canonical_replacement_refs(&self.text, &self.replacements);
+            merge_canonical_transforms(concealed, &canon_r, borrowed_replacement)
         }
-        for c in &self.concealed[ci..] {
-            push_merged(&mut merged, c.clone(), "");
-        }
-        for (r, rep) in &self.replacements[ri..] {
-            push_merged(&mut merged, r.clone(), rep.as_str());
-        }
-        merged
+    }
+
+    /// Drops both the plain and active preedit cached display maps.
+    #[inline]
+    pub(crate) fn forget_display_maps(&mut self) {
+        self.plain_map.forget();
+        self.composition.forget_display_map();
     }
 
     /// Bidirectional model <-> display byte-offset map for the field's current text, concealed
@@ -271,14 +363,73 @@ impl TextEdit {
     /// active (and for masked secure fields returns the identity map over `self.text`, since
     /// secure masking uses [`display_index`](Self::display_index) / [`model_index`](Self::model_index)).
     pub fn display_map(&self) -> DisplayMap {
-        if self.secure {
-            return DisplayMap::identity(self.text.len());
+        self.display_map_cow().into_owned()
+    }
+
+    /// Plain (no IME preedit) display map used by offset and hit-test helpers when transforms
+    /// are active.
+    ///
+    /// Built on the first query after a text or transform change and cached until the next one,
+    /// so a frame's caret, click and selection queries share one map instead of allocating two
+    /// `Vec`s each. Only read while a transform is active; every transform change drops it
+    /// ([`canonicalize_display_transforms`](Self::canonicalize_display_transforms) and the
+    /// setters).
+    ///
+    /// An app may assign `text` directly, leaving the cached map describing the old length or
+    /// leaving a transform out of bounds or mid-scalar (even at the same byte length); the map
+    /// is then built owned for the text that is there now without reading or poisoning the
+    /// cache until [`sync_invariants`](Self::sync_invariants) runs.
+    pub(crate) fn display_map_plain(&self) -> Cow<'_, DisplayMap> {
+        if !self.has_display_transforms() {
+            // Nothing is transformed: an identity map is zero-sized, so don't allocate an
+            // `Arc` for it or leave one in the cache.
+            return Cow::Owned(DisplayMap::identity(self.text.len()));
         }
-        let pre = self.preedit().map(|(p, _)| (self.range(), p.len()));
-        let Some(((sel_a, sel_b), pre_len)) = pre else {
-            // No composition: the frame's cached map already describes these transforms, so a
-            // caller that maps a range per line reads it instead of building another.
-            return self.display_map_plain().into_owned();
+        if !self.transforms_are_canonical() {
+            return Cow::Owned(self.build_plain_map());
+        }
+        match self.plain_map.get() {
+            Some(map) if map.model_len() == self.text.len() => Cow::Borrowed(map),
+            Some(_) => Cow::Owned(self.build_plain_map()),
+            None => Cow::Borrowed(self.plain_map.get_or_build(|| self.build_plain_map())),
+        }
+    }
+
+    /// [`display_map`](Self::display_map) without copying a cached map: the one a frame's line,
+    /// pill, decoration, and block builders share. Borrows the plain cache when no IME
+    /// composition is active, and the composition's preedit-adjusted cache while composing.
+    #[doc(hidden)]
+    pub fn display_map_cow(&self) -> Cow<'_, DisplayMap> {
+        if self.secure {
+            return Cow::Owned(DisplayMap::identity(self.text.len()));
+        }
+        let Some(cache) = self.composition.preedit_map_cache() else {
+            return self.display_map_plain();
+        };
+        let model_len = self.text.len();
+        let sel = self.range();
+        if !self.transforms_are_canonical() {
+            return Cow::Owned(self.build_preedit_map(sel));
+        }
+        match cache.get() {
+            Some(cached) if cached.model_len == model_len && cached.sel == sel => {
+                Cow::Borrowed(&cached.map)
+            }
+            Some(_) => Cow::Owned(self.build_preedit_map(sel)),
+            None => Cow::Borrowed(
+                &cache.get_or_build(model_len, sel, || self.build_preedit_map(sel)).map,
+            ),
+        }
+    }
+
+    /// Build a preedit-adjusted display map for `self.text` and selection `sel` without reading
+    /// or writing the cache.
+    fn build_preedit_map(&self, (sel_a, sel_b): (usize, usize)) -> DisplayMap {
+        #[cfg(test)]
+        PREEDIT_MAP_BUILDS.with(|c| c.set(c.get() + 1));
+
+        let Some((p, _)) = self.preedit() else {
+            return self.build_plain_map();
         };
         let transforms = self.active_transforms();
         let mut pairs: Vec<(Range<usize>, usize)> = Vec::with_capacity(transforms.len() + 1);
@@ -297,45 +448,8 @@ impl TextEdit {
         DisplayMap::from_replacements_with_preedit(
             self.text.len(),
             &pairs,
-            Some((sel_a..sel_b, pre_len)),
+            Some((sel_a..sel_b, p.len())),
         )
-    }
-
-    /// Plain (no IME preedit) display map used by offset and hit-test helpers when transforms
-    /// are active.
-    ///
-    /// Built on the first query after a text or transform change and cached until the next one,
-    /// so a frame's caret, click and selection queries share one map instead of allocating two
-    /// `Vec`s each. Only read while a transform is active; every transform change drops it
-    /// ([`canonicalize_display_transforms`](Self::canonicalize_display_transforms) and the
-    /// setters).
-    ///
-    /// An app may assign `text` directly, leaving every transform valid but the cached map
-    /// describing the old length; the map is then built for the text that is there now and the
-    /// cache is left for [`sync_invariants`](Self::sync_invariants) to drop.
-    pub(crate) fn display_map_plain(&self) -> Cow<'_, DisplayMap> {
-        if !self.has_display_transforms() {
-            // Nothing is transformed: an identity map is zero-sized, so don't allocate an
-            // `Arc` for it or leave one in the cache.
-            return Cow::Owned(DisplayMap::identity(self.text.len()));
-        }
-        match self.plain_map.get() {
-            Some(map) if map.model_len() == self.text.len() => Cow::Borrowed(map),
-            Some(_) => Cow::Owned(self.build_plain_map()),
-            None => Cow::Borrowed(self.plain_map.get_or_build(|| self.build_plain_map())),
-        }
-    }
-
-    /// [`display_map`](Self::display_map) without copying a cached map: the one a frame's line,
-    /// pill and block builders share. Borrows the plain cache whenever no IME composition is
-    /// active; during a composition the preedit splice needs a map of its own, built here.
-    #[doc(hidden)]
-    pub fn display_map_cow(&self) -> Cow<'_, DisplayMap> {
-        if self.secure || self.preedit().is_none() {
-            self.display_map_plain()
-        } else {
-            Cow::Owned(self.display_map())
-        }
     }
 
     /// A plain display map for `self.text` as it stands, without reading or writing the cache.
@@ -375,29 +489,32 @@ impl TextEdit {
     /// span at `byte`, or `span.model.start` when strictly inside a replacement span).
     #[doc(hidden)]
     pub fn model_index_start(&self, byte: usize) -> usize {
-        if !self.has_display_transforms() {
+        if self.secure || (!self.has_display_transforms() && self.preedit().is_none()) {
             return self.model_index(byte);
         }
-        self.display_map_plain().display_to_model_start(byte)
+        Self::clamp_char_boundary(&self.text, self.display_map_cow().display_to_model_start(byte))
     }
 
     /// Display -> model mapping snapping strictly inside a replacement span to its nearer model
     /// edge (used by pointer hit-testing and Up/Down line moves).
     #[doc(hidden)]
     pub fn model_index_nearest(&self, byte: usize) -> usize {
-        if !self.has_replacements() {
+        if self.secure || (!self.has_replacements() && self.preedit().is_none()) {
             return self.model_index(byte);
         }
-        self.display_map_plain().display_to_model_nearest(byte)
+        Self::clamp_char_boundary(&self.text, self.display_map_cow().display_to_model_nearest(byte))
     }
 
     /// Display -> model mapping while stepping `forward` or backward across visual clusters so
     /// stepping into a replacement span crosses it atomically.
     pub(crate) fn model_index_stepping(&self, byte: usize, forward: bool) -> usize {
-        if !self.has_replacements() {
+        if self.secure || (!self.has_replacements() && self.preedit().is_none()) {
             return self.model_index(byte);
         }
-        self.display_map_plain().display_to_model_stepping(byte, forward)
+        Self::clamp_char_boundary(
+            &self.text,
+            self.display_map_cow().display_to_model_stepping(byte, forward),
+        )
     }
 
     /// Model byte range of the non-empty replacement span containing display byte `byte`, if
@@ -407,7 +524,10 @@ impl TextEdit {
         if !self.has_replacements() {
             return None;
         }
-        self.display_map_plain().replacement_at_display(byte)
+        let r = self.display_map_cow().replacement_at_display(byte)?;
+        let s = Self::clamp_char_boundary(&self.text, r.start);
+        let e = Self::clamp_char_boundary(&self.text, r.end);
+        (s < e).then_some(s..e)
     }
 
     /// Display byte offset where an active IME preedit begins (accounting for display
@@ -423,8 +543,13 @@ impl TextEdit {
                     disp += (r.start - cur) + s.len();
                     cur = r.end;
                 } else if r.start < a {
-                    disp += r.start - cur;
-                    cur = a;
+                    // Only concealed ranges omit `r.start..a`; a non-empty replacement straddling
+                    // `a` falls back to raw model bytes in `push_visible_slice` and
+                    // `build_preedit_map`.
+                    if s.is_empty() {
+                        disp += r.start - cur;
+                        cur = a;
+                    }
                     break;
                 } else {
                     break;
@@ -459,277 +584,5 @@ impl TextEdit {
             out.push_str(&self.text[cur..]);
         }
         out
-    }
-
-    /// Non-empty replacement display byte ranges (used as atomic word units alongside pills).
-    pub(crate) fn display_replacement_ranges(&self) -> Vec<(usize, usize)> {
-        if !self.has_replacements() {
-            return Vec::new();
-        }
-        self.display_map_plain()
-            .spans()
-            .iter()
-            .filter(|sp| sp.is_replacement())
-            .map(|sp| (sp.display.start, sp.display.end))
-            .collect()
-    }
-
-    /// Transform range strictly containing `byte` (`start < byte < end`).
-    pub(crate) fn transform_around(&self, byte: usize) -> Option<(usize, usize)> {
-        if !self.has_display_transforms() {
-            return None;
-        }
-        if self.replacements.is_empty() {
-            let idx = self.concealed.partition_point(|r| r.end <= byte);
-            return self
-                .concealed
-                .get(idx)
-                .filter(|r| r.start < byte && byte < r.end)
-                .map(|r| (r.start, r.end));
-        }
-        let transforms = self.active_transforms();
-        let idx = transforms.partition_point(|(r, _)| r.end <= byte);
-        transforms
-            .get(idx)
-            .filter(|(r, _)| r.start < byte && byte < r.end)
-            .map(|(r, _)| (r.start, r.end))
-    }
-
-    /// Transform range whose end equals `byte`.
-    fn transform_ending_at(&self, byte: usize) -> Option<(usize, usize)> {
-        if !self.has_display_transforms() || byte == 0 {
-            return None;
-        }
-        if self.replacements.is_empty() {
-            let idx = self.concealed.partition_point(|r| r.end < byte);
-            return self
-                .concealed
-                .get(idx)
-                .filter(|r| r.end == byte)
-                .map(|r| (r.start, r.end));
-        }
-        let transforms = self.active_transforms();
-        let idx = transforms.partition_point(|(r, _)| r.end < byte);
-        transforms
-            .get(idx)
-            .filter(|(r, _)| r.end == byte)
-            .map(|(r, _)| (r.start, r.end))
-    }
-
-    /// Transform range whose start equals `byte`.
-    fn transform_starting_at(&self, byte: usize) -> Option<(usize, usize)> {
-        if !self.has_display_transforms() {
-            return None;
-        }
-        if self.replacements.is_empty() {
-            let idx = self.concealed.partition_point(|r| r.start < byte);
-            return self
-                .concealed
-                .get(idx)
-                .filter(|r| r.start == byte)
-                .map(|r| (r.start, r.end));
-        }
-        let transforms = self.active_transforms();
-        let idx = transforms.partition_point(|(r, _)| r.start < byte);
-        transforms
-            .get(idx)
-            .filter(|(r, _)| r.start == byte)
-            .map(|(r, _)| (r.start, r.end))
-    }
-
-    /// Snap `byte` out of any concealed or replacement range that strictly contains it.
-    pub(crate) fn out_of_display_transform(&self, byte: usize, forward: bool) -> usize {
-        self.transform_around(byte).map_or(byte, |(s, e)| if forward { e } else { s })
-    }
-
-    /// Advance past any zero-width (concealed) transform starting at or containing `byte`.
-    fn skip_zero_width_forward(&self, transforms: &[(Range<usize>, &str)], mut byte: usize) -> usize {
-        loop {
-            let idx = transforms.partition_point(|(r, _)| r.end <= byte);
-            match transforms.get(idx) {
-                Some((r, s)) if s.is_empty() && r.start <= byte && byte < r.end => byte = r.end,
-                _ => return byte,
-            }
-        }
-    }
-
-    /// Retreat past any zero-width (concealed) transform ending at or containing `byte`.
-    fn skip_zero_width_backward(&self, transforms: &[(Range<usize>, &str)], mut byte: usize) -> usize {
-        while byte > 0 {
-            let idx = transforms.partition_point(|(r, _)| r.end < byte);
-            match transforms.get(idx) {
-                Some((r, s)) if s.is_empty() && r.start < byte && byte <= r.end => byte = r.start,
-                _ => return byte,
-            }
-        }
-        0
-    }
-
-    /// Step one visible grapheme or atomic replacement forward from `pos`, skipping zero-width
-    /// concealed ranges transparently.
-    pub(crate) fn next_visible_char(&self, pos: usize) -> usize {
-        if !self.has_display_transforms() {
-            return next_char(&self.text, pos);
-        }
-        let transforms = self.active_transforms();
-        let p = self.skip_zero_width_forward(&transforms, pos.min(self.text.len()));
-        if p >= self.text.len() {
-            return self.text.len();
-        }
-        let idx = transforms.partition_point(|(r, _)| r.end <= p);
-        if let Some((r, s)) = transforms.get(idx)
-            && !s.is_empty()
-            && r.start <= p
-            && p < r.end
-        {
-            return self.skip_zero_width_forward(&transforms, r.end);
-        }
-        let vis_end = transforms.get(idx).map_or(self.text.len(), |(r, _)| r.start);
-        let step = p + next_char(&self.text[p..vis_end], 0);
-        self.skip_zero_width_forward(&transforms, step)
-    }
-
-    /// Step one visible grapheme or atomic replacement backward from `pos`, skipping zero-width
-    /// concealed ranges transparently.
-    pub(crate) fn prev_visible_char(&self, pos: usize) -> usize {
-        if !self.has_display_transforms() {
-            return prev_char(&self.text, pos);
-        }
-        let transforms = self.active_transforms();
-        let pos = pos.min(self.text.len());
-        let p = self.skip_zero_width_backward(&transforms, pos);
-        if p == 0 {
-            return pos;
-        }
-        let idx = transforms.partition_point(|(r, _)| r.end < p);
-        if let Some((r, s)) = transforms.get(idx)
-            && !s.is_empty()
-            && r.start < p
-            && p <= r.end
-        {
-            return r.start;
-        }
-        let prev_idx = transforms.partition_point(|(r, _)| r.end <= p);
-        let vis_start = prev_idx.checked_sub(1).map_or(0, |k| transforms[k].0.end);
-        vis_start + prev_char(&self.text[vis_start..p], p - vis_start)
-    }
-
-    /// Snap primary caret/selection endpoints out of any concealed or replacement range interior.
-    pub(crate) fn snap_to_display_transforms(&mut self) {
-        if !self.has_display_transforms() {
-            return;
-        }
-        let (a, f) = self.snap_pair_to_display_transforms(self.anchor, self.focus);
-        self.anchor = a;
-        self.focus = f;
-    }
-
-    pub(crate) fn snap_pair_to_display_transforms(
-        &self,
-        mut anchor: usize,
-        mut focus: usize,
-    ) -> (usize, usize) {
-        if !self.has_display_transforms() {
-            return (anchor, focus);
-        }
-        if anchor == focus {
-            if let Some((s, e)) = self.transform_around(focus) {
-                let to = if focus - s < e - focus { s } else { e };
-                (anchor, focus) = (to, to);
-            }
-        } else {
-            let forward = focus > anchor;
-            anchor = self.out_of_display_transform(anchor, !forward);
-            focus = self.out_of_display_transform(focus, forward);
-        }
-        (anchor, focus)
-    }
-
-    /// Shift or clip `self.concealed` and `self.replacements` after replacing model bytes `a..b`
-    /// with `ins_len` bytes.
-    pub(crate) fn shift_display_transforms_for_replace(
-        &mut self,
-        a: usize,
-        b: usize,
-        ins_len: usize,
-    ) {
-        self.plain_map.forget();
-        if self.concealed.is_empty() && self.replacements.is_empty() {
-            return;
-        }
-        shift_raw_transforms(&mut self.concealed, &mut self.replacements, a, b, ins_len);
-        self.canonicalize_display_transforms();
-    }
-
-    /// Rebase `self.concealed` and `self.replacements` on history undo (`reverse`) or redo,
-    /// using `ops` when present or the single replaced span `(at..at + del) -> ins` otherwise.
-    pub(crate) fn shift_display_transforms_for_restore(
-        &mut self,
-        (at, del, ins): (usize, usize, usize),
-        ops: &[TransformShift],
-        reverse: bool,
-    ) {
-        self.plain_map.forget();
-        if self.concealed.is_empty() && self.replacements.is_empty() {
-            return;
-        }
-        if ops.is_empty() {
-            if del > 0 || ins > 0 {
-                shift_raw_transforms(&mut self.concealed, &mut self.replacements, at, at + del, ins);
-                self.canonicalize_display_transforms();
-            }
-            return;
-        }
-        if reverse {
-            for op in ops.iter().rev() {
-                shift_raw_transforms(&mut self.concealed, &mut self.replacements, op.at, op.at + op.ins, op.del);
-            }
-        } else {
-            for op in ops {
-                shift_raw_transforms(&mut self.concealed, &mut self.replacements, op.at, op.at + op.del, op.ins);
-            }
-        }
-        self.canonicalize_display_transforms();
-    }
-
-    /// Sorts, clamps and merges the display transforms to whatever `self.text` now holds,
-    /// dropping the cached map when it describes a different text length or when one of them
-    /// actually moved (a text change already dropped it in the shift that wrote the text, so a
-    /// sync that finds them canonical keeps the frame's map warm).
-    pub(crate) fn canonicalize_display_transforms(&mut self) {
-        // An app that assigned `text` directly can leave transforms that are still canonical
-        // while the cached map describes the old length; drop it either way.
-        self.plain_map.forget_if_stale(self.text.len());
-        if !self.concealed.is_empty() && !is_canonical_concealed(&self.text, &self.concealed) {
-            self.concealed = canonicalize_concealed(&self.text, std::mem::take(&mut self.concealed));
-            self.plain_map.forget();
-        }
-        if !self.replacements.is_empty()
-            && !is_canonical_replacements(&self.text, &self.replacements)
-        {
-            self.replacements =
-                canonicalize_replacements(&self.text, std::mem::take(&mut self.replacements));
-            self.plain_map.forget();
-        }
-    }
-
-    /// Backspace start offset for a collapsed caret at `a`, deleting an immediately preceding
-    /// concealed or replacement range as one atomic unit (mirroring `Mark::Pill`).
-    pub(crate) fn display_backspace_from(&self, a: usize) -> usize {
-        if let Some((rs, _)) = self.transform_ending_at(a) {
-            return rs;
-        }
-        let from = prev_backspace(&self.text, a);
-        self.out_of_display_transform(from, false)
-    }
-
-    /// Forward-delete end offset for a collapsed caret at `a`, deleting an immediately
-    /// following concealed or replacement range as one atomic unit (mirroring `Mark::Pill`).
-    pub(crate) fn display_delete_to(&self, a: usize) -> usize {
-        if let Some((_, re)) = self.transform_starting_at(a) {
-            return re;
-        }
-        let to = next_char(&self.text, a);
-        self.out_of_display_transform(to, true)
     }
 }

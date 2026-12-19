@@ -6,11 +6,33 @@ impl Scene {
     /// The first animation starts from the node's base value, so `.opacity(1)` → `animate(0)`
     /// fades.
     pub fn animate<T: Animatable>(&mut self, id: NodeId, prop: Prop<T>, target: T, anim: impl Into<Anim>) {
-        let Some(i) = self.slot(id) else { return };
+        let Some(slot) = self.slot_ref(id) else { return };
         let anim = anim.into();
-        if !self.at_base(i, prop, target) {
-            self.ensure_prop(i, prop);
-            self.track_animate(i, prop, target, anim);
+        let extra_motion = matches!(anim.velocity, crate::curve::Velocity::Uniform(_))
+            || matches!(anim.curve, Curve::Decay(_));
+        match slot {
+            SlotRef::Active(i) => {
+                let has_live = self.sync_node_track(i, prop).is_some();
+                let needs_track = has_live || !self.is_base_value(i, prop, target) || extra_motion;
+                if needs_track {
+                    if !has_live {
+                        self.ensure_prop(i, prop);
+                    }
+                    self.track_animate(i, prop, target, anim);
+                } else if anim.token != 0 {
+                    self.store.push_completed(id, prop.id, anim.token);
+                }
+            }
+            SlotRef::Resting(r) => {
+                let needs_track = !self.resting_at_base(r, prop, target) || extra_motion;
+                if needs_track {
+                    let i = self.promote_resting(r);
+                    self.ensure_prop(i, prop);
+                    self.track_animate(i, prop, target, anim);
+                } else if anim.token != 0 {
+                    self.store.push_completed(id, prop.id, anim.token);
+                }
+            }
         }
         let bits = Intent::for_prop(prop.id);
         self.intent(id, bits, anim.curve.logical_duration());
@@ -19,7 +41,7 @@ impl Scene {
     /// [`Self::animate`] from the property's current value at `velocity` (units per second)
     /// rather than the velocity it has.
     pub fn animate_with_velocity<T: Animatable>(&mut self, id: NodeId, prop: Prop<T>, target: T, velocity: T, anim: impl Into<Anim>) {
-        let Some(i) = self.slot(id) else { return };
+        let Some(i) = self.active_or_promote(id) else { return };
         let anim = anim.into();
         self.ensure_prop(i, prop);
         let t = self.store.animate_with_velocity(self.nodes[i].id, prop, target, velocity, anim);
@@ -27,17 +49,69 @@ impl Scene {
         self.intent(id, Intent::for_prop(prop.id), anim.curve.logical_duration());
     }
 
+    /// Retarget the two offset lanes independently, keeping each component's velocity.
+    pub fn animate_offset_axes(&mut self, id: NodeId, to: Vec2, [x, y]: [Spring; 2]) {
+        let Some(i) = self.active_or_promote(id) else { return };
+        let tid = match self.sync_node_track(i, prop::OFFSET) {
+            Some(tid) => tid,
+            None => {
+                self.track_set(i, prop::OFFSET, Vec2::ZERO);
+                self.node_track(i, prop::OFFSET.id).unwrap()
+            }
+        };
+        self.store.set_scene_owned(tid, true);
+        self.store.flush_due_track(tid);
+        let v = self.store.sample_velocity(id, prop::OFFSET).unwrap_or(Vec2::ZERO);
+        self.store.animate_axes_2(tid.index_usize(), [to.x, to.y], [x.into(), y.into()], [v.x, v.y]);
+        self.mark_dirty(i);
+        self.intent(id, Intent::POSITION, x.duration.max(y.duration));
+    }
+
     /// Puts the node at `frame` now, ending any motion toward another: a frame a live value
     /// drives, set after this frame stepped, still draws in it.
     pub fn land_frame(&mut self, id: NodeId, frame: Rect) {
-        let Some(i) = self.slot(id) else { return };
+        let Some(slot) = self.slot_ref(id) else { return };
+        let has_store_frame = self.store.track_len() > 0 && self.store.has(id, prop::FRAME);
+        let i = match slot {
+            SlotRef::Active(i) => i,
+            SlotRef::Resting(r) => {
+                if self.resting.target_frame(r) == frame && !has_store_frame {
+                    return;
+                }
+                if !has_store_frame {
+                    if self.resting.is_presented(&self.resting.nodes[r]) {
+                        self.resting.queue_pending_frame(r, frame);
+                    } else {
+                        self.resting.nodes[r].frame = frame;
+                        self.resting.nodes[r].set_edge_frame(!rect_edges_roundtrip_exact(frame));
+                    }
+                    return;
+                }
+                self.promote_resting(r)
+            }
+        };
         let old = self.nodes[i].frame;
-        if old == frame && !self.nodes[i].has_path && !self.store.is_animating(id, prop::FRAME) { return; }
+        let pending_store_diff =
+            has_store_frame && self.store.get(id, prop::FRAME).is_some_and(|v| v != frame);
+        if old == frame
+            && !pending_store_diff
+            && !self.nodes[i].has_path()
+            && !self.store.is_animating(id, prop::FRAME)
+        {
+            return;
+        }
         if frame.w != old.w { self.rebase_trailing(i, frame.w - old.w); }
         if frame.h != old.h { self.rebase_vertical(i, frame.h - old.h); }
-        self.end_path(i);
+        if self.nodes[i].has_path() {
+            self.end_path(i);
+        }
         self.nodes[i].frame = frame;
-        self.track_set(i, prop::FRAME, frame);
+        if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
+            self.nodes[i].set_edge_frame(false);
+            self.track_set(i, prop::FRAME, frame);
+        } else {
+            self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(frame));
+        }
         self.mark_dirty(i);
     }
 
@@ -46,38 +120,64 @@ impl Scene {
         if self.in_flight_to(id, prop, value) {
             return;
         }
-        if let Some(i) = self.slot(id)
-            && !self.at_base(i, prop, value)
-        {
-            self.track_set(i, prop, value);
-        }
+        self.snap(id, prop, value);
     }
 
     /// Sets a property immediately, cancelling any in-flight motion even when it is already
     /// heading toward `value` (unlike [`Self::set`], which lets an in-flight track finish).
     pub fn snap<T: Animatable>(&mut self, id: NodeId, prop: Prop<T>, value: T) {
-        if let Some(i) = self.slot(id)
-            && !self.at_base(i, prop, value)
-        {
-            self.track_set(i, prop, value);
+        match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => {
+                let has_live = self.sync_node_track(i, prop).is_some();
+                if has_live || !self.is_base_value(i, prop, value) {
+                    self.track_set(i, prop, value);
+                }
+            }
+            Some(SlotRef::Resting(r)) => {
+                if !self.resting_at_base(r, prop, value) {
+                    let i = self.promote_resting(r);
+                    self.track_set(i, prop, value);
+                }
+            }
+            None => {}
         }
     }
 
     /// The property's presented value (last frame), falling back to the node's base value.
+    #[inline]
     pub fn get<T: Animatable>(&self, id: NodeId, prop: Prop<T>) -> Option<T> {
-        let i = self.slot(id)?;
-        self.store.get(id, prop).or_else(|| self.base::<T>(i, prop.id))
+        match self.slot_ref(id)? {
+            SlotRef::Active(i) => self.store.get(id, prop).or_else(|| self.base::<T>(i, prop.id)),
+            SlotRef::Resting(r) => self.store.get(id, prop).or_else(|| self.resting_base::<T>(r, prop.id)),
+        }
     }
 
     /// True when `id` is [`Phase::Present`] at `frame` with no screen-space path and no active track.
     #[inline]
     pub fn is_resting_at(&self, id: NodeId, frame: Rect) -> bool {
-        let Some(i) = self.slot(id) else { return false };
-        let n = &self.nodes[i];
-        n.presence.resting()
-            && !n.has_path
-            && self.values(i, prop::FRAME.id).map_or(n.frame, Rect::read_lanes) == frame
-            && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
+        match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => {
+                let n = &self.nodes[i];
+                self.presence_resting(i)
+                    && !n.has_path()
+                    && self
+                        .values(i, prop::FRAME.id)
+                        .map_or_else(|| n.display_frame(), Rect::read_lanes)
+                        == frame
+                    && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
+            }
+            Some(SlotRef::Resting(r)) => {
+                let rn = &self.resting.nodes[r];
+                let cur = if rn.has_pending_frame() {
+                    Rect::read_lanes(&self.resting.target_frame(r).edges())
+                } else {
+                    rn.display_frame()
+                };
+                cur == frame
+                    && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
+            }
+            None => false,
+        }
     }
 
     pub(super) fn ensure_prop<T: Animatable>(&mut self, i: usize, p: Prop<T>) {
@@ -89,17 +189,93 @@ impl Scene {
     }
 
     pub(super) fn has_track<T: Animatable>(&self, i: usize, p: Prop<T>) -> bool {
-        self.nodes[i].tracks.get(p.id.0 as usize).copied().flatten().is_some()
+        let id = self.nodes[i].id;
+        let owner = Some((id, p.id));
+        self.node_track(i, p.id).is_some_and(|t| self.store.owner(t) == owner)
             || (p.id == prop::PRESENCE_OPACITY.id
                 && !self.presence_opacity_tracks.is_empty()
-                && self.presence_opacity_tracks.contains_key(&self.nodes[i].id.0))
-            || self.store.has(self.nodes[i].id, p)
+                && self
+                    .presence_opacity_tracks
+                    .get(&id.0)
+                    .copied()
+                    .is_some_and(|t| self.store.owner(t) == owner))
+            || self.store.has(id, p)
+    }
+
+    /// Returns the live cached [`TrackId`] for `(i, p)`, clearing any stale or mismatched cache
+    /// entry (marking `i` changed so it re-presents) and re-binding from `self.store` when the
+    /// track was created directly via `store_mut()`.
+    pub(super) fn sync_node_track<T>(&mut self, i: usize, p: Prop<T>) -> Option<TrackId> {
+        let id = self.nodes[i].id;
+        let owner = Some((id, p.id));
+        let mut had_stale_cache = false;
+        if (p.id.0 as usize) < B {
+            if let Some(tid) = self.node_track(i, p.id) {
+                if self.store.owner(tid) == owner {
+                    return Some(tid);
+                }
+                self.clear_node_track(i, p.id);
+                had_stale_cache = true;
+            }
+        } else if p.id == prop::PRESENCE_OPACITY.id
+            && !self.presence_opacity_tracks.is_empty()
+            && let Some(tid) = self.presence_opacity_tracks.get(&id.0).copied()
+        {
+            if self.store.owner(tid) == owner {
+                return Some(tid);
+            }
+            self.presence_opacity_tracks.remove(&id.0);
+            had_stale_cache = true;
+        }
+        let Some(tid) = self.store.track_id(id, p) else {
+            if had_stale_cache {
+                self.mark_changed(i, p.id);
+            }
+            return None;
+        };
+        if (p.id.0 as usize) < B {
+            self.set_node_track(i, p.id, tid);
+        } else if p.id == prop::PRESENCE_OPACITY.id {
+            self.presence_opacity_tracks.insert(id.0, tid);
+        }
+        if had_stale_cache {
+            self.mark_changed(i, p.id);
+        }
+        Some(tid)
+    }
+
+    /// Binds any pre-existing live tracks for active node `i` from `self.store` into the node's
+    /// track cache and marks `i` changed according to each track's property scope.
+    pub(super) fn bind_existing_store_tracks(&mut self, i: usize) {
+        let id = self.nodes[i].id;
+        if !self.store.has_node_tracks(id) {
+            return;
+        }
+        let nodes = &mut self.nodes;
+        let hot_tracks = &mut self.hot_tracks;
+        let cold_tracks = &mut self.cold_tracks;
+        let presence_opacity_tracks = &mut self.presence_opacity_tracks;
+        let dirty_slots = &mut self.dirty_slots;
+        let dirty_all = self.dirty_all;
+        self.store.for_each_node_track(id, |p, tid| {
+            if (p.0 as usize) < B {
+                Self::set_node_track_parts(nodes, hot_tracks, cold_tracks, i, p, tid);
+            } else if p == prop::PRESENCE_OPACITY.id {
+                presence_opacity_tracks.insert(id.0, tid);
+            }
+            Self::push_changed(nodes, dirty_slots, dirty_all, i, p);
+        });
+    }
+
+    #[inline]
+    fn is_base_value<T: Animatable>(&self, i: usize, p: Prop<T>, value: T) -> bool {
+        self.base::<T>(i, p.id).is_some_and(|b| lanes(&b)[..T::LANES] == lanes(&value)[..T::LANES])
     }
 
     /// The property has no track and `value` is its base value: it shows `value` already, and
     /// a node that never moves keeps no track for it.
     pub(super) fn at_base<T: Animatable>(&self, i: usize, p: Prop<T>, value: T) -> bool {
-        !self.has_track(i, p) && self.base::<T>(i, p.id).is_some_and(|b| lanes(&b)[..T::LANES] == lanes(&value)[..T::LANES])
+        !self.has_track(i, p) && self.is_base_value(i, p, value)
     }
 
     pub(super) fn base<T: Animatable>(&self, i: usize, p: PropId) -> Option<T> {
@@ -109,8 +285,8 @@ impl Scene {
             x if x == prop::OPACITY.id => l[0] = n.opacity,
             x if x == prop::SCALE.id || x == prop::PRESENCE.id || x == prop::PRESENCE_OPACITY.id => l[0] = 1.0,
             x if x == prop::FRAME.id => l[..4].copy_from_slice(&n.frame.edges()),
-            x if x == prop::RADIUS.id => l[..4].copy_from_slice(&n.radius.0),
-            x if x == prop::FILL.id => l = lanes(&n.fill),
+            x if x == prop::RADIUS.id => l[..4].copy_from_slice(&self.node_visual(i).0.0),
+            x if x == prop::FILL.id => l = lanes(&self.node_visual(i).1),
             x if x == prop::OFFSET.id || x == prop::ROTATION.id || x == prop::BLUR.id || x == prop::MASK.id => {}
             _ => return None,
         }
@@ -118,7 +294,7 @@ impl Scene {
     }
 
     pub(super) fn current<T: Animatable>(&self, i: usize, p: Prop<T>) -> Option<T> {
-        let t = self.nodes[i].tracks.get(p.id.0 as usize).copied().flatten()?;
+        let t = self.node_track(i, p.id)?;
         self.sample(t).map(|(x, _)| T::read_lanes(&x[..T::LANES]))
     }
 
@@ -135,8 +311,9 @@ impl Scene {
     /// Remembers built-in props' tracks on the node (custom props live only in the store), and
     /// marks it to present again if the track changed.
     fn record_track(&mut self, i: usize, p: PropId, id: TrackId, changed: bool) {
-        if let Some(slot) = self.nodes[i].tracks.get_mut(p.0 as usize) {
-            *slot = Some(id);
+        self.store.set_scene_owned(id, true);
+        if (p.0 as usize) < B {
+            self.set_node_track(i, p, id);
         } else if p == prop::PRESENCE_OPACITY.id {
             self.presence_opacity_tracks.insert(self.nodes[i].id.0, id);
         }

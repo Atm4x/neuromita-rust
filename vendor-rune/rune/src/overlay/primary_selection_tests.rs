@@ -20,6 +20,8 @@ fn hidden_and_shown_overlay_primary_due_serves_without_drawing() {
     assert!(host.core.frameless());
     host.core.dirty = false;
     let commits_before = host.app.rt().stats.commits;
+    crate::runtime::hooks::register_selection();
+    crate::clipboard::register_clipboard();
     host.app.rt_mut().edit.primary.source = Some(7);
     assert!(!host.app.rt_mut().primary_text_wanted(6), "another claim");
     assert!(host.app.rt_mut().primary_text_wanted(7));
@@ -59,7 +61,7 @@ mod linux {
     use std::time::Duration;
 
     use raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
-    use wayland_client::Connection;
+    use rune_wayland::Connection;
 
     use super::*;
     use crate::platform::wayland::pipe::ReadOutcome;
@@ -83,6 +85,8 @@ mod linux {
         host.core.dirty = false;
         let commits = host.app.rt().stats.commits;
 
+        crate::runtime::hooks::register_selection();
+        crate::clipboard::register_clipboard();
         host.app.rt_mut().edit.primary.source = Some(7);
         assert!(!host.primary_text_wanted(6), "another claim");
         assert!(host.primary_text_wanted(7));
@@ -116,6 +120,8 @@ mod linux {
         host.core.dirty = false;
         let commits = host.app.rt().stats.commits;
 
+        crate::runtime::hooks::register_selection();
+        crate::clipboard::register_clipboard();
         host.app.rt_mut().edit.primary.source = Some(9);
         host.app.rt_mut().edit.primary.wanted = true;
         host.core.clipboard_due(host.app.as_mut());
@@ -199,7 +205,7 @@ mod linux {
         primary_wire::shutdown();
         let (client, mut server) = UnixStream::pair()?;
         server.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let mut server_tx = server.try_clone()?;
+        let server_tx = server.try_clone()?;
         let pointer_id = Arc::new(AtomicU32::new(0));
         let pointer_id_srv = Arc::clone(&pointer_id);
         let (set_sel_tx, set_sel_rx) = mpsc::channel::<(u32, u32)>();
@@ -286,18 +292,16 @@ mod linux {
         primary_wire::ensure_for_display(display);
         host_queue.roundtrip(&mut ()).expect("roundtrip after bind");
 
-        let ptr_id = pointer_id.load(Ordering::Acquire);
-        assert_ne!(ptr_id, 0, "serial listener must bind wl_pointer");
-
-        // Feed a pointer press serial so zwp_primary_selection_device_v1.set_selection has one.
-        let mut btn = Vec::new();
-        push_u32(&mut btn, 42); // serial
-        push_u32(&mut btn, 1); // time
-        push_u32(&mut btn, 0x110); // BTN_LEFT
-        push_u32(&mut btn, 1); // Pressed
-        send_msg(&mut server_tx, ptr_id, 3, &btn)?;
-        host_read_once(&host);
-        serial_wire::drain_all();
+        // Feed a pointer press serial directly (primary WaylandState records serials natively).
+        let _ = pointer_id.load(Ordering::Acquire);
+        serial_wire::test_record_event(
+            display_ptr,
+            crate::platform::wayland::serial::SerialEvent::PointerButton {
+                seat: 1,
+                serial: 42,
+                pressed: true,
+            },
+        );
         assert_eq!(serial_wire::latest_input(display_ptr).map(|c| c.serial), Some(42));
 
         struct Doc {

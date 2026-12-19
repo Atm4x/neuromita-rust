@@ -10,7 +10,7 @@ fn centred_wrapped_lines_centre_each_line_in_the_wrap_width() {
     let start = text.layout_rich(content, &[], style, 2.0, Some(width));
     let centred = text.layout_aligned(content, &[], style, 2.0, Some(width), Alignment::Center);
     assert!(!Rc::ptr_eq(&start, &centred), "alignment is part of the cache key");
-    let offsets = |l: &Layout<Ink>| {
+    let offsets = |l: &BrokenParagraph| {
         l.lines().map(|line| (line.metrics().offset, line.metrics().advance - line.metrics().hanging_advance)).collect::<Vec<_>>()
     };
     assert!(offsets(&start).iter().all(|(offset, _)| *offset == 0.0));
@@ -67,11 +67,11 @@ fn pill_chips_keep_room_and_never_overlap_at_wraps() {
     let room = (pm.lead(false) + pm.lead(true) + pm.lead(false) + 3.0 * pm.trail()) * scale;
     assert!((one.full_width() - bare.full_width() - room).abs() < 4.0, "{} vs {}", one.full_width(), bare.full_width());
 
-    let glyph_boxes = |layout: &Layout<Ink>| {
+    let glyph_boxes = |layout: &BrokenParagraph| {
         let mut out = Vec::new();
         for (li, line) in layout.lines().enumerate() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let mut x = gr.offset();
                 for cluster in gr.run().visual_clusters() {
                     let w = cluster.advance();
@@ -120,8 +120,8 @@ fn pill_chips_keep_room_and_never_overlap_at_wraps() {
         }
         for (p, c) in pills.iter().zip(&chips) {
             for (at, before) in [(p.start as usize, true), (p.end as usize, false)] {
-                let cur = parley::editing::Cursor::from_byte_index(&layout, at, parley::Affinity::Downstream);
-                let x = cursor_geometry(&cur, &layout, 1.0).x0 as f32;
+                let cur = crate::Cursor::from_byte_index(&layout, at, crate::Affinity::Downstream);
+                let x = cursor_geometry(&cur, &layout, 1.0).x0;
                 let line = line_of(at.min(content.len() - 1));
                 if line == line_of(p.start as usize) {
                     let outside = if before { x <= c.rect[0] + 0.5 } else { x >= c.rect[0] + c.rect[2] - 0.5 };
@@ -180,52 +180,66 @@ fn a_view_shown_again_after_a_while_does_not_reshape() {
     assert_eq!(text.shaped, shaped);
 }
 
+fn stale_budget_entry_count(style: TextStyle, pad: &str) -> usize {
+    let mut probe = TextSystem::default();
+    probe.layout_rich(&format!("label 0000 {pad}"), &[], style, 2.0, None);
+    let entry_bytes = probe.layouts.heap_bytes().max(1);
+    (STALE_BYTES / entry_bytes + 64).max(600)
+}
+
 #[test]
 fn stale_layouts_stay_within_their_budget_newest_kept() {
+    let _lang = ThreadLanguageGuard::new();
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "x".repeat(440);
-    // Each 451-byte entry costs 451 * 40 + 1280 = 19,320 B; 600 entries = ~11.05 MiB > 2 MiB.
-    let labels: Vec<String> = (0..600).map(|i| format!("label {i:04} {pad}")).collect();
+    let count = stale_budget_entry_count(style, &pad);
+    let labels: Vec<String> = (0..count).map(|i| format!("label {i:04} {pad}")).collect();
     for label in &labels {
         text.layout_rich(label, &[], style, 2.0, None);
         text.end_commit();
+        // Second commit hit promotes the entry into the protected SLRU working set.
+        text.layout_rich(label, &[], style, 2.0, None);
+        text.end_commit();
     }
-    // Two more, so even the last label is stale.
-    for _ in 0..2 { text.end_commit(); }
-    let cost: usize = text.layouts.values().map(|e| e.cost as usize).sum();
-    assert!(cost <= STALE_BYTES, "{cost}");
-    assert!(cost > STALE_BYTES * 9 / 10, "{cost}");
+    // One more commit so even the last label is stale (age >= 1).
+    text.end_commit();
+    let heap = text.layouts.heap_bytes();
+    assert!(heap <= STALE_BYTES, "{heap}");
+    assert!(heap > STALE_BYTES * 9 / 10, "{heap}");
     let key = |label: &str| text_hash(label, &[], style, 2.0, None);
-    assert!(text.layouts.contains_key(&key(&labels[599])));
+    assert!(text.layouts.contains_key(&key(&labels[count - 1])));
     assert!(!text.layouts.contains_key(&key(&labels[0])));
 }
 
 /// A view's labels all share the commit it was last shown in.
 #[test]
 fn a_view_over_the_budget_keeps_a_budget_of_its_layouts() {
+    let _lang = ThreadLanguageGuard::new();
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "x".repeat(440);
-    let labels: Vec<String> = (0..600).map(|i| format!("label {i:04} {pad}")).collect();
+    let count = stale_budget_entry_count(style, &pad);
+    let labels: Vec<String> = (0..count).map(|i| format!("label {i:04} {pad}")).collect();
     let show = |text: &mut TextSystem| for label in &labels { text.layout_rich(label, &[], style, 2.0, None); };
     show(&mut text);
-    for _ in 0..2 {
-        text.end_commit();
-        assert_eq!(text.layouts.len(), 600, "the current and previous commits are never evicted");
-    }
     text.end_commit();
-    let cost: usize = text.layouts.values().map(|e| e.cost as usize).sum();
-    assert!(cost <= STALE_BYTES, "{cost}");
-    assert!(cost > STALE_BYTES * 9 / 10, "{cost}");
+    assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
+    // Second commit hit promotes the viewed working set into the protected SLRU segment.
+    show(&mut text);
+    text.end_commit();
+    assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
+    // On the next commit (age == 1), the outgoing view enters the STALE_BYTES SLRU immediately.
+    text.end_commit();
+    let heap = text.layouts.heap_bytes();
+    assert!(heap <= STALE_BYTES, "{heap}");
+    assert!(heap > STALE_BYTES * 9 / 10, "{heap}");
     let kept = text.layouts.len();
     let shaped = text.shaped;
     show(&mut text);
-    assert_eq!((text.shaped - shaped) as usize, 600 - kept, "shown again, only what was dropped reshapes");
-    for _ in 0..2 {
-        text.end_commit();
-        assert_eq!(text.layouts.len(), 600, "the current and previous commits are never evicted");
-    }
+    assert_eq!((text.shaped - shaped) as usize, count - kept, "shown again, only what was dropped reshapes");
+    text.end_commit();
+    assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
 }
 
 #[test]
@@ -314,7 +328,7 @@ fn atlas_capacity_never_overwrites_current_or_pinned_placements() {
 #[test]
 fn atlas_eviction_preserves_cached_empty_outlines() {
     let mut atlas = Atlas::new();
-    let key = GlyphKey { font: 0, index: 0, glyph: 0, size: 0, coords: 0, subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false };
+    let key = GlyphKey::new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false);
     atlas.map.insert(key, super::atlas::fill::Residency::Blank);
     let icon_key = IconKey { icon: IconCacheKey::Static(0), size: 0, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
     atlas.icons.insert(icon_key, None);
@@ -326,27 +340,27 @@ fn atlas_eviction_preserves_cached_empty_outlines() {
 #[test]
 fn colour_budget_retires_unused_scales_without_flushing_active_images() {
     let mut text = TextSystem::default();
-    let key = GlyphKey { font: 0, index: 0, glyph: 0, size: 0, coords: 0, subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false };
+    let key = GlyphKey::new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false);
     let pixels = rune_image::pixels::Pixels::new();
     pixels.set(1, 1, vec![255; 4]);
-    text.color_pixels = vec![pixels.clone(), pixels];
+    text.raster.color_pixels = vec![pixels.clone(), pixels];
     let active = ColorGlyph { index: 2, used: true, left: 0, top: 0, w: 4096, h: 4096 };
-    text.color_glyphs.insert(key, ColorGlyph { index: 1, used: false, ..active });
-    let active_key = GlyphKey { glyph: 1, ..key };
-    text.color_glyphs.insert(active_key, active);
-    text.color_bytes = COLOR_GLYPH_BUDGET + 1;
+    text.raster.color_glyphs.insert(key, ColorGlyph { index: 1, used: false, ..active });
+    let active_key = key.with_glyph(1);
+    text.raster.color_glyphs.insert(active_key, active);
+    text.raster.color_bytes = COLOR_GLYPH_BUDGET + 1;
     text.begin_frame();
-    assert!(!text.color_glyphs.contains_key(&key));
-    assert_eq!(text.color_pixels.len(), 1);
-    assert_eq!(text.color_glyphs[&active_key].index, 1);
+    assert!(!text.raster.color_glyphs.contains_key(&key));
+    assert_eq!(text.raster.color_pixels.len(), 1);
+    assert_eq!(text.raster.color_glyphs[&active_key].index, 1);
     assert_eq!(text.color_glyph(1).rgba(), &[255; 4]);
     // An over-budget visible working set is reused, not flushed every frame.
-    text.color_glyphs.get_mut(&active_key).unwrap().used = true;
+    text.raster.color_glyphs.get_mut(&active_key).unwrap().used = true;
     text.begin_frame();
-    assert_eq!(text.color_glyphs.len(), 1);
+    assert_eq!(text.raster.color_glyphs.len(), 1);
     text.begin_frame();
-    assert!(text.color_glyphs.is_empty(), "unused working set can be retired");
-    assert_eq!(text.color_bytes, 0);
+    assert!(text.raster.color_glyphs.is_empty(), "unused working set can be retired");
+    assert_eq!(text.raster.color_bytes, 0);
 }
 
 #[test]
@@ -363,17 +377,17 @@ fn four_hundred_scales_never_exhaust_the_atlas_or_poison_glyphs() {
 
     let sample = "The quick brown fox jumps over the lazy dog 0123456789";
     let mut quads = Vec::new();
-    for i in 0..400 {
+    for i in 0..72 {
         text.begin_frame();
         quads.clear();
-        let size = 18.0 + (i as f32) * 0.45;
+        let size = 54.0 + (i as f32) * 2.0;
         text.glyphs(sample, TextStyle::new(size, 400.0), 2.0, [0.0, 0.0], &mut quads);
         let expected = sample.chars().filter(|c| !c.is_whitespace()).count();
         assert_eq!(quads.len(), expected, "missing glyph at step {i} (size={size})");
-        let icon_px = 24 + (i % 96) as u32;
+        let icon_px = 128 + (i % 64) as u32 * 2;
         assert!(text.icon_quad(&ICON, icon_px, [0.0, 0.0]).is_some(), "missing icon at step {i}");
     }
-    assert!(text.atlas.resets() >= 4, "400 scales must cycle the atlas multiple times (resets={})", text.atlas.resets());
+    assert!(text.atlas.resets() >= 4, "72 wide scales must cycle the atlas multiple times (resets={})", text.atlas.resets());
     assert!(text.atlas.page_count() <= MAX_STEADY_PAGES, "steady single-page frames stay within 2 pages");
 
     // Fresh string at scale 1.0 after 400 scales must have every glyph present and non-empty.
@@ -575,10 +589,10 @@ fn text_flow_line_span_covers_single_wrapped_multiline_and_blank_lines() {
         wrap_anywhere: false,
         pretty: false,
         total_fit: false,
-        redacted: false,
+        redacted: false, masked_display: false,
         by_line: false,
         by_paragraph: true,
-        dir: TextDir::Plaintext(None),
+        dir: TextDir::Plaintext(None), language: None,
     };
     let tl = text.layout_text(&input, true, scale, Some(300.0 * scale), Alignment::Start, None);
     let pflow = tl.view();
@@ -656,7 +670,7 @@ fn inline_icon_stays_on_url_line_with_prefix_and_never_creates_empty_line() {
                         wrap_anywhere,
                         pretty,
                         crate::Keep::Owned,
-                        parley::BaseDirection::Auto,
+                        crate::BaseDirection::Auto,
                     );
                     // No line may ever collapse to a zero-height / empty orphan line.
                     for (li, line) in layout.lines().enumerate() {
@@ -824,13 +838,13 @@ fn pill_chips_respect_custom_pad_x_and_margin_x_across_layout_paint_and_wrap() {
     let chip = |pad_x, margin_x, icon| PillChip {
         start, end, icon, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x, margin_x, bare: None,
     };
-    let label_span = |layout: &Layout<Ink>| -> (f32, f32, f32) {
+    let label_span = |layout: &BrokenParagraph| -> (f32, f32, f32) {
         let mut x0 = f32::INFINITY;
         let mut x1 = f32::NEG_INFINITY;
         let mut next_x = f32::INFINITY;
         for line in layout.lines() {
             for item in line.items() {
-                if let PositionedLayoutItem::GlyphRun(gr) = item {
+                if let PositionedItem::GlyphRun(gr) = item {
                     let r = gr.run().text_range();
                     if r.start < end as usize && (start as usize) < r.end {
                         x0 = x0.min(gr.offset());

@@ -1,43 +1,44 @@
-//! Drags from other apps onto a window, on macOS. winit's window takes only file paths, so a
-//! drag carrying none was refused: the screenshot thumbnail, Photos and browsers' images send a
-//! file promise, Safari and canvases bare image data. The content view becomes the window's
-//! drag destination instead (a per-instance subclass, as `own_window_dragging` makes): a file
-//! promise is received into a temporary folder and image data is written there as a file, so a
-//! drop still reaches `El::on_drop_files` as paths. AppKit says where the drag is at every step,
-//! so the host needn't sample the pointer.
+//! Drags from other apps onto a window, on macOS: file URLs, file promises (screenshot
+//! thumbnail, Photos, browsers), bare image data, and plain text. `RuneView` implements
+//! `NSDraggingDestination` natively and delegates directly to this per-view handler without any
+//! runtime Obj-C subclassing.
 
 #![allow(unsafe_code)]
 
 mod staging;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-use objc2::{class, msg_send, sel};
 #[cfg(test)]
-use objc2_app_kit::NSPasteboardItem;
-use objc2_app_kit::{NSPasteboard, NSView};
-use objc2_foundation::{NSArray, NSDictionary, NSError, NSPoint, NSString, NSURL};
+use rune_objc::app_kit::NSPasteboardItem;
+use rune_objc::app_kit::{NSPasteboard, NSView};
+use rune_objc::foundation::{NSArray, NSDictionary, NSError, NSOperationQueue, NSThread, NSURL};
+#[cfg(test)]
+use rune_objc::{Class, Imp, Sel, class, msg_send_super, register_once, sel};
+use rune_objc::{
+    AnyObject, NSPoint, NSString, RcBlock, Retained, autoreleasepool, lookup_class, msg_send,
+};
+use rune_core::fx::FxHashMap;
+use winit::platform::macos::{MacosDragDestination, WindowExtMacOS};
 
-use crate::platform::macos::{has_subclass, kvo_observed};
 use crate::window::FileStep;
 
 pub(crate) use staging::file_path;
 #[cfg(test)]
 use staging::{
-    FILE_URL, PLAIN_TEXT, PROMISED_TYPE, StagedImage, UTF8_TEXT, extension, free_name, url_stem,
-    write_staged_image_with,
+    FILE_URL, PLAIN_TEXT, PROMISED_NAME, PROMISED_TYPE, StagedImage, UTF8_TEXT, extension,
+    free_name, is_ephemeral_drop_path, url_stem, write_staged_image_with,
 };
 use staging::{
     Item, PendingDrop, StagedEntry, drop_dir, drop_step, expected_promise_files, has_text_item,
     items, materialize_entries, plain_file_paths, registered_types, spawn_image_drop_with,
-    stage_image, text_from_pasteboard,
+    stage_file_item, stage_image, stage_promise_fallback, text_from_pasteboard,
 };
 
 struct Dest {
@@ -54,8 +55,9 @@ struct Dest {
 }
 
 thread_local! {
-    /// Each content view's steps since its host last took them, by the view's address.
-    static DESTS: RefCell<HashMap<usize, Dest>> = RefCell::default();
+    /// Each content view's steps since its host last took them, by the view's address (a trusted
+    /// internal pointer key, so Fx-hashed).
+    static DESTS: RefCell<FxHashMap<usize, Dest>> = RefCell::default();
     static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
 }
 
@@ -69,8 +71,8 @@ pub(crate) struct DropTarget {
 impl Drop for DropTarget {
     fn drop(&mut self) {
         DESTS.try_with(|d| {
-            let mut d = d.borrow_mut();
-            if d.get(&self.key).is_some_and(|dest| dest.token == self.token) { d.remove(&self.key); }
+            // One probe: remove only this registration's entry, not a later window's at the same address.
+            if let Entry::Occupied(dest) = d.borrow_mut().entry(self.key) && dest.get().token == self.token { dest.remove(); }
         }).ok();
     }
 }
@@ -89,55 +91,71 @@ fn register(key: usize) -> DropTarget {
 
 fn with_dest_mut(key: usize, token: Option<u64>, f: impl FnOnce(&mut Dest)) {
     DESTS.with(|d| {
-        if let Some(dest) = d.borrow_mut().get_mut(&key).filter(|dest| token.is_none_or(|t| dest.token == t)) {
+        let mut map = d.borrow_mut();
+        if let Some(dest) = map.get_mut(&key).filter(|dest| token.is_none_or(|t| dest.token == t)) {
             f(dest);
         }
     });
 }
 
-/// Installs the `RuneDrops_` subclass on `view` unless already present. Returns `false` when
-/// `view` is already observed with KVO so Rune never places a subclass above KVO's.
-unsafe fn subclass_view(view: &AnyObject) -> bool {
-    if has_subclass(view, b"RuneDrops_") { return true; }
-    // SAFETY: caller guarantees `view` is a live ObjC object on the main thread.
-    if unsafe { kvo_observed(view) } { return false; }
-    let base = view.class();
-    let Ok(name) = std::ffi::CString::new(format!("RuneDrops_{}", base.name().to_string_lossy())) else { return false };
-    let class = match ClassBuilder::new(&name, base) {
-        Some(mut b) => {
-            // SAFETY: each signature matches NSDraggingDestination's methods on NSView.
-            unsafe {
-                b.add_method(sel!(draggingEntered:), entered as unsafe extern "C" fn(_, _, _) -> _);
-                b.add_method(sel!(draggingUpdated:), updated as unsafe extern "C" fn(_, _, _) -> _);
-                b.add_method(sel!(draggingExited:), exited as unsafe extern "C" fn(_, _, _));
-                b.add_method(sel!(prepareForDragOperation:), prepare as unsafe extern "C" fn(_, _, _) -> _);
-                b.add_method(sel!(performDragOperation:), perform as unsafe extern "C" fn(_, _, _) -> _);
-            }
-            b.register()
-        }
-        None => match AnyClass::get(&name) { Some(c) => c, None => return false },
-    };
-    // SAFETY: only this instance's class changes, to a subclass without ivars.
-    unsafe { AnyObject::set_class(view, class) };
-    true
+struct MacDropDestination {
+    key: usize,
+}
+
+impl MacosDragDestination for MacDropDestination {
+    fn dragging_entered(&self, view: &NSView, info: &AnyObject) -> usize {
+        contained(0, || {
+            // SAFETY: AppKit invokes `-draggingEntered:` on the main thread with live `NSView` and
+            // `NSDraggingInfo`.
+            unsafe { update(self.key, view, info) }
+        })
+    }
+
+    fn dragging_updated(&self, view: &NSView, info: &AnyObject) -> usize {
+        contained(0, || {
+            // SAFETY: AppKit invokes `-draggingUpdated:` on the main thread with live `NSView` and
+            // `NSDraggingInfo`.
+            unsafe { update(self.key, view, info) }
+        })
+    }
+
+    fn dragging_exited(&self, _view: &NSView, _info: Option<&AnyObject>) {
+        contained((), || if over(self.key) { push(self.key, FileStep::Leave); });
+    }
+
+    fn prepare_for_drag_operation(&self, _view: &NSView, _info: &AnyObject) -> bool {
+        contained(false, || {
+            let (is_over, is_text, text_accepted) = drag_state(self.key);
+            is_over && !(is_text && text_accepted == Some(false))
+        })
+    }
+
+    fn perform_drag_operation(&self, view: &NSView, info: &AnyObject) -> bool {
+        contained(false, || {
+            // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with live `NSView`
+            // and `NSDraggingInfo`.
+            unsafe { perform_drop(self.key, view, info) }
+        })
+    }
 }
 
 /// The content view of `window` takes drags of files, file promises and image data. The
 /// returned guard removes the view's entry from `DESTS` when the window goes.
 pub(crate) fn install(window: &winit::window::Window) -> Option<DropTarget> {
-    let view = crate::platform::macos::content_view(window)?;
+    let view = super::geometry::rune_content_view(window)?;
     let key = Retained::as_ptr(&view) as usize;
-    // SAFETY: main thread (windows are created there), on winit's live content view.
-    unsafe {
-        if !subclass_view(&view) { return None; }
-        view.registerForDraggedTypes(&NSArray::from_retained_slice(&registered_types()));
+    let type_strings: Vec<String> = registered_types().into_iter().map(|s| s.to_string_utf8()).collect();
+    let type_refs: Vec<&str> = type_strings.iter().map(String::as_str).collect();
+    let handler: Rc<dyn MacosDragDestination> = Rc::new(MacDropDestination { key });
+    if !window.set_drag_destination(&type_refs, Some(handler)) {
+        return None;
     }
     Some(register(key))
 }
 
 /// The steps of drags over `window` since the last call.
 pub(crate) fn take(window: &winit::window::Window) -> Vec<FileStep> {
-    crate::platform::macos::content_view(window).map_or_else(Vec::new, |v| take_key(Retained::as_ptr(&v) as usize))
+    super::geometry::rune_content_view(window).map_or_else(Vec::new, |v| take_key(Retained::as_ptr(&v) as usize))
 }
 
 fn take_key(key: usize) -> Vec<FileStep> {
@@ -146,7 +164,7 @@ fn take_key(key: usize) -> Vec<FileStep> {
 
 /// Syncs the runtime's hovered `DropFeedback` for an active plain-text drag on `window`.
 pub(crate) fn set_feedback(window: &winit::window::Window, feedback: Option<&crate::el::DropFeedback>) {
-    let (Some(fb), Some(view)) = (feedback, crate::platform::macos::content_view(window)) else { return };
+    let (Some(fb), Some(view)) = (feedback, super::geometry::rune_content_view(window)) else { return };
     let accepted = !fb.accepted_operations().is_empty();
     with_dest_mut(Retained::as_ptr(&view) as usize, None, |dest| {
         if dest.over_text { dest.text_accepted = Some(accepted); }
@@ -213,7 +231,7 @@ unsafe impl Send for Receivers {}
 
 impl Drop for Receivers {
     fn drop(&mut self) {
-        if !self._held.is_empty() && objc2::MainThreadMarker::new().is_none() {
+        if !self._held.is_empty() && !NSThread::is_main_thread() {
             struct MainDrop(Vec<Retained<AnyObject>>);
             // SAFETY: moved exclusively onto the main dispatch queue to be dropped on the main thread.
             unsafe impl Send for MainDrop {}
@@ -253,32 +271,27 @@ fn spawn_image_drop(key: usize, token: u64, entries: Vec<StagedEntry>, at: (f32,
 unsafe fn location(view: &NSView, info: &AnyObject) -> (f32, f32) {
     // SAFETY: `info` is a live `NSDraggingInfo` from AppKit on the main thread; `-draggingLocation` returns `NSPoint`.
     let p: NSPoint = unsafe { msg_send![info, draggingLocation] };
-    let p = view.convertPoint_fromView(p, None);
-    let y = if view.isFlipped() { p.y } else { view.bounds().size.height - p.y };
+    let p = view.convert_point_from_view(p, None);
+    let y = if view.is_flipped() { p.y } else { view.bounds().size.height - p.y };
     (p.x as f32, y as f32)
 }
 
-fn key(view: &AnyObject) -> usize { view as *const AnyObject as usize }
-
-unsafe fn view(this: &AnyObject) -> &NSView {
-    // SAFETY: these methods are only on the content view's subclass.
-    unsafe { &*(this as *const AnyObject).cast::<NSView>() }
-}
-
 unsafe fn pasteboard(info: &AnyObject) -> Retained<NSPasteboard> {
-    // SAFETY: `info` is a live `NSDraggingInfo` from AppKit on the main thread; `-draggingPasteboard` returns a non-null `NSPasteboard`.
-    unsafe { msg_send![info, draggingPasteboard] }
+    // SAFETY: `info` is a live `NSDraggingInfo` from AppKit on the main thread;
+    // `-draggingPasteboard` returns a non-null `+0` `NSPasteboard *`.
+    let raw: *mut NSPasteboard = unsafe { msg_send![info, draggingPasteboard] };
+    // SAFETY: Retains the returned `NSPasteboard`.
+    unsafe { Retained::retain_raw(raw) }.expect("NSDraggingInfo.draggingPasteboard returned null")
 }
 
 /// A drag entered or moved: Enter when it starts to be taken, then Move.
-unsafe fn update(this: &AnyObject, info: &AnyObject) -> usize {
-    autoreleasepool(|_| {
-        // SAFETY: called on the main thread from AppKit drag destination callbacks; `this` is this
-        // subclassed `NSView`, `info` is a live `NSDraggingInfo`, and the selectors match `NSDraggingInfo`.
+unsafe fn update(key: usize, view: &NSView, info: &AnyObject) -> usize {
+    autoreleasepool(|| {
+        // SAFETY: called on the main thread from AppKit drag destination callbacks; `view` is a live
+        // `NSView`, `info` is a live `NSDraggingInfo`, and the selectors match `NSDraggingInfo`.
         unsafe {
-            let key = key(this);
             let mask: usize = msg_send![info, draggingSourceOperationMask];
-            let (op, at) = (operation(mask), location(view(this), info));
+            let (op, at) = (operation(mask), location(view, info));
             let (is_over, is_text, text_accepted) = drag_state(key);
             if op == 0 {
                 if is_over { push(key, FileStep::Leave); }
@@ -296,7 +309,7 @@ unsafe fn update(this: &AnyObject, info: &AnyObject) -> usize {
             }
             if has_text_item(&pb) {
                 push(key, FileStep::EnterTextWith {
-                    at, mods: crate::Mods::default(), allowed: crate::DragOperations::COPY, operation: None,
+                    at, mods: crate::Mods::default(), allowed: rune_transfer::drag_out::DragOperations::COPY, operation: None,
                 });
                 return op;
             }
@@ -322,8 +335,9 @@ fn make_promise_reader(
     key: usize, token: u64, at: (f32, f32), pending_files: Arc<Mutex<PendingDrop>>,
     keep_files: Arc<Mutex<Option<Receivers>>>,
     extract: impl Fn(*mut NSURL, *mut NSError) -> Option<PathBuf> + 'static,
-) -> block2::RcBlock<dyn Fn(*mut NSURL, *mut NSError)> {
-    block2::RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
+) -> RcBlock<dyn Fn(*mut NSURL, *mut NSError)> {
+    let extract: Box<dyn Fn(*mut NSURL, *mut NSError) -> Option<PathBuf>> = Box::new(extract);
+    RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
         contained_named("file promise reader", (), || {
             let path = extract(url, error);
             finish_pending(key, token, at, &pending_files, &keep_files, |p| p.finish_promise(path));
@@ -331,89 +345,85 @@ fn make_promise_reader(
     })
 }
 
-unsafe extern "C" fn entered(this: &AnyObject, _: Sel, info: &AnyObject) -> usize {
-    // SAFETY: AppKit invokes `-draggingEntered:` on the main thread with this subclassed `NSView` and a live `NSDraggingInfo`.
-    contained(0, || unsafe { update(this, info) })
-}
-
-unsafe extern "C" fn updated(this: &AnyObject, _: Sel, info: &AnyObject) -> usize {
-    // SAFETY: AppKit invokes `-draggingUpdated:` on the main thread with this subclassed `NSView` and a live `NSDraggingInfo`.
-    contained(0, || unsafe { update(this, info) })
-}
-
-unsafe extern "C" fn exited(this: &AnyObject, _: Sel, _info: *mut AnyObject) {
-    contained((), || if over(key(this)) { push(key(this), FileStep::Leave); });
-}
-
-unsafe extern "C" fn prepare(this: &AnyObject, _: Sel, _info: &AnyObject) -> Bool {
-    contained(Bool::NO, || {
-        let (is_over, is_text, text_accepted) = drag_state(key(this));
-        Bool::new(is_over && !(is_text && text_accepted == Some(false)))
-    })
-}
-
 /// The drop: files at once, image data copied synchronously from the live pasteboard and written
 /// off the UI thread, and file promises once their sources have written them, all in one
 /// `FileStep::Drop`.
-unsafe extern "C" fn perform(this: &AnyObject, _: Sel, info: &AnyObject) -> Bool {
-    // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with this subclassed
-    // `NSView` and a live `NSDraggingInfo`.
-    contained(Bool::NO, || unsafe { perform_drop(this, info) })
-}
-
-unsafe fn perform_drop(this: &AnyObject, info: &AnyObject) -> Bool {
-    let key = key(this);
-    autoreleasepool(|_| {
-        // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with this subclassed
+unsafe fn perform_drop(key: usize, view: &NSView, info: &AnyObject) -> bool {
+    autoreleasepool(|| {
+        // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with a live
         // `NSView` and a live `NSDraggingInfo`.
         unsafe {
-            let (at, pb) = (location(view(this), info), pasteboard(info));
+            let (at, pb) = (location(view, info), pasteboard(info));
             let items = items(&pb);
             let mut entries = Vec::with_capacity(items.len());
-            let (mut has_images, mut promised) = (false, false);
+            let mut produced = Vec::with_capacity(items.len());
+            let (mut has_staged, mut promised) = (false, false);
             for (item, found) in &items {
-                match found {
-                    Item::File(path) => entries.push(StagedEntry::File(path.clone())),
-                    Item::Image(kind, ext) => if let Some(staged) = stage_image(item, kind, ext) {
-                        entries.push(StagedEntry::Image(staged));
-                        has_images = true;
-                    },
-                    Item::Promise(_) => promised = true,
+                let entry = match found {
+                    Item::File(path) => stage_file_item(item, path),
+                    Item::Image(kind, ext) => stage_image(item, kind, ext).map(StagedEntry::Image),
+                    Item::Promise(_) => {
+                        promised = true;
+                        None
+                    }
+                };
+                produced.push(entry.is_some());
+                if let Some(entry) = entry {
+                    has_staged |= entry.needs_background_write();
+                    entries.push(entry);
                 }
             }
             if promised && let Some(tok) = token(key) {
-                match receive(key, tok, &pb, entries, has_images, at) {
-                    Ok(()) => { clear_over(key); return Bool::YES; }
-                    Err(returned) => entries = returned,
+                match receive(key, tok, &pb, entries, has_staged, at) {
+                    Ok(()) => { clear_over(key); return true; }
+                    Err(returned) => {
+                        let mut kept = returned.into_iter();
+                        let mut rebuilt = Vec::with_capacity(items.len());
+                        has_staged = false;
+                        for ((item, found), had_entry) in items.iter().zip(produced) {
+                            let entry = if had_entry {
+                                kept.next()
+                            } else if matches!(found, Item::Promise(_)) {
+                                stage_promise_fallback(item)
+                            } else {
+                                None
+                            };
+                            if let Some(entry) = entry {
+                                has_staged |= entry.needs_background_write();
+                                rebuilt.push(entry);
+                            }
+                        }
+                        entries = rebuilt;
+                    }
                 }
             }
-            if has_images {
+            if has_staged {
                 let fallback_files = plain_file_paths(&entries);
                 if let Some(tok) = token(key) && spawn_image_drop(key, tok, entries, at) {
                     clear_over(key);
-                    return Bool::YES;
+                    return true;
                 }
                 if !fallback_files.is_empty() {
                     push(key, FileStep::Drop(fallback_files, Some(at)));
-                    return Bool::YES;
+                    return true;
                 }
                 push(key, FileStep::Leave);
-                return Bool::NO;
+                return false;
             }
             let paths = plain_file_paths(&entries);
             if paths.is_empty() {
                 if drag_state(key).2 != Some(false) && let Some(text) = text_from_pasteboard(&pb) {
                     push(key, FileStep::DropTextWith {
                         text, at, mods: crate::Mods::default(),
-                        allowed: crate::DragOperations::COPY, operation: Some(crate::DragOperation::Copy),
+                        allowed: rune_transfer::drag_out::DragOperations::COPY, operation: Some(rune_transfer::drag_out::DragOperation::Copy),
                     });
-                    return Bool::YES;
+                    return true;
                 }
                 push(key, FileStep::Leave);
-                return Bool::NO;
+                return false;
             }
             push(key, FileStep::Drop(paths, Some(at)));
-            Bool::YES
+            true
         }
     })
 }
@@ -422,46 +432,51 @@ unsafe fn perform_drop(this: &AnyObject, info: &AnyObject) -> Bool {
 /// are also present, offloads their transcoding and disk writes onto a background thread. Once
 /// every asynchronous task finishes, all paths drop together at `at`.
 unsafe fn receive(
-    key: usize, token: u64, pb: &NSPasteboard, entries: Vec<StagedEntry>, has_images: bool, at: (f32, f32),
+    key: usize, token: u64, pb: &NSPasteboard, entries: Vec<StagedEntry>, has_staged: bool, at: (f32, f32),
 ) -> Result<(), Vec<StagedEntry>> {
     // SAFETY: called on the main thread with a live `NSPasteboard`; Objective-C selectors match
     // `NSPasteboard`/`NSFilePromiseReceiver`/`NSOperationQueue`, `keep` retains every receiver
     // until the drop lands (where AppKit passes a live `NSURL` when `error` is null), and
     // `deliver_on_main` hops back to the main queue before touching thread-local state.
     unsafe {
-        let Some(class) = AnyClass::get(c"NSFilePromiseReceiver") else { return Err(entries) };
-        let Some(class) = Retained::<AnyObject>::retain(class as *const AnyClass as *mut AnyObject) else { return Err(entries) };
-        let classes = NSArray::from_retained_slice(&[class]);
-        let opts = NSDictionary::<NSString, AnyObject>::new();
-        let Some(receivers): Option<Retained<NSArray<AnyObject>>> = msg_send![pb, readObjectsForClasses: &*classes, options: &*opts]
-        else { return Err(entries) };
+        let Some(class) = lookup_class(c"NSFilePromiseReceiver") else { return Err(entries) };
+        let classes = NSArray::from_ptrs(&[std::ptr::from_ref(class).cast::<AnyObject>()]);
+        let opts = NSDictionary::new();
+        let raw_receivers: *mut NSArray = msg_send![pb, readObjectsForClasses: classes.as_ptr(), options: opts.as_ptr()];
+        let Some(receivers) = Retained::retain_raw(raw_receivers) else { return Err(entries) };
         let receivers = receivers.to_vec();
         if receivers.is_empty() { return Err(entries); }
         let Some(dir) = drop_dir() else { return Err(entries) };
         // The sources write off the main thread; staged images run on their own worker; the drop
         // is queued back on the main queue once every piece has finished, and not before every
         // receiver has been asked (a fast source can answer while the next is still being asked).
-        let queue: Retained<AnyObject> = msg_send![class!(NSOperationQueue), new];
-        let leading = if has_images { Vec::new() } else { plain_file_paths(&entries) };
+        let queue = NSOperationQueue::new();
+        let leading = if has_staged { Vec::new() } else { plain_file_paths(&entries) };
         let pending = Arc::new(Mutex::new(PendingDrop::registering(leading)));
-        pending.lock().unwrap_or_else(|e| e.into_inner()).add_expected(usize::from(has_images));
+        pending.lock().unwrap_or_else(|e| e.into_inner()).add_expected(usize::from(has_staged));
         // The receivers live until the drop lands, and go on the main thread.
         let keep = Arc::new(Mutex::new(Some(Receivers { _held: receivers.clone() })));
-        let destination = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir.to_string_lossy()), true);
+        let destination = NSURL::file_url_with_path_is_directory(&NSString::from_str(&dir.to_string_lossy()), true);
         for receiver in &receivers {
             let reader = make_promise_reader(key, token, at, pending.clone(), keep.clone(), |url, error| {
-                error.is_null().then(|| url.as_ref()?.path()).flatten().map(|p| PathBuf::from(p.to_string()))
+                error
+                    .is_null()
+                    .then(|| url.as_ref()?.path())
+                    .flatten()
+                    .map(|p| PathBuf::from(p.to_string_utf8()))
             });
-            let _: () = msg_send![receiver, receivePromisedFilesAtDestination: &*destination, options: &*opts,
-                operationQueue: &*queue, reader: &*reader];
+            let _: () = msg_send![receiver, receivePromisedFilesAtDestination: destination.as_ptr(), options: opts.as_ptr(),
+                operationQueue: queue.as_ptr(), reader: reader.as_ptr()];
             // `fileNames` is populated once `receivePromisedFilesAtDestination:` is called and
             // matches the actual promised files even when `fileTypes` advertises multiple UTIs.
-            let types: Option<Retained<NSArray<NSString>>> = msg_send![receiver, fileTypes];
-            let names: Option<Retained<NSArray<NSString>>> = msg_send![receiver, fileNames];
-            let files = expected_promise_files(names.map_or(0, |n| n.count()), types.map_or(0, |t| t.count()));
+            let types_raw: *mut NSArray = msg_send![receiver, fileTypes];
+            let names_raw: *mut NSArray = msg_send![receiver, fileNames];
+            let types_count = Retained::retain_raw(types_raw).map_or(0, |t| t.count());
+            let names_count = Retained::retain_raw(names_raw).map_or(0, |n| n.count());
+            let files = expected_promise_files(names_count, types_count);
             pending.lock().unwrap_or_else(|e| e.into_inner()).add_expected(files);
         }
-        if has_images {
+        if has_staged {
             let fallback_files = plain_file_paths(&entries);
             let (pending_imgs, keep_imgs) = (pending.clone(), keep.clone());
             let spawned = std::thread::Builder::new().name("rune-drop-write".into()).spawn(move || {
@@ -497,27 +512,29 @@ mod promise_receiver_tests {
     static DEALLOC_ON_MAIN: AtomicBool = AtomicBool::new(false);
 
     fn make_dealloc_probe() -> Retained<AnyObject> {
-        static CLASS: std::sync::OnceLock<&'static AnyClass> = std::sync::OnceLock::new();
-        let cls = *CLASS.get_or_init(|| {
-            let mut builder = ClassBuilder::new(c"RuneDropDeallocProbe", class!(NSObject))
-                .expect("register RuneDropDeallocProbe");
-            unsafe extern "C" fn dealloc(this: *mut AnyObject, _cmd: Sel) {
-                DEALLOC_ON_MAIN.store(objc2::MainThreadMarker::new().is_some(), Ordering::SeqCst);
+        static CLASS: std::sync::OnceLock<&'static Class> = std::sync::OnceLock::new();
+        let cls = register_once(&CLASS, class!(NSObject), c"RuneDropDeallocProbe", |builder| {
+            unsafe extern "C-unwind" fn dealloc(this: *mut AnyObject, _cmd: Sel) {
+                DEALLOC_ON_MAIN.store(NSThread::is_main_thread(), Ordering::SeqCst);
                 DEALLOC_COUNT.fetch_add(1, Ordering::SeqCst);
                 // SAFETY: `[super dealloc]` forwards to `NSObject`'s `-dealloc` at the end of teardown.
                 unsafe {
-                    let superclass = class!(NSObject);
-                    let _: () = objc2::msg_send![super(this, superclass), dealloc];
+                    let _: () = msg_send_super![this, class!(NSObject), dealloc];
                 }
             }
+            // SAFETY: `dealloc` matches `-(void)dealloc` (`v@:`).
+            let imp: Imp = unsafe {
+                std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel), Imp>(dealloc)
+            };
             // SAFETY: `-dealloc` has signature `v@:` on `NSObject`.
             unsafe {
-                builder.add_method(sel!(dealloc), dealloc as unsafe extern "C" fn(_, _));
+                builder.add_method(sel!(dealloc), imp, c"v@:");
             }
-            builder.register()
         });
         // SAFETY: `+[RuneDropDeallocProbe new]` returns a fresh +1 retained `NSObject` subclass.
-        unsafe { msg_send![cls, new] }
+        let raw: *mut AnyObject = unsafe { msg_send![cls, new] };
+        // SAFETY: `raw` is `+1` retained per the `new` method family.
+        unsafe { Retained::from_retained(raw) }.expect("RuneDropDeallocProbe +new returned null")
     }
 
     #[test]
@@ -542,13 +559,15 @@ mod promise_receiver_tests {
         crate::testing::on_main();
     }
 
-    fn receivers_dropped_off_main_deallocate_on_main_thread_on_main(_mtm: objc2::MainThreadMarker) {
+    fn receivers_dropped_off_main_deallocate_on_main_thread_on_main(
+        _mtm: crate::testing::MainThreadMarker,
+    ) {
         DEALLOC_COUNT.store(0, Ordering::SeqCst);
         DEALLOC_ON_MAIN.store(false, Ordering::SeqCst);
 
         let receivers = Receivers { _held: vec![make_dealloc_probe()] };
         std::thread::spawn(move || {
-            assert!(objc2::MainThreadMarker::new().is_none());
+            assert!(!NSThread::is_main_thread());
             drop(receivers);
         })
         .join()

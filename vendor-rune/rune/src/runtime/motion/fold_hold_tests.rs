@@ -51,7 +51,7 @@ fn fold_leading_top_header_rejects_clipped_intermediate_ancestors() {
     let mut plain = Runtime::new((true, ClipKind::None), view, (300.0, 600.0), Env::new(true, 1.0));
     plain.frame(0.0);
     let (j, end) = fold_span(&plain.tree.nodes, "turn");
-    assert!(fold_leading_top_header(&plain.tree.nodes, j, end).is_some(), "unclipped group qualifies");
+    assert!(fold_leading_top_header(&plain.tree.nodes, &plain.tree.tables, j, end).is_some(), "unclipped group qualifies");
 
     for kind in [ClipKind::Soft, ClipKind::Rounded, ClipKind::Corners] {
         let mut rt = Runtime::new((false, kind), view, (300.0, 600.0), Env::new(true, 1.0));
@@ -60,7 +60,7 @@ fn fold_leading_top_header_rejects_clipped_intermediate_ancestors() {
         rt.frame(1.0 / 120.0);
         let (j, end) = fold_span(&rt.tree.nodes, "turn");
         assert_eq!(
-            fold_leading_top_header(&rt.tree.nodes, j, end),
+            fold_leading_top_header(&rt.tree.nodes, &rt.tree.tables, j, end),
             None,
             "clipped intermediate ancestor must not qualify as fold header container"
         );
@@ -136,7 +136,7 @@ fn fold_leading_top_header_rejects_partial_height_intermediate_ancestor() {
     rt.update(|open, _| *open = true);
     rt.frame(1.0 / 120.0);
     let (j, end) = fold_span(&rt.tree.nodes, "turn");
-    assert_eq!(fold_leading_top_header(&rt.tree.nodes, j, end), None);
+    assert_eq!(fold_leading_top_header(&rt.tree.nodes, &rt.tree.tables, j, end), None);
     assert!(!rt.motion.fold_headers.contains_key(&rt.tree.nodes[j].id));
 
     // Full-height wrapper inside a bottom-padded fold (`turn.pb(16.0)`) reaches `target[3] - inset[3]` and qualifies.
@@ -144,7 +144,7 @@ fn fold_leading_top_header_rejects_partial_height_intermediate_ancestor() {
     full.frame(0.0);
     let (fj, fend) = fold_span(&full.tree.nodes, "turn");
     let hdr_idx = full.tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
-    assert_eq!(fold_leading_top_header(&full.tree.nodes, fj, fend), Some((hdr_idx, 0.0)));
+    assert_eq!(fold_leading_top_header(&full.tree.nodes, &full.tree.tables, fj, fend), Some((hdr_idx, 0.0)));
 }
 
 #[test]
@@ -180,7 +180,7 @@ fn fold_leading_top_header_computes_sticky_top_showing_tail_inset_and_glides_cle
     let (j, end) = fold_span(&run.rt.tree.nodes, "turn");
     let hdr_idx = run.rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
     assert_eq!(
-        fold_leading_top_header(&run.rt.tree.nodes, j, end),
+        fold_leading_top_header(&run.rt.tree.nodes, &run.rt.tree.tables, j, end),
         Some((hdr_idx, -28.0)),
         "sticky_top_showing(20.0) on a 48 pt header has effective top inset 20 - 48 = -28 pt"
     );
@@ -204,4 +204,50 @@ fn fold_leading_top_header_computes_sticky_top_showing_tail_inset_and_glides_cle
         .filter(|f| ["jump", "reversal", "overshoot", "step-snap", "invariant"].contains(&f.kind))
         .collect();
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn restore_above_shifts_active_glide_destination_with_offset() {
+    use crate::runtime::scroll::mode::Hand;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("fold").w_full().h(200.0))
+            .child(el().key("tail").w_full().h(800.0));
+        col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(stack)
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let scroll_idx = rt.core().scroll_viewport("scroll").unwrap();
+    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let stack_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("stack")).unwrap();
+    let fold_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fold")).unwrap().id;
+
+    {
+        let st = rt.scroll.scrolls.get_mut(&scroll_id).unwrap();
+        st.offset = 120.0;
+        st.max = 800.0;
+        st.mode = ScrollMode::Glide {
+            v: 150.0,
+            to: GlideTo::Offset(300.0),
+            direct: false,
+            hand: Hand::default(),
+        };
+    }
+
+    rt.core_mut().restore_above(stack_idx, fold_id, 95.0);
+
+    let st = &rt.scroll.scrolls[&scroll_id];
+    assert!((st.offset - 215.0).abs() < 1e-6, "offset shifted by +95 pt: {}", st.offset);
+    match st.mode {
+        ScrollMode::Glide { to: GlideTo::Offset(to), .. } => {
+            assert!((to - 395.0).abs() < 1e-6, "Glide destination shifted by +95 pt: {to}");
+        }
+        other => panic!("expected shifted GlideMode, got {other:?}"),
+    }
 }

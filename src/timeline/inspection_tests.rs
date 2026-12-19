@@ -68,7 +68,6 @@ fn inspection_contract(timeline: &mut SessionTimeline) -> ContextAnchor {
     let fork = timeline
         .inspect_context_at(CharacterId::Crazy, fork_at)
         .unwrap();
-    assert_eq!(fork.history.at, fork_at);
     assert_eq!(fork.read_version.anchor, fork_at);
     assert_eq!(fork.read_version.character, CharacterId::Crazy);
     assert_eq!(fork.read_version.branch_head, 5);
@@ -86,7 +85,6 @@ fn inspection_contract(timeline: &mut SessionTimeline) -> ContextAnchor {
     assert_eq!(fork.view.messages()[0].content, "shared");
     assert_eq!(fork.view.messages()[1].content, "accepted reply");
     assert_eq!(fork.view.messages()[2].content, "fork-only");
-    assert_eq!(fork.history.events.len(), 2);
     let other_character = timeline
         .inspect_context_at(CharacterId::Kind, fork_at)
         .unwrap();

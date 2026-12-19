@@ -28,7 +28,7 @@ const ALPHA_NONE_SKIP_FIRST: u32 = 6;
 
 #[cfg(target_os = "macos")]
 const _: () = {
-    use objc2_core_graphics::{CGImageAlphaInfo, CGImageByteOrderInfo};
+    use rune_objc::core_graphics::{CGImageAlphaInfo, CGImageByteOrderInfo};
     assert!(CGImageByteOrderInfo::Order32Little.0 == BYTE_ORDER_32_LITTLE);
     assert!(CGImageAlphaInfo::PremultipliedFirst.0 == ALPHA_PREMULTIPLIED_FIRST);
     assert!(CGImageAlphaInfo::NoneSkipFirst.0 == ALPHA_NONE_SKIP_FIRST);
@@ -70,6 +70,7 @@ pub(crate) struct FrameUpload<'a> {
 pub(crate) trait LayerSink {
     fn set_scale(&mut self, scale: f64);
     fn set_anchor(&mut self, anchor: crate::ResizeAnchor);
+    fn set_alpha(&mut self, alpha: bool);
     fn present(&mut self, upload: FrameUpload<'_>) -> bool;
     fn teardown(&mut self);
 }
@@ -122,6 +123,16 @@ impl<S: LayerSink> MacFrames<S> {
         }
     }
 
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn set_alpha(&mut self, alpha: bool) -> bool {
+        if self.alpha == alpha {
+            return false;
+        }
+        self.alpha = alpha;
+        self.sink.set_alpha(alpha);
+        true
+    }
+
     pub(crate) fn begin(&mut self, size: (u32, u32)) -> Option<Canvas<'_>> {
         let size = (size.0.clamp(1, MAX_FRAME_DIM), size.1.clamp(1, MAX_FRAME_DIM));
         if self.size != size {
@@ -140,12 +151,21 @@ impl<S: LayerSink> MacFrames<S> {
         })
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn stride(&self) -> usize { self.size.0 as usize * 4 }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn painted_size(&self) -> Option<(u32, u32)> { self.painted.then_some(self.size) }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn scale(&self) -> f64 { self.scale }
+
     pub(crate) fn present(&mut self, put: Put<'_>) -> bool {
         self.painted = true;
         if self.size.0 == 0 || self.size.1 == 0 {
             return false;
         }
-        if let Put::Rects(rects) = put
+        if let Some(rects) = put.present_rects()
             && bounds(rects, self.size).is_none()
         {
             return false;
@@ -181,13 +201,12 @@ impl<S: LayerSink> Drop for MacFrames<S> {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod core_animation {
-    use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2_core_foundation::{CFData, CFRetained, CGRect};
-    use objc2_core_graphics::{
+    use rune_objc::cf::{CFDataCreate, kCFAllocatorDefault};
+    use rune_objc::core_graphics::{
         CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
-        kCGColorSpaceSRGB,
+    };
+    use rune_objc::{
+        AnyObject, CGRect, CfRef, NO, Retained, YES, lookup_class, msg_send, objc_bool,
     };
 
     use super::{FrameUpload, LayerSink, MacFrames, sanitize_scale};
@@ -195,19 +214,19 @@ mod core_animation {
     /// Runs `f` inside a `CATransaction` with implicit animations disabled so frame swaps, scale
     /// changes, and resizes land immediately without Core Animation's 0.25 s cross-fade.
     unsafe fn with_disabled_actions(f: impl FnOnce()) {
-        let tx = AnyClass::get(c"CATransaction");
+        let tx = lookup_class(c"CATransaction");
         if let Some(tx) = tx {
             // SAFETY: `CATransaction` class methods called on the AppKit main thread.
             unsafe {
-                let _: () = msg_send![tx, begin];
-                let _: () = msg_send![tx, setDisableActions: Bool::YES];
+                let (): () = msg_send![tx, begin];
+                let (): () = msg_send![tx, setDisableActions: YES];
             }
         }
         f();
         if let Some(tx) = tx {
             // SAFETY: paired with `begin` above.
             unsafe {
-                let _: () = msg_send![tx, commit];
+                let (): () = msg_send![tx, commit];
             }
         }
     }
@@ -215,7 +234,7 @@ mod core_animation {
     pub(crate) struct CoreAnimationSink {
         root_layer: Retained<AnyObject>,
         layer: Retained<AnyObject>,
-        color_space: CFRetained<CGColorSpace>,
+        color_space: CfRef<CGColorSpace>,
     }
 
     impl CoreAnimationSink {
@@ -226,15 +245,14 @@ mod core_animation {
             color_space: crate::MacColorSpace,
             anchor: crate::ResizeAnchor,
         ) -> Option<Self> {
-            let layer_cls = AnyClass::get(c"CALayer")?;
-            // SAFETY: `+[CALayer new]` returns a retained `CALayer`.
-            let layer: Option<Retained<AnyObject>> = unsafe { msg_send![layer_cls, new] };
-            let layer = layer?;
+            let layer_cls = lookup_class(c"CALayer")?;
+            // SAFETY: `+[CALayer new]` returns a `+1` retained `CALayer` (or nil).
+            let layer_raw: *mut AnyObject = unsafe { msg_send![layer_cls, new] };
+            // SAFETY: `layer_raw` is null or `+1` retained per the `new` method family.
+            let layer = unsafe { Retained::from_retained(layer_raw) }?;
             let color_space = match color_space {
                 crate::MacColorSpace::Srgb => {
-                    // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics static color space name constant.
-                    CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
-                        .or_else(CGColorSpace::new_device_rgb)
+                    CGColorSpace::srgb().or_else(CGColorSpace::new_device_rgb)
                 }
                 crate::MacColorSpace::Unmanaged => CGColorSpace::new_device_rgb(),
             }?;
@@ -243,13 +261,14 @@ mod core_animation {
             unsafe {
                 with_disabled_actions(|| {
                     crate::platform::macos::disable_layer_actions(&layer);
-                    let _: () = msg_send![&*layer, setOpaque: Bool::new(!alpha)];
-                    let _: () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: Bool::NO];
+                    let (): () = msg_send![&*layer, setOpaque: objc_bool(!alpha)];
+                    let (): () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: NO];
+                    let (): () = msg_send![&*layer, setZPosition: crate::app::shell_hooks::CONTENT_LAYER_Z_POSITION];
                     let bounds: CGRect = msg_send![&*root_layer, bounds];
-                    let _: () = msg_send![&*layer, setFrame: bounds];
-                    let _: () = msg_send![&*root_layer, addSublayer: &*layer];
+                    let (): () = msg_send![&*layer, setFrame: bounds];
+                    let (): () = msg_send![&*root_layer, addSublayer: &*layer];
                     crate::platform::macos::set_layer_contents_gravity(&layer, anchor);
-                    let _: () = msg_send![&*layer, setContentsScale: scale];
+                    let (): () = msg_send![&*layer, setContentsScale: scale];
                 });
             }
             Some(Self { root_layer, layer, color_space })
@@ -263,11 +282,15 @@ mod core_animation {
             anchor: crate::ResizeAnchor,
         ) -> Option<Self> {
             let view = crate::platform::macos::content_view(window)?;
-            view.setWantsLayer(true);
-            // SAFETY: `view` is a live layer-backed `NSView` on the main thread.
-            let root_layer: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, layer] };
+            view.set_wants_layer(true);
+            let root_layer = view.layer().map(|layer| {
+                // SAFETY: `CALayer` is an Objective-C object; `cast` preserves the `+1` retain count.
+                unsafe { layer.cast::<AnyObject>() }
+            });
             Self::from_root_layer(root_layer?, alpha, scale, color_space, anchor)
         }
+
+        pub(super) fn retained_layer(&self) -> &Retained<AnyObject> { &self.layer }
 
         #[cfg(test)]
         pub(super) fn layer(&self) -> &AnyObject { &self.layer }
@@ -292,14 +315,31 @@ mod core_animation {
             }
         }
 
+        fn set_alpha(&mut self, alpha: bool) {
+            // SAFETY: `self.layer` is a live `CALayer` on the main thread.
+            unsafe {
+                with_disabled_actions(|| {
+                    let (): () = msg_send![&*self.layer, setOpaque: objc_bool(!alpha)];
+                });
+            }
+        }
+
         fn present(&mut self, upload: FrameUpload<'_>) -> bool {
             let Ok(len) = isize::try_from(upload.bytes.len()) else { return false };
-            // SAFETY: `upload.bytes` is valid for `len` bytes; `CFData::new` copies the pixels so
-            // Core Animation owns an immutable snapshot independent of `MacFrames::buffer`.
-            let Some(cf_data) = (unsafe { CFData::new(None, upload.bytes.as_ptr(), len) }) else {
+            let data_ptr = if upload.bytes.is_empty() {
+                std::ptr::null()
+            } else {
+                upload.bytes.as_ptr()
+            };
+            // SAFETY: `upload.bytes` is valid for `len` bytes (or null when empty); `CFDataCreate`
+            // copies the pixels per the Create Rule so Core Animation owns an immutable snapshot
+            // independent of `MacFrames::buffer`.
+            let Some(cf_data) = (unsafe {
+                CfRef::from_create_rule(CFDataCreate(kCFAllocatorDefault, data_ptr, len))
+            }) else {
                 return false;
             };
-            let Some(provider) = CGDataProvider::with_cf_data(Some(&cf_data)) else {
+            let Some(provider) = CGDataProvider::with_cf_data(&cf_data) else {
                 return false;
             };
             let bitmap_info = CGBitmapInfo(upload.bitmap_info);
@@ -366,6 +406,10 @@ mod core_animation {
         ) -> Option<Self> {
             let sink = CoreAnimationSink::for_window(window, alpha, scale, color_space, anchor)?;
             Some(Self::with_sink(sink, alpha, scale, anchor))
+        }
+
+        pub(crate) fn layer(&self) -> &Retained<AnyObject> {
+            self.sink.retained_layer()
         }
 
         #[cfg(test)]

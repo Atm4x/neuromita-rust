@@ -35,7 +35,7 @@ impl SessionTimeline {
             ));
         }
         if !variables.is_empty() {
-            crate::character::projection::validate_character_variables(variables)
+            crate::timeline::character_projection::validate_character_variables(variables)
                 .map_err(TimelineError::Invalid)?;
         }
         self.assert_selection(selection)?;

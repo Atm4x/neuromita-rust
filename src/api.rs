@@ -1,3 +1,8 @@
+mod game;
+pub use game::{GameApi, GameOutcome};
+mod reminders;
+mod speech;
+
 use std::sync::Arc;
 
 use tokio::sync::watch;
@@ -37,6 +42,14 @@ impl PresetApi {
             .map_err(|_| PresetCatalogError::Unavailable)
     }
 
+    pub fn select_active(expected: Option<u64>, active: Option<PresetId>) -> Result<u64, PresetCatalogError> {
+        Self::catalog()?.select_active(expected, active)
+    }
+
+    pub fn save_profile(character: crate::identity::CharacterId, expected: u64, profile: crate::settings::CharacterSettings) -> Result<u64, PresetCatalogError> {
+        Self::catalog()?.save_profile(character, Some(expected), profile)
+    }
+
     pub fn list() -> Result<Vec<(PresetId, PresetRecord)>, PresetCatalogError> {
         Ok(Self::catalog()?.list())
     }
@@ -65,7 +78,7 @@ pub enum HistoricalRecallApiError {
     #[error("character is unavailable")]
     CharacterUnavailable,
     #[error(transparent)]
-    Recall(#[from] crate::app::historical_recall::ExplicitRecallError),
+    Recall(#[from] crate::knowledge::historical_recall::ExplicitRecallError),
 }
 
 impl HistoricalRecallApi {
@@ -82,9 +95,9 @@ impl HistoricalRecallApi {
             .get(character)
             .ok_or(HistoricalRecallApiError::CharacterUnavailable)?;
         let knowledge = bindings.knowledge.read().await.map_err(|error| {
-            crate::app::historical_recall::ExplicitRecallError::Retrieval(error.into())
+            crate::knowledge::historical_recall::ExplicitRecallError::Retrieval(error.into())
         })?;
-        crate::app::historical_recall::recall_from_character(&knowledge, &owner, selector, query)
+        crate::knowledge::historical_recall::recall_from_character(&knowledge, &owner, selector, query)
             .await
             .map_err(Into::into)
     }
@@ -238,12 +251,7 @@ impl KnowledgeCacheApi {
     -> Result<crate::knowledge::semantic_memory::EmbeddingCachePreview, KnowledgeCacheApiError>
     {
         let bindings = runtime::current().map_err(|_| KnowledgeCacheApiError::Unavailable)?;
-        bindings
-            .knowledge
-            .try_read()
-            .ok_or(KnowledgeCacheApiError::BackendUnavailable)?
-            .preview_embedding_cache_clear()
-            .ok_or(KnowledgeCacheApiError::BackendUnavailable)
+        bindings.knowledge.preview_cache().ok_or(KnowledgeCacheApiError::BackendUnavailable)
     }
 
     /// Clear only after an explicit confirmation tied to the original preview.
@@ -262,75 +270,36 @@ impl KnowledgeCacheApi {
     }
 }
 
+pub use crate::knowledge::actions::{GraphMaintenanceApiError, MemoryTransferApiError};
+
 /// Explicit local graph maintenance against the canonical character memory owner.
 /// The caller is responsible for local-user authorization; no remote route is exposed.
 pub struct GraphMaintenanceApi;
 
-#[derive(Debug, thiserror::Error)]
-pub enum GraphMaintenanceApiError {
-    #[error("application is unavailable")]
-    Unavailable,
-    #[error("character is unavailable")]
-    CharacterUnavailable,
-    #[error("graph preview belongs to another character")]
-    ForeignPreview,
-    #[error(transparent)]
-    Character(#[from] CharacterError),
-    #[error(transparent)]
-    Maintenance(#[from] crate::knowledge::maintenance::GraphMaintenanceError),
-}
-
 impl GraphMaintenanceApi {
-    /// Report the running application's explicit typed GraphExtractor capability.
-    /// Unavailable is not a request to fall back to lexical reconstruction.
     pub fn reindex_available() -> Result<bool, GraphMaintenanceApiError> {
         let bindings = runtime::current().map_err(|_| GraphMaintenanceApiError::Unavailable)?;
-        Ok(bindings.graph_extractor.is_some())
+        bindings.memory.reindex_available()
     }
 
-    /// Capture a read-only preview of exact source IDs at a caller-supplied clock time.
     pub async fn preview(
         character: CharacterId,
         ids: &[crate::memory::MemoryId],
         as_of_unix_ms: u64,
         mode: crate::knowledge::maintenance::GraphMaintenanceMode,
-    ) -> Result<crate::knowledge::maintenance::GraphMaintenancePreview, GraphMaintenanceApiError>
-    {
+    ) -> Result<crate::knowledge::maintenance::GraphMaintenancePreview, GraphMaintenanceApiError> {
         let bindings = runtime::current().map_err(|_| GraphMaintenanceApiError::Unavailable)?;
-        let owner = bindings
-            .characters
-            .get(character)
-            .ok_or(GraphMaintenanceApiError::CharacterUnavailable)?;
-        let snapshot = owner.memories().await?;
-        crate::knowledge::maintenance::preview_graph_maintenance(snapshot, ids, as_of_unix_ms, mode)
-            .map_err(Into::into)
+        bindings.memory.preview_graph(character, ids, as_of_unix_ms, mode).await
     }
 
-    /// Apply one confirmed, version-checked batch using the running application's
-    /// explicitly configured typed extractor. Missing backends remain unavailable.
     pub async fn apply_confirmed(
         character: CharacterId,
         plan: crate::knowledge::maintenance::GraphMaintenancePreview,
         confirmed: bool,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<crate::character::MemoryEditResult, GraphMaintenanceApiError> {
-        if plan.character() != character {
-            return Err(GraphMaintenanceApiError::ForeignPreview);
-        }
         let bindings = runtime::current().map_err(|_| GraphMaintenanceApiError::Unavailable)?;
-        let owner = bindings
-            .characters
-            .get(character)
-            .ok_or(GraphMaintenanceApiError::CharacterUnavailable)?;
-        crate::knowledge::maintenance::apply_graph_maintenance(
-            &owner,
-            plan,
-            bindings.graph_extractor.as_deref(),
-            confirmed,
-            cancel,
-        )
-        .await
-        .map_err(Into::into)
+        bindings.memory.apply_graph(character, plan, confirmed, cancel).await
     }
 }
 
@@ -338,51 +307,18 @@ impl GraphMaintenanceApi {
 /// SessionArchive or a World.db export, and must not be exposed as an unauthenticated route.
 pub struct MemoryTransferApi;
 
-#[derive(Debug, thiserror::Error)]
-pub enum MemoryTransferApiError {
-    #[error("application is unavailable")]
-    Unavailable,
-    #[error("character is unavailable")]
-    CharacterUnavailable,
-    #[error("transfer preview belongs to another character")]
-    ForeignPreview,
-    #[error(transparent)]
-    Character(#[from] CharacterError),
-    #[error(transparent)]
-    Transfer(#[from] crate::knowledge::memory_transfer::MemoryTransferError),
-}
-
 impl MemoryTransferApi {
     pub async fn export(character: CharacterId) -> Result<Vec<u8>, MemoryTransferApiError> {
         let bindings = runtime::current().map_err(|_| MemoryTransferApiError::Unavailable)?;
-        let owner = bindings
-            .characters
-            .get(character)
-            .ok_or(MemoryTransferApiError::CharacterUnavailable)?;
-        let snapshot = owner.memories().await?;
-        let bytes = crate::knowledge::memory_transfer::export_memory(&snapshot)?;
-        let fresh = owner.memories().await?;
-        if snapshot.anchor() != fresh.anchor() || !snapshot.matches_version(&fresh) {
-            return Err(MemoryTransferApiError::Transfer(
-                crate::knowledge::memory_transfer::MemoryTransferError::StalePreview,
-            ));
-        }
-        Ok(bytes)
+        bindings.memory.export(character).await
     }
 
     pub async fn preview_import(
         target: CharacterId,
         bytes: &[u8],
-    ) -> Result<crate::knowledge::memory_transfer::MemoryImportPreview, MemoryTransferApiError>
-    {
+    ) -> Result<crate::knowledge::memory_transfer::MemoryImportPreview, MemoryTransferApiError> {
         let bindings = runtime::current().map_err(|_| MemoryTransferApiError::Unavailable)?;
-        let owner = bindings
-            .characters
-            .get(target)
-            .ok_or(MemoryTransferApiError::CharacterUnavailable)?;
-        let expected = owner.memories().await?;
-        crate::knowledge::memory_transfer::preview_memory_import(expected, bytes)
-            .map_err(Into::into)
+        bindings.memory.preview_import(target, bytes).await
     }
 
     pub async fn apply_confirmed(
@@ -391,17 +327,8 @@ impl MemoryTransferApi {
         confirmed: bool,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<crate::character::MemoryEditResult, MemoryTransferApiError> {
-        if preview.target_character() != target {
-            return Err(MemoryTransferApiError::ForeignPreview);
-        }
         let bindings = runtime::current().map_err(|_| MemoryTransferApiError::Unavailable)?;
-        let owner = bindings
-            .characters
-            .get(target)
-            .ok_or(MemoryTransferApiError::CharacterUnavailable)?;
-        crate::knowledge::memory_transfer::apply_memory_import(&owner, preview, confirmed, cancel)
-            .await
-            .map_err(Into::into)
+        bindings.memory.apply_import(target, preview, confirmed, cancel).await
     }
 }
 

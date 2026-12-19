@@ -1,7 +1,7 @@
 //! Cross-platform deterministic unit tests for Metal surface color spaces, EDR headroom mapping,
 //! and `EdrMetadata` validation.
 
-use wgpu::{SurfaceColorSpace as CS, SurfaceColorSpaces as Flags, TextureFormat as F};
+use crate::types::{SurfaceColorSpace as CS, SurfaceColorSpaces as Flags, TextureFormat as F};
 
 use super::{
     CgColorSpaceKey, ColorSpaceAction, ColorSpaceSupport, EdrMetadata, HDR10_CONTENT_INFO_LEN,
@@ -269,4 +269,64 @@ fn edr_metadata_validation_accepts_valid_and_rejects_malformed() {
         .is_valid());
     assert!(!EdrMetadata::HlgWithAmbientViewingEnvironment(vec![0; 7]).is_valid());
     assert!(!EdrMetadata::HlgWithAmbientViewingEnvironment(Vec::new()).is_valid());
+}
+
+#[test]
+fn resolve_compact_wide_color_matches_opaque_extended_srgb_only() {
+    use super::{CgColorSpaceKey, resolve_compact_wide_color};
+    use crate::CompactWideColorFormat as CF;
+    use crate::types::{CompositeAlphaMode as A, SurfaceColorSpace as CS, TextureFormat as F};
+
+    // Opaque & Auto with Apple3+ and Rgba16Float pick BGR10_XR_sRGB / BGR10_XR + ExtendedSrgb layer tag.
+    for alpha in [A::Opaque, A::Auto] {
+        assert_eq!(
+            resolve_compact_wide_color(true, true, F::Rgba16Float, alpha, CS::ExtendedSrgbLinear),
+            Some((CF::Bgr10XrSrgb, CgColorSpaceKey::ExtendedSrgb)),
+            "linear wide-color opaque ({alpha:?}) must pick BGR10_XR_sRGB + ExtendedSRGB"
+        );
+        assert_eq!(
+            resolve_compact_wide_color(true, true, F::Rgba16Float, alpha, CS::ExtendedSrgb),
+            Some((CF::Bgr10Xr, CgColorSpaceKey::ExtendedSrgb)),
+            "gamma wide-color opaque ({alpha:?}) must pick BGR10_XR + ExtendedSRGB"
+        );
+    }
+
+    // Compact off, non-Apple3 (Intel/AMD Mac), transparent alpha modes, SDR formats, and PQ/HLG stay Float16.
+    assert_eq!(
+        resolve_compact_wide_color(false, true, F::Rgba16Float, A::Opaque, CS::ExtendedSrgbLinear),
+        None
+    );
+    assert_eq!(
+        resolve_compact_wide_color(true, false, F::Rgba16Float, A::Opaque, CS::ExtendedSrgbLinear),
+        None
+    );
+    for transparent in [A::PostMultiplied, A::PreMultiplied, A::Inherit] {
+        assert_eq!(
+            resolve_compact_wide_color(true, true, F::Rgba16Float, transparent, CS::ExtendedSrgbLinear),
+            None,
+            "transparent alpha mode {transparent:?} must stay Rgba16Float"
+        );
+        assert_eq!(
+            resolve_compact_wide_color(true, true, F::Rgba16Float, transparent, CS::ExtendedSrgb),
+            None,
+            "transparent alpha mode {transparent:?} must stay Rgba16Float"
+        );
+    }
+    for non_f16 in [F::Bgra8Unorm, F::Bgra8UnormSrgb, F::Rgb10a2Unorm] {
+        assert_eq!(
+            resolve_compact_wide_color(true, true, non_f16, A::Opaque, CS::ExtendedSrgbLinear),
+            None
+        );
+    }
+    for other_cs in [CS::Auto, CS::Srgb, CS::DisplayP3, CS::ExtendedDisplayP3, CS::Bt2100Pq, CS::Bt2100Hlg] {
+        assert_eq!(
+            resolve_compact_wide_color(true, true, F::Rgba16Float, A::Opaque, other_cs),
+            None,
+            "non-extended-sRGB space {other_cs:?} must stay Rgba16Float"
+        );
+    }
+    assert_eq!(CF::Bgr10Xr.bytes_per_pixel(), 4);
+    assert_eq!(CF::Bgr10XrSrgb.bytes_per_pixel(), 4);
+    assert_eq!(CF::Bgr10Xr.metal_raw_value(), 554);
+    assert_eq!(CF::Bgr10XrSrgb.metal_raw_value(), 555);
 }

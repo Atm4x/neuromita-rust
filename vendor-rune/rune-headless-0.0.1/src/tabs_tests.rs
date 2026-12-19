@@ -1,0 +1,320 @@
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Orientation, Runtime, col, el, row, text};
+
+use super::{TabActivation, TabItem, Tabs};
+
+fn settle<S: 'static>(rt: &mut Runtime<S>) {
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+}
+
+fn press_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
+    rt.key(KeyEvent {
+        key,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
+    if v["key"] == key {
+        return Some(v);
+    }
+    v["children"]
+        .as_array()?
+        .iter()
+        .find_map(|c| find_a11y(c, key))
+}
+
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
+    node["states"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|s| s == state))
+}
+
+fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.focused)
+        .and_then(|e| e.key)
+}
+
+#[test]
+fn headless_tabs_vertical_cross_axis_and_wrap_false() {
+    #[derive(Default)]
+    struct App {
+        selected: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        Tabs::new("v")
+            .label("Sections")
+            .orientation(Orientation::Vertical)
+            .wrap(false)
+            .selected(s.selected)
+            .tab(TabItem::new("one", "One").panel(el().size(80.0, 24.0)))
+            .tab(
+                TabItem::new("two", "Two")
+                    .disabled(true)
+                    .panel(el().size(80.0, 24.0)),
+            )
+            .tab(TabItem::new("three", "Three").panel(el().size(80.0, 24.0)))
+            .render_tab(|st| row().size(64.0, 24.0).child(text(st.label)))
+            .on_select(|s: &mut App, i, _| s.selected = i)
+            .build()
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (240.0, 140.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        find_a11y(&tree, "v-tablist").unwrap()["orientation"],
+        "vertical"
+    );
+
+    rt.update(|_, tx| tx.focus("v-tab-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    press_key(&mut rt, Key::Left);
+    assert_eq!(
+        rt.state.selected, 0,
+        "cross-axis arrows ignore vertical tablist"
+    );
+    assert_eq!(focused_key(&rt).as_deref(), Some("v-tab-0"));
+
+    press_key(&mut rt, Key::Down);
+    assert_eq!(rt.state.selected, 2, "Down skips disabled tab");
+    press_key(&mut rt, Key::Down);
+    assert_eq!(
+        rt.state.selected, 2,
+        "wrap(false) clamps at last enabled tab"
+    );
+    press_key(&mut rt, Key::Home);
+    assert_eq!(rt.state.selected, 0);
+    press_key(&mut rt, Key::End);
+    assert_eq!(rt.state.selected, 2);
+}
+
+#[test]
+fn headless_tabs_manual_activation_space_enter_and_cross_axis() {
+    #[derive(Default)]
+    struct App {
+        selected: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        Tabs::new("m")
+            .label("Manual tabs")
+            .activation(TabActivation::Manual)
+            .selected(s.selected)
+            .tab(TabItem::new("a", "Alpha").panel(el().size(80.0, 24.0)))
+            .tab(
+                TabItem::new("b", "Beta")
+                    .disabled(true)
+                    .panel(el().size(80.0, 24.0)),
+            )
+            .tab(TabItem::new("c", "Gamma").panel(el().size(80.0, 24.0)))
+            .render_tab(|st| row().size(64.0, 24.0).child(text(st.label)))
+            .on_select(|s: &mut App, i, _| s.selected = i)
+            .build()
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (260.0, 120.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    rt.update(|_, tx| tx.focus("m-tab-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("m-tab-2"));
+    assert_eq!(
+        rt.state.selected, 0,
+        "manual arrow moves focus without selecting"
+    );
+
+    press_key(&mut rt, Key::Down);
+    press_key(&mut rt, Key::Up);
+    assert_eq!(focused_key(&rt).as_deref(), Some("m-tab-2"));
+    assert_eq!(
+        rt.state.selected, 0,
+        "cross-axis arrows must not activate in manual mode"
+    );
+
+    press_key(&mut rt, Key::Text(" ".into()));
+    assert_eq!(
+        rt.state.selected, 2,
+        "Space activates focused tab in manual mode"
+    );
+
+    press_key(&mut rt, Key::Home);
+    assert_eq!(focused_key(&rt).as_deref(), Some("m-tab-0"));
+    assert_eq!(rt.state.selected, 2);
+
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(
+        rt.state.selected, 0,
+        "Enter activates focused tab in manual mode"
+    );
+}
+
+#[test]
+fn headless_tabs_selected_opt_none_and_explicit_trigger_keys() {
+    #[derive(Default)]
+    struct App {
+        selected: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let (custom_list, custom_panel) = Tabs::new("custom")
+            .label("Custom keyed")
+            .selected(s.selected)
+            .tab(
+                TabItem::new("a", "")
+                    .trigger(row().key("custom-a").label("Alpha Tab").size(64.0, 24.0))
+                    .panel(col().size(100.0, 24.0).child(text("Alpha body"))),
+            )
+            .tab(
+                TabItem::new("b", "")
+                    .trigger(row().key("custom-b").label("Beta Tab").size(64.0, 24.0))
+                    .panel(col().size(100.0, 24.0).child(text("Beta body"))),
+            )
+            .on_select(|s: &mut App, i, _| s.selected = i)
+            .build_parts();
+
+        let empty_sel = Tabs::new("opt")
+            .label("Unselected")
+            .selected_opt(None)
+            .tab(TabItem::new("x", "One").trigger(row().size(50.0, 24.0)))
+            .tab(TabItem::new("y", "Two").trigger(row().size(50.0, 24.0)))
+            .build_tablist();
+
+        let mut body = col().gap(8.0).child(custom_list);
+        if let Some(p) = custom_panel {
+            body = body.child(p);
+        }
+        body.child(empty_sel)
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (260.0, 140.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    let tab_a = find_a11y(&tree, "custom-a").expect("explicit trigger key preserved");
+    assert_eq!(tab_a["controls"], rune::rune_json::json!(["custom-panel-0"]));
+    let panel_0 = find_a11y(&tree, "custom-panel-0").expect("active tabpanel");
+    assert_eq!(panel_0["role"], "tab-panel");
+    assert_eq!(
+        panel_0["name"], "Alpha Tab",
+        "tabpanel name resolved via labelled_by custom key"
+    );
+
+    for i in 0..2 {
+        let t = find_a11y(&tree, &format!("opt-tab-{i}")).expect("unselected tab");
+        assert!(!has_state(t, "selected"));
+        assert!(
+            t["controls"].is_null(),
+            "build_tablist omits default dangling controls"
+        );
+    }
+
+    rt.update(|_, tx| tx.focus("custom-a", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("custom-b"));
+    assert_eq!(rt.state.selected, 1);
+    let tree2 = rt.accessibility_json();
+    assert_eq!(
+        find_a11y(&tree2, "custom-panel-1").unwrap()["name"],
+        "Beta Tab"
+    );
+}
+
+#[test]
+fn tabs_aria_disabled_lands_without_selecting_and_manual_no_focus_follows() {
+    #[derive(Default)]
+    struct App {
+        selected: usize,
+        manual_picks: Vec<usize>,
+        default_hits: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let auto = Tabs::new("ad")
+            .label("Auto")
+            .selected(s.selected)
+            .tab(TabItem::new("a", "A"))
+            .tab(TabItem::new("b", "B").aria_disabled(true))
+            .tab(TabItem::new("c", "C"))
+            .render_tab(|st| {
+                let tag = if st.aria_disabled { "aria-off" } else { st.label };
+                row().size(48.0, 24.0).child(text(tag).a11y_hidden())
+            })
+            .on_select(|s: &mut App, i, _| s.selected = i)
+            .build_tablist();
+
+        // Manual tablist without group on_select (per-item on_press, as styled SegmentedControl uses):
+        // prepare_tablist/build_inner applies no_focus_follows() so arrows move without auto-pressing.
+        let manual = Tabs::new("man")
+            .label("Manual")
+            .activation(TabActivation::Manual)
+            .selected(0)
+            .tab(
+                TabItem::new("m0", "M0")
+                    .trigger(row().size(48.0, 24.0).on_press(|s: &mut App| s.manual_picks.push(0))),
+            )
+            .tab(
+                TabItem::new("m1", "M1")
+                    .trigger(row().size(48.0, 24.0).on_press(|s: &mut App| s.manual_picks.push(1))),
+            )
+            .tab(
+                TabItem::new("m2", "M2")
+                    .aria_disabled(true)
+                    .trigger(row().size(48.0, 24.0).on_press(|s: &mut App| s.manual_picks.push(2))),
+            )
+            .build_tablist();
+
+        col()
+            .gap(8.0)
+            .child(
+                el().key("def-btn")
+                    .role("button")
+                    .size(40.0, 20.0)
+                    .default_button()
+                    .on_press(|s: &mut App| s.default_hits += 1),
+            )
+            .child(auto)
+            .child(manual)
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (240.0, 120.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    assert!(has_state(find_a11y(&tree, "ad-tab-1").unwrap(), "disabled"));
+
+    rt.update(|_, tx| tx.focus("ad-tab-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("ad-tab-1"));
+    assert_eq!(rt.state.selected, 0, "aria_disabled tab does not auto-select");
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected, 0, "aria_disabled tab suppresses Enter");
+    assert_eq!(rt.state.default_hits, 0, "Enter on aria_disabled tab must not fall through to default_button");
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("ad-tab-2"));
+    assert_eq!(rt.state.selected, 2);
+
+    rt.update(|_, tx| tx.focus("man-tab-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("man-tab-1"));
+    assert!(rt.state.manual_picks.is_empty(), "manual tablist suppresses focus_follows auto-press");
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.manual_picks, vec![1]);
+    // Without group-level on_select, Enter on aria_disabled tab consumes activation and blocks default_button.
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("man-tab-2"));
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.manual_picks, vec![1]);
+    assert_eq!(rt.state.default_hits, 0, "Enter on aria_disabled tab without group on_select must not fire default_button");
+}

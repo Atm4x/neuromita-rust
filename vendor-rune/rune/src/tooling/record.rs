@@ -21,16 +21,38 @@ pub(crate) use pixel::{
 };
 #[cfg(test)]
 pub(crate) use pixel::{
-    decode_readback_to_rgba64le, expand_2_to_16, expand_8_to_16, expand_10_to_16, u16_to_u8,
-    unpack_rgb10a2_to_rgba64le,
+    decode_readback_to_rgba64le, expand_2_to_16, expand_8_to_16, expand_10_to_16, hdr_png_cicp,
+    u16_to_u8, unpack_rgb10a2_to_rgba64le,
 };
-pub(crate) use video::{
-    Container, ProResProfile, VideoCodec, VideoConfig, ffmpeg_args, ffmpeg_args_with,
-    parse_bitrate, parse_crf, parse_prores_profile, parse_video_codec,
-};
+pub(crate) use video::{Container, VideoConfig, ffmpeg_args, ffmpeg_args_with};
+#[cfg(test)]
+pub(crate) use video::{ProResProfile, VideoCodec};
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+pub(crate) use video::{parse_bitrate, parse_crf, parse_prores_profile, parse_video_codec};
 
 /// Readbacks and uncaptured frames in flight: rendering frame n + 1 and n + 2 overlaps frame n.
 pub(crate) const DEPTH: usize = 3;
+
+/// `path`: `e`, for a directory or PNG frame that failed; outlined off the frame writers.
+#[cold]
+#[inline(never)]
+fn path_err(path: &Path, e: &dyn std::fmt::Display) -> String {
+    format!("{}: {e}", path.display())
+}
+
+/// An ffmpeg failure message, outlined off the video writer's frame loop.
+#[cold]
+#[inline(never)]
+fn ffmpeg_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
+/// A device poll failed while a readback was waited on; outlined off the per-frame readback loop.
+#[cold]
+#[inline(never)]
+fn readback_poll_err(error: &dyn std::fmt::Display) -> String {
+    format!("{error} while a frame was read back; no image was written")
+}
 
 /// Bounds GPU submissions in flight for headless frames that don't read pixels back.
 ///
@@ -38,7 +60,7 @@ pub(crate) const DEPTH: usize = 3;
 /// slower GPU retires frames, leaving command allocators and driver submission buffers unrecycled.
 /// Waiting on the oldest submission once `depth` frames are in flight keeps the GPU pipelined with
 /// bounded memory.
-pub(crate) struct InFlight<T = wgpu::SubmissionIndex> {
+pub(crate) struct InFlight<T = rune_gpu::SubmissionIndex> {
     pending: VecDeque<T>,
     depth: usize,
 }
@@ -65,13 +87,13 @@ impl<T> InFlight<T> {
     }
 }
 
-impl InFlight<wgpu::SubmissionIndex> {
+impl InFlight<rune_gpu::SubmissionIndex> {
     /// Waits on the oldest submission(s) until fewer than `depth` frames remain in flight.
-    pub(crate) fn pace(&mut self, device: &wgpu::Device) {
+    pub(crate) fn pace(&mut self, device: &rune_gpu::Device) {
         self.pace_with(|oldest| {
             rune_gpu::health::poll(
                 device,
-                wgpu::PollType::Wait { submission_index: Some(oldest), timeout: None },
+                rune_gpu::PollType::Wait { submission_index: Some(oldest), timeout: None },
             ).ok();
         });
     }
@@ -86,22 +108,22 @@ struct Slot {
 pub(crate) struct Readback<T> {
     slots: Vec<Slot>,
     next: usize,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     premultiplied: bool,
     /// Copied frames, oldest first: slot, tag, and whether `map_async` was called.
     pending: VecDeque<(usize, T, bool)>,
 }
 
 impl<T> Readback<T> {
-    pub(crate) fn new(device: &wgpu::Device, target: &Offscreen, depth: usize) -> Self {
+    pub(crate) fn new(device: &rune_gpu::Device, target: &Offscreen, depth: usize) -> Self {
         Self::with_format(device, target.width, target.height, target.format(), true, depth)
     }
 
     pub(crate) fn with_format(
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         width: u32,
         height: u32,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         premultiplied: bool,
         depth: usize,
     ) -> Self {
@@ -114,7 +136,7 @@ impl<T> Readback<T> {
     }
 
     #[inline]
-    pub(crate) fn format(&self) -> wgpu::TextureFormat {
+    pub(crate) fn format(&self) -> rune_gpu::TextureFormat {
         self.format
     }
 
@@ -126,11 +148,11 @@ impl<T> Readback<T> {
     /// Frames that must finish before the next `copy` has a free buffer (waits for the oldest
     /// when every buffer is in flight).
     #[cfg(test)]
-    pub(crate) fn make_room(&mut self, device: &wgpu::Device) -> Vec<(T, Vec<u8>)> {
+    pub(crate) fn make_room(&mut self, device: &rune_gpu::Device) -> Vec<(T, Vec<u8>)> {
         self.try_make_room(device).unwrap_or_else(|e| crate::tooling::args::die(&e))
     }
 
-    pub(crate) fn try_make_room(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
+    pub(crate) fn try_make_room(&mut self, device: &rune_gpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
         let mut done = Vec::new();
         if self.pending.len() >= self.slots.len()
             && let Some(frame) = self.try_pop(device, true)?
@@ -142,7 +164,7 @@ impl<T> Readback<T> {
 
     /// Same as [`try_make_room`](Self::try_make_room), returning raw tightly packed texture bytes
     /// in `self.format` without down-converting to 8-bit sRGB RGBA.
-    pub(crate) fn try_make_room_raw(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
+    pub(crate) fn try_make_room_raw(&mut self, device: &rune_gpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
         let mut done = Vec::new();
         if self.pending.len() >= self.slots.len()
             && let Some(frame) = self.try_pop_raw(device, true)?
@@ -154,12 +176,12 @@ impl<T> Readback<T> {
 
     /// Records a copy of `target` into the next free buffer. Call `submitted` after the encoder
     /// is submitted.
-    pub(crate) fn copy(&mut self, encoder: &mut wgpu::CommandEncoder, target: &Offscreen, tag: T) {
+    pub(crate) fn copy(&mut self, encoder: &mut rune_gpu::CommandEncoder, target: &Offscreen, tag: T) {
         self.copy_texture(encoder, target.texture(), tag);
     }
 
     /// Records a copy of `texture` into the next free buffer. Call `submitted` after submitting.
-    pub(crate) fn copy_texture(&mut self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture, tag: T) {
+    pub(crate) fn copy_texture(&mut self, encoder: &mut rune_gpu::CommandEncoder, texture: &rune_gpu::Texture, tag: T) {
         assert!(self.pending.len() < self.slots.len(), "Readback::make_room first");
         let slot = self.next;
         self.next = (self.next + 1) % self.slots.len();
@@ -173,7 +195,7 @@ impl<T> Readback<T> {
             let ready = self.slots[*slot].ready.clone();
             ready.store(false, Ordering::Release);
             // A lost device's map fails: the frame stays unready and `pop`'s wait says why.
-            self.slots[*slot].readback.buffer().slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            self.slots[*slot].readback.buffer().slice(..).map_async(rune_gpu::MapMode::Read, move |r| {
                 if r.is_ok() { ready.store(true, Ordering::Release); }
             });
             *mapping = true;
@@ -182,20 +204,20 @@ impl<T> Readback<T> {
 
     /// Finished frames in submission order, without waiting.
     #[cfg(test)]
-    pub(crate) fn ready(&mut self, device: &wgpu::Device) -> Vec<(T, Vec<u8>)> {
+    pub(crate) fn ready(&mut self, device: &rune_gpu::Device) -> Vec<(T, Vec<u8>)> {
         self.try_ready(device).unwrap_or_else(|e| crate::tooling::args::die(&e))
     }
 
-    pub(crate) fn try_ready(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
-        rune_gpu::health::poll(device, wgpu::PollType::Poll).ok();
+    pub(crate) fn try_ready(&mut self, device: &rune_gpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
+        rune_gpu::health::poll(device, rune_gpu::PollType::Poll).ok();
         let mut done = Vec::new();
         while let Some(frame) = self.try_pop(device, false)? { done.push(frame); }
         Ok(done)
     }
 
     /// Finished frames in submission order as raw texture bytes, without waiting.
-    pub(crate) fn try_ready_raw(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
-        rune_gpu::health::poll(device, wgpu::PollType::Poll).ok();
+    pub(crate) fn try_ready_raw(&mut self, device: &rune_gpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
+        rune_gpu::health::poll(device, rune_gpu::PollType::Poll).ok();
         let mut done = Vec::new();
         while let Some(frame) = self.try_pop_raw(device, false)? { done.push(frame); }
         Ok(done)
@@ -203,40 +225,40 @@ impl<T> Readback<T> {
 
     /// Waits for every frame in flight.
     #[cfg(test)]
-    pub(crate) fn finish(&mut self, device: &wgpu::Device) -> Vec<(T, Vec<u8>)> {
+    pub(crate) fn finish(&mut self, device: &rune_gpu::Device) -> Vec<(T, Vec<u8>)> {
         self.try_finish(device).unwrap_or_else(|e| crate::tooling::args::die(&e))
     }
 
-    pub(crate) fn try_finish(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
+    pub(crate) fn try_finish(&mut self, device: &rune_gpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
         let mut done = Vec::new();
         while let Some(frame) = self.try_pop(device, true)? { done.push(frame); }
         Ok(done)
     }
 
     /// Waits for every frame in flight and returns raw texture bytes in `self.format`.
-    pub(crate) fn try_finish_raw(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
+    pub(crate) fn try_finish_raw(&mut self, device: &rune_gpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
         let mut done = Vec::new();
         while let Some(frame) = self.try_pop_raw(device, true)? { done.push(frame); }
         Ok(done)
     }
 
-    fn try_pop(&mut self, device: &wgpu::Device, wait: bool) -> Result<Option<(T, Vec<u8>)>, String> {
+    fn try_pop(&mut self, device: &rune_gpu::Device, wait: bool) -> Result<Option<(T, Vec<u8>)>, String> {
         let Some((tag, raw)) = self.try_pop_raw(device, wait)? else { return Ok(None) };
         let pixels = decode_readback_to_srgb_rgba8(raw, self.format, self.premultiplied);
         Ok(Some((tag, pixels)))
     }
 
-    fn try_pop_raw(&mut self, device: &wgpu::Device, wait: bool) -> Result<Option<(T, Vec<u8>)>, String> {
+    fn try_pop_raw(&mut self, device: &rune_gpu::Device, wait: bool) -> Result<Option<(T, Vec<u8>)>, String> {
         let Some(&(slot, _, mapping)) = self.pending.front() else { return Ok(None) };
         assert!(mapping, "Readback::submitted after submitting the copy");
         let ready = &self.slots[slot].ready;
         if !ready.load(Ordering::Acquire) {
             if !wait { return Ok(None); }
             while !ready.load(Ordering::Acquire) {
-                match rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()) {
-                    Err(error) => return Err(format!("{error} while a frame was read back; no image was written")),
+                match rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()) {
+                    Err(error) => return Err(readback_poll_err(&error)),
                     // Nothing left to wait for, and the map failed.
-                    Ok(wgpu::PollStatus::QueueEmpty) if !ready.load(Ordering::Acquire) => {
+                    Ok(rune_gpu::PollStatus::QueueEmpty) if !ready.load(Ordering::Acquire) => {
                         return Err("a frame's readback failed; no image was written".into());
                     }
                     Ok(_) => {}
@@ -270,7 +292,7 @@ enum SinkMsg {
 
 enum PngDepth {
     Eight,
-    Sixteen { is_hdr: bool },
+    Sixteen { color: crate::image::ColorInfo },
 }
 
 struct PngJob {
@@ -319,13 +341,13 @@ impl Writer {
     pub(crate) fn video(&mut self, path: &Path, fps: f64, config: &VideoConfig) -> Result<(), String> {
         let args = ffmpeg_args_with(path, self.size, fps, config)?;
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir).map_err(|e| path_err(dir, &e))?;
         }
         let child = std::process::Command::new("ffmpeg").args(&args)
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null())
             .spawn().map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => "--video needs ffmpeg on PATH (macOS: brew install ffmpeg; Debian/Ubuntu: apt install ffmpeg)".to_owned(),
-                _ => format!("ffmpeg: {e}"),
+                _ => ffmpeg_err(format_args!("ffmpeg: {e}")),
             })?;
         self.video_high_depth = config.pipes_high_depth();
         self.encode(child, path)
@@ -345,11 +367,11 @@ impl Writer {
                 }
             }
             drop(stdin);
-            let status = child.0.wait().map_err(|e| format!("ffmpeg: {e}"))?;
+            let status = child.0.wait().map_err(|e| ffmpeg_err(format_args!("ffmpeg: {e}")))?;
             match (status.success(), failed) {
                 (true, None) => Ok(()),
-                (_, Some(e)) => Err(format!("ffmpeg stopped reading frames ({e}; {status}); see its message above")),
-                (false, None) => Err(format!("ffmpeg failed writing {} ({status})", out.display())),
+                (_, Some(e)) => Err(ffmpeg_err(format_args!("ffmpeg stopped reading frames ({e}; {status}); see its message above"))),
+                (false, None) => Err(ffmpeg_err(format_args!("ffmpeg failed writing {} ({status})", out.display()))),
             }
         }).map_err(|e| e.to_string())?;
         self.video = Some((tx, thread, path.to_owned()));
@@ -404,8 +426,13 @@ impl Writer {
     }
 
     /// Encodes `pixels` (`rgba64le`) as a 16-bit RGBA PNG at `path` on a worker thread.
-    pub(crate) fn png16(&mut self, path: PathBuf, pixels: Vec<u8>, is_hdr: bool) -> Result<(), String> {
-        self.enqueue_png(path, pixels, PngDepth::Sixteen { is_hdr })
+    pub(crate) fn png16(
+        &mut self,
+        path: PathBuf,
+        pixels: Vec<u8>,
+        color: crate::image::ColorInfo,
+    ) -> Result<(), String> {
+        self.enqueue_png(path, pixels, PngDepth::Sixteen { color })
     }
 
     fn enqueue_png(&mut self, path: PathBuf, pixels: Vec<u8>, depth: PngDepth) -> Result<(), String> {
@@ -422,9 +449,9 @@ impl Writer {
                         let Ok(PngJob { path, size, pixels, depth }) = job else { return Ok(()) };
                         let res = match depth {
                             PngDepth::Eight => crate::render::write_png(&path, size.0, size.1, &pixels),
-                            PngDepth::Sixteen { is_hdr } => write_png_rgba16le(&path, size.0, size.1, &pixels, is_hdr),
+                            PngDepth::Sixteen { color } => write_png_rgba16le(&path, size.0, size.1, &pixels, color),
                         };
-                        res.map_err(|e| format!("{}: {e}", path.display()))?;
+                        res.map_err(|e| path_err(&path, &e))?;
                     }
                 })
             }).collect();

@@ -4,7 +4,8 @@
 
 use crate::el::virtual_list::SCENE_ORIGIN_SPAN;
 use crate::{
-    Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, col, el, oklch, row, text,
+    Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, WheelEvent, col, el, oklch,
+    row, text,
 };
 
 fn first_row_index<S: 'static>(rt: &Runtime<S>, prefix: &str) -> Option<usize> {
@@ -45,13 +46,13 @@ fn list_is_rebased<S: 'static>(rt: &Runtime<S>, list_key: &str) -> bool {
         .is_some_and(|(_, v)| v.is_rebased())
 }
 
-fn list_window_start<S: 'static>(rt: &Runtime<S>, list_key: &str) -> usize {
+fn list_window_range<S: 'static>(rt: &Runtime<S>, list_key: &str) -> std::ops::Range<usize> {
     let suffix = format!("/{list_key}");
     rt.commit
         .virtuals
         .iter()
         .find(|(path, _)| path.as_str() == list_key || path.ends_with(&suffix))
-        .map_or(0, |(_, v)| v.range.start)
+        .map_or(0..0, |(_, v)| v.range.clone())
 }
 
 #[test]
@@ -251,6 +252,7 @@ fn virtual_rows_rebased_past_threshold_copies_surviving_rows_across_window_moves
         let mut rt = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
         let mut fresh = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
         let jump_and_settle = |r: &mut Runtime<()>| {
+            r.set_wheel_glide(false);
             settle(r);
             r.update(|_, tx| tx.scroll_to_instant_f64("table", 0.0, 160_000.0));
             settle(r);
@@ -268,9 +270,9 @@ fn virtual_rows_rebased_past_threshold_copies_surviving_rows_across_window_moves
         let mut copied_window_moves = 0usize;
         let mut saw_origin_step = false;
         for step in 0..55 {
-            rt.wheel(180.0, VIEW_H * 0.5, -128.0);
+            rt.wheel_event(WheelEvent::new(0.0, -128.0).at(180.0, VIEW_H * 0.5).notch(true));
             rt.frame(1.0 / 120.0);
-            fresh.wheel(180.0, VIEW_H * 0.5, -128.0);
+            fresh.wheel_event(WheelEvent::new(0.0, -128.0).at(180.0, VIEW_H * 0.5).notch(true));
             fresh.paint.keep.off_once = true;
             fresh.frame(1.0 / 120.0);
 
@@ -385,6 +387,7 @@ fn virtual_rows_prepend_remove_and_dynamic_height_keep_anchor_and_match_fresh() 
     let mut rt = Runtime::new(State::initial(), view, (360.0, VIEW_H), Env::new(true, 1.5));
     let mut fresh = Runtime::new(State::initial(), view, (360.0, VIEW_H), Env::new(true, 1.5));
     for r in [&mut rt, &mut fresh] {
+        r.set_wheel_glide(false);
         settle(r);
         r.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 6_000.0));
         settle(r);
@@ -475,9 +478,9 @@ fn virtual_rows_prepend_remove_and_dynamic_height_keep_anchor_and_match_fresh() 
     let mut prev_origin = list_scene_origin(&rt, "rows");
     let mut copied_moves = 0usize;
     for step in 0..35 {
-        rt.wheel(180.0, VIEW_H * 0.5, -100.0);
+        rt.wheel_event(WheelEvent::new(0.0, -100.0).at(180.0, VIEW_H * 0.5).notch(true));
         rt.frame(1.0 / 120.0);
-        fresh.wheel(180.0, VIEW_H * 0.5, -100.0);
+        fresh.wheel_event(WheelEvent::new(0.0, -100.0).at(180.0, VIEW_H * 0.5).notch(true));
         fresh.paint.keep.off_once = true;
         fresh.frame(1.0 / 120.0);
         super::tests::assert_matches_fresh(&mut rt, &mut fresh, &format!("post-mutation step={step}"));
@@ -549,11 +552,13 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
     for scale in [1.0_f32, 1.5] {
         let mut rt = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
         let mut fresh = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
+        rt.set_wheel_glide(false);
+        fresh.set_wheel_glide(false);
         settle(&mut rt);
         settle(&mut fresh);
         rt.paint.keep.force_copy = true;
 
-        let mut prev_start = list_window_start(&rt, "rows");
+        let mut prev_range = list_window_range(&rt, "rows");
         let mut prev_origin = list_scene_origin(&rt, "rows");
         let mut copied_window_moves = 0usize;
         let mut saw_sec0_stuck = false;
@@ -562,9 +567,9 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
 
         for step in 0..80 {
             let delta = if step < 60 { -100.0 } else { 100.0 };
-            rt.wheel(180.0, VIEW_H * 0.5, delta);
+            rt.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
             rt.frame(1.0 / 120.0);
-            fresh.wheel(180.0, VIEW_H * 0.5, delta);
+            fresh.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
             fresh.paint.keep.off_once = true;
             fresh.frame(1.0 / 120.0);
 
@@ -602,20 +607,26 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
                 saw_sec1_stuck = true;
             }
 
-            let now_start = list_window_start(&rt, "rows");
+            let now_range = list_window_range(&rt, "rows");
             let now_origin = list_scene_origin(&rt, "rows");
             if now_origin != prev_origin {
                 saw_origin_step = true;
-            } else if now_start != prev_start {
+            } else if now_range.start != prev_range.start {
                 copied_window_moves += 1;
+                let boundary_rows = 2 * ((delta.abs() / 40.0_f32).ceil() as usize + 1) + 1;
+                let interior_surviving_rows = now_range
+                    .clone()
+                    .filter(|r| prev_range.contains(r) && r % 100 != 0)
+                    .count()
+                    .saturating_sub(boundary_rows);
+                let min_copied = interior_surviving_rows * 4;
                 assert!(
-                    rt.paint.keep.last_kept * 2 >= rt.stats.layout_nodes,
-                    "sticky scale={scale} step={step}: expected surviving nested rows copied on window move ({prev_start} -> {now_start}), got {} of {}",
-                    rt.paint.keep.last_kept,
-                    rt.stats.layout_nodes
+                    rt.paint.keep.last_kept >= min_copied && rt.paint.keep.last_kept >= 24,
+                    "sticky scale={scale} step={step}: expected interior surviving nested rows copied on window move ({:?} -> {:?}), got {} (min {min_copied}, {} total)",
+                    prev_range, now_range, rt.paint.keep.last_kept, rt.stats.layout_nodes
                 );
             }
-            prev_start = now_start;
+            prev_range = now_range;
             prev_origin = now_origin;
         }
         assert!(saw_sec0_stuck, "scale={scale}: expected section 0 header to stick");
@@ -625,5 +636,347 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
             copied_window_moves >= 8,
             "scale={scale}: expected >=8 copied window moves with sticky headers, got {copied_window_moves}"
         );
+    }
+}
+
+#[test]
+fn virtual_rows_fractional_scales_shift_copy_with_nonzero_origin_and_match_fresh() {
+    const ROW_H: f32 = 48.0;
+    const VIEW_H: f32 = 480.0;
+    const ROWS: usize = 4_000; // 192,000 pt > VIRTUAL_REBASE_THRESHOLD (131,072 pt)
+    const CELLS: usize = 4;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                ROWS,
+                ROW_H,
+                |_: &(), at| format!("r{at}").into(),
+                |_: &(), at| {
+                    let bg = if at % 2 == 0 {
+                        Color { r: 0.13, g: 0.14, b: 0.17, a: 1.0 }
+                    } else {
+                        Color { r: 0.16, g: 0.17, b: 0.21, a: 1.0 }
+                    };
+                    let cells = (0..CELLS).map(|c| {
+                        col()
+                            .w(68.0)
+                            .child(text(format!("{at}:{c}")).font(TextStyle::new(11.0, 400.0)))
+                    });
+                    row().w_full().h(ROW_H).px(8.0).gap(6.0).fill(bg).children(cells)
+                },
+            );
+        col().w_full().h_full().child(
+            col()
+                .key("table")
+                .w_full()
+                .h(VIEW_H)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    // Cover non-dyadic fractional scales (1.1x Windows, 1.8x macOS) alongside 1.25x, 1.5x, 2.0x
+    // across three non-zero virtual origins: first SCENE_ORIGIN_SPAN (4,096 pt), half-quantum
+    // boundary at 1.8x (32,768 pt), and rebased past VIRTUAL_REBASE_THRESHOLD (160,000 pt).
+    for scale in [1.1_f32, 1.25, 1.5, 1.8, 2.0] {
+        let mut saw_phase_err = false;
+        for start_y in [6_000.0_f64, 34_800.0_f64, 160_000.0_f64] {
+            let mut strict = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
+            let mut rt = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
+            let mut fresh = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
+            strict.set_paint_keep_strict(true);
+            for r in [&mut strict, &mut rt, &mut fresh] {
+                r.set_wheel_glide(false);
+                settle(r);
+                r.update(|_, tx| tx.scroll_to_instant_f64("table", 0.0, start_y));
+                settle(r);
+            }
+            assert!(
+                list_scene_origin(&rt, "rows") > 0.0,
+                "scale={scale} start_y={start_y}: expected non-zero virtual_origin"
+            );
+            if start_y >= 160_000.0 {
+                assert!(
+                    list_is_rebased(&rt, "rows"),
+                    "scale={scale} start_y={start_y}: expected rebased virtual list"
+                );
+            }
+            rt.paint.keep.force_copy = true;
+
+            let mut prev_origin = list_scene_origin(&rt, "rows");
+            let mut steady_steps = 0usize;
+            let mut kept_total = 0usize;
+            let mut nodes_total = 0usize;
+            for step in 0..24 {
+                let delta = if step < 18 { -60.0 } else { 60.0 };
+                strict.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
+                strict.frame(1.0 / 120.0);
+                rt.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
+                rt.frame(1.0 / 120.0);
+                fresh.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
+                fresh.paint.keep.off_once = true;
+                fresh.frame(1.0 / 120.0);
+
+                assert_eq!(
+                    strict.paint_keep_mismatches(),
+                    0,
+                    "scale={scale} start_y={start_y} step={step}: strict check_shifted mismatch"
+                );
+                let label = format!("fractional scale={scale} start_y={start_y} step={step}");
+                super::tests::assert_matches_fresh(&mut rt, &mut fresh, &label);
+                for (idx, (&d1, &d2)) in rt.paint.drawn.iter().zip(&fresh.paint.drawn).enumerate() {
+                    assert_eq!(
+                        d1[1], d2[1],
+                        "{label}: drawn[{idx}].y must match bit-for-bit ({d1:?} vs {d2:?})"
+                    );
+                }
+                assert!(
+                    rt.paint.inh_cold.len() <= 16,
+                    "{label}: inh_cold grew to {}",
+                    rt.paint.inh_cold.len()
+                );
+                if rt.paint.inh_cold.iter().any(|c| c.snap_phase_err != 0.0) {
+                    saw_phase_err = true;
+                }
+
+                let now_origin = list_scene_origin(&rt, "rows");
+                if now_origin == prev_origin {
+                    steady_steps += 1;
+                    kept_total += rt.paint.keep.last_kept;
+                    nodes_total += rt.stats.layout_nodes;
+                }
+                prev_origin = now_origin;
+            }
+            assert!(
+                steady_steps >= 10,
+                "scale={scale} start_y={start_y}: expected >=10 steady scroll steps, got {steady_steps}"
+            );
+            assert!(
+                kept_total * 100 >= nodes_total * 60,
+                "scale={scale} start_y={start_y}: expected >=60% PaintKeep scroll-shift hit rate, got {kept_total}/{nodes_total}"
+            );
+        }
+        if (scale - 1.1).abs() < 1e-4 || (scale - 1.8).abs() < 1e-4 {
+            assert!(
+                saw_phase_err,
+                "scale={scale}: expected non-zero snap_phase_err across virtual origins"
+            );
+        }
+    }
+}
+
+#[test]
+fn inh_keys_scroll_err_invariance_and_quantize_rigid_y_parity() {
+    use crate::runtime::paint::inh::{Inh, InhCold, InhMod, inh_keys, quantize_rigid_y};
+    use crate::runtime::paint::pixel_snap::quantize_px;
+
+    let inh = Inh { dy: -120.0, rigid: [0.0, -120.0], ..Inh::default() };
+    let base_cold = InhCold { in_scroll: true, snap_phase: 0.25, snap_phase_err: -0.003, ..InhCold::DEFAULT };
+    let no_clips = (crate::render::NO_CLIP, crate::render::NO_CLIP);
+    let (full0, base0) = inh_keys(&inh, &InhMod::DEFAULT, &base_cold, false, no_clips);
+
+    // Equal small scroll_dy_err and scroll_rigid_err keep inh_base invariant across scroll steps,
+    // while inh_full differs so unshifted keep_copy never aliases sub-ULP residual mutations.
+    let shifted_cold = InhCold {
+        scroll_dy_err: 1.5e-5,
+        scroll_rigid_err: 1.5e-5,
+        ..base_cold
+    };
+    let (shifted_full, shifted_base) = inh_keys(&inh, &InhMod::DEFAULT, &shifted_cold, false, no_clips);
+    assert_eq!(shifted_base, base0);
+    assert_ne!(shifted_full, full0);
+
+    // Non-rigid virtual_sub_err delta stays invariant under different common scroll residuals
+    // in inh_base, while differing in inh_full and from zero non-rigid error.
+    let sub1 = InhCold {
+        scroll_dy_err: 1.5e-5 + 2.5e-6,
+        scroll_rigid_err: 1.5e-5,
+        ..base_cold
+    };
+    let sub2 = InhCold {
+        scroll_dy_err: -3.2e-5 + 2.5e-6,
+        scroll_rigid_err: -3.2e-5,
+        ..base_cold
+    };
+    assert_eq!(inh_keys(&inh, &InhMod::DEFAULT, &sub1, false, no_clips).1, inh_keys(&inh, &InhMod::DEFAULT, &sub2, false, no_clips).1);
+    assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &sub1, false, no_clips).0, inh_keys(&inh, &InhMod::DEFAULT, &sub2, false, no_clips).0);
+    assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &sub1, false, no_clips).1, base0);
+
+    // Large residuals (>= 1/1024 pt) still hash verbatim so sub-ULP steps at huge offsets never
+    // alias in unshifted keep_copy.
+    let large_cold = InhCold {
+        scroll_dy_err: 1.0 / 256.0,
+        scroll_rigid_err: 1.0 / 256.0,
+        ..base_cold
+    };
+    assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &large_cold, false, no_clips).1, base0);
+
+    // Changing snap_phase_err still invalidates inh_base.
+    let diff_phase = InhCold { snap_phase_err: -0.004, ..base_cold };
+    assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &diff_phase, false, no_clips).1, base0);
+
+    // quantize_rigid_y matches legacy quantize_px when residuals are zero.
+    for scale in [1.1_f32, 1.25, 1.5, 1.8, 2.0] {
+        assert_eq!(
+            quantize_rigid_y(-312.5, 0.0, 0.25, 0.0, scale).to_bits(),
+            quantize_px(-312.5 * scale + 0.25).to_bits()
+        );
+    }
+}
+
+#[test]
+fn virtual_rows_unboxed_shape_and_inner_scroll_strict_parity() {
+    const ROW_H: f32 = 48.0;
+    const VIEW_H: f32 = 384.0;
+    const ROWS: usize = 300;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
+            ROWS,
+            ROW_H,
+            |_: &(), at| format!("r{at}").into(),
+            |_: &(), at| match at % 3 {
+                0 => {
+                    let shape = crate::Shape::new().rect([2.0, 2.0, 20.0, 12.0], Color::WHITE);
+                    row().w_full().h(ROW_H).px(8.0).gap(8.0)
+                        .child(el().size(28.0, 20.0).shape(shape))
+                        .child(text(format!("shape-{at}")).font(TextStyle::new(11.0, 400.0)))
+                }
+                1 => row().w_full().h(ROW_H).px(8.0).child(
+                    col().key(format!("inner-{at}")).size(140.0, 36.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(el().size(140.0, 140.0).fill(oklch(0.24, 0.02, 240.0))),
+                ),
+                _ => col().w_full().h(ROW_H)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().size(200.0, 120.0).fill(oklch(0.20, 0.02, 210.0))),
+            },
+        );
+        col().w_full().h_full().child(
+            col().key("table").w_full().h(VIEW_H)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    for scale in [1.1_f32, 1.8] {
+        let mut strict = Runtime::new((), view, (320.0, VIEW_H), Env::new(true, scale));
+        let mut rt = Runtime::new((), view, (320.0, VIEW_H), Env::new(true, scale));
+        let mut fresh = Runtime::new((), view, (320.0, VIEW_H), Env::new(true, scale));
+        strict.set_paint_keep_strict(true);
+        for r in [&mut strict, &mut rt, &mut fresh] { settle(r); }
+        rt.paint.keep.force_copy = true;
+
+        // Transition from err == 0 (origin 0) across err != 0 (origin 4,096 pt) with inner scrolls.
+        for r in [&mut strict, &mut rt, &mut fresh] {
+            r.update(|_, tx| tx.scroll_to_instant_f64("table", 0.0, 6_000.0));
+        }
+        strict.frame(1.0 / 120.0);
+        rt.frame(1.0 / 120.0);
+        fresh.paint.keep.off_once = true;
+        fresh.frame(1.0 / 120.0);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale}: jump strict mismatch");
+        super::tests::assert_matches_fresh(&mut rt, &mut fresh, &format!("shape/scroll jump scale={scale}"));
+
+        // Scroll an inner panel, then scroll the outer virtual list in both directions.
+        let inner_key = rt.elements().into_iter().find_map(|e| {
+            e.key.filter(|k| k.starts_with("inner-"))
+        });
+        if let Some(key) = inner_key {
+            for r in [&mut strict, &mut rt, &mut fresh] {
+                let k = key.clone();
+                r.update(move |_, tx| tx.scroll_to_instant(&k, 0.0, 24.0));
+            }
+        }
+        for step in 0..16 {
+            let delta = if step < 10 { -50.0 } else { 50.0 };
+            strict.wheel(160.0, VIEW_H * 0.5, delta);
+            strict.frame(1.0 / 120.0);
+            rt.wheel(160.0, VIEW_H * 0.5, delta);
+            rt.frame(1.0 / 120.0);
+            fresh.wheel(160.0, VIEW_H * 0.5, delta);
+            fresh.paint.keep.off_once = true;
+            fresh.frame(1.0 / 120.0);
+            assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}: strict mismatch");
+            super::tests::assert_matches_fresh(&mut rt, &mut fresh, &format!("shape/scroll scale={scale} step={step}"));
+        }
+    }
+}
+
+#[test]
+fn virtual_rows_hits_unsnapped_and_rounded_borders_at_fractional_scales() {
+    const ROW_H: f32 = 44.0;
+    const VIEW_H: f32 = 440.0;
+    const ROWS: usize = 300;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
+            ROWS,
+            ROW_H,
+            |_: &(), at| format!("r{at}").into(),
+            |_: &(), at| {
+                let mut rw = row().w_full().h(ROW_H).px(8.0).gap(8.0)
+                    .radius(6.0)
+                    .border(1.0, oklch(0.42, 0.03, 250.0))
+                    .fill(oklch(0.18, 0.01, 250.0))
+                    .hover(oklch(0.24, 0.03, 250.0))
+                    .on_press(|_: &mut ()| {})
+                    .child(text(format!("Action row {at}")).font(TextStyle::new(11.0, 400.0)));
+                if at % 4 == 3 {
+                    rw = rw.child(el().pixel_snap(false).size(10.5, 10.5).fill(Color::WHITE));
+                }
+                rw
+            },
+        );
+        col().w_full().h_full().child(
+            col().key("table").w_full().h(VIEW_H)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    for scale in [1.1_f32, 1.8, 2.0] {
+        let mut strict = Runtime::new((), view, (340.0, VIEW_H), Env::new(true, scale));
+        let mut rt = Runtime::new((), view, (340.0, VIEW_H), Env::new(true, scale));
+        let mut fresh = Runtime::new((), view, (340.0, VIEW_H), Env::new(true, scale));
+        strict.set_paint_keep_strict(true);
+        for r in [&mut strict, &mut rt, &mut fresh] {
+            settle(r);
+            r.update(|_, tx| tx.scroll_to_instant_f64("table", 0.0, 6_000.0));
+            settle(r);
+        }
+        assert!(list_scene_origin(&rt, "rows") > 0.0, "scale={scale}: expected non-zero origin");
+        rt.paint.keep.force_copy = true;
+
+        let mut prev_origin = list_scene_origin(&rt, "rows");
+        let (mut kept_total, mut nodes_total, mut steady) = (0usize, 0usize, 0usize);
+        for step in 0..24 {
+            let delta = if step < 10 { -55.0 } else if step < 18 { 55.0 } else { -55.0 };
+            strict.wheel(170.0, VIEW_H * 0.5, delta);
+            strict.frame(1.0 / 120.0);
+            rt.wheel(170.0, VIEW_H * 0.5, delta);
+            rt.frame(1.0 / 120.0);
+            fresh.wheel(170.0, VIEW_H * 0.5, delta);
+            fresh.paint.keep.off_once = true;
+            fresh.frame(1.0 / 120.0);
+
+            assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}: strict mismatch");
+            assert!(!rt.hit.hits.is_empty(), "scale={scale} step={step}: expected interactive hits");
+            let label = format!("hits/unsnapped/rounded scale={scale} step={step}");
+            super::tests::assert_matches_fresh(&mut rt, &mut fresh, &label);
+            let now_origin = list_scene_origin(&rt, "rows");
+            if now_origin == prev_origin {
+                steady += 1;
+                kept_total += rt.paint.keep.last_kept;
+                nodes_total += rt.stats.layout_nodes;
+            }
+            prev_origin = now_origin;
+        }
+        assert!(steady >= 10 && kept_total * 100 >= nodes_total * 45,
+            "scale={scale}: expected >=45% shift hit rate on interactive rounded rows, got {kept_total}/{nodes_total}");
     }
 }

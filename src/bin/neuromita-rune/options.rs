@@ -12,6 +12,8 @@ pub struct Options {
     pub data: Option<PortableDataRoot>,
     pub locale: LocaleId,
     pub catalog: Localizer,
+    pub translations_dir: Option<PathBuf>,
+    pub translations_error: Option<String>,
     pub initial_page: Page,
     pub launcher: Option<neuromita::launcher::LauncherConfig>,
     pub model: Option<String>,
@@ -64,12 +66,6 @@ impl Options {
                     ))
                 }
                 "--model" => model = Some(args.next().ok_or("--model requires an identifier")?),
-                "--voice-preview" | "--asr-preview" => {
-                    return Err(
-                        "The legacy speech preview is not migrated; use the explicit Slint build"
-                            .into(),
-                    );
-                }
                 // Rune owns its tooling arguments, but only in the explicitly isolated mode.
                 "--snap" | "--tree" | "--script" | "--size" | "--scale" | "--scene" | "--at"
                 | "--video" | "--trace" | "--fps" | "--duration" | "--frames" | "--out"
@@ -90,8 +86,8 @@ impl Options {
             );
         }
         let mut catalog = Localizer::bundled(FallbackPolicy::EnglishThenSource)?;
-        if let Some(directory) = translations {
-            catalog.reload_directory(&directory)?;
+        if let Some(directory) = &translations {
+            catalog.reload_directory(directory)?;
         }
         let explicit_language = locale.is_some();
         let (root, launcher) = if preview {
@@ -117,15 +113,41 @@ impl Options {
                 Some(load_config(unity.as_deref(), launcher.as_deref())?),
             )
         };
-        let locale = locale.unwrap_or_else(LocaleId::russian);
+        let use_default_translations = translations.is_none() && !preview;
+        let mut translations_error = None;
+        let translations_dir = match translations {
+            Some(directory) => Some(directory),
+            None => {
+                let directory = root.as_ref().map(|root| root.path().join("translations"));
+                if let Some(path) = &directory {
+                    translations_error = match path.try_exists() {
+                        Ok(true) => catalog
+                            .reload_directory(path)
+                            .err()
+                            .map(|error| error.to_string()),
+                        Ok(false) => None,
+                        Err(error) => Some(format!("{}: {error}", path.display())),
+                    };
+                }
+                directory
+            }
+        };
+        let mut locale = locale.unwrap_or_else(LocaleId::russian);
         if !catalog.contains_locale(&locale) {
-            return Err(format!("Unknown locale: {locale}").into());
+            if use_default_translations && !explicit_language {
+                translations_error.get_or_insert_with(|| locale.to_string());
+                locale = LocaleId::russian();
+            } else {
+                return Err(format!("Unknown locale: {locale}").into());
+            }
         }
         Ok(Self {
             preview,
             data: root,
             locale,
             catalog,
+            translations_dir,
+            translations_error,
             initial_page,
             launcher,
             model,

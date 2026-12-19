@@ -4,14 +4,14 @@
 use super::super::*;
 
 impl<S: 'static> App<S> {
-    /// Draws with `backend` on macOS. Without a call, a Mac app draws with Rune's native Metal
-    /// backend (the `metal-backend` feature, on by default), so `GpuBackend::Wgpu` opts out;
-    /// `GpuBackend::Metal` needs the feature. `RUNE_GPU_BACKEND=wgpu` or `=metal` overrides it
-    /// without a rebuild. It applies to every GPU the process makes from here on, and a
-    /// `prewarm_gpu` already running on the other backend starts over on this one; an app that
-    /// opts out calls `rune::prewarm_gpu_on(GpuBackend::Wgpu)` first in `main` instead of
-    /// `prewarm_gpu()` to avoid the restart. An iOS app, which embeds a `LayerHost` instead,
-    /// calls `rune::prewarm_gpu_on`. Does nothing elsewhere.
+    /// Draws with `backend` on macOS. `default` enables `metal-backend` (Rune's direct native Metal
+    /// backend); `default-features = false` leaves it off so libraries stay backend-neutral, so
+    /// Apple GPU apps must enable `metal-backend`. With `metal-backend` on and without the
+    /// deprecated no-op `wgpu-metal-fallback` alias, macOS and iOS default to `Metal` (there is no
+    /// `wgpu` fallback after retiring `wgpu`, `wgpu-hal`, and `naga`, and selecting
+    /// `GpuBackend::Wgpu` without that alias is rejected). `RUNE_GPU_BACKEND=wgpu|metal` overrides
+    /// it; call `rune::prewarm_gpu_on` before `prewarm_gpu()` or `LayerHost` on iOS to avoid
+    /// restarting prewarm. Does nothing elsewhere.
     pub fn gpu_backend(self, backend: crate::GpuBackend) -> Self {
         crate::render::choose_gpu_backend(backend);
         self
@@ -65,9 +65,37 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn gpu_limits(
         self,
-        modify: impl Fn(&wgpu::Limits, &mut wgpu::Limits) + Send + Sync + 'static,
+        modify: impl Fn(&rune_gpu::Limits, &mut rune_gpu::Limits) + Send + Sync + 'static,
     ) -> Self {
         crate::render::set_gpu_limits(modify);
+        self
+    }
+
+    /// Chooses the GPU adapter from Rune's candidate [`wgpu::AdapterInfo`] list for devices
+    /// created from now on, process-wide (see [`crate::set_gpu_adapter_selector`] and
+    /// [`crate::gpu_adapters`]).
+    ///
+    /// `select(adapters)` is evaluated after `WGPU_ADAPTER_NAME` (preserving user environment
+    /// overrides) and ahead of `WGPU_POWER_PREF` and [`Self::gpu_power_preference`]. Returning
+    /// `None`, an out-of-bounds index, or an index incompatible with the target surface or Wayland
+    /// compositor falls back cleanly to Rune's automatic selection without failing. Restarts
+    /// (macOS) or discards (Windows/Linux) any prewarmed or parked GPU so windows and overlays
+    /// pick their adapter through the new selector. Ignored on `wasm32`.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el, wgpu};
+    ///
+    /// App::new(AppSpec::new("CAD", (640.0, 480.0), || (), |_, _| el()))
+    ///     .gpu_adapter(|adapters| {
+    ///         adapters.iter().position(|info| info.device_type == wgpu::DeviceType::DiscreteGpu)
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn gpu_adapter(
+        self,
+        select: impl Fn(&[rune_gpu::AdapterInfo]) -> Option<usize> + Send + Sync + 'static,
+    ) -> Self {
+        crate::render::set_gpu_adapter_selector(select);
         self
     }
 
@@ -88,7 +116,7 @@ impl<S: 'static> App<S> {
     ///     .gpu_power_preference(wgpu::PowerPreference::HighPerformance)
     ///     .run();
     /// ```
-    pub fn gpu_power_preference(self, preference: wgpu::PowerPreference) -> Self {
+    pub fn gpu_power_preference(self, preference: rune_gpu::PowerPreference) -> Self {
         crate::render::set_gpu_power_preference(preference);
         self
     }
@@ -102,7 +130,7 @@ impl<S: 'static> App<S> {
     /// // SAFETY: Caller accepts wgpu's experimental feature safety contract.
     /// App::new(AppSpec::new("Ray", (640.0, 480.0), || (), |_, _| el())).gpu_experimental_features(unsafe { wgpu::ExperimentalFeatures::enabled() }).run();
     /// ```
-    pub fn gpu_experimental_features(self, features: wgpu::ExperimentalFeatures) -> Self {
+    pub fn gpu_experimental_features(self, features: rune_gpu::ExperimentalFeatures) -> Self {
         crate::render::set_gpu_experimental_features(features);
         self
     }
@@ -132,6 +160,30 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn pipeline_cache(self, enabled: bool) -> Self {
         crate::render::set_pipeline_cache(enabled);
+        self
+    }
+
+    /// Sets or clears the process-wide GPU texture residency budget for images loaded through
+    /// [`crate::ImageCache`] (forwarding to [`crate::ImageCache::set_gpu_budget`]).
+    ///
+    /// Passing `Some(budget)` retains off-screen image textures in global least-recently-used
+    /// order across all caches and windows up to `budget.resident` bytes, demoting older heads to
+    /// purgeable (`MTLPurgeableState.volatile` on Metal) up to `budget.volatile` bytes while
+    /// keeping `<= 64 px` tails resident on shared fixed-size pages. Passing `None` restores
+    /// Rune's default draw-only texture lifetime.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, GpuBudget, el};
+    ///
+    /// App::new(AppSpec::new("Photos", (960.0, 640.0), || (), |_, _| el()))
+    ///     .image_gpu_budget(Some(GpuBudget {
+    ///         resident: 48 * 1024 * 1024,
+    ///         volatile: 96 * 1024 * 1024,
+    ///     }))
+    ///     .run();
+    /// ```
+    pub fn image_gpu_budget(self, budget: Option<crate::GpuBudget>) -> Self {
+        crate::ImageCache::set_gpu_budget(budget);
         self
     }
 }

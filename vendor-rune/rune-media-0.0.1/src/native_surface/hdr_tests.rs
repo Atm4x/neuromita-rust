@@ -1,9 +1,9 @@
 use super::*;
 use super::gpu_tests::{Gpu, draw, pixel};
 use super::hdr::{
-    HLG_PEAK_SCALE, bt2390_eetf_edr, hdr_uniform, hlg_inv_oetf, parse_content_light_level_info,
-    parse_mastering_display_max_nits, resolve_content_peak_nits, sanitize_headroom,
-    sanitize_peak_nits,
+    HLG_PEAK_SCALE, bt2390_eetf_edr, decode_rgb_linear, hdr_uniform, hlg_inv_oetf,
+    parse_content_light_level_info, parse_mastering_display_max_nits, resolve_content_peak_nits,
+    sanitize_headroom, sanitize_peak_nits,
 };
 use super::transfer_tests::{pixel_f16, render_into, render_into_on};
 
@@ -222,8 +222,8 @@ fn pq_and_hlg_gpu_rendering_headroom_and_linear_unclamped_metal() {
 }
 
 fn assert_hdr_gpu_rendering(gpu: &Gpu) {
-    let mut f16_renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
-    let mut sdr_renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut f16_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    let mut sdr_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
     assert_eq!(f16_renderer.edr_headroom(), 1.0);
     f16_renderer.set_edr_headroom(f32::NAN);
     assert_eq!(f16_renderer.edr_headroom(), 1.0);
@@ -237,7 +237,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
     surface.push_bytes(rgba16f_solid(8, 8, [4.5, -0.5, 12.0, 1.0], lin_color), id).unwrap();
     id += 1;
     let px = pixel_f16(
-        &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba16Float),
+        &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
         8,
         4,
         4,
@@ -248,7 +248,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
     surface.push_bytes(rgba16f_solid(8, 8, [4.5, 0.25, -0.5, 1.0], lin_color), id).unwrap();
     id += 1;
     let sdr_lin = pixel(
-        &render_into(gpu, &mut sdr_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba8Unorm),
+        &render_into(gpu, &mut sdr_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba8Unorm),
         8,
         4,
         4,
@@ -267,7 +267,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
         surface.push_bytes_with_peak_nits(rgba16f_solid(8, 8, [e, e, e, 1.0], pq_color), id, 4000.0).unwrap();
         id += 1;
         let out = pixel_f16(
-            &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba16Float),
+            &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
             8,
             4,
             4,
@@ -289,7 +289,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
         surface.push_bytes_with_peak_nits(rgba16f_solid(8, 8, [e, e, e, 1.0], pq_color), id, 4000.0).unwrap();
         id += 1;
         let out = pixel_f16(
-            &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba16Float),
+            &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
             8,
             4,
             4,
@@ -300,7 +300,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
         vals_1.push(out[0]);
 
         let sdr = pixel(
-            &render_into(gpu, &mut sdr_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba8Unorm),
+            &render_into(gpu, &mut sdr_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba8Unorm),
             8,
             4,
             4,
@@ -316,7 +316,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
         surface.push_bytes(rgba16f_solid(8, 8, [sig, sig, sig, 1.0], hlg_color), id).unwrap();
         id += 1;
         let out = pixel_f16(
-            &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba16Float),
+            &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
             8,
             4,
             4,
@@ -326,7 +326,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
     f16_renderer.set_edr_headroom(1.0);
     surface.push_bytes(rgba16f_solid(8, 8, [1.0, 1.0, 1.0, 1.0], hlg_color), id).unwrap();
     let hlg_sdr = pixel_f16(
-        &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba16Float),
+        &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
         8,
         4,
         4,
@@ -347,8 +347,8 @@ fn p010_and_bt2020_gpu_shader_matches_p010_reference_metal() {
     assert_p010_bt2020_shader_parity(&gpu.device, &gpu.queue);
 }
 
-fn assert_p010_bt2020_shader_parity(device: &wgpu::Device, queue: &wgpu::Queue) {
-    let mut f16_renderer = SurfaceRenderer::new(device, wgpu::TextureFormat::Rgba16Float);
+fn assert_p010_bt2020_shader_parity(device: &rune_gpu::Device, queue: &rune_gpu::Queue) {
+    let mut f16_renderer = SurfaceRenderer::new(device, rune_gpu::TextureFormat::Rgba16Float);
     let surface = NativeSurface::new();
     let mut id = 100u64;
 
@@ -373,7 +373,7 @@ fn assert_p010_bt2020_shader_parity(device: &wgpu::Device, queue: &wgpu::Queue) 
             &mut f16_renderer,
             &[draw(&surface, [0.0, 0.0, 8.0, 8.0])],
             (8, 8),
-            wgpu::TextureFormat::Rgba16Float,
+            rune_gpu::TextureFormat::Rgba16Float,
         );
         let got = pixel_f16(&bytes, 8, 4, 4);
         let want = p010_reference(codes[0] << 6, codes[1] << 6, codes[2] << 6, format, sdr_bt2020);
@@ -403,7 +403,7 @@ fn assert_p010_bt2020_shader_parity(device: &wgpu::Device, queue: &wgpu::Queue) 
             &mut f16_renderer,
             &[draw(&surface, [0.0, 0.0, 8.0, 8.0])],
             (8, 8),
-            wgpu::TextureFormat::Rgba16Float,
+            rune_gpu::TextureFormat::Rgba16Float,
         );
         let got = pixel_f16(&bytes, 8, 4, 4)[0];
         assert!(got > prev && got <= 16.05, "P010 PQ idx={idx} code={code10}: got={got}, prev={prev}");
@@ -421,7 +421,7 @@ fn assert_p010_bt2020_shader_parity(device: &wgpu::Device, queue: &wgpu::Queue) 
     let raw_pq = p010_solid(8, 8, pq_codes[3], 512, 512, Format::P010Video, pq_bt2020);
     surface.push_bytes_with_peak_nits(raw_pq, id, 10_000.0).unwrap();
     let got_raw = pixel_f16(
-        &render_into_on(device, queue, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba16Float),
+        &render_into_on(device, queue, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
         8,
         4,
         4,
@@ -431,45 +431,52 @@ fn assert_p010_bt2020_shader_parity(device: &wgpu::Device, queue: &wgpu::Queue) 
 }
 
 #[test]
-fn pq_and_hlg_p010_thumbnails_tone_map_monotonically_to_sdr() {
-    let pack = |words: &[u16]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-    let pq_color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 };
-    let mut prev = 0u8;
-    for nits in [0.0f32, 100.0, 203.0, 1000.0] {
-        let code10 = (64.0 + pq_inv_eotf(nits / PQ_PEAK_NITS) * 876.0).round() as u16;
-        let frame = ByteFrame {
-            width: 2,
-            height: 2,
-            format: Format::P010Video,
-            color: pq_color,
-            planes: [pack(&[code10 << 6; 4]), pack(&[512 << 6, 512 << 6])],
-        };
-        let (_, _, rgba) = crate::video::nv12::byte_frame_to_rgba(&frame, Orient::UP).unwrap();
-        assert_eq!(rgba[3], 255);
-        assert!(rgba[0] >= prev, "PQ thumbnail non-monotonic at {nits}: {} < {prev}", rgba[0]);
-        if nits == 0.0 {
-            assert_eq!(rgba[0], 0);
-        } else if nits == 1000.0 {
-            assert_eq!(rgba[0], 255);
-        } else {
-            assert!(rgba[0] > prev && rgba[0] < 255, "PQ {nits} nit clipped prematurely: {}", rgba[0]);
-        }
-        prev = rgba[0];
+fn tone_map_bt2390_and_decode_handle_inf_and_nan_without_black_inversion() {
+    let white_inf = tone_map_bt2390([f32::INFINITY; 3], 1000.0, 1.0);
+    for ch in white_inf {
+        assert!(ch.is_finite() && (ch - 1.0).abs() < 1e-4, "white_inf={white_inf:?}");
     }
 
-    let hlg_color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Hlg, gamut: ColorGamut::Bt2020 };
-    let mut prev_hlg = 0u8;
-    for code10 in [64u16, 502, 721, 940] {
-        let frame = ByteFrame {
-            width: 2,
-            height: 2,
-            format: Format::P010Video,
-            color: hlg_color,
-            planes: [pack(&[code10 << 6; 4]), pack(&[512 << 6, 512 << 6])],
-        };
-        let (_, _, rgba) = crate::video::nv12::byte_frame_to_rgba(&frame, Orient::UP).unwrap();
-        assert!(rgba[0] >= prev_hlg, "HLG thumbnail non-monotonic at {code10}: {} < {prev_hlg}", rgba[0]);
-        prev_hlg = rgba[0];
+    let white_max = tone_map_bt2390([f32::MAX; 3], 4000.0, 2.0);
+    for ch in white_max {
+        assert!(ch.is_finite() && (ch - 2.0).abs() < 1e-3, "white_max={white_max:?}");
     }
-    assert_eq!(prev_hlg, 255);
+
+    let mixed = tone_map_bt2390([f32::INFINITY, 1.0, f32::NAN], 1000.0, 1.0);
+    assert!(mixed.iter().all(|c| c.is_finite()), "mixed={mixed:?}");
+    assert!((mixed[0] - 1.0).abs() < 1e-4, "mixed={mixed:?}");
+    assert!((0.0..1e-4).contains(&mixed[1]), "mixed={mixed:?}");
+    assert_eq!(mixed[2], 0.0, "mixed={mixed:?}");
+
+    assert_eq!(tone_map_bt2390([f32::NAN, f32::NEG_INFINITY, -2.0], 1000.0, 1.0), [0.0; 3]);
+
+    for transfer in [
+        Transfer::Linear,
+        Transfer::Srgb,
+        Transfer::Bt709,
+        Transfer::Pq,
+        Transfer::Hlg,
+    ] {
+        let decoded = decode_rgb_linear(
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            transfer,
+            ColorGamut::Bt2020,
+        );
+        assert!(decoded.iter().all(|c| c.is_finite()), "transfer={transfer:?} decoded={decoded:?}");
+        assert_eq!(decoded[0], 0.0, "transfer={transfer:?}");
+        assert!(decoded[1] > 0.9, "transfer={transfer:?} decoded={decoded:?}");
+        assert_eq!(decoded[2], 0.0, "transfer={transfer:?}");
+    }
+    assert_eq!(
+        decode_rgb_linear([f32::NAN, 4.5, -0.5], Transfer::Linear, ColorGamut::Bt2020),
+        [0.0, 4.5, -0.5]
+    );
+    assert_eq!(
+        decode_rgb_linear(
+            [f32::INFINITY, f32::NEG_INFINITY, 100_000.0],
+            Transfer::Linear,
+            ColorGamut::Bt2020,
+        ),
+        [f32::MAX, 0.0, 100_000.0]
+    );
 }

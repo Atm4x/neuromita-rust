@@ -56,7 +56,12 @@ pub async fn download_native_update(
     if cancel.is_cancelled() {
         return Err(UpdateError::Cancelled);
     }
-    let Some(release) = latest_native_release(repository).await? else {
+    let release = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(UpdateError::Cancelled),
+        release = latest_native_release(repository) => release?,
+    };
+    let Some(release) = release else {
         return Ok(NativeDownloadResult::NotEligible(
             NativeUpdateResult::NotPublished,
         ));

@@ -7,9 +7,9 @@ use crate::overlay::{Availability, OverlaySpec};
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::render::{ClipCurve, Instance, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, NO_CLIP};
 use crate::{
-    Align, AnyWindowSpec, App, AppSpec, Color, KeyPolicy, Mods, OverlayInput, OverlayLevel,
-    OverlayOptions, OverlayPlacement, PointerButton, ResizeAnchor, ResizeEdge, ScreenEdge,
-    WindowOptions, WindowSpec, el,
+    Align, AnyWindowSpec, App, AppSpec, CaptureError, Color, CommittedOutcome, DisplayTarget,
+    KeyPolicy, Mods, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, PointerButton,
+    PresentedOutcome, ResizeAnchor, ResizeEdge, ScreenEdge, WindowOptions, WindowSpec, el,
 };
 
 use super::compose::{
@@ -22,7 +22,7 @@ use super::machine::{
 use super::overlay::{PendingWebOverlay, WebOverlayDefaults};
 use super::{
     CORNER_RADIUS, FrameMetrics, HitRegion, TITLEBAR_HEIGHT, anchored_outer_rect,
-    apply_resize_edge, clamp_content_size, clamp_origin, default_cascade_origin,
+    apply_resize_edge, center_origin, clamp_content_size, clamp_origin, default_cascade_origin,
 };
 
 fn test_manager(size: (f32, f32), scale: f32) -> (InCanvasManager, Arc<AtomicUsize>) {
@@ -520,4 +520,410 @@ fn cpu_painter_composites_in_canvas_window_over_primary_buffer() {
     assert_eq!(&dst[bg_off..bg_off + 4], &[180, 20, 10, 255]);
     let fg_off = (50 * 160 + 70) * 4;
     assert_eq!(&dst[fg_off..fg_off + 4], &[255, 255, 255, 255]);
+}
+
+#[test]
+fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle() {
+    use std::time::Duration;
+    use crate::window::{RestEffect, RestEvent, rest};
+
+    struct Counts {
+        trims: Arc<AtomicUsize>,
+        rests: Arc<AtomicUsize>,
+        dirty_on_trim: bool,
+        dirty_on_rest: bool,
+        arm_wake_on_trim: bool,
+    }
+
+    let trims = Arc::new(AtomicUsize::new(0));
+    let rests = Arc::new(AtomicUsize::new(0));
+    let trims_c = Arc::clone(&trims);
+    let rests_c = Arc::clone(&rests);
+
+    let mut main_app = App::new(AppSpec::new("Main", (800.0, 600.0), || (), |_, _| el()));
+    let sec_app = AppSpec::without_init(
+        "Inspector",
+        (300.0, 200.0),
+        |_: &Counts, _| el().w_full().h_full().fill(Color::WHITE),
+    )
+    .with_state(Counts {
+        trims: Arc::clone(&trims_c),
+        rests: Arc::clone(&rests_c),
+        dirty_on_trim: false,
+        dirty_on_rest: true,
+        arm_wake_on_trim: true,
+    })
+    .on_active_trim(|s, tx| {
+        s.trims.fetch_add(1, Ordering::SeqCst);
+        if s.arm_wake_on_trim {
+            tx.wake_after(Duration::from_secs(5));
+        }
+        s.dirty_on_trim
+    })
+    .on_rest(|s, _| {
+        s.rests.fetch_add(1, Ordering::SeqCst);
+        s.dirty_on_rest
+    });
+    let sec_spec = WindowSpec::from_app("inspector", sec_app);
+    let (_sec_app_handle, sec_win_handle) = main_app.window(sec_spec);
+    let raw = std::mem::take(&mut main_app.windows);
+
+    let (mut mgr, _) = test_manager((800.0, 600.0), 1.0);
+    let slot = mgr
+        .open_spec(raw.into_iter().next().expect("secondary window spec"))
+        .expect("in-canvas window opened");
+    let _ = mgr.drain_all(None);
+    let _ = mgr.step_all(0.0);
+
+    // Mount a visible overlay alongside to verify overlays do not interfere with WindowSpec rest.
+    let ov_spec = OverlaySpec::new("hud", (100.0, 40.0), |_: &(), _| el().size(100.0, 40.0));
+    let (ov_pending, ov_handle) = PendingWebOverlay::new(ov_spec, (), &WebOverlayDefaults::default());
+    let _ = mgr.add_overlay(ov_pending);
+    ov_handle.show();
+    let _ = mgr.drain_all(None);
+
+    let t0 = crate::time::now();
+    // Started child windows and overlays must automatically share the manager's single wall_start.
+    let shared_origin = mgr.wall_start();
+    mgr.for_each_rt_mut(|rt| assert_eq!(rt.wall_start, Some(shared_origin)));
+    assert!(mgr.step_rest_windows(RestEvent::Drew { now: t0, low: false }).actions.is_empty());
+    assert_eq!(mgr.rest_wake_deadline(false, true, t0), Some(t0 + rest::REST_AFTER));
+    assert!(mgr.rest_wake_deadline(true, false, t0).is_none());
+
+    // Off-grid draw stays exact once settled idle while active unpaced drawing quantizes to +3 s.
+    let t_off = t0 + Duration::from_millis(8);
+    assert!(mgr.step_rest_windows(RestEvent::Drew { now: t_off, low: false }).actions.is_empty());
+    assert_eq!(mgr.rest_wake_deadline(false, true, t_off), Some(t_off + rest::REST_AFTER));
+    assert_eq!(mgr.rest_wake_deadline(false, false, t_off), Some(t0 + Duration::from_secs(3)));
+
+    // Continuous drawing every 1 s for 35 s fires on_active_trim once at 30 s and never on_rest.
+    let mut active_trim_secs = Vec::new();
+    for sec in 1..=35 {
+        let now = t0 + Duration::from_secs(sec);
+        let woke = mgr.step_rest_windows(RestEvent::Woke { now });
+        if !woke.actions.is_empty() {
+            assert_eq!(woke.actions.len(), 1);
+            assert_eq!(woke.actions[0].slot, slot);
+            assert_eq!(woke.actions[0].effect, RestEffect::TrimUnused);
+            assert!(!woke.needs_redraw, "on_active_trim returned false");
+            assert!(
+                mgr.earliest_wake_deadline().is_some(),
+                "tx.wake_after queued by on_active_trim returning false must be reflected immediately"
+            );
+            active_trim_secs.push(sec);
+        }
+        assert!(mgr.step_rest_windows(RestEvent::Drew { now, low: false }).actions.is_empty());
+    }
+    assert_eq!(active_trim_secs, vec![30]);
+    assert_eq!(trims.load(Ordering::SeqCst), 1);
+    assert_eq!(rests.load(Ordering::SeqCst), 0);
+
+    // Stopping draws for REST_AFTER (2 s) fires on_rest (GiveBackUnused) and propagates needs_redraw.
+    let idle_at = t0 + Duration::from_secs(35) + rest::REST_AFTER;
+    let idle = mgr.step_rest_windows(RestEvent::Woke { now: idle_at });
+    assert_eq!(idle.actions.len(), 1);
+    assert_eq!(idle.actions[0].slot, slot);
+    assert_eq!(idle.actions[0].effect, RestEffect::GiveBackUnused);
+    assert!(idle.needs_redraw, "on_rest returning true must request redraw");
+    assert_eq!(rests.load(Ordering::SeqCst), 1);
+    assert_eq!(mgr.rest_wake_deadline(false, true, idle_at), None);
+
+    // Host canvas going unseen (Occluded(true) / document.hidden) fires GiveBackAll once and is idempotent.
+    let unseen = mgr.step_rest_windows(RestEvent::Unseen);
+    assert_eq!(unseen.actions.len(), 1);
+    assert_eq!(unseen.actions[0].effect, RestEffect::GiveBackAll);
+    assert!(unseen.dirty_unseen);
+    assert_eq!(rests.load(Ordering::SeqCst), 2);
+    assert!(mgr.step_rest_windows(RestEvent::Unseen).actions.is_empty());
+    assert_eq!(rests.load(Ordering::SeqCst), 2);
+
+    // Covered background-tab trim sweeps started in-canvas windows via on_active_trim without rAF,
+    // and covered_wake_due advances any expired child timer and refreshes earliest_wake_deadline.
+    assert!(!mgr.trim_unused_covered());
+    assert_eq!(trims.load(Ordering::SeqCst), 2);
+    assert!(mgr.earliest_wake_deadline().is_some());
+    assert!(!mgr.any_covered_timer_due(t0));
+    // Advance the shared wall-clock origin past the 5 s child wake so both the due check and
+    // `RuntimeCore::covered_wake` (which reads `wall_start.elapsed()`) see the timer due.
+    let after_child_due = crate::time::now();
+    mgr.set_wall_start(after_child_due - Duration::from_secs(10));
+    assert!(mgr.any_covered_timer_due(after_child_due));
+    let (_, next_deadline) = mgr.covered_wake_due(after_child_due);
+    assert_eq!(next_deadline, None, "due child timer must clear after covered_wake_due");
+
+    // Drawing again and then hiding the secondary window via WindowHandle::hide fires on_rest (Unseen)
+    // and records the slot for GPU/CPU cache give-back.
+    let t2 = idle_at + Duration::from_secs(5);
+    assert!(mgr.step_rest_windows(RestEvent::Drew { now: t2, low: false }).actions.is_empty());
+    sec_win_handle.hide();
+    let _ = mgr.drain_all(None);
+    assert_eq!(rests.load(Ordering::SeqCst), 3);
+    assert_eq!(mgr.take_hidden_slots(), vec![slot]);
+}
+
+#[test]
+fn in_canvas_bounds_and_composite_guard_sub_unit_max_extreme_aspect_and_overflow() {
+    // Sub-unit max normalizes to >= 1.0 so aspect clamping never panics with min > max.
+    assert_eq!(
+        clamp_content_size((100.0, 100.0), (1.0, 1.0), Some((0.5, 0.25)), Some((2.0, 1.0))),
+        (1.0, 1.0)
+    );
+
+    // Extreme aspect ratios that overflow f32 division stay finite and >= min in f64 math.
+    let wide = clamp_content_size((100.0, 100.0), (10.0, 10.0), None, Some((f32::MAX, f32::from_bits(1))));
+    assert!(wide.0.is_finite() && wide.1.is_finite() && wide.0 >= 10.0 && wide.1 >= 10.0);
+    let tall = clamp_content_size((100.0, 100.0), (10.0, 10.0), None, Some((f32::from_bits(1), f32::MAX)));
+    assert!(tall.0.is_finite() && tall.1.is_finite() && tall.0 >= 10.0 && tall.1 >= 10.0);
+    let bounded = clamp_content_size((f32::MAX, f32::MAX), (10.0, 10.0), Some((500.0, 400.0)), Some((16.0, 9.0)));
+    assert!(bounded.0.is_finite() && bounded.1.is_finite());
+    assert!(bounded.0 >= 10.0 && bounded.0 <= 500.0 && bounded.1 >= 10.0 && bounded.1 <= 400.0);
+
+    // center_origin sanitizes non-finite canvas and outer_size inputs.
+    assert_eq!(center_origin((f32::NAN, f32::NEG_INFINITY), (800.0, 600.0)), (399.5, 299.5));
+    assert_eq!(center_origin((200.0, 100.0), (f32::INFINITY, f32::NAN)), (0.0, 0.0));
+
+    // composite_bgra_over exits cleanly without overflowing stride/size arithmetic or panicking.
+    let mut dst = vec![1, 2, 3, 255];
+    let src = vec![9, 8, 7, 255];
+    composite_bgra_over(&mut dst, (u32::MAX, u32::MAX), &src, (1, 1), (0, 0));
+    assert_eq!(dst, vec![1, 2, 3, 255]);
+    composite_bgra_over(&mut dst, (1, 1), &src, (u32::MAX, u32::MAX), (0, 0));
+    assert_eq!(dst, vec![1, 2, 3, 255]);
+    composite_bgra_over(&mut dst, (2, 2), &src, (1, 1), (0, 0));
+    assert_eq!(dst, vec![1, 2, 3, 255]);
+}
+
+#[test]
+fn in_canvas_placement_and_overlay_coords_ignore_non_finite_and_f32_overflow() {
+    let mut main_app = App::new(AppSpec::new("Main", (800.0, 600.0), || (), |_, _| el()));
+    let spec = plain_spec("pos", (200.0, 150.0)).logical_position((1e308, f64::NAN));
+    let (_app_h, win_h) = main_app.window(spec);
+    let raw = std::mem::take(&mut main_app.windows);
+    let (mut mgr, _) = test_manager((800.0, 600.0), 1.0);
+    for w in raw {
+        mgr.open_spec(w);
+    }
+    let _ = mgr.drain_all(None);
+    let initial = mgr.window_frame("pos").expect("frame");
+    assert!(initial.iter().all(|v| v.is_finite()));
+
+    win_h.set_logical_position((1e308, 10.0));
+    win_h.set_logical_position((f64::NAN, 10.0));
+    win_h.set_outer_frame((1e308, 20.0), (260.0, 180.0));
+    let _ = mgr.drain_all(None);
+    assert_eq!(mgr.window_frame("pos"), Some(initial));
+
+    win_h.place(
+        DisplayTarget::Primary,
+        OverlayPlacement::Rect { x: f32::NAN, y: f32::INFINITY, width: 220.0, height: 140.0 },
+    );
+    let _ = mgr.drain_all(None);
+    let placed = mgr.window_frame("pos").expect("placed");
+    assert_eq!((placed[0], placed[1]), (0.0, 0.0));
+    assert!(placed.iter().all(|v| v.is_finite()));
+
+    let ov_spec = OverlaySpec::new("bad-coords", (120.0, 40.0), |_: &(), _| el())
+        .edge(ScreenEdge::Top)
+        .margin(f32::NAN)
+        .align(Align::Start)
+        .inset(f32::INFINITY)
+        .options(OverlayOptions { input: OverlayInput::All, ..OverlayOptions::default() });
+    let (pending, ov_h) = PendingWebOverlay::new(ov_spec, (), &WebOverlayDefaults::default());
+    let slot = mgr.add_overlay(pending);
+    ov_h.show();
+    let _ = mgr.drain_all(None);
+    assert_eq!(mgr.hit_test_top((10.0, 10.0)), Some((slot, HitRegion::Content)));
+
+    ov_h.place(ScreenEdge::Top, f32::INFINITY);
+    ov_h.set_align(Align::Start, f32::NEG_INFINITY);
+    let _ = mgr.drain_all(None);
+    assert_eq!(mgr.hit_test_top((10.0, 10.0)), Some((slot, HitRegion::Content)));
+
+    ov_h.set_placement(Some(OverlayPlacement::Rect {
+        x: f32::NAN,
+        y: f32::INFINITY,
+        width: 120.0,
+        height: 40.0,
+    }));
+    let _ = mgr.drain_all(None);
+    assert_eq!(mgr.hit_test_top((10.0, 10.0)), Some((slot, HitRegion::Content)));
+}
+
+#[test]
+fn in_canvas_overlay_and_window_callbacks_resolve_on_present_hide_and_close() {
+    let (mut mgr, wakes) = test_manager((800.0, 600.0), 1.0);
+    let presented = Arc::new(AtomicUsize::new(0));
+    let discarded = Arc::new(AtomicUsize::new(0));
+    let committed = Arc::new(AtomicUsize::new(0));
+    let not_committed = Arc::new(AtomicUsize::new(0));
+    let closed_captures = Arc::new(AtomicUsize::new(0));
+
+    let (pending, ov_h) = PendingWebOverlay::new(
+        OverlaySpec::new("cb", (120.0, 40.0), |_: &(), _| el()),
+        (),
+        &WebOverlayDefaults::default(),
+    );
+    let _ = mgr.add_overlay(pending);
+
+    // Hidden after_committed resolves immediately as NotCommitted without marking changed.
+    let nc = Arc::clone(&not_committed);
+    ov_h.after_committed(move |_, o, _| {
+        if o == CommittedOutcome::NotCommitted {
+            nc.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    assert!(!mgr.drain_all(None).changed);
+    assert_eq!(not_committed.load(Ordering::SeqCst), 1);
+
+    // Showing and presenting delivers handle + runtime callbacks and wakes the host.
+    let c = Arc::clone(&committed);
+    let p1 = Arc::clone(&presented);
+    let p2 = Arc::clone(&presented);
+    ov_h.show();
+    ov_h.after_committed(move |_, o, _| {
+        if o == CommittedOutcome::Committed {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    ov_h.after_presented(move |_, o, _| {
+        if matches!(o, PresentedOutcome::Presented(None)) {
+            p1.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    ov_h.update(move |_, tx| {
+        tx.after_presented::<()>(move |_, o, _| {
+            if matches!(o, PresentedOutcome::Presented(None)) {
+                p2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    });
+    assert!(mgr.drain_all(None).changed);
+    let _ = mgr.step_all(0.0);
+    let wb = wakes.load(Ordering::Relaxed);
+    let _ = mgr.mark_presented();
+    assert!(wakes.load(Ordering::Relaxed) > wb);
+    let _ = mgr.step_all(0.0);
+    assert_eq!(committed.load(Ordering::SeqCst), 1);
+    assert_eq!(presented.load(Ordering::SeqCst), 2);
+
+    // Queuing after_committed while already visible marks drain changed, and hide cancels all pending.
+    let nc = Arc::clone(&not_committed);
+    ov_h.after_committed(move |_, o, _| {
+        if o == CommittedOutcome::NotCommitted {
+            nc.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    assert!(mgr.drain_all(None).changed);
+    let d1 = Arc::clone(&discarded);
+    let d2 = Arc::clone(&discarded);
+    ov_h.after_presented(move |_, o, _| {
+        if matches!(o, PresentedOutcome::Discarded) {
+            d1.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    ov_h.update(move |_, tx| {
+        tx.after_presented::<()>(move |_, o, _| {
+            if matches!(o, PresentedOutcome::Discarded) {
+                d2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    });
+    let _ = mgr.drain_all(None);
+    ov_h.hide();
+    let _ = mgr.drain_all(None);
+    assert_eq!(not_committed.load(Ordering::SeqCst), 2);
+    assert_eq!(discarded.load(Ordering::SeqCst), 2);
+
+    // Closing an overlay resolves queued handle callbacks and cancels runtime presented + captures.
+    let d3 = Arc::clone(&discarded);
+    let d4 = Arc::clone(&discarded);
+    let nc = Arc::clone(&not_committed);
+    let cc = Arc::clone(&closed_captures);
+    ov_h.show();
+    ov_h.update(move |_, tx| {
+        tx.after_presented::<()>(move |_, o, _| {
+            if matches!(o, PresentedOutcome::Discarded) {
+                d3.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        tx.capture_frame::<()>(move |_, res, _| {
+            if matches!(res, Err(CaptureError::WindowClosed)) {
+                cc.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    });
+    let _ = mgr.drain_all(None);
+    ov_h.after_presented(move |_, o, _| {
+        if matches!(o, PresentedOutcome::Discarded) {
+            d4.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    ov_h.after_committed(move |_, o, _| {
+        if o == CommittedOutcome::NotCommitted {
+            nc.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    ov_h.close();
+    let _ = mgr.drain_all(None);
+    assert_eq!(discarded.load(Ordering::SeqCst), 4);
+    assert_eq!(not_committed.load(Ordering::SeqCst), 3);
+    assert_eq!(closed_captures.load(Ordering::SeqCst), 1);
+
+    // Window answers after_presented on subsequent presents with wake, cancels on hide, and cancels on close.
+    let mut main_app = App::new(AppSpec::new("Main", (800.0, 600.0), || (), |_, _| el()));
+    let (win_app, win_h) = main_app.window(plain_spec("w", (240.0, 160.0)));
+    for w in std::mem::take(&mut main_app.windows) {
+        mgr.open_spec(w);
+    }
+    let _ = mgr.drain_all(None);
+    let _ = mgr.step_all(0.0);
+    let _ = mgr.mark_presented();
+
+    let p3 = Arc::clone(&presented);
+    win_app.update(move |_, tx| {
+        tx.after_presented::<()>(move |_, o, _| {
+            if matches!(o, PresentedOutcome::Presented(None)) {
+                p3.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    });
+    let _ = mgr.drain_all(None);
+    let wb = wakes.load(Ordering::Relaxed);
+    let _ = mgr.mark_presented();
+    assert!(wakes.load(Ordering::Relaxed) > wb);
+    let _ = mgr.step_all(0.0);
+    assert_eq!(presented.load(Ordering::SeqCst), 3);
+
+    let d5 = Arc::clone(&discarded);
+    win_app.update(move |_, tx| {
+        tx.after_presented::<()>(move |_, o, _| {
+            if matches!(o, PresentedOutcome::Discarded) {
+                d5.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    });
+    let _ = mgr.drain_all(None);
+    win_h.hide();
+    let _ = mgr.drain_all(None);
+    assert_eq!(discarded.load(Ordering::SeqCst), 5);
+
+    let d6 = Arc::clone(&discarded);
+    let cc2 = Arc::clone(&closed_captures);
+    win_h.open();
+    win_app.update(move |_, tx| {
+        tx.after_presented::<()>(move |_, o, _| {
+            if matches!(o, PresentedOutcome::Discarded) {
+                d6.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        tx.capture_frame::<()>(move |_, res, _| {
+            if matches!(res, Err(CaptureError::WindowClosed)) {
+                cc2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    });
+    let _ = mgr.drain_all(None);
+    mgr.shutdown();
+    assert_eq!(discarded.load(Ordering::SeqCst), 6);
+    assert_eq!(closed_captures.load(Ordering::SeqCst), 2);
 }

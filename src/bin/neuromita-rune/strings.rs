@@ -109,12 +109,6 @@ pub fn home_external() -> LocalizedText {
 pub fn home_launch_settings() -> LocalizedText {
     i18n("rune.home.launch-settings", "Настройки запуска")
 }
-pub fn home_launcher_hint() -> LocalizedText {
-    i18n(
-        "rune.home.launcher-hint",
-        "Запуск игры и проверка обновлений",
-    )
-}
 pub fn home_more() -> LocalizedText {
     i18n("rune.home.more", "Дополнительно")
 }
@@ -161,7 +155,7 @@ pub fn hub_wait() -> LocalizedText {
     i18n("rune.hub.wait", "Загрузка каталога моделей…")
 }
 pub fn hub_weights() -> LocalizedText {
-    i18n("rune.hub.weights", "Веса проверены")
+    i18n("rune.hub.weights", "Веса установлены")
 }
 pub fn hub_worker() -> LocalizedText {
     i18n("rune.hub.worker", "Воркер установлен")
@@ -189,6 +183,9 @@ pub fn nav_sandbox() -> LocalizedText {
 }
 pub fn onboarding_accept() -> LocalizedText {
     i18n("rune.onboarding.accept", "Принимаю")
+}
+pub fn onboarding_decline() -> LocalizedText {
+    i18n("rune.onboarding.decline", "Отказаться и выйти")
 }
 pub fn onboarding_eula() -> LocalizedText {
     i18n("rune.onboarding.eula", "Лицензионное соглашение")
@@ -488,6 +485,10 @@ pub fn hub_required_file() -> LocalizedText {
 
 pub fn hub_optional_file() -> LocalizedText {
     i18n("rune.hub.optional-file", "Необязательно")
+}
+
+pub fn hub_verifying_install() -> LocalizedText {
+    i18n("rune.hub.verifying-install", "Проверка установки…")
 }
 
 pub fn hub_install_complete() -> LocalizedText {
@@ -1348,10 +1349,13 @@ pub fn ref_settings_language_custom_help() -> LocalizedText {
 pub fn ref_settings_language_folder() -> LocalizedText {
     i18n("settings.language.folder", "Открыть папку с языками")
 }
-pub fn ref_settings_language_folder_unavailable() -> LocalizedText {
+pub fn ref_settings_language_load_error() -> LocalizedText {
+    i18n("settings.language.folder.load-error", "Не удалось загрузить пользовательские переводы")
+}
+pub fn ref_settings_language_folder_error() -> LocalizedText {
     i18n(
-        "settings.language.folder.unavailable",
-        "Открытие внешней папки пока не подключено к presenter.",
+        "settings.language.folder.error",
+        "Не удалось открыть папку с языками",
     )
 }
 
@@ -2709,6 +2713,9 @@ pub fn hub_removed() -> LocalizedText {
 }
 pub fn hub_stop_worker() -> LocalizedText { i18n("rune.hub.stop-worker", "Остановить воркер") }
 pub fn hub_update_stops_worker() -> LocalizedText { i18n("rune.hub.update-stops-worker", "Обновление остановит работающие модели этого пакета.") }
+pub fn hub_update_weights() -> LocalizedText {
+    i18n("rune.hub.update-weights", "Часть весов отсутствует или отличается от новой поставки. При подтверждении установятся официальные файлы. Сохраните свои изменения перед обновлением.")
+}
 
 pub fn hub_recipe_rvc_optional() -> LocalizedText { i18n("rune.hub.recipe-rvc-optional", "Добавить RVC v2") }
 
@@ -2733,3 +2740,19 @@ pub fn hub_not_installed() -> LocalizedText { i18n("rune.hub.not-installed", "Н
 pub fn hub_gpu_unselectable() -> LocalizedText { i18n("rune.hub.gpu-unselectable", "Для этой модели нельзя выбрать устройство.") }
 
 pub fn hub_gpu_unavailable() -> LocalizedText { i18n("rune.hub.gpu-unavailable", "Нет доступного устройства") }
+
+pub fn home_update_available() -> LocalizedText {
+    i18n("rune.home.update-available", "Доступно обновление {version}")
+}
+
+pub fn worker_pending_model() -> LocalizedText {
+    i18n("rune.worker.pending-model", "Подготавливается: {model}")
+}
+
+pub fn worker_recovery_progress() -> LocalizedText {
+    i18n("rune.worker.recovery-progress", "Попыток восстановления: {attempted}/{maximum}")
+}
+
+pub fn worker_recovery_exhausted() -> LocalizedText {
+    i18n("rune.worker.recovery-exhausted", "Восстановление исчерпано ({attempted}/{maximum})")
+}

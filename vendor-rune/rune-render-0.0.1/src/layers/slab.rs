@@ -11,13 +11,17 @@ use std::collections::BinaryHeap;
 use std::sync::{Arc, Mutex};
 
 use super::descriptor::{DescriptorCommit, DescriptorCtx, SlotMeta};
-use crate::{Globals, Instance};
+use crate::Instance;
 
-/// Byte size of one isolated layer's `vec4<f32>` projection uniform (`[x, y, w, h]`).
-pub const PROJ_BYTES: u64 = 16;
+mod maintenance;
+mod storage;
 
-/// Byte stride of one isolated layer's composite quad vertex (`Instance`, 128 bytes).
-pub const QUAD_STRIDE: u64 = std::mem::size_of::<Instance>() as u64;
+use storage::{AllocatedSlab, expand_dirty};
+
+pub(crate) use crate::layers_core::slab_bind::image_bind_group_mip;
+pub use crate::layers_core::slab_bind::{
+    PROJ_BYTES, QUAD_STRIDE, align_projection_stride, bind_group,
+};
 
 /// Initial slot capacity allocated on the first isolated layer target (16 slots = 4 KiB
 /// projection slab at 256 B alignment + 2 KiB quad vertex slab).
@@ -25,25 +29,6 @@ pub const INITIAL_CAPACITY: u32 = 16;
 
 /// Hard upper bound on slab slots (16 Mi slots), preventing `u32` power-of-two or byte-size overflow.
 const MAX_SLAB_CAPACITY: u32 = 1 << 24;
-
-/// Computes the byte stride between consecutive projection uniform slots so every slot offset
-/// satisfies both `min_uniform_buffer_offset_alignment` (guaranteed power-of-two by WebGPU) and
-/// `wgpu::COPY_BUFFER_ALIGNMENT` (4 B), while holding at least [`PROJ_BYTES`] (16 B).
-#[inline]
-pub const fn align_projection_stride(min_uniform_align: u32) -> u64 {
-    let raw = min_uniform_align as u64;
-    let align = if raw < wgpu::COPY_BUFFER_ALIGNMENT {
-        wgpu::COPY_BUFFER_ALIGNMENT
-    } else {
-        raw
-    };
-    let pow2 = if align.is_power_of_two() {
-        align
-    } else {
-        align.next_power_of_two()
-    };
-    PROJ_BYTES.next_multiple_of(pow2)
-}
 
 /// Computes the byte offset of `slot` in the shared projection uniform slab.
 #[inline]
@@ -102,150 +87,6 @@ impl Drop for SlabSlot {
     }
 }
 
-#[inline]
-fn valid_range(meta: &[SlotMeta]) -> Option<(u32, u32)> {
-    let lo = meta.iter().position(SlotMeta::has_bytes)?;
-    let hi = meta.iter().rposition(SlotMeta::has_bytes)?;
-    Some((lo as u32, hi as u32))
-}
-
-#[inline]
-fn expand_dirty(dirty: &mut Option<(u32, u32)>, slot: u32) {
-    *dirty = Some(match *dirty {
-        Some((lo, hi)) => (lo.min(slot), hi.max(slot)),
-        None => (slot, slot),
-    });
-}
-
-struct AllocatedSlab {
-    projection: wgpu::Buffer,
-    quad: wgpu::Buffer,
-    proj_stride: u64,
-    capacity: u32,
-    proj_values: Vec<[f32; 4]>,
-    proj_meta: Vec<SlotMeta>,
-    proj_dirty: Option<(u32, u32)>,
-    proj_upload: Vec<u8>,
-    quad_values: Vec<Instance>,
-    quad_meta: Vec<SlotMeta>,
-    quad_dirty: Option<(u32, u32)>,
-}
-
-impl AllocatedSlab {
-    #[cold]
-    #[inline(never)]
-    fn create(device: &wgpu::Device, proj_stride: u64, capacity: u32) -> Self {
-        let (projection, quad) = create_slab_buffers(device, proj_stride, capacity);
-        let cap = capacity as usize;
-        Self {
-            projection,
-            quad,
-            proj_stride,
-            capacity,
-            proj_values: vec![[0.0; 4]; cap],
-            proj_meta: (0..cap).map(|_| SlotMeta::new()).collect(),
-            proj_dirty: None,
-            proj_upload: Vec::new(),
-            quad_values: vec![bytemuck::Zeroable::zeroed(); cap],
-            quad_meta: (0..cap).map(|_| SlotMeta::new()).collect(),
-            quad_dirty: None,
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn grow(&mut self, device: &wgpu::Device, new_cap: u32) {
-        let (projection, quad) = create_slab_buffers(device, self.proj_stride, new_cap);
-        self.projection = projection;
-        self.quad = quad;
-        self.capacity = new_cap;
-        let cap = new_cap as usize;
-        self.proj_values.resize(cap, [0.0; 4]);
-        for m in &mut self.proj_meta {
-            m.on_new_buffer();
-        }
-        self.proj_meta.resize_with(cap, SlotMeta::new);
-        self.quad_values.resize(cap, bytemuck::Zeroable::zeroed());
-        for m in &mut self.quad_meta {
-            m.on_new_buffer();
-        }
-        self.quad_meta.resize_with(cap, SlotMeta::new);
-        self.mark_all_valid_dirty();
-    }
-
-    fn mark_all_valid_dirty(&mut self) {
-        if let Some((lo, hi)) = valid_range(&self.proj_meta) {
-            expand_dirty(&mut self.proj_dirty, lo);
-            expand_dirty(&mut self.proj_dirty, hi);
-        }
-        if let Some((lo, hi)) = valid_range(&self.quad_meta) {
-            expand_dirty(&mut self.quad_dirty, lo);
-            expand_dirty(&mut self.quad_dirty, hi);
-        }
-    }
-
-    #[inline]
-    fn reset_slot(&mut self, slot: u32) {
-        let idx = slot as usize;
-        if idx < self.proj_meta.len() {
-            self.proj_meta[idx].reset();
-            self.quad_meta[idx].reset();
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn write_projection_device_lost_cold(
-        &mut self,
-        idx: usize,
-        slot: u32,
-        rect: [f32; 4],
-        commit: &mut DescriptorCommit,
-    ) {
-        self.proj_values[idx] = rect;
-        self.proj_meta[idx].mark_unconfirmed_bytes();
-        expand_dirty(&mut self.proj_dirty, slot);
-        commit.note(true);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn write_quad_device_lost_cold(
-        &mut self,
-        idx: usize,
-        slot: u32,
-        quad: &Instance,
-        commit: &mut DescriptorCommit,
-    ) {
-        self.quad_values[idx] = *quad;
-        self.quad_meta[idx].mark_unconfirmed_bytes();
-        expand_dirty(&mut self.quad_dirty, slot);
-        commit.note(true);
-    }
-}
-
-fn create_slab_buffers(
-    device: &wgpu::Device,
-    proj_stride: u64,
-    capacity: u32,
-) -> (wgpu::Buffer, wgpu::Buffer) {
-    let proj_size = u64::from(capacity).saturating_mul(proj_stride);
-    let quad_size = u64::from(capacity).saturating_mul(QUAD_STRIDE);
-    let projection = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("layer projection slab"),
-        size: proj_size,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let quad = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("layer quad slab"),
-        size: quad_size,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    (projection, quad)
-}
-
 /// Explicit backing-storage state for [`LayerSlabs`], making half-allocated states unrepresentable.
 #[derive(Default)]
 enum SlabStorage {
@@ -266,7 +107,7 @@ pub struct LayerSlabs {
 
 impl LayerSlabs {
     /// Allocates the lowest available slot index, creating or growing both GPU slabs if needed.
-    pub fn alloc_slot(&mut self, device: &wgpu::Device) -> SlabSlot {
+    pub fn alloc_slot(&mut self, device: &rune_gpu::Device) -> SlabSlot {
         let (index, reused) = {
             let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(Reverse(idx)) = st.free.pop() {
@@ -442,6 +283,16 @@ impl LayerSlabs {
         matches!(&self.storage, SlabStorage::Allocated(a) if a.proj_meta.get(slot as usize).is_some_and(|m| m.is_confirmed_for(ctx)))
     }
 
+    #[inline]
+    pub fn quad_is_confirmed(&self, slot: u32, ctx: DescriptorCtx) -> bool {
+        matches!(&self.storage, SlabStorage::Allocated(a) if a.quad_meta.get(slot as usize).is_some_and(|m| m.is_confirmed_for(ctx)))
+    }
+
+    #[inline]
+    pub fn projection_is_submitted(&self, slot: u32, ctx: DescriptorCtx) -> bool {
+        matches!(&self.storage, SlabStorage::Allocated(a) if a.proj_meta.get(slot as usize).is_some_and(|m| m.is_submitted_for(ctx)))
+    }
+
     /// Resets cached identity for a recycled physical target/slot while retaining `SlotSync`.
     #[inline]
     pub fn reset_slot(&mut self, slot: u32) {
@@ -551,10 +402,10 @@ impl LayerSlabs {
     }
 
     #[inline]
-    pub fn projection_binding(&self, slot: u32) -> Option<(&wgpu::Buffer, u64)> {
+    pub fn projection_binding(&self, slot: u32) -> Option<(&rune_gpu::Buffer, u64)> {
         match &self.storage {
             SlabStorage::Allocated(alloc) => {
-                Some((&alloc.projection, projection_offset(slot, alloc.proj_stride)))
+                Some((&*alloc.projection, projection_offset(slot, alloc.proj_stride)))
             }
             SlabStorage::Empty => {
                 debug_assert!(false, "layer projection slab allocated while targets live");
@@ -564,7 +415,7 @@ impl LayerSlabs {
     }
 
     #[inline]
-    pub fn quad_slice(&self, slot: u32) -> Option<wgpu::BufferSlice<'_>> {
+    pub fn quad_slice(&self, slot: u32) -> Option<rune_gpu::BufferSlice<'_>> {
         match &self.storage {
             SlabStorage::Allocated(alloc) => {
                 let start = quad_offset(slot);
@@ -583,14 +434,6 @@ impl LayerSlabs {
         match &self.storage {
             SlabStorage::Empty => (0, 0),
             SlabStorage::Allocated(alloc) => (alloc.projection.size(), alloc.quad.size()),
-        }
-    }
-
-    /// Releases temporary CPU upload scratch while live targets remain resident.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn shrink_scratch(&mut self) {
-        if let SlabStorage::Allocated(alloc) = &mut self.storage {
-            alloc.proj_upload = Vec::new();
         }
     }
 
@@ -622,45 +465,4 @@ impl LayerSlabs {
         let st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         st.next.saturating_sub(st.free.len() as u32)
     }
-}
-
-/// Builds the uber group-0 bind group with binding 3 pointing to an optional `(buffer, offset)`
-/// 16-byte projection slice (or `globals`'s trailing stand-in slot when `target` is `None`).
-#[allow(clippy::too_many_arguments)]
-pub fn bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    globals: &wgpu::Buffer,
-    outlines: Option<&wgpu::Texture>,
-    atlas: &wgpu::Texture,
-    images: &wgpu::Texture,
-    image_sampler: &wgpu::Sampler,
-    target: Option<(&wgpu::Buffer, u64)>,
-) -> wgpu::BindGroup {
-    let atlas_view = atlas.create_view(&Default::default());
-    let image_view = images.create_view(&Default::default());
-    let outline_view = outlines.map(|t| t.create_view(&Default::default()));
-    debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + PROJ_BYTES);
-    let fallback_offset = globals.size() - PROJ_BYTES;
-    let (buffer, offset) = target.unwrap_or((globals, fallback_offset));
-    let entries = [
-        wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
-        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&image_view) },
-        wgpu::BindGroupEntry {
-            binding: 3,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer,
-                offset,
-                size: std::num::NonZeroU64::new(PROJ_BYTES),
-            }),
-        },
-        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(image_sampler) },
-        wgpu::BindGroupEntry {
-            binding: 5,
-            resource: wgpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
-        },
-    ];
-    let count = if outline_view.is_some() { 6 } else { 5 };
-    device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
 }

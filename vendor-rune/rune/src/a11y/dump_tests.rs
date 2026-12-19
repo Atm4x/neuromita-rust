@@ -2,25 +2,22 @@
 
 use std::collections::HashSet;
 
-use accesskit::Action;
-use serde_json::Value;
+use rune_a11y::Action;
+use rune_json::Value;
 
 use super::dump::ACTIONS;
 use crate::{Cx, El, Env, Link, Runtime, TextEdit, col, el, rich, row, text, text_input};
 
-/// Every variant of `accesskit::Action`, kept exhaustive by the match below so an
+/// Every variant of `rune_a11y::Action`, kept exhaustive by the match below so an
 /// upgrade that adds a new action variant cannot silently escape the check.
-const ALL_ACCESSKIT_ACTIONS: [Action; 22] = [
+const ALL_A11Y_ACTIONS: [Action; 18] = [
     Action::Click,
     Action::Focus,
-    Action::Blur,
     Action::Collapse,
     Action::Expand,
     Action::CustomAction,
     Action::Decrement,
     Action::Increment,
-    Action::HideTooltip,
-    Action::ShowTooltip,
     Action::ReplaceSelectedText,
     Action::ScrollDown,
     Action::ScrollLeft,
@@ -30,25 +27,21 @@ const ALL_ACCESSKIT_ACTIONS: [Action; 22] = [
     Action::ScrollToPoint,
     Action::SetScrollOffset,
     Action::SetTextSelection,
-    Action::SetSequentialFocusNavigationStartingPoint,
     Action::SetValue,
     Action::ShowContextMenu,
 ];
 
 const _: () = {
     let mut i = 0;
-    while i < ALL_ACCESSKIT_ACTIONS.len() {
-        match ALL_ACCESSKIT_ACTIONS[i] {
+    while i < ALL_A11Y_ACTIONS.len() {
+        match ALL_A11Y_ACTIONS[i] {
             Action::Click
             | Action::Focus
-            | Action::Blur
             | Action::Collapse
             | Action::Expand
             | Action::CustomAction
             | Action::Decrement
             | Action::Increment
-            | Action::HideTooltip
-            | Action::ShowTooltip
             | Action::ReplaceSelectedText
             | Action::ScrollDown
             | Action::ScrollLeft
@@ -58,7 +51,6 @@ const _: () = {
             | Action::ScrollToPoint
             | Action::SetScrollOffset
             | Action::SetTextSelection
-            | Action::SetSequentialFocusNavigationStartingPoint
             | Action::SetValue
             | Action::ShowContextMenu => (),
         };
@@ -150,7 +142,7 @@ fn dump_actions_cover_every_emitted_action_including_scroll_right() {
     let tree = rt.accessibility_tree();
     let mut emitted = HashSet::new();
     for (_, node) in &tree.nodes {
-        for action in ALL_ACCESSKIT_ACTIONS {
+        for action in ALL_A11Y_ACTIONS {
             if node.supports_action(action) {
                 assert!(
                     table.contains(&action),
@@ -230,7 +222,7 @@ fn non_finite_range_value_omits_numeric_value_while_keeping_bounds_step_and_text
     let json = rt.accessibility_json();
     let dumped = find(&json, "opacity").expect("dumped opacity node");
     assert_eq!(dumped["value"], "Mixed");
-    assert_eq!(dumped["range"], serde_json::json!([null, 0.0, 100.0, 5.0]));
+    assert_eq!(dumped["range"], rune_json::json!([null, 0.0, 100.0, 5.0]));
 
     // Updating to a finite value restores numeric_value in AccessKit and JSON.
     rt.update(|v, _| *v = 45.0);
@@ -241,7 +233,7 @@ fn non_finite_range_value_omits_numeric_value_while_keeping_bounds_step_and_text
     assert_eq!(node.value(), Some("45%"));
     let json = rt.accessibility_json();
     let dumped = find(&json, "opacity").expect("dumped opacity node");
-    assert_eq!(dumped["range"], serde_json::json!([45.0, 0.0, 100.0, 5.0]));
+    assert_eq!(dumped["range"], rune_json::json!([45.0, 0.0, 100.0, 5.0]));
 }
 #[test]
 fn busy_state_appears_in_accessibility_json_only_when_true() {
@@ -274,10 +266,10 @@ fn busy_state_appears_in_accessibility_json_only_when_true() {
 
     let json = rt.accessibility_json();
     let list = find(&json, "list").expect("list node");
-    assert_eq!(list["states"], serde_json::json!(["busy"]));
+    assert_eq!(list["states"], rune_json::json!(["busy"]));
 
     let clip_list = find(&json, "clip-list").expect("clip-list node");
-    assert_eq!(clip_list["states"], serde_json::json!(["busy", "clips"]));
+    assert_eq!(clip_list["states"], rune_json::json!(["busy", "clips"]));
 
     let plain = find(&json, "plain").expect("plain node");
     let explicit_false = find(&json, "explicit-false").expect("explicit-false node");
@@ -292,5 +284,5 @@ fn busy_state_appears_in_accessibility_json_only_when_true() {
     let list = find(&json, "list").expect("list node after clear");
     assert!(list.get("states").is_none(), "cleared busy must omit empty states: {list}");
     let clip_list = find(&json, "clip-list").expect("clip-list node after clear");
-    assert_eq!(clip_list["states"], serde_json::json!(["clips"]));
+    assert_eq!(clip_list["states"], rune_json::json!(["clips"]));
 }

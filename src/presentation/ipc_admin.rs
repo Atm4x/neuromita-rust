@@ -33,6 +33,8 @@ pub(crate) enum PresenterRead {
     ChatSelection {},
     SpeechDraft {
         #[serde(default)]
+        authorization: String,
+        #[serde(default)]
         include_content: bool,
     },
     ConversationRefresh {
@@ -70,7 +72,7 @@ pub(crate) enum PresenterRead {
     },
     NativeWorkerPackages {},
     LegacyModelsPlan {
-        request: crate::migration::legacy_models::LegacyModelsRequest,
+        request: crate::ai_runtime::legacy_models::LegacyModelsRequest,
     },
     VoiceSetPlan {
         selection: crate::ai_runtime::voice_set::VoiceSetReference,
@@ -282,6 +284,13 @@ impl ConversationEdit {
     }
 }
 
+fn profile_error(error: crate::settings::SettingsError) -> String {
+    match error {
+        crate::settings::SettingsError::Conflict { .. } => format!("stale character settings revision ({error})"),
+        _ => error.to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PresenterWrite {
@@ -330,6 +339,13 @@ pub(crate) enum PresenterWrite {
     SettingsRetry {},
     PromptFolderOpen {
         character: CharacterId,
+    },
+    SpeechReview {
+        expected_character: CharacterId,
+        expected_revision: u64,
+        review_revision: u64,
+        edited: Option<String>,
+        authorization: String,
     },
     SpeechDraft {
         expected_character: CharacterId,
@@ -473,33 +489,25 @@ fn messages_json(
 }
 
 impl PresenterProbe {
-    fn validate_character_profile(
-        &self,
-        character: CharacterId,
-        profile: &CharacterSettings,
-    ) -> Result<(), String> {
-        if let Some(name) = profile.prompt_set.as_deref() {
-            self.prompt_folder.validate_selection(character, name)?;
+    fn embedded_content(&self, authorization: &str) -> bool {
+        #[cfg(feature = "mcp")]
+        {
+            use subtle::ConstantTimeEq;
+            let key = self.diagnostic_key.simple().to_string();
+            bool::from(authorization.as_bytes().ct_eq(key.as_bytes()))
         }
-        for selection in [
-            profile.presets.reply,
-            profile.presets.react,
-            profile.presets.initiate,
-        ] {
-            if let PresetSelection::Specific(id) = selection {
-                self.presets
-                    .require(id)
-                    .map_err(|error| error.to_string())?;
-            }
+        #[cfg(not(feature = "mcp"))]
+        {
+            let _ = authorization;
+            false
         }
-        Ok(())
     }
 
     pub(crate) async fn admin_read(&self, query: PresenterRead) -> Result<Value, String> {
         match query {
             PresenterRead::ChatSelection {} => Ok(json!({"source":"chat_selection_presenter",
                     "selection":self.selection.snapshot(),"gui_session_required":false})),
-            PresenterRead::SpeechDraft { include_content } => {
+            PresenterRead::SpeechDraft { include_content, authorization } => {
                 let snapshot = self.speech_chat.snapshot();
                 let mut result = json!({
                     "source":"speech_chat_presenter",
@@ -510,6 +518,12 @@ impl PresenterProbe {
                 });
                 if include_content {
                     result["draft"] = json!(snapshot.draft);
+                    if self.embedded_content(&authorization) {
+                        let review = self.speech_chat.observe_review().borrow().clone();
+                        if let Some(review) = review.filter(|r| r.selection == snapshot.selection) {
+                            result["review"] = json!({"revision":review.revision, "text":review.text});
+                        }
+                    }
                 }
                 Ok(result)
             }
@@ -517,7 +531,9 @@ impl PresenterProbe {
                 character,
                 authorization,
             } => {
-                authorize_diagnostic_export(&authorization)?;
+                if !self.embedded_content(&authorization) {
+                    authorize_diagnostic_export(&authorization)?;
+                }
                 let trace = self
                     .chat
                     .latest_diagnostics(character)
@@ -565,7 +581,7 @@ impl PresenterProbe {
                     "chat_revision": state.requests.revision,
                     "character_request_count": requests_for_character,
                     "settings_revision": state.settings.revision,
-                    "preset_id": state.preset.0,
+                    "preset_id": state.preset,
                     "refresh_completed": true,
                     "gui_window_rendered": false,
                     "content_included": false,
@@ -1219,7 +1235,7 @@ impl PresenterProbe {
                     SettingsArea::DocumentGeneration => json!(v.document_generation),
                     SettingsArea::Tts => {
                         json!({"enabled":v.speech.tts.enabled,"backend":v.speech.tts.backend,
-                        "local_model_id":v.speech.tts.local_model_id,"local_language":v.speech.tts.local_language,
+                        "local_model_id":v.speech.selected_model_id(crate::ai_runtime::AiService::Tts).unwrap_or_default(),"local_language":v.speech.tts.local_language,
                         "local_auto_load":v.speech.tts.local_auto_load,"api_model":v.speech.tts.api_model,
                         "preferences":v.speech.tts,"voice_set":v.speech.voice_set,"rvc_model":v.speech.rvc_model,"tts_conversion":v.speech.tts_conversion,
                         "model":v.speech.model_for(crate::ai_runtime::AiService::Tts)})
@@ -1369,6 +1385,18 @@ impl PresenterProbe {
 
     pub(crate) async fn admin_write(&self, change: PresenterWrite) -> Result<Value, String> {
         match change {
+            PresenterWrite::SpeechReview {
+                expected_character, expected_revision, review_revision, edited, authorization,
+            } => {
+                if !self.embedded_content(&authorization) {
+                    return Err("speech review requires embedded MCP access".into());
+                }
+                let selection = super::ChatSelection {
+                    character: expected_character, revision: expected_revision,
+                };
+                self.speech_chat.resolve_review(selection, review_revision, edited).await?;
+                Ok(json!({"source":"speech_chat_presenter","resolved":true,"content_included":false}))
+            }
             PresenterWrite::SpeechDraft {
                 expected_character,
                 expected_revision,
@@ -1435,12 +1463,12 @@ impl PresenterProbe {
                 if text.len() > 65536 {
                     return Err("attachment text exceeds 64 KiB".into());
                 }
-                let id = self.conversation.attach_file(
+                let id = self.conversation.attach_file_async(
                     character,
                     text,
-                    std::path::Path::new(&source),
+                    std::path::PathBuf::from(source),
                     version.fence(),
-                )?;
+                ).await?;
                 Ok(
                     json!({"source":"conversation_presenter","event_id":id.0,"character":character,
                     "attachment_committed":true}),
@@ -1546,18 +1574,12 @@ impl PresenterProbe {
                         .voice
                         .voice
                         .set(serde_json::from_value::<String>(value).map_err(|e| e.to_string())?),
-                    SettingsField::MemoryDedupEnabled => {
-                        let mut s = p.memory.state.get();
-                        s.model_add_dedup_enabled =
-                            serde_json::from_value(value).map_err(|e| e.to_string())?;
-                        p.memory.state.set(s)
-                    }
-                    SettingsField::MemoryDedupThreshold => {
-                        let mut s = p.memory.state.get();
-                        s.threshold_per_mille =
-                            serde_json::from_value(value).map_err(|e| e.to_string())?;
-                        p.memory.state.set(s)
-                    }
+                    SettingsField::MemoryDedupEnabled => p.set_memory_dedup_enabled(
+                        serde_json::from_value(value).map_err(|e| e.to_string())?,
+                    ),
+                    SettingsField::MemoryDedupThreshold => p.set_memory_dedup_threshold(
+                        serde_json::from_value(value).map_err(|e| e.to_string())?,
+                    ),
                     SettingsField::SectionVisibility => {
                         #[derive(Deserialize)]
                         #[serde(deny_unknown_fields)]
@@ -1582,20 +1604,9 @@ impl PresenterProbe {
                 expected_revision,
                 profile,
             } => {
-                let current = self
-                    .settings
-                    .characters
-                    .profile(character)
-                    .map_err(|e| e.to_string())?;
-                if current.revision() != expected_revision {
-                    return Err("stale character settings revision".into());
-                }
-                self.validate_character_profile(character, &profile)?;
-                let saved = self
-                    .settings
-                    .characters
-                    .save_profile(&current, profile)
-                    .map_err(|e| e.to_string())?;
+                let saved = self.settings.characters
+                    .save_profile_at(character, expected_revision, profile)
+                    .map_err(profile_error)?;
                 Ok(
                     json!({"source":"characters_settings_presenter","character":character,"revision":saved.revision()}),
                 )
@@ -1611,9 +1622,6 @@ impl PresenterProbe {
                     .characters
                     .profile(character)
                     .map_err(|e| e.to_string())?;
-                if current.revision() != expected_revision {
-                    return Err("stale character settings revision".into());
-                }
                 let mut edited = current.settings().clone();
                 match slot {
                     CharacterPresetSlot::Reply => edited.presets.reply = selection,
@@ -1625,12 +1633,11 @@ impl PresenterProbe {
                         edited.presets.initiate = selection;
                     }
                 }
-                self.validate_character_profile(character, &edited)?;
                 let saved = self
                     .settings
                     .characters
-                    .save_profile(&current, edited)
-                    .map_err(|e| e.to_string())?;
+                    .save_profile_at(character, expected_revision, edited)
+                    .map_err(profile_error)?;
                 Ok(
                     json!({"source":"characters_settings_presenter","character":character,
                     "slot":slot,"revision":saved.revision(),"presets":saved.settings().presets}),
@@ -1646,17 +1653,13 @@ impl PresenterProbe {
                     .characters
                     .profile(character)
                     .map_err(|e| e.to_string())?;
-                if current.revision() != expected_revision {
-                    return Err("stale character settings revision".into());
-                }
                 let mut edited = current.settings().clone();
                 edited.prompt_set = prompt_set;
-                self.validate_character_profile(character, &edited)?;
                 let saved = self
                     .settings
                     .characters
-                    .save_profile(&current, edited)
-                    .map_err(|e| e.to_string())?;
+                    .save_profile_at(character, expected_revision, edited)
+                    .map_err(profile_error)?;
                 Ok(
                     json!({"source":"characters_settings_presenter","character":character,
                     "revision":saved.revision(),"prompt_set":saved.settings().prompt_set}),

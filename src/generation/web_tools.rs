@@ -5,109 +5,17 @@ use std::{
 };
 
 use reqwest::{Url, header, redirect};
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::GenerationError;
 
 const MAX_BODY: usize = 128 * 1024;
 const MAX_RESULT: usize = 6 * 1024;
-const MAX_URL: usize = 2048;
-const MAX_HOSTS: usize = 32;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct WebToolSettings {
-    pub enabled: bool,
-    pub search_enabled: bool,
-    pub reader_enabled: bool,
-    pub search_endpoint: Option<String>,
-    pub reader_allowed_hosts: Vec<String>,
-}
-
-impl WebToolSettings {
-    pub fn validate(&self) -> Result<(), GenerationError> {
-        if self.reader_allowed_hosts.len() > MAX_HOSTS {
-            return Err(invalid("too many reader allowlisted hosts"));
-        }
-        for host in &self.reader_allowed_hosts {
-            if validate_host(host).is_err() || host != &host.to_ascii_lowercase() {
-                return Err(invalid("invalid reader allowlisted host"));
-            }
-        }
-        if self.enabled && self.search_enabled {
-            let endpoint = self
-                .search_endpoint
-                .as_deref()
-                .ok_or_else(|| invalid("search endpoint is not configured"))?;
-            let url = validate_url(endpoint)?;
-            if url.query().is_some() {
-                return Err(invalid("search endpoint must not have a query string"));
-            }
-        }
-        if self.enabled && self.reader_enabled && self.reader_allowed_hosts.is_empty() {
-            return Err(invalid("web reader requires an explicit host allowlist"));
-        }
-        Ok(())
-    }
-}
-
-fn invalid(message: &str) -> GenerationError {
-    GenerationError::Response(format!("web tool: {message}"))
-}
-
-fn validate_host(host: &str) -> Result<(), GenerationError> {
-    if host.is_empty()
-        || host.len() > 253
-        || !host.is_ascii()
-        || host.ends_with('.')
-        || host.parse::<IpAddr>().is_ok()
-        || host.split('.').count() < 2
-        || host.split('.').any(|label| {
-            label.is_empty()
-                || label.len() > 63
-                || label.starts_with('-')
-                || label.ends_with('-')
-                || !label
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        })
-        || [
-            "localhost",
-            "local",
-            "internal",
-            "test",
-            "invalid",
-            "example",
-            "onion",
-        ]
-        .contains(&host.rsplit('.').next().unwrap_or_default())
-    {
-        return Err(invalid("hostname is not a public DNS name"));
-    }
-    Ok(())
-}
-
-fn validate_url(input: &str) -> Result<Url, GenerationError> {
-    if input.len() > MAX_URL || input.chars().any(char::is_control) {
-        return Err(invalid("URL exceeds limits"));
-    }
-    let url = Url::parse(input).map_err(|_| invalid("invalid URL"))?;
-    if url.scheme() != "https"
-        || url.port_or_known_default() != Some(443)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(invalid(
-            "HTTPS port 443 without credentials or fragment is required",
-        ));
-    }
-    validate_host(url.host_str().ok_or_else(|| invalid("missing host"))?)?;
-    Ok(url)
-}
+pub use crate::generation_contract::WebToolSettings;
+use crate::generation_contract::{invalid_web_tool as invalid, validate_web_url as validate_url};
 
 fn public_v4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();

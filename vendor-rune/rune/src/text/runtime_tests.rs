@@ -160,7 +160,7 @@ fn span_ring_subranges_case_elision_and_cache_changes() {
     assert_eq!(changed.rect, ring.rect);
 
     let mut cased = rich("İ xy", vec![Span::new(0, 5).bg(Color::WHITE, 2.0)])
-        .span_ring(3, 5, Color::BLACK, 1.0).text_case(TextCase::Lowercase).text.unwrap();
+        .span_ring(3, 5, Color::BLACK, 1.0).text_case(TextCase::Lowercase).text.take().unwrap();
     cased.apply_case();
     assert_eq!(cased.content, "i\u{307} xy");
     assert_eq!((cased.cold.rings[0].0, cased.cold.rings[0].1), (4, 6));
@@ -259,7 +259,7 @@ fn span_ring_draws_inset_border_on_light_page_merges_runs_wraps_and_stays_on_hov
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0; 4]);
     target.copy(&mut encoder);
-    gpu.queue.submit([encoder.finish()]);
+    renderer.submit(&gpu.queue, encoder);
     let out = target.read(&gpu.device);
     let px = |x: usize, y: usize| -> [u8; 4] { out[(y * size.0 as usize + x) * 4..][..4].try_into().unwrap() };
 
@@ -299,7 +299,7 @@ fn span_ring_draws_inset_border_on_light_page_merges_runs_wraps_and_stays_on_hov
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0; 4]);
     target.copy(&mut encoder);
-    gpu.queue.submit([encoder.finish()]);
+    renderer.submit(&gpu.queue, encoder);
     let partial_out = target.read(&gpu.device);
     let x = (partial_chip.rect[0] + partial_chip.rect[2] - 1.0) as usize;
     let y = (partial_chip.rect[1] + partial_chip.rect[3] * 0.5) as usize;

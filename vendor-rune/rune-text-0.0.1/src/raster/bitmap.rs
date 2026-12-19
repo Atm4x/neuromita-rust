@@ -1,17 +1,15 @@
-//! Embedded bitmap glyphs (`sbix`, `CBDT`/`CBLC`, `EBDT`/`EBLC`) decoded through `skrifa`.
+//! Embedded bitmap glyphs (`sbix`, `CBDT`/`CBLC`, `EBDT`/`EBLC`) decoded through `rune_font`.
 //!
 //! `sbix` (Apple Color Emoji) and `CBDT` (Noto Color Emoji) carry PNG-encoded or 32-bit BGRA
-//! strikes, and `EBDT` carries 1/2/4/8-bit alpha strikes. On native targets (and `wasm32` with
-//! the `png` feature), PNG strikes decode through `rune-image` and scale to the requested pixel
-//! size; on `wasm32` without `png`, PNG strikes return `None` so minimal web builds link no
-//! Rust PNG codec.
+//! strikes, and `EBDT` carries 1/2/4/8-bit alpha strikes. With the `png` feature enabled, PNG
+//! strikes decode through `rune-image` and scale to the requested pixel size; without `png`, PNG
+//! strikes return `None` so minimal builds link no Rust PNG codec.
 
-use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapGlyph, BitmapStrikes, MaskData, Origin};
-use skrifa::instance::Size;
-use skrifa::raw::TableProvider;
-use skrifa::string::StringId;
-use skrifa::{GlyphId, MetadataProvider};
-use zeno::Placement;
+use rune_font::{
+    BitmapData, BitmapFormat, BitmapOrigin as Origin, FontRef, GlyphId, MaskData, SelectedBitmap,
+    name_id, select_bitmap_glyph,
+};
+use rune_svg::Placement;
 
 /// Maximum bitmap glyph dimension (px) returned after scaling.
 const MAX_DIM: u32 = 1024;
@@ -19,7 +17,7 @@ const MAX_DIM: u32 = 1024;
 /// Colour bitmap image (`sbix` or `CBDT`) of `glyph` scaled to `size` px, wrapped in
 /// `Pixels` with its placement (`top` = rows above the baseline).
 pub(crate) fn rasterize_color(
-    font: &skrifa::FontRef<'_>,
+    font: &FontRef<'_>,
     glyph: u32,
     size: f32,
 ) -> Option<(rune_image::pixels::Pixels, Placement)> {
@@ -31,18 +29,17 @@ pub(crate) fn rasterize_color(
 
 /// Colour bitmap RGBA8 bytes (`sbix` or `CBDT`) of `glyph` scaled to `size` px.
 pub(crate) fn rasterize_color_rgba(
-    font: &skrifa::FontRef<'_>,
+    font: &FontRef<'_>,
     glyph: u32,
     size: f32,
 ) -> Option<(Vec<u8>, Placement)> {
     if !size.is_finite() || size <= 0.0 {
         return None;
     }
-    let gid = GlyphId::new(glyph);
+    let gid = GlyphId::new(u16::try_from(glyph).ok()?);
     let bitmap = [BitmapFormat::Sbix, BitmapFormat::Cbdt]
         .into_iter()
-        .filter_map(|fmt| BitmapStrikes::with_format(font, fmt))
-        .find_map(|strikes| strikes.glyph_for_size(Size::new(size), gid))?;
+        .find_map(|fmt| select_bitmap_glyph(font, fmt, Some(size), gid))?;
     if bitmap.ppem_x <= 0.0 || bitmap.ppem_y <= 0.0 {
         return None;
     }
@@ -57,7 +54,7 @@ pub(crate) fn rasterize_color_rgba(
     let rgba = if (dst_w, dst_h) == (src_w, src_h) {
         rgba
     } else if dst_w <= src_w && dst_h <= src_h {
-        rune_image::downsample_rgba(src_w, src_h, rgba, dst_w, dst_h).ok()?.2
+        rune_image::downsample_rgba(src_w, src_h, &rgba, dst_w, dst_h).ok()?
     } else {
         bilinear_rgba(src_w, src_h, &rgba, dst_w, dst_h)
     };
@@ -66,18 +63,17 @@ pub(crate) fn rasterize_color_rgba(
 
 /// Alpha bitmap mask (`EBDT` or masked `CBDT`) of `glyph` scaled to `size` px.
 pub(crate) fn rasterize_alpha(
-    font: &skrifa::FontRef<'_>,
+    font: &FontRef<'_>,
     glyph: u32,
     size: f32,
 ) -> Option<(Vec<u8>, Placement)> {
     if !size.is_finite() || size <= 0.0 {
         return None;
     }
-    let gid = GlyphId::new(glyph);
+    let gid = GlyphId::new(u16::try_from(glyph).ok()?);
     let bitmap = [BitmapFormat::Ebdt, BitmapFormat::Cbdt]
         .into_iter()
-        .filter_map(|fmt| BitmapStrikes::with_format(font, fmt))
-        .find_map(|strikes| strikes.glyph_for_size(Size::new(size), gid))?;
+        .find_map(|fmt| select_bitmap_glyph(font, fmt, Some(size), gid))?;
     if bitmap.ppem_x <= 0.0 || bitmap.ppem_y <= 0.0 || bitmap.width == 0 || bitmap.height == 0 {
         return None;
     }
@@ -97,12 +93,12 @@ pub(crate) fn rasterize_alpha(
     Some((alpha, Placement { left, top, width: dst_w, height: dst_h }))
 }
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(feature = "png")]
 fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    rune_image::png_rgba_bytes(bytes)
+    rune_image::png_rgba_bytes_srgb(bytes)
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")))]
+#[cfg(not(feature = "png"))]
 fn decode_png(_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     None
 }
@@ -193,8 +189,8 @@ fn decode_mask(mask: &MaskData<'_>, w: u32, h: u32) -> Option<Vec<u8>> {
 }
 
 fn placement_origin(
-    font: &skrifa::FontRef<'_>,
-    bitmap: &BitmapGlyph<'_>,
+    font: &FontRef<'_>,
+    bitmap: &SelectedBitmap<'_>,
     src_h: u32,
     scale_x: f32,
     scale_y: f32,
@@ -205,7 +201,7 @@ fn placement_origin(
             (bitmap.inner_bearing_y * scale_y) as i32,
         ),
         Origin::BottomLeft => {
-            let upem = font.head().ok().map(|h| h.units_per_em()).unwrap_or(0);
+            let upem = font.head().ok().map(|h| h.units_per_em).unwrap_or(0);
             let outer_x = if upem > 0 { bitmap.bearing_x * bitmap.ppem_x / upem as f32 } else { 0.0 };
             let outer_y = if upem > 0 { bitmap.bearing_y * bitmap.ppem_y / upem as f32 } else { 0.0 };
             let mut bottom = outer_y + bitmap.inner_bearing_y;
@@ -219,9 +215,11 @@ fn placement_origin(
     }
 }
 
-fn is_apple_color_emoji(font: &skrifa::FontRef<'_>) -> bool {
-    font.localized_strings(StringId::FAMILY_NAME)
-        .any(|s| s.chars().eq("Apple Color Emoji".chars()))
+fn is_apple_color_emoji(font: &FontRef<'_>) -> bool {
+    font.name().ok().is_some_and(|name| {
+        name.localized_strings(name_id::FAMILY)
+            .any(|s| s.chars().eq("Apple Color Emoji".chars()))
+    })
 }
 
 fn scaled_dims(src_w: u32, src_h: u32, scale_x: f32, scale_y: f32) -> Option<(u32, u32)> {

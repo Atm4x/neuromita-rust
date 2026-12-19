@@ -11,17 +11,17 @@ fn solid_rgba(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
     c.repeat((w * h) as usize)
 }
 
-fn render_target(gpu: &Gpu, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+fn render_target(gpu: &Gpu, size: (u32, u32)) -> (rune_gpu::Texture, rune_gpu::TextureView) {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("pixels-damage-test-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
@@ -36,6 +36,7 @@ fn pixel_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 #[test]
 fn upload_images_invalidates_cached_layer_sampling_updated_pixels_page() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::layers::register_layer_effects();
     let size = (96u32, 64u32);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));
@@ -100,6 +101,7 @@ fn upload_images_invalidates_cached_layer_sampling_updated_pixels_page() {
 #[test]
 fn in_place_pixels_update_respects_backdrop_blur_halo_and_takes_partial_when_disjoint() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let size = (240u32, 120u32);
     let clear = [0.05, 0.05, 0.05, 1.0];
     let near_px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));
@@ -149,16 +151,21 @@ fn in_place_pixels_update_respects_backdrop_blur_halo_and_takes_partial_when_dis
     let (tex, view) = render_target(&gpu, size);
     let readback = rune_staging::Readback::new(&gpu.device, "blur-px-rb", size.0, size.1, 4);
 
-    // Seed retained frame whole (frame 1).
-    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
-    renderer.next_instances(1, None, &instances);
-    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
-    assert!(matches!(damage.plan_with_images_and_whole(None, &instances, size, clear, 1, GlyphAtlas::of(&atlas), [0.0; 2], true, false, &[]).plan, Plan::All(_)));
-    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &instances, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
-    let mut enc = gpu.device.create_command_encoder(&Default::default());
-    assert!(renderer.draw_armed(&mut enc, &view));
-    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
-    renderer.submit(&gpu.queue, enc);
+    // Seed retained frame whole across the 2-frame Retained priming sequence
+    // (frame 1: Cold -> Primed via PrimeDirect; frame 2: Allocate -> Current).
+    for seed in 0..2u32 {
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+        renderer.next_instances(1, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
+        if seed == 0 {
+            assert!(matches!(damage.plan_with_images_and_whole(None, &instances, size, clear, 1, GlyphAtlas::of(&atlas), [0.0; 2], true, false, &[]).plan, Plan::All(_)));
+        }
+        renderer.arm_damage_culled(&gpu.device, &gpu.queue, &instances, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        assert!(renderer.draw_armed(&mut enc, &view));
+        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+        renderer.submit(&gpu.queue, enc);
+    }
 
     // Frame 2: update ONLY `far_px` (disjoint from blur) -> MUST take `KeptDraw::Partial`!
     far_px.set(16, 16, solid_rgba(16, 16, [0, 255, 0, 255]));
@@ -229,4 +236,30 @@ fn in_place_pixels_update_respects_backdrop_blur_halo_and_takes_partial_when_dis
     let f3 = readback.read(&gpu.device);
     let near_c = pixel_at(&f3, size.0, 36, 36);
     assert!(near_c[1] > 200 && near_c[2] > 200 && near_c[0] < 20, "near image must update to cyan, got {near_c:?}");
+}
+
+#[test]
+fn empty_atlas_after_invalidate_and_clear_stays_none_after_upload_images() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut images = ImageAtlas::default();
+
+    // 1. Empty atlas invalidated during recovery must stay `DirtyImages::None` before and after upload.
+    images.invalidate();
+    assert_eq!(images.dirty_images(), crate::pixels::DirtyImages::None);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    assert_eq!(images.dirty_images(), crate::pixels::DirtyImages::None);
+
+    // 2. Clearing a populated atlas before the renderer has any pages must report `Whole` once,
+    //    then drain cleanly back to `None` inside `upload_images`'s empty-atlas fast path.
+    let px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 64, 32, 255]));
+    let _ = images.place(&px, [16.0, 16.0]).expect("place pixels");
+    assert!(images.clear());
+    assert_eq!(images.dirty_images(), crate::pixels::DirtyImages::Whole);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    assert_eq!(
+        images.dirty_images(),
+        crate::pixels::DirtyImages::None,
+        "empty-atlas upload_images fast path must clear dirty_whole so views are never trapped on Plan::All",
+    );
 }

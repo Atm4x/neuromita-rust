@@ -441,7 +441,7 @@ pub struct CatalogIssue {
 
 #[derive(Debug, Default, Serialize)]
 pub struct IndexedCatalog {
-    pub published: Vec<WorkerPackage>,
+    pub updates: std::collections::BTreeSet<String>,
     pub voice_sets: Vec<super::voice_set::VoiceSetSummary>,
     pub available_voice_sets: Vec<super::voice_set::VoiceSetSummary>,
     pub voice_set_issues: Vec<String>,
@@ -452,13 +452,12 @@ pub struct IndexedCatalog {
     pub tensorrt_ready: bool,
 }
 
-impl IndexedCatalog {
-    pub fn package_update(&self, installed: &WorkerPackage) -> Option<&WorkerPackage> {
-        self.published.iter().find(|candidate| installed.can_update_to(candidate))
-    }
-}
-
 impl WorkerPackage {
+    pub(super) fn update_from<'a>(&self, releases: &'a [Self]) -> Option<&'a Self> {
+        releases.iter().filter(|candidate| self.can_update_to(candidate))
+            .max_by_key(|candidate| candidate.release_version())
+    }
+
     pub fn can_update_to(&self, candidate: &Self) -> bool {
         self.package_id == candidate.package_id
             && self.archive.sha256 != candidate.archive.sha256
@@ -927,10 +926,6 @@ impl WorkerPackage {
 
     pub(super) fn is_active(&self, root: &Path) -> bool {
         super::native_worker_store::is_active(root, self).unwrap_or(false)
-    }
-
-    pub(super) fn discovery_archive(&self, root: &Path) -> PathBuf {
-        root.join(".staging").join(&self.package_id).join("discovery.zip")
     }
 
     pub(super) fn has_retained_archive(&self, root: &Path) -> bool {
@@ -1554,7 +1549,7 @@ pub(super) async fn launch_model(
         model.verify_package().map_err(|e| e.to_string())?;
         model
             .weights
-            .verify_installed(&weights_dir)
+            .check_presence(&weights_dir)
             .map_err(|e| e.to_string())?;
         if backend == NativeBackend::Cuda {
             args.extend(
@@ -1957,8 +1952,8 @@ async fn prepare(
             .await
             .map_err(|_| NativeHttpsError::InstallerTask)??;
         installed_archive
-    } else if package.discovery_archive(root).try_exists()? && verify_file(package.discovery_archive(root).parent().unwrap(), &NativeFileRef { path: "discovery.zip".into(), ..package.archive.clone() }).is_ok() {
-        let cached = package.discovery_archive(root);
+    } else if super::native_worker_store::discovery_archive(root, &package.package_id)?.try_exists()? && verify_file(super::native_worker_store::discovery_archive(root, &package.package_id)?.parent().unwrap(), &NativeFileRef { path: "discovery.zip".into(), ..package.archive.clone() }).is_ok() {
+        let cached = super::native_worker_store::discovery_archive(root, &package.package_id)?;
         let expected = NativeFileRef { path: cached.file_name().unwrap().to_string_lossy().into_owned(), ..package.archive.clone() };
         let parent = cached.parent().unwrap().to_owned();
         tokio::task::spawn_blocking(move || verify_file(&parent, &expected)).await.map_err(|_| NativeHttpsError::InstallerTask)??;
@@ -2002,7 +1997,7 @@ pub(super) async fn cache_archive(
     progress: &tokio::sync::mpsc::UnboundedSender<NativeTransferProgress>,
 ) -> Result<bool, NativeHttpsError> {
     if package.has_retained_archive(root) { return Ok(true); }
-    let cached = package.discovery_archive(root);
+    let cached = super::native_worker_store::discovery_archive(root, &package.package_id)?;
     let staged = prepare(source, root, package, stop, progress).await?;
     if cached.try_exists()? {
         let expected = NativeFileRef { path: "discovery.zip".into(), ..package.archive.clone() };
@@ -2021,7 +2016,7 @@ pub(super) async fn cached_recipe_plan(
     source: &GithubReleaseSource,
     root: &Path, package: WorkerPackage, hardware: &SystemHardware, stop: &CancellationToken,
 ) -> Result<(WorkerPackagePlan, PackageMetadata), NativeHttpsError> {
-    let archive = package.discovery_archive(root);
+    let archive = super::native_worker_store::discovery_archive(root, &package.package_id)?;
     let parent = archive.parent().unwrap().to_owned();
     let expected = NativeFileRef { path: archive.file_name().unwrap().to_string_lossy().into_owned(), ..package.archive.clone() };
     tokio::task::spawn_blocking(move || verify_file(&parent, &expected)).await.map_err(|_| NativeHttpsError::InstallerTask)??;
@@ -2216,7 +2211,7 @@ pub(super) async fn install(
     std::fs::create_dir_all(target_slot.parent().unwrap())?;
     std::fs::rename(&staged.archive, payload.join(INSTALLED_ARCHIVE))?;
     std::fs::rename(&staged.stage.package, target_slot)?;
-    let _ = std::fs::remove_file(package.discovery_archive(root));
+    let _ = std::fs::remove_file(super::native_worker_store::discovery_archive(root, &package.package_id)?);
     Ok(false)
 }
 
@@ -2437,16 +2432,12 @@ mod tests {
         let mut released = old.clone();
         released.package_version = "1.0.2".into();
         released.archive.sha256 = "f".repeat(64);
-        let catalog = IndexedCatalog {
-            published: vec![released.clone()],
-            packages: vec![installed],
-            ..Default::default()
-        };
-        assert_eq!(catalog.package_update(&old), Some(&released));
-        assert_eq!(catalog.package_update(&released), None);
+        let releases = std::slice::from_ref(&released);
+        assert_eq!(old.update_from(releases), Some(&released));
+        assert_eq!(released.update_from(releases), None);
         let mut newer = old;
         newer.package_version = "1.0.3".into();
-        assert_eq!(catalog.package_update(&newer), None);
+        assert_eq!(newer.update_from(releases), None);
     }
 
     #[test]

@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub mod activation;
+pub mod application;
 pub mod check;
 pub mod handoff;
 pub mod install;

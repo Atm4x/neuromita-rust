@@ -11,24 +11,7 @@ pub struct SystemAdapter {
     pub cuda: Option<CudaDevice>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PciAddress {
-    pub domain: u16,
-    pub bus: u8,
-    pub device: u8,
-    pub function: u8,
-}
-
-impl std::fmt::Display for PciAddress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{:04x}:{:02x}:{:02x}.{:x}",
-            self.domain, self.bus, self.device, self.function
-        )
-    }
-}
+pub use crate::ai_contract::PciAddress;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CudaDevice {

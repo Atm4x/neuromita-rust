@@ -63,7 +63,7 @@ impl PresetResilience {
         }
         Ok(())
     }
-    pub(super) fn apply(&self, edit: PresetResilienceEdit, credentials: &dyn PresetCredentials) -> Result<Self, PresetCatalogError> {
+    pub(super) fn apply(&self, edit: PresetResilienceEdit, credentials: &mut super::credentials::CredentialEdit<'_>) -> Result<Self, PresetCatalogError> {
         if edit.reserve_keys.len() > MAX_RESERVE_KEYS || edit.fallbacks.len() > MAX_FALLBACKS { return Err(invalid("too many reserve keys or fallback presets")); }
         let mut keys = Vec::new();
         let mut values = Vec::<(SecretKey, CredentialReference)>::new();
@@ -76,7 +76,7 @@ impl PresetResilience {
                 ReserveKeyEdit::Replace(key) => {
                     if let Some((_,reference)) = values.iter().find(|(value,_)| value == &key) { reference.clone() }
                     else if let Some(existing) = self.reserve_keys.iter().find(|reference| credentials.resolve(reference).is_ok_and(|value| value == key.expose())) { existing.clone() }
-                    else { let reference = credentials.store(&key)?; values.push((key, reference.clone())); reference }
+                    else { let reference = credentials.stage(&key)?; values.push((key, reference.clone())); reference }
                 }
             };
             if !keys.contains(&reference) { keys.push(reference); }

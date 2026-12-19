@@ -19,21 +19,28 @@ impl raster::Exec for PoolExec<'_> {
     }
 }
 
-/// Paints a prepared isolated [`SubtreeCapture`](crate::render::SubtreeCapture) (labelled `key`
-/// for diagnostics) into a transparent straight-alpha sRGB [`Pixels`](crate::Pixels) buffer.
+/// Formats a rejected capture out of line: only a failed capture pays for it.
+#[cold]
+#[inline(never)]
+fn subtree_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
+/// Paints a prepared isolated [`SubtreeCapture`](rune_paint::SubtreeCapture) (labelled `key`
+/// for diagnostics) into a transparent straight-alpha sRGB [`Pixels`](rune_image::Pixels) buffer.
 ///
 /// When `pool` is `Some`, uses its workers without disturbing the caller's retained tile cache;
 /// otherwise paints synchronously on the calling thread.
 pub(crate) fn paint_prepared_subtree_pixels(
-    capture: &crate::render::SubtreeCapture,
+    capture: &rune_paint::SubtreeCapture<rune_text::FontSmoothing>,
     key: &str,
-    atlas: &mut crate::text::Atlas,
-    images: &crate::pixels::ImageAtlas,
+    atlas: &mut rune_text::Atlas,
+    images: &rune_image::pixels::ImageAtlas,
     pool: Option<&Pool>,
-) -> Result<crate::Pixels, String> {
+) -> Result<rune_image::Pixels, String> {
     let (w, h) = capture.size;
     if w == 0 || h == 0 {
-        return Err(format!("element {key:?} has zero size"));
+        return Err(subtree_err(format_args!("element {key:?} has zero size")));
     }
     if atlas.has_pending_fills() {
         match pool {
@@ -54,16 +61,17 @@ pub(crate) fn paint_prepared_subtree_pixels(
         .srgb_blend(capture.srgb_blend)
         .native_surfaces(capture.has_surfaces)
         .fade_stops(capture.fade_stops)
+        .backdrop_filters(&capture.backdrop_filters)
         .font_smoothing(capture.font_smoothing);
 
     if let Some(why) = scene.needs_gpu() {
         if why.is_degradable() {
             scene = scene.degraded(true);
             if let Some(blocking) = scene.blocking_needs_gpu() {
-                return Err(format!("subtree {key:?} requires GPU rendering ({blocking:?})"));
+                return Err(subtree_err(format_args!("subtree {key:?} requires GPU rendering ({blocking:?})")));
             }
         } else {
-            return Err(format!("subtree {key:?} requires GPU rendering ({why:?})"));
+            return Err(subtree_err(format_args!("subtree {key:?} requires GPU rendering ({why:?})")));
         }
     }
 
@@ -84,8 +92,8 @@ pub(crate) fn paint_prepared_subtree_pixels(
         }
     }
 
-    crate::render::surface_alpha::premul_to_straight_rgba(&mut buf, true, false);
-    let pixels = crate::Pixels::new();
+    rune_paint::premul_to_straight_rgba(&mut buf, true, false);
+    let pixels = rune_image::Pixels::new();
     pixels.set(w, h, buf);
     Ok(pixels)
 }

@@ -2,31 +2,31 @@
 //! and standalone/acceleration-structure commits.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use objc2::rc::autoreleasepool;
-use objc2::runtime::ProtocolObject;
 #[cfg(debug_assertions)]
-use objc2_foundation::NSString;
-use objc2_metal::{
-    MTLAccelerationStructureCommandEncoder, MTLBlitCommandEncoder, MTLBlitPassDescriptor,
-    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
-    MTLComputePassDescriptor, MTLEvent, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+use rune_objc::NSString;
+use rune_objc::autoreleasepool;
+use rune_objc::metal::{
+    MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLCommandBuffer, MTLComputeCommandEncoder,
+    MTLComputePassDescriptor, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
 };
-use rune_core::machine::Effects;
-use wgpu::custom::BlasCompactCallback;
+use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 
-use crate::lazy_init::{Effect, Subresource};
-
-use super::super::encode::clear_subresource;
-use super::super::ray_query::BlasRaw;
+use super::super::encode::{MAX_PASSES_PER_CB, clear_subresource, zero_shared_subresource};
 use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
-use super::{Callback, Clears, Held, Keep, Pending, State, Uploads};
+use super::{Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
 
 /// Total `MTLBlitCommandEncoder` instances created across Metal devices in this process.
 static BLIT_ENCODERS_CREATED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the process-wide count of `MTLBlitCommandEncoder` instances created on Rune's native
+/// Metal backend.
+pub(in super::super) fn blit_encoders_created() -> u64 {
+    BLIT_ENCODERS_CREATED.load(Ordering::Relaxed)
+}
 
 fn gpu_log_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -41,7 +41,7 @@ macro_rules! try_create {
         if $self.take_fault(super::super::device::fault::$fault) {
             return None;
         }
-        autoreleasepool(|_| $expr)
+        autoreleasepool(|| $expr)
     }};
 }
 
@@ -56,7 +56,6 @@ impl Shared {
         }
     }
 
-    #[cfg(test)]
     pub(in super::super) fn blit_encoders(&self) -> u64 {
         self.blit_encoders.load(Ordering::Relaxed)
     }
@@ -64,19 +63,22 @@ impl Shared {
     /// A command buffer that doesn't retain what it uses, or `None` when Metal refuses to create
     /// one. Made in a pool of its own, so the buffer is freed when its last owner here drops it
     /// rather than when the thread's pool drains.
-    pub(in super::super) fn command_buffer(&self) -> Option<Obj<dyn MTLCommandBuffer>> {
+    #[allow(unsafe_code)]
+    pub(in super::super) fn command_buffer(&self) -> Option<Obj<MTLCommandBuffer>> {
         try_create!(
             self,
             COMMAND_BUFFER,
-            self.queue.commandBufferWithUnretainedReferences()
+            // SAFETY: every resource referenced by the command buffer stays alive in `Keep`
+            // until Metal marks completion (or the buffer is dropped ahead of `Keep`).
+            unsafe { self.queue.command_buffer_with_unretained_references() }
         )
     }
 
     fn make_blit_encoder(
         &self,
         reason: &'static str,
-        create: impl FnOnce() -> Option<Obj<dyn MTLBlitCommandEncoder>>,
-    ) -> Option<Obj<dyn MTLBlitCommandEncoder>> {
+        create: impl FnOnce() -> Option<Obj<MTLBlitCommandEncoder>>,
+    ) -> Option<Obj<MTLBlitCommandEncoder>> {
         let blit = try_create!(self, BLIT_ENCODER, create())?;
         self.note_blit_encoder(reason);
         Some(blit)
@@ -84,84 +86,72 @@ impl Shared {
 
     pub(in super::super) fn blit_encoder(
         &self,
-        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        cb: &MTLCommandBuffer,
         reason: &'static str,
-    ) -> Option<Obj<dyn MTLBlitCommandEncoder>> {
-        self.make_blit_encoder(reason, || cb.blitCommandEncoder())
+    ) -> Option<Obj<MTLBlitCommandEncoder>> {
+        self.make_blit_encoder(reason, || cb.blit_command_encoder())
     }
 
     pub(in super::super) fn blit_encoder_with_descriptor(
         &self,
-        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        cb: &MTLCommandBuffer,
         d: &MTLBlitPassDescriptor,
         reason: &'static str,
-    ) -> Option<Obj<dyn MTLBlitCommandEncoder>> {
-        self.make_blit_encoder(reason, || cb.blitCommandEncoderWithDescriptor(d))
+    ) -> Option<Obj<MTLBlitCommandEncoder>> {
+        self.make_blit_encoder(reason, || cb.blit_command_encoder_with_descriptor(d))
     }
 
     pub(in super::super) fn clear_encoder(
         &self,
-        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        cb: &MTLCommandBuffer,
         d: &MTLRenderPassDescriptor,
-    ) -> Option<Obj<dyn MTLRenderCommandEncoder>> {
+    ) -> Option<Obj<MTLRenderCommandEncoder>> {
         try_create!(
             self,
             CLEAR_ENCODER,
-            cb.renderCommandEncoderWithDescriptor(d)
+            cb.render_command_encoder(d)
         )
     }
 
     pub(in super::super) fn render_encoder(
         &self,
-        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        cb: &MTLCommandBuffer,
         d: &MTLRenderPassDescriptor,
-    ) -> Option<Obj<dyn MTLRenderCommandEncoder>> {
+    ) -> Option<Obj<MTLRenderCommandEncoder>> {
         try_create!(
             self,
             RENDER_ENCODER,
-            cb.renderCommandEncoderWithDescriptor(d)
+            cb.render_command_encoder(d)
         )
     }
 
     pub(in super::super) fn compute_encoder(
         &self,
-        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        cb: &MTLCommandBuffer,
         d: &MTLComputePassDescriptor,
-    ) -> Option<Obj<dyn MTLComputeCommandEncoder>> {
+    ) -> Option<Obj<MTLComputeCommandEncoder>> {
         try_create!(
             self,
             COMPUTE_ENCODER,
-            cb.computeCommandEncoderWithDescriptor(d)
-        )
-    }
-
-    pub(in super::super) fn accel_encoder(
-        &self,
-        cb: &ProtocolObject<dyn MTLCommandBuffer>,
-    ) -> Option<Obj<dyn MTLAccelerationStructureCommandEncoder>> {
-        try_create!(
-            self,
-            ACCEL_ENCODER,
-            cb.accelerationStructureCommandEncoder()
+            cb.compute_command_encoder_with_descriptor(d)
         )
     }
 
     /// Signals `value` on the shared event, commits `cb`, and tracks `cb` with its unretained
     /// resources until Metal marks `cb` completed.
-    pub(in super::super) fn commit_pending(&self, st: &mut State, pending: Pending) {
-        pending.cb.encodeSignalEvent_value(
-            ProtocolObject::<dyn MTLEvent>::from_ref(&*self.event),
-            pending.value,
-        );
+    pub(in super::super) fn commit_pending(&self, st: &mut State, mut pending: Pending) {
+        pending.keep.stamp_submit_with_pool(pending.value, Some(&self.pool));
+        pending.cb.encode_signal_event(&self.event, pending.value);
         pending.cb.commit();
         st.retire.push_back(pending);
     }
 
     /// Assigns the next signal value and commits a standalone command buffer with no drawable or
     /// external event wait.
-    fn commit_standalone(&self, st: &mut State, cb: Obj<dyn MTLCommandBuffer>, keep: Keep) {
+    fn commit_standalone(&self, st: &mut State, cb: Obj<MTLCommandBuffer>, mut keep: Keep) {
         st.last += 1;
         let value = st.last;
+        keep.stamp_submit_with_pool(value, Some(&self.pool));
         self.commit_pending(
             st,
             Pending {
@@ -202,9 +192,13 @@ impl Shared {
     }
 
     pub(in super::super) fn commit_clears(&self, st: &mut State) {
-        let Some(Clears { cb, keep }) = st.clears.take() else {
+        let Some(Clears { cb, keep, .. }) = st.clears.take() else {
             return;
         };
+        debug_assert!(
+            st.held.is_none(),
+            "held frame buffer must be flushed before committing clears",
+        );
         self.commit_standalone(st, cb, keep);
     }
 
@@ -212,7 +206,7 @@ impl Shared {
         let Some(Uploads { blit, cb, keep }) = st.uploads.take() else {
             return;
         };
-        blit.endEncoding();
+        blit.end_encoding();
         self.commit_standalone(st, cb, keep);
     }
 
@@ -223,25 +217,161 @@ impl Shared {
         self.commit_uploads(st);
     }
 
-    /// Encodes lazy clear-only render passes into the pre-submit clears command buffer.
-    pub(in super::super) fn clear_effects(
+    /// Zeroes still-uninitialized shared-texture subresources queued by a command buffer right
+    /// before `Queue::submit` commits it.
+    ///
+    /// Running this check in submission order (after earlier buffers publish `pending_inits`)
+    /// preserves writes recorded in an earlier encoder that had not yet been submitted when the
+    /// reader was encoded, while still zeroing on the CPU when no earlier write initialized the
+    /// subresource. Waits for any earlier committed buffer in `st.retire` referencing `tex`
+    /// before calling `replaceRegion` so GPU writes (e.g. `StoreOp::Discard`) and CPU zeroing
+    /// never race.
+    pub(in super::super) fn prepare_pending_cpu_zeroes(
         &self,
-        texture: &Arc<TextureRaw>,
-        effects: Effects<Effect>,
+        st: &mut State,
+        zeroes: impl IntoIterator<Item = (Arc<TextureRaw>, SubresourceRange)>,
     ) {
-        if effects.is_empty() {
-            return;
+        for (tex, range) in zeroes {
+            if !tex.is_valid() {
+                continue;
+            }
+            let Some(lazy) = &tex.lazy_init else {
+                continue;
+            };
+            if !lazy.has_uninit() {
+                continue;
+            }
+            let needed = lazy.uninit_in(range);
+            if needed.is_empty() {
+                continue;
+            }
+            let in_flight_target = tex.uses.as_ref().and_then(|uses| {
+                st.retire
+                    .iter()
+                    .rev()
+                    .find(|p| p.keep.uses_texture(uses) && !completed(&p.cb))
+                    .map(|p| p.value)
+            });
+            if let Some(target) = in_flight_target {
+                let blocked_on_external = st
+                    .retire
+                    .iter()
+                    .any(|p| p.value <= target && p.has_external_wait && !completed(&p.cb));
+                if blocked_on_external
+                    && tex.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT)
+                {
+                    let mut to_clear = Vec::new();
+                    for sub in needed {
+                        for effect in lazy.step(Event::Read(SubresourceRange::single(sub.mip, sub.layer))) {
+                            if let Effect::ClearSubresource(s) = effect {
+                                to_clear.push(s);
+                            }
+                        }
+                    }
+                    if !to_clear.is_empty() {
+                        let Some(cb) = self.command_buffer() else {
+                            self.record_lost(
+                                st,
+                                crate::types::DeviceLostReason::Unknown,
+                                "Metal could not create a command buffer".to_owned(),
+                            );
+                            continue;
+                        };
+                        let mut ok = true;
+                        for sub in to_clear {
+                            if !clear_subresource(self, &cb, &tex, sub.mip, sub.layer) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            let mut keep = st.take_keep(2);
+                            if let Some(uses) = &tex.uses {
+                                keep.use_texture(uses);
+                            }
+                            keep.push(tex.clone());
+                            self.commit_standalone(st, cb, keep);
+                        } else {
+                            drop(cb);
+                            self.record_lost(
+                                st,
+                                crate::types::DeviceLostReason::Unknown,
+                                "Metal could not create a clear render encoder".to_owned(),
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if !blocked_on_external {
+                    for p in &st.retire {
+                        if p.value <= target && !completed(&p.cb) {
+                            p.cb.wait_until_completed();
+                        }
+                    }
+                }
+            }
+            for sub in needed {
+                lazy.step_with(Event::Read(SubresourceRange::single(sub.mip, sub.layer)), |effects| {
+                    for effect in effects {
+                        if let Effect::ClearSubresource(s) = effect {
+                            zero_shared_subresource(self, &tex, s);
+                        }
+                    }
+                });
+            }
         }
-        self.clear_subresources(
-            texture,
-            effects.into_iter().filter_map(|effect| match effect {
-                Effect::ClearSubresource(sub) => Some(sub),
-                Effect::PromoteLoadToClear => None,
-            }),
-        );
     }
 
-    /// Encodes clear-only render passes for `subresources` into the pre-submit clears command buffer.
+    /// Zeroes uninitialized `subresources` of `texture` and marks them initialized.
+    ///
+    /// For CPU-zeroed `MTLStorageMode::Shared` textures, `zero_shared_subresource` runs while
+    /// holding `texture.lazy_init`'s leaf lock before publishing the initialized state so
+    /// concurrent readers cannot observe unzeroed memory.
+    pub(in super::super) fn lazy_clear_subresources(
+        &self,
+        texture: &Arc<TextureRaw>,
+        subresources: &[Subresource],
+    ) {
+        if subresources.is_empty() {
+            return;
+        }
+        let Some(lazy) = &texture.lazy_init else {
+            return;
+        };
+        if !lazy.has_uninit() {
+            return;
+        }
+        if texture.is_valid()
+            && texture.is_shared()
+            && (texture.wait_idle(self)
+                || !texture.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT))
+        {
+            for &sub in subresources {
+                lazy.step_with(Event::Read(SubresourceRange::single(sub.mip, sub.layer)), |effects| {
+                    for effect in effects {
+                        if let Effect::ClearSubresource(s) = effect {
+                            zero_shared_subresource(self, texture, s);
+                        }
+                    }
+                });
+            }
+            return;
+        }
+        let mut to_clear = Vec::new();
+        for &sub in subresources {
+            for effect in lazy.step(Event::Read(SubresourceRange::single(sub.mip, sub.layer))) {
+                if let Effect::ClearSubresource(s) = effect {
+                    to_clear.push(s);
+                }
+            }
+        }
+        self.clear_subresources(texture, to_clear);
+    }
+
+    /// Zeroes `subresources` before subsequent GPU work: `MTLStorageMode::Shared` textures zero
+    /// directly on the CPU per subresource (falling back to a clear-only render pass only when an
+    /// active encoder or upload holds a Shared render target), and Private textures encode
+    /// clear-only render passes into the pre-submit clears command buffer, never opening a blit.
     pub(in super::super) fn clear_subresources(
         &self,
         texture: &Arc<TextureRaw>,
@@ -254,35 +384,69 @@ impl Shared {
         if iter.peek().is_none() {
             return;
         }
+        if texture.is_shared()
+            && (texture.wait_idle(self)
+                || !texture.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT))
+        {
+            for sub in iter {
+                zero_shared_subresource(self, texture, sub);
+            }
+            return;
+        }
         let mut st = self.lock();
-        if st.clears.is_none() {
+        let alloc_clears = |st: &mut State| -> bool {
             let Some(cb) = self.command_buffer() else {
-                self.fail_locked(st, "Metal could not create a command buffer");
-                return;
+                return false;
             };
             #[cfg(debug_assertions)]
-            cb.setLabel(Some(&NSString::from_str("rune metal lazy clears")));
+            cb.set_label(Some(&NSString::from_str("rune metal lazy clears")));
             let keep = st.take_keep(8);
-            st.clears = Some(Clears { cb, keep });
+            st.clears = Some(Clears { cb, keep, passes: 0 });
+            true
+        };
+        if st.clears.is_none() && !alloc_clears(&mut st) {
+            self.fail_locked(st, "Metal could not create a command buffer");
+            return;
         }
+        let mut touched_current_cb = false;
         let mut failed = false;
-        if let Some(clears) = st.clears.as_mut() {
-            for sub in iter {
-                if !clear_subresource(self, &clears.cb, texture, sub.mip, sub.layer) {
-                    failed = true;
-                    break;
+        for sub in iter {
+            if st.clears.as_ref().is_some_and(|c| c.passes >= MAX_PASSES_PER_CB) {
+                if touched_current_cb {
+                    if let Some(clears) = st.clears.as_mut() {
+                        clears.keep.push(texture.clone());
+                    }
+                }
+                // Preserve FIFO submission and shared-event ordering: any held frame buffer owns
+                // the last assigned serial and must commit before the rotated clears buffer.
+                self.flush_held(&mut st);
+                self.commit_clears(&mut st);
+                touched_current_cb = false;
+                if !alloc_clears(&mut st) {
+                    self.fail_locked(st, "Metal could not create a command buffer");
+                    return;
                 }
             }
-            if !failed {
-                clears.keep.push(texture.clone());
+            let Some(clears) = st.clears.as_mut() else {
+                break;
+            };
+            if !clear_subresource(self, &clears.cb, texture, sub.mip, sub.layer) {
+                failed = true;
+                break;
             }
+            clears.passes += 1;
+            touched_current_cb = true;
         }
         if failed {
-            if let Some(Clears { cb, mut keep }) = st.clears.take() {
+            if let Some(Clears { cb, mut keep, .. }) = st.clears.take() {
                 drop(cb);
                 keep.clear();
             }
             self.fail_locked(st, "Metal could not create a clear render encoder");
+        } else if touched_current_cb {
+            if let Some(clears) = st.clears.as_mut() {
+                clears.keep.push(texture.clone());
+            }
         }
     }
 
@@ -290,9 +454,9 @@ impl Shared {
     pub(in super::super) fn upload(
         &self,
         reason: &'static str,
-        encode: impl FnOnce(&ProtocolObject<dyn MTLBlitCommandEncoder>),
+        encode: impl FnOnce(&MTLBlitCommandEncoder),
         keep: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>,
-        texture_use: Option<&Arc<AtomicUsize>>,
+        texture_use: Option<&Arc<TextureUses>>,
     ) {
         let mut st = self.lock();
         if st.uploads.is_none() {
@@ -307,8 +471,8 @@ impl Shared {
             };
             #[cfg(debug_assertions)]
             {
-                cb.setLabel(Some(&NSString::from_str("rune metal uploads")));
-                blit.setLabel(Some(&NSString::from_str("rune metal uploads blit")));
+                cb.set_label(Some(&NSString::from_str("rune metal uploads")));
+                blit.set_label(Some(&NSString::from_str("rune metal uploads blit")));
             }
             let keep = st.take_keep(8);
             st.uploads = Some(Uploads { blit, cb, keep });
@@ -321,49 +485,8 @@ impl Shared {
             }
         }
     }
-
-    /// Queues a BLAS compaction-size readback callback once submitted GPU work finishes.
-    pub(in super::super) fn after_blas_compact(
-        &self,
-        blas: Arc<BlasRaw>,
-        generation: u64,
-        callback: BlasCompactCallback,
-    ) {
-        self.after(Callback::BlasCompact(blas, generation, callback));
-    }
-
-    /// Commits a standalone acceleration-structure command buffer (for `Queue::compact_blas`),
-    /// strictly ordered after prior clears, uploads, and held work.
-    pub(in super::super) fn submit_accel_command(
-        &self,
-        encode: impl FnOnce(&ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>),
-        keep: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>,
-    ) -> bool {
-        let mut st = self.lock();
-        self.flush_pre_submit(&mut st);
-        let Some(cb) = self.command_buffer() else {
-            self.fail_locked(st, "Metal could not create a command buffer");
-            return false;
-        };
-        let Some(as_enc) = self.accel_encoder(&cb) else {
-            self.fail_locked(
-                st,
-                "Metal could not create an acceleration structure command encoder",
-            );
-            return false;
-        };
-        #[cfg(debug_assertions)]
-        cb.setLabel(Some(&NSString::from_str("rune metal compact blas")));
-        encode(&as_enc);
-        as_enc.endEncoding();
-        let mut k = st.take_keep(4);
-        k.extend(keep);
-        self.commit_standalone(&mut st, cb, k);
-        true
-    }
-
     /// Stamps and commits a buffer recorded outside an encoder, as a submit would.
-    pub(in super::super) fn commit(&self, cb: Obj<dyn MTLCommandBuffer>) {
+    pub(in super::super) fn commit(&self, cb: Obj<MTLCommandBuffer>) {
         {
             let mut st = self.lock();
             self.flush_pre_submit(&mut st);

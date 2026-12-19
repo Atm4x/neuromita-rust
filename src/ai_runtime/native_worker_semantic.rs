@@ -25,16 +25,26 @@ pub(super) struct IndexedSemanticWorker {
     worker: Mutex<Option<IndexedWorkerSession>>,
     identity: ServiceModel,
     observed: watch::Sender<Option<NativeModelSnapshot>>,
+    changed: watch::Sender<()>,
     _claim: WorkerClaim,
 }
 
 impl IndexedSemanticWorker {
-    pub fn new(worker: IndexedWorkerSession, identity: ServiceModel, claim: WorkerClaim) -> Self {
+    pub fn new(worker: IndexedWorkerSession, identity: ServiceModel, claim: WorkerClaim, changed: watch::Sender<()>) -> Self {
         Self {
             observed: watch::channel(Some(worker.snapshot())).0,
             worker: Mutex::new(Some(worker)),
             identity,
+            changed,
             _claim: claim,
+        }
+    }
+
+    fn publish(&self, next: Option<NativeModelSnapshot>) {
+        if self.observed.send_if_modified(|old| {
+            if *old == next { false } else { *old = next; true }
+        }) {
+            self.changed.send_replace(());
         }
     }
 
@@ -42,7 +52,7 @@ impl IndexedSemanticWorker {
         if let Ok(mut guard) = self.worker.try_lock()
             && let Some(worker) = guard.as_mut()
         {
-            self.observed.send_replace(Some(worker.poll_liveness()));
+            self.publish(Some(worker.poll_liveness()));
         }
         (&self.identity, self.observed.borrow().clone())
     }
@@ -56,13 +66,13 @@ impl IndexedSemanticWorker {
             .infer(payload)
             .await
             .map_err(EmbeddingError::Transport);
-        self.observed.send_replace(Some(worker.snapshot()));
+        self.publish(Some(worker.snapshot()));
         result
     }
 
     pub async fn stop(&self) -> Result<(), String> {
         if let Some(worker) = self.worker.lock().await.take() {
-            self.observed.send_replace(None);
+            self.publish(None);
             worker.stop().await.map_err(|error| error.to_string())?;
         }
         Ok(())

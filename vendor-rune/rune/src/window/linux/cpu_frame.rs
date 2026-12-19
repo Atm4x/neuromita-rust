@@ -3,7 +3,7 @@
 //!
 //! The window opens with no GPU: no Vulkan driver is loaded, no device or pipeline made. The
 //! CPU renderer (`render::cpu_boot`) paints the real view into a buffer the display takes as it
-//! is (`platform::cpu_frames`: a `wl_shm` buffer on Wayland, an image put to the window on X11),
+//! is (`platform::cpu_frames`: a `wl_shm` buffer on Wayland, MIT-SHM or disjoint-rect `PutImage` on X11),
 //! and the window comes on screen with that frame. Input, hover, typing and animation run as on
 //! any frame. The view's text and images stay where the CPU frames put them: masks the CPU filled
 //! upload on the GPU's first frame.
@@ -18,14 +18,16 @@ use crate::frame::host_step::{Gate, RenderPrep, StepInfo};
 use crate::platform::cpu_frames::{Frames, Put, Retired};
 use crate::render::cpu_boot::CpuPainter;
 use crate::time::Instant;
-use crate::window::CpuFirst;
+use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuLogGate, NeedsGpuPaint};
 use crate::window::cpu_first::frame_host::{
-    CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, backoff_to_refresh, install_cpu_win,
-    log_needs_gpu, mark_first_paint, paint_cpu_frames, run_cpu_frame, sync_cpu_win_after_create,
+    CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, PreparedFrame, backoff_to_refresh,
+    initial_cpu_render_tier, install_cpu_win, log_needs_gpu, mark_first_paint, paint_cpu_frames,
+    run_cpu_frame, sync_cpu_win_after_create,
 };
 use crate::window::host::Host;
 use crate::window::host::stepping::FrameMove;
-use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_size, max_surface_dim};
+use crate::window::state::Life;
+use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_size, max_surface_dim, native};
 use crate::window::warm_frame::warm_instances;
 
 /// The CPU renderer's side of a window: where its frames go and the painter that knows what
@@ -35,8 +37,8 @@ pub(in crate::window) struct Cpu {
     pub(super) painter: CpuPainter,
     /// The radius the frames' bottom corners were last cleared at (`clear_corners`).
     radius: f32,
-    /// Whether this window already recorded/logged its `cpu_first.needs_gpu` diagnostic.
-    needs_gpu_logged: bool,
+    /// Per-window once-gates for `cpu_first.needs_gpu` and permanent `GpuUnavailable` diagnostics.
+    needs_gpu_log: NeedsGpuLogGate,
 }
 
 /// A window's CPU side after the window went to the GPU (`Cpu::retire`): it draws nothing and
@@ -46,13 +48,13 @@ pub(in crate::window) struct RetiredCpu {
     pub(super) frames: Retired,
     painter: CpuPainter,
     radius: f32,
-    needs_gpu_logged: bool,
+    needs_gpu_log: NeedsGpuLogGate,
 }
 
 impl Cpu {
     /// The window goes to the GPU (`handover::SurfaceMode::switch`).
     pub(super) fn retire(self) -> RetiredCpu {
-        RetiredCpu { frames: self.frames.retire(), painter: self.painter, radius: self.radius, needs_gpu_logged: self.needs_gpu_logged }
+        RetiredCpu { frames: self.frames.retire(), painter: self.painter, radius: self.radius, needs_gpu_log: self.needs_gpu_log }
     }
 }
 
@@ -61,7 +63,7 @@ impl Cpu {
     /// A CPU side with no display behind it, and the count of frames a display would have had.
     pub(super) fn fake(explicit_sync: bool) -> (Cpu, Arc<std::sync::atomic::AtomicUsize>) {
         let (frames, sent) = crate::platform::cpu_frames::fake::Frames::new(explicit_sync);
-        (Cpu { frames, painter: CpuPainter::new(1), radius: 0., needs_gpu_logged: false }, sent)
+        (Cpu { frames, painter: CpuPainter::new(1), radius: 0., needs_gpu_log: NeedsGpuLogGate::default() }, sent)
     }
 }
 
@@ -71,14 +73,14 @@ impl RetiredCpu {
     // Returns `Err(self)` by value to preserve ownership without heap-allocating.
     #[allow(clippy::result_large_err)]
     pub(super) fn revive(self) -> Result<Cpu, RetiredCpu> {
-        let RetiredCpu { frames, mut painter, radius, needs_gpu_logged } = self;
+        let RetiredCpu { frames, mut painter, radius, needs_gpu_log } = self;
         match frames.revive() {
             Ok(mut frames) => {
                 frames.forget();
                 painter.forget();
-                Ok(Cpu { frames, painter, radius, needs_gpu_logged })
+                Ok(Cpu { frames, painter, radius, needs_gpu_log })
             }
-            Err(frames) => Err(RetiredCpu { frames, painter, radius, needs_gpu_logged }),
+            Err(frames) => Err(RetiredCpu { frames, painter, radius, needs_gpu_log }),
         }
     }
 }
@@ -89,12 +91,13 @@ pub(in crate::window) use crate::window::cpu_first::opens_on_cpu;
 #[derive(Clone, Copy)]
 pub(in crate::window) struct CpuOpen {
     pub(in crate::window) built: bool,
+    pub(in crate::window) visible: bool,
     pub(in crate::window) own_frame: bool,
 }
 
 type HandoverRejected = (
     Arc<Window>,
-    Option<crate::a11y::Adapter>,
+    Option<crate::a11y_host::Adapter>,
     Option<crate::platform::wayland::transient::TransientGuard>,
 );
 
@@ -109,7 +112,7 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         window: Arc<Window>,
-        a11y: Option<crate::a11y::Adapter>,
+        a11y: Option<crate::a11y_host::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
         open: CpuOpen,
     ) -> Result<(), HandoverRejected> {
@@ -125,7 +128,7 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         window: Arc<Window>,
-        a11y: Option<crate::a11y::Adapter>,
+        a11y: Option<crate::a11y_host::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
         open: CpuOpen,
     ) -> Result<(), HandoverRejected> {
@@ -137,12 +140,12 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         window: Arc<Window>,
-        a11y: Option<crate::a11y::Adapter>,
+        a11y: Option<crate::a11y_host::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
         open: CpuOpen,
         job: GpuJob,
     ) -> Result<(), HandoverRejected> {
-        let CpuOpen { built, own_frame } = open;
+        let CpuOpen { built, visible, own_frame } = open;
         let phys = window.inner_size();
         let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
         // A client-side frame's window keeps its pixels' alpha for the frame's corner arcs; a
@@ -152,15 +155,36 @@ impl Host {
         let Some(frames) = Frames::new(&window, size, want_alpha) else { return Err((window, a11y, wayland_transient)) };
         let has_alpha = frames.has_alpha();
         crate::render::cpu_boot::attach_text(&mut self.app.rt_mut().text.atlas);
-        let cpu = Cpu { frames, painter: CpuPainter::new(crate::window::cpu_first::painter_threads()), radius: 0., needs_gpu_logged: false };
+        let cpu = Cpu { frames, painter: CpuPainter::new(crate::window::cpu_first::painter_threads()), radius: 0., needs_gpu_log: NeedsGpuLogGate::default() };
         crate::marks::mark("cpu.side");
         let actual_transparent = self.options.transparent && has_alpha;
         if self.options.transparent && !actual_transparent {
-            eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
+            let key = self.native_handle.key();
+            eprintln!("transparency unavailable for {key}; using an opaque window");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+                Some(key),
+                "transparency unavailable; using an opaque window",
+            );
         }
         self.app.rt_mut().set_transparent(actual_transparent);
         let scale = window.scale_factor() as f32;
+        let render_tier = initial_cpu_render_tier(
+            self.effective_cpu_first(),
+            matches!(job, GpuJob::Failed),
+            true,
+        );
+        let native_views = {
+            let mut nv = crate::window::shell_hooks::LinuxNativeViews::default();
+            nv.set_owned_display(event_loop.owned_display_handle());
+            let handle = self.native_handle.clone();
+            nv.set_wake(std::rc::Rc::new(move || handle.send(crate::window::WakeEvent::App)));
+            nv
+        };
         let native = Native {
+            native_views,
             mode: SurfaceMode::Cpu { cpu, job },
             wayland_present: (self.wayland && self.frame_presented.wanted())
                 .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
@@ -169,73 +193,95 @@ impl Host {
             wayland_transient,
             float_on_open: crate::window::chrome::float_on_open::State::new(self.float_on_open),
             own_frame,
+            // AT-SPI's adapter waits for the first frame, where the loop makes it
+            // (`Host::a11y_after_frame`), so its D-Bus thread and session bus stay off launch.
+            a11y_start: if crate::a11y::env_a11y_disabled() {
+                native::A11yStart::Made
+            } else {
+                native::A11yStart::AfterFirstFrame
+            },
             ..Default::default()
         };
         let init = CpuWinInit {
-            size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            has_alpha, visible: true, settle_reveal: self.shown && !built, launcher: false,
+            size, scale, usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            has_alpha, visible, settle_reveal: self.shown && !built, launcher: false,
+            render_tier,
         };
         install_cpu_win(self, window, a11y, native, init);
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);
-        self.sync_keep_awake();
+        self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
         self.apply_placement(event_loop);
         if !self.announce_created(false) { return Ok(()); }
-        sync_cpu_win_after_create(self, true);
+        sync_cpu_win_after_create(self, visible);
         // The first frame comes with the loop's redraw, as a GPU window's does here: winit draws
         // a Wayland client-side frame (its title bar and shadow, on subsurfaces that show with
         // the window's next commit) just before it asks for that redraw, so the commit that
         // puts the window on screen carries them. Drawn here, the window stood without its
-        // title bar until its next frame.
-        if let Some(w) = &self.win { w.request_redraw(); }
+        // title bar until its next frame. Hidden X11 windows stay `Life::Unopened` with zero
+        // redraws until shown.
+        if visible && let Some(w) = &self.win { w.request_redraw(); }
         Ok(())
     }
 
     /// A frame drawn by the CPU renderer: the runtime steps, the painter repaints the tiles that
     /// changed, and only those rectangles go to the display.
     pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
-        run_cpu_frame(self, resizing, LinuxCpuFrame { sent: false });
+        run_cpu_frame(self, resizing, LinuxCpuFrame);
     }
 }
 
-struct LinuxCpuFrame {
-    /// This frame sent pixels to the display.
-    sent: bool,
-}
+struct LinuxCpuFrame;
 
 impl CpuFrameBackend for LinuxCpuFrame {
     const LATCH_POST_FRAME: bool = false;
 
     fn gate(&mut self, host: &mut Host, state: &mut CpuFrameState) -> Gate {
+        let rt_scale_bits = host.app.rt().env.scale.to_bits();
         let Some(l) = host.win.as_mut() else { return Gate::Skip };
+        let minimized = l.minimized();
+        let size = (l.config.width, l.config.height);
+        let scale_bits = (l.window.scale_factor() as f32).to_bits();
         let Some(cpu) = l.native.mode.cpu() else { return Gate::Skip };
         // The display threw away what the window showed and asks for it again: the window is in
-        // sight, so this frame is drawn and sent whole.
-        let owed = cpu.frames.exposed(false);
-        let covered = !owed && (!host.life.uncovered() || l.minimized());
-        if covered { return state.skip_covered(host); }
+        // sight, so this frame is drawn and sent whole. Never let a pending X11 Expose override
+        // hiding or minimization (which would draw off-screen and emit `RestEvent::Drew`).
+        let owed = host.life.shown() && !minimized && cpu.frames.exposed(false);
+        let backing_mismatch = cpu.frames.painted_size() != Some(size)
+            || !cpu.painter.has_retained_size(size)
+            || scale_bits != rt_scale_bits;
+        if linux_cpu_frame_covered(host.life, minimized, owed) {
+            return state.skip_covered(host);
+        }
         if !owed && !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
         l.timer_frame.drawn();
         let meter_paced = l.paced_for_stats();
-        state.finish_gate(host, false, owed, meter_paced)
+        state.finish_gate(host, false, owed, meter_paced, backing_mismatch)
     }
 
     fn after_sync_platform(&mut self, host: &mut Host, _info: &StepInfo) {
         host.sync_wayland_drop();
     }
 
-    fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<Option<Vec<[u32; 4]>>> {
-        let has_comp = host.app.has_compositor();
+    fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<PreparedFrame> {
+        let mode = host.effective_cpu_first();
+        let policy = crate::gpu::pick::env_policy();
         let radius = host.win.as_ref().map_or(0., |l| host.corner_radius(l));
         let Some(l) = host.win.as_mut() else { return RenderPrep::Abort };
         let size = (l.config.width, l.config.height);
-        let rt = host.app.rt_mut();
         // What the window draws now, for the GPU thread's warm frame (`handover::Latest`).
         if let SurfaceMode::Cpu { job: GpuJob::Building { latest, .. }, .. } = &l.native.mode {
-            *latest.lock().unwrap_or_else(|e| e.into_inner()) = Latest { instances: warm_instances(&rt.instances), size };
+            *latest.lock().unwrap_or_else(|e| e.into_inner()) = Latest { instances: warm_instances(&host.app.rt().instances), size };
         }
         let first_frame_ready = l.first_frame.ready();
-        let gpu_failed = matches!(l.native.mode, SurfaceMode::Cpu { job: GpuJob::Failed, .. });
+        let gpu_state = match &l.native.mode {
+            SurfaceMode::Cpu { job: GpuJob::Waiting { .. }, .. } => CpuGpuState::Waiting,
+            SurfaceMode::Cpu { job: GpuJob::Building { .. }, .. } => CpuGpuState::Building,
+            SurfaceMode::Cpu { job: GpuJob::SoftwareDeferred, .. } => CpuGpuState::SoftwareDeferred,
+            SurfaceMode::Cpu { job: GpuJob::Failed, .. } => CpuGpuState::Failed,
+            SurfaceMode::Gpu | SurfaceMode::Handing { .. } => return RenderPrep::Abort,
+        };
+        let gpu_failed = gpu_state == CpuGpuState::Failed;
         let Some(cpu) = l.native.mode.cpu() else { return RenderPrep::Abort };
         // The corners' arcs moved (the window was maximized, or left it): every pixel is painted
         // again, as nothing says which the last clearing changed.
@@ -243,17 +289,39 @@ impl CpuFrameBackend for LinuxCpuFrame {
             cpu.radius = radius;
             cpu.frames.forget();
         }
-        let Cpu { frames, painter, needs_gpu_logged, .. } = &mut *cpu;
-        let opts = CpuPaintOpts { size, has_comp, sync_resident_caches: true, report_degraded_blocker: true };
+        let Cpu { frames, painter, needs_gpu_log, .. } = &mut *cpu;
+        let opts = CpuPaintOpts { size, dt: state.dt, update_ms: state.update_ms, sync_resident_caches: true, report_degraded_blocker: true };
         match paint_cpu_frames(
-            frames, painter, rt, &host.frame_capture, opts,
-            |why| CpuFirst::linux_degraded_when_gpu_failed(gpu_failed, why),
+            frames, painter, &mut *host.app, &host.frame_capture, opts,
+            |why| mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).paint == NeedsGpuPaint::PaintDegraded,
             |bytes, stride, rects| clear_corners(bytes, stride, size, radius, rects),
         ) {
-            Ok((rects, kept, degraded)) => {
-                if degraded { mark_first_paint(); }
+            Ok((mut plan, kept, degraded)) => {
+                if let Some((why, cause_idx)) = degraded {
+                    crate::marks::mark("cpu_first.degraded_paint");
+                    mark_first_paint();
+                    let escalation = mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation;
+                    match escalation {
+                        NeedsGpuEscalation::StayOnCpu => {}
+                        NeedsGpuEscalation::GpuUnavailable => {
+                            if needs_gpu_log.take(escalation) {
+                                log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, false);
+                            }
+                        }
+                        NeedsGpuEscalation::ProbeHardwareOnly => {
+                            host.start_gpu_probe_hardware_only(first_frame_ready);
+                        }
+                        NeedsGpuEscalation::EscalateAllowSoftware => {
+                            if needs_gpu_log.take(escalation) {
+                                log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, !gpu_failed);
+                            }
+                            host.start_gpu_for_needs_gpu();
+                        }
+                    }
+                }
                 if !kept { state.owed = true; }
-                RenderPrep::Ready(Some(rects))
+                if radius > 0. { plan.clear_scroll_blit(); }
+                RenderPrep::Ready(Some(plan))
             }
             Err(None) => {
                 // The compositor holds every buffer, or there's no memory for one: tried again soon.
@@ -261,44 +329,66 @@ impl CpuFrameBackend for LinuxCpuFrame {
                 RenderPrep::Abort
             }
             Err(Some((why, cause_idx))) => {
-                // The frame needs what only the GPU draws (a native surface, a compositor's
-                // scene): the GPU starts now if it hasn't, even a software one, and the window
-                // keeps its last frame until it's there.
-                if !*needs_gpu_logged {
-                    *needs_gpu_logged = true;
-                    log_needs_gpu(rt, why, cause_idx, !first_frame_ready, !gpu_failed);
+                let escalation = mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation;
+                if needs_gpu_log.take(escalation) {
+                    log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, !gpu_failed);
                 }
-                host.start_gpu_for_needs_gpu();
-                host.idle = false;
-                if let Some(l) = host.win.as_mut() { l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME)); }
+                if gpu_failed && !first_frame_ready {
+                    host.give_up_surface("the window needs a GPU to draw, and none could be made".into());
+                    return RenderPrep::Abort;
+                }
+                match escalation {
+                    NeedsGpuEscalation::StayOnCpu | NeedsGpuEscalation::GpuUnavailable => {}
+                    NeedsGpuEscalation::ProbeHardwareOnly => {
+                        host.start_gpu_probe_hardware_only(first_frame_ready);
+                    }
+                    NeedsGpuEscalation::EscalateAllowSoftware => host.start_gpu_for_needs_gpu(),
+                }
+                if !gpu_failed {
+                    host.idle = false;
+                    if let Some(l) = host.win.as_mut() { l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME)); }
+                }
                 RenderPrep::Abort
             }
         }
     }
 
-    fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut Option<Vec<[u32; 4]>>) -> bool {
-        let Some(rects) = prepared.as_deref() else { return false };
+    fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut PreparedFrame) -> bool {
+        let Some(plan) = prepared.as_ref() else { return false };
         let Some(l) = host.win.as_mut() else { return false };
+        let size = (l.config.width, l.config.height);
+        let visible = host.life.shown() && !l.minimized();
+        {
+            let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(host.app.rt());
+            l.native.native_views.sync(&l.window, nv_draws, nv_scale);
+        }
         let Some(cpu) = l.native.mode.cpu() else { return false };
         // A frame that changed nothing looks again, having waited for the display, whether it
-        // wants the window's pixels: the request that asked for this frame may be why.
-        let owed = state.owed || (rects.is_empty() && cpu.frames.exposed(true));
-        let put = if owed { Put::All } else { Put::Rects(rects) };
+        // wants the window's pixels: the request that asked for this frame may be why. Also poll
+        // non-blockingly when rects are present so an `Expose` drained during X11 SHM completion
+        // wait still repaints the whole window (only when visible, so hidden/minimized windows
+        // never repaint off-screen from a stale expose).
+        let owed = state.owed || (visible && cpu.frames.exposed(plan.is_empty()));
+        let upload = plan.upload_plan(size, cpu.frames.stride());
+        let put = Put::from_plan(upload, owed);
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
         // winit asks the compositor for the next frame's time with what is committed now.
-        if owed || !rects.is_empty() { l.window.pre_present_notify(); }
-        self.sent = cpu.frames.present(put);
-        #[cfg(x11)]
-        if !host.wayland && self.sent {
+        let armed = owed || !plan.is_empty();
+        if armed { l.window.pre_present_notify(); }
+        let sent = cpu.frames.present(put);
+        if armed && !sent { l.window.cancel_present_notify(); l.window.request_redraw(); }
+        state.presented = sent && visible;
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        if !host.wayland && sent {
             crate::platform::x11::resize_sync::ack_after_present(&l.window);
         }
         false
     }
 
     fn on_presented_win(&mut self, win: &mut Win, _state: &CpuFrameState) {
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         win.reveal_x11_pending();
-        #[cfg(not(x11))]
+        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         let _ = win;
     }
 
@@ -310,12 +400,12 @@ impl CpuFrameBackend for LinuxCpuFrame {
         (info.animating || FrameMove::moving(&host.frame_move), true)
     }
 
-    fn after_settle(&mut self, host: &mut Host, _state: &CpuFrameState, _now: Instant) {
+    fn after_settle(&mut self, host: &mut Host, state: &CpuFrameState, _now: Instant) {
         let Some(l) = host.win.as_mut() else { return };
         // Motion's next frame: a Wayland compositor says when (its frame callback holds winit's
         // redraw until then) once we ask for the redraw, if this frame sent it anything; otherwise
         // the display's refresh interval from now, as nothing else paces a CPU frame.
-        let paced = self.sent && l.native.mode.cpu().is_some_and(|cpu| cpu.frames.paced());
+        let paced = state.presented && l.native.mode.cpu().is_some_and(|cpu| cpu.frames.paced());
         match next_cpu_frame(host.idle, paced) {
             NextCpuFrame::Idle => {}
             NextCpuFrame::RequestRedraw => l.request_redraw(),
@@ -326,22 +416,34 @@ impl CpuFrameBackend for LinuxCpuFrame {
 }
 
 /// What `render::csd_corners` does to a GPU frame, to the pixels a CPU frame just painted
-/// (`rects`): outside the arcs of the two bottom corners (`radius` device pixels) the frame
+/// (`rects`): outside the arcs of all four corners (`radius` device pixels) the frame
 /// composites nothing, and a pixel an arc crosses keeps the arc's coverage of it.
 pub(super) fn clear_corners(bytes: &mut [u8], stride: usize, size: (u32, u32), radius: f32, rects: &[[u32; 4]]) {
-    if radius <= 0. { return; }
+    if radius <= 0. || size.0 == 0 || size.1 == 0 { return; }
     let (width, height) = (size.0 as f32, size.1 as f32);
-    let reach = radius.ceil() as u32;
-    let painted = |x: u32, y: u32| rects.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]);
-    for (centre, xs) in [((radius, height - radius), 0..reach.min(size.0)), ((width - radius, height - radius), size.0.saturating_sub(reach)..size.0)] {
-        for y in size.1.saturating_sub(reach)..size.1 {
+    let r = radius.min(width * 0.5).min(height * 0.5);
+    let reach = r.ceil() as u32;
+    let left_xs = 0..reach.min(size.0);
+    let right_xs = size.0.saturating_sub(reach)..size.0;
+    let top_ys = 0..reach.min(size.1);
+    let bottom_ys = size.1.saturating_sub(reach)..size.1;
+    let painted = |x: u32, y: u32| rects.iter().any(|rect| x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3]);
+    for (centre, xs, ys, is_left, is_top) in [
+        ((r, r), left_xs.clone(), top_ys.clone(), true, true),
+        ((width - r, r), right_xs.clone(), top_ys, false, true),
+        ((r, height - r), left_xs, bottom_ys.clone(), true, false),
+        ((width - r, height - r), right_xs, bottom_ys, false, false),
+    ] {
+        for y in ys {
             for x in xs.clone() {
                 let at = (x as f32 + 0.5, y as f32 + 0.5);
                 // The corner's square: from the arc's centre out to the window's edges.
-                let inside = at.1 >= centre.1 && if centre.0 == radius { at.0 <= centre.0 } else { at.0 >= centre.0 };
-                if !inside || !painted(x, y) { continue; }
-                let distance = ((at.0 - centre.0).powi(2) + (at.1 - centre.1).powi(2)).sqrt();
-                let t = (distance - (radius - 0.5)).clamp(0., 1.);
+                let inside_x = if is_left { at.0 <= centre.0 } else { at.0 >= centre.0 };
+                let inside_y = if is_top { at.1 <= centre.1 } else { at.1 >= centre.1 };
+                if !inside_x || !inside_y || !painted(x, y) { continue; }
+                let (dx, dy) = (at.0 - centre.0, at.1 - centre.1);
+                let distance = (dx * dx + dy * dy).sqrt();
+                let t = (distance - (r - 0.5)).clamp(0., 1.);
                 let keep = 1. - t * t * (3. - 2. * t);
                 if keep >= 1. { continue; }
                 let pixel = y as usize * stride + x as usize * 4;
@@ -360,6 +462,13 @@ pub(super) enum NextCpuFrame {
     RequestRedraw,
     /// Unpaced path (X11, or Wayland frame that presented nothing): pace by display refresh.
     Backoff,
+}
+
+/// Whether a Linux CPU frame must skip as covered. A pending X11 `Expose` (`owed`) only
+/// overrides occlusion on a shown, non-minimized window; hidden or minimized windows always skip
+/// so stale exposes cannot present off-screen or emit `RestEvent::Drew`.
+pub(super) fn linux_cpu_frame_covered(life: Life, minimized: bool, owed: bool) -> bool {
+    !life.shown() || minimized || (!owed && !life.uncovered())
 }
 
 pub(super) fn next_cpu_frame(idle: bool, paced: bool) -> NextCpuFrame {

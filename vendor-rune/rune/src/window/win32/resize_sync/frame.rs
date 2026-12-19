@@ -17,8 +17,8 @@ use crate::frame::stage::{FrameStage, HostObservability, StageGuard};
 use crate::frame::surface_stats::{Pacing, SurfaceMeter};
 use crate::render::{Gpu, Renderer};
 use crate::time::Instant;
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
-use crate::tooling::Trace;
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+use crate::window::tooling_hooks::{TraceFrameTiming, TraceHandle};
 use crate::window::DriverBridge;
 use crate::window::chrome::sync_platform_core;
 use crate::window::host::draw::display_hz;
@@ -40,21 +40,23 @@ pub(super) struct DragFrameConsumers<'a> {
     pub frame_reports: &'a mut FrameReports,
     pub observability: Option<&'a HostObservability>,
     pub rest: &'a mut Rest,
+    pub rest_after: std::time::Duration,
     pub damage: &'a mut Damage,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
-    pub trace: &'a mut Option<Trace>,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+    pub trace: &'a mut Option<TraceHandle>,
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace_start: Option<Instant>,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace_frames: &'a mut usize,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace_limit: Option<usize>,
     pub frame_moving: bool,
     pub idle: &'a mut bool,
     pub refresh_hz: Option<f64>,
     pub paced_for_stats: bool,
     pub next_tick: Option<Instant>,
-    pub base_format: wgpu::TextureFormat,
+    pub base_format: rune_gpu::TextureFormat,
+    pub damage_snapshot: Option<&'a mut crate::DamageFastPathSnapshot>,
 }
 
 /// Presentation phase of one [`run_drag_frame`] pass.
@@ -206,9 +208,13 @@ fn run_drag_frame_inner<S: DragSeam>(
     let (drag, target) = sync.borrow_slot(slot_idx)?;
     drag.wait_before_d3d12(&gpu.queue, slot_release)?;
     let mut encode_stage = StageGuard::enter(FrameStage::Encode);
+    let obs_active = consumers.frame_reports.obs_fast_path_target().is_some();
+    if obs_active {
+        renderer.reset_frame_draw_stats();
+    }
     let mut encoder = gpu
         .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        .create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
             label: Some("rune drag resize frame"),
         });
     // Disarm any stray pending partial-damage rects before encoding so drag frames always render
@@ -228,7 +234,7 @@ fn run_drag_frame_inner<S: DragSeam>(
         })
     } else {
         let rt = consumers.app.rt_mut();
-        let clear = rt.clear_color();
+        let clear = rt.clear_color_for([target.wgpu_texture.width() as f32, target.wgpu_texture.height() as f32]);
         draw_ui(renderer, gpu, &mut encoder, &target.view, rt, size, clear);
         false
     };
@@ -268,7 +274,7 @@ fn run_drag_frame_inner<S: DragSeam>(
     };
     // Reclaim finished wgpu command allocators and staging buffers continuously during drags
     // without blocking the UI thread; any device loss surfaces via `gpu.is_lost()`.
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
 
     let submitted = crate::time::now();
     crate::window::frame_presented();
@@ -293,15 +299,43 @@ fn run_drag_frame_inner<S: DragSeam>(
     crate::haptics::flush_live(consumers.app.rt_mut(), true);
     consumers.meter.presented();
     frame_scope.end();
+    let rt = consumers.app.rt();
+    consumers.frame_reports.set_cache_counts(rt.cache_counts());
     consumers
         .frame_reports
-        .set_cache_counts(consumers.app.rt().cache_counts());
-    crate::window::host::draw::emit_fast_paths_if_observed(
-        consumers.frame_reports,
-        encoded,
-        consumers.app.rt(),
-        Some(&*renderer),
-    );
+        .set_exec_path(crate::frame::stage::FrameExecPath::DragResizeSync);
+    consumers
+        .frame_reports
+        .set_pacing_code(crate::frame::stage::FramePacingCode::UnpacedAuth);
+    consumers
+        .frame_reports
+        .set_paint_passes(rt.last_frame_paint_passes());
+    if encoded.is_some()
+        && let Some((gate_epoch, seq)) = consumers.frame_reports.obs_fast_path_target()
+    {
+        let draw_stats = renderer.take_frame_draw_stats();
+        consumers.frame_reports.set_gpu_stats(crate::FrameGpuStats::new(
+            None,
+            draw_stats.draw_calls,
+            draw_stats.render_passes,
+            100,
+            Some("drag resize sync"),
+        ));
+        let damage_snap = consumers.damage_snapshot.as_deref_mut().map(|d| {
+            d.record_frame(100, Some("drag resize sync"));
+            *d
+        });
+        let snapshot = crate::FrameFastPaths::new(
+            gate_epoch,
+            seq,
+            rt.fast_path_remount_snapshot(),
+            Some(renderer.fast_path_upload_snapshot()),
+        )
+        .with_damage(damage_snap)
+        .with_paint_keep(Some(rt.fast_path_paint_keep_snapshot()))
+        .with_pose(Some(rt.fast_path_pose_snapshot()));
+        consumers.frame_reports.deliver_fast_paths(&snapshot);
+    }
     let _ = consumers.frame_reports.drawn_with_present(
         encoded,
         present_returned,
@@ -316,17 +350,17 @@ fn run_drag_frame_inner<S: DragSeam>(
         .record_presented_damage_whole("drag resize sync");
     consumers.app.inspect_frame();
 
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     let trace_finished = if let Some(trace) = consumers.trace.as_mut() {
         let start = consumers.trace_start.unwrap_or(now);
         let continuous = !*consumers.idle || consumers.trace_limit.is_some();
-        let timing = crate::tooling::FrameTiming {
+        let timing = TraceFrameTiming {
             target_ms: None,
             drawable: None,
             continuous,
             hz: consumers.refresh_hz,
         };
-        trace.frame_timed_core(
+        trace.frame_timed(
             consumers.app.rt_mut(),
             submitted.saturating_duration_since(start).as_secs_f64() * 1000.0,
             now.elapsed().as_secs_f64() * 1000.0,
@@ -345,16 +379,17 @@ fn run_drag_frame_inner<S: DragSeam>(
     } else {
         false
     };
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     let trace_finished = false;
 
     consumers.damage.reset();
-    let _ = rest::step(
+    let _ = rest::step_with_delay(
         consumers.rest,
         RestEvent::Drew {
             now,
             low: rest::low_memory(),
         },
+        consumers.rest_after,
     );
     *consumers.idle = !animating && !consumers.frame_moving;
     consumers.meter.set_pacing(if *consumers.idle {
@@ -386,6 +421,7 @@ impl Host {
     ) -> Result<DragFrameOutcome, String> {
         let now = crate::time::now();
         self.open_trace_if_needed(now);
+        self.ensure_observed_gpu_telemetry();
         let trace_frames = self.has_trace_frames();
         let (Some(l), Some((gpu, renderer))) = (self.win.as_mut(), self.gpu.as_mut()) else {
             return Err("window or GPU missing during drag".into());
@@ -398,9 +434,9 @@ impl Host {
         let next_tick = l.next_tick(now);
         let base_format = l.config.format;
         let frame_moving = FrameMove::moving(&self.frame_move);
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let trace_limit = self.args.frames;
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let trace_start = self.trace_start;
 
         l.timer_frame.drawn();
@@ -426,14 +462,15 @@ impl Host {
                 frame_reports: &mut self.frame_reports,
                 observability: Some(&self.observability),
                 rest: &mut self.rest,
+                rest_after: self.rest_after,
                 damage: &mut damage,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace: &mut self.trace,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace_start,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace_frames: &mut self.trace_frames,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace_limit,
                 frame_moving,
                 idle: &mut self.idle,
@@ -441,6 +478,7 @@ impl Host {
                 paced_for_stats,
                 next_tick,
                 base_format,
+                damage_snapshot: self.gpu_telemetry.as_deref_mut().map(|t| t.damage_mut()),
             };
             run_drag_frame(
                 &mut sync,
@@ -477,7 +515,7 @@ impl Host {
 
         let outcome = result?;
         if outcome.trace_finished {
-            self.idle_inhibit.release();
+            self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             self.finish_host();
             return Ok(outcome);
         }

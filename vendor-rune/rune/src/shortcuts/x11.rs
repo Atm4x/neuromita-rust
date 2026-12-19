@@ -18,15 +18,10 @@ use std::{
     thread::JoinHandle,
 };
 use winit::platform::scancode::PhysicalKeyExtScancode;
-use x11rb::{
-    connection::Connection,
-    errors::ReplyError,
-    protocol::{
-        ErrorKind, Event,
-        xinput::{ConnectionExt as _, Device, EventMask, KeyEventFlags, XIEventMask},
-        xproto::*,
-    },
-    rust_connection::RustConnection,
+use rune_x11::{
+    self as x11, ErrorKind, Event, ReplyError, XcbConn,
+    xinput::{Device, EventMask, KeyEventFlags, XIEventMask},
+    xproto::*,
 };
 
 /// Flush timeout (ms) while waiting to confirm an X11 KeyRelease is not part of a synthetic
@@ -43,7 +38,7 @@ struct DoubleTapShared {
 }
 
 pub(super) struct Native {
-    connection: Arc<RustConnection>,
+    connection: Arc<XcbConn>,
     registrations: Registrations,
     double_taps: Arc<Mutex<DoubleTapShared>>,
     xi2_active: bool,
@@ -51,7 +46,11 @@ pub(super) struct Native {
     listener: Option<JoinHandle<()>>,
 }
 
+#[cold]
+#[inline(never)]
 fn error(e: impl std::fmt::Display) -> ShortcutError { ShortcutError::Backend(e.to_string()) }
+#[cold]
+#[inline(never)]
 fn reply_error(e: ReplyError) -> ShortcutError {
     match e {
         ReplyError::X11Error(e) if e.error_kind == ErrorKind::Access => ShortcutError::Conflict,
@@ -91,7 +90,7 @@ fn emit_repeat_effects(
 impl Native {
     #[allow(unsafe_code)]
     pub(super) fn new(sink: Sink) -> Result<Self, ShortcutError> {
-        let (connection, _) = x11rb::connect(None).map_err(|_| ShortcutError::Unsupported)?;
+        let (connection, _) = x11::connect(None).map_err(|_| ShortcutError::Unsupported)?;
         let connection = Arc::new(connection);
         let registrations: Registrations = Arc::default();
         let double_taps = Arc::new(Mutex::new(DoubleTapShared {
@@ -104,7 +103,7 @@ impl Native {
         let dt_shared = double_taps.clone();
         let listener = std::thread::Builder::new().name("rune-shortcuts-x11".into()).spawn(move || {
             let mut fds = [
-                libc::pollfd { fd: conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: conn.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             ];
             let mut repeats = x11_repeat::Held::default();
@@ -267,7 +266,8 @@ impl Backend for Native {
         let mut base = 0;
         for (bit, x) in [(CTRL, 4), (ALT, 8), (SHIFT, 1), (SUPER, 64)] { if shortcut.mods & bit != 0 { base |= x; } }
         let mut variants = vec![base, base | 2, base | numlock, base | numlock | 2];
-        variants.sort_unstable(); variants.dedup();
+        rune_core::sort::small_sort_unstable_by(&mut variants, |a, b| a < b);
+        variants.dedup();
         let mut grabbed = Vec::new();
         for screen in &setup.roots {
             for &mods in &variants {
@@ -343,7 +343,7 @@ mod tests {
     use super::*;
     #[test]
     fn bad_access_is_a_conflict() {
-        let native = x11rb::x11_utils::X11Error { error_kind: ErrorKind::Access, error_code: 10,
+        let native = x11::X11Error { error_kind: ErrorKind::Access, error_code: 10,
             sequence: 1, bad_value: 0, minor_opcode: 0, major_opcode: 33, extension_name: None, request_name: None };
         assert_eq!(reply_error(ReplyError::X11Error(native)), ShortcutError::Conflict);
     }

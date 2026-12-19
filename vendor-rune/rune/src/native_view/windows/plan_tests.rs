@@ -2,13 +2,15 @@
 //! physical-pixel clip/container rect math, `CreateRoundRectRgn` clamping, visibility/modal/inert
 //! state transitions, Z-order reversal, `WS_EX_TRANSPARENT` toggling, and Tab key classification.
 
+use crate::native_view::NativeViewTestExt;
 use crate::native_view::focus::FocusDir;
 use crate::{Cx, El, Env, NativeView, Runtime, el};
 
 use super::plan::{
-    PhysicalRect, RoundRegionSpec, SlotDiff, SlotTransition, WinAppliedState, classify_tab_key,
-    clip_and_inner_physical, inert_ex_style, plan_visibility_step, round_region_spec,
-    shown_matches_win_draws, z_order_matches, z_order_steps,
+    PhysicalRect, RoundRegionSpec, SlotDiff, SlotTransition, WinAppliedState,
+    child_resize_uses_async_pos, classify_tab_key, clip_and_inner_physical, inert_ex_style,
+    plan_visibility_step, round_region_spec, shown_matches_win_draws, z_order_matches,
+    z_order_steps,
 };
 
 #[test]
@@ -149,7 +151,7 @@ fn visibility_modal_unmount_and_inert_state_transitions() {
     assert_eq!(shown[0].inner_rect, PhysicalRect::new(0, 0, 200, 120));
     assert_eq!(shown[0].region, None);
     assert!(shown[0].hit_enabled);
-    assert_eq!(tx, vec![SlotTransition::Show(shown[0])]);
+    assert_eq!(tx, vec![SlotTransition::Show(shown[0].clone())]);
     assert!(shown_matches_win_draws(&shown, rt.native_views()));
 
     // 2. Toggle `El::inert` + corner radius -> Update with `went_inert = true` & `region_changed`.
@@ -168,13 +170,14 @@ fn visibility_modal_unmount_and_inert_state_transitions() {
     assert_eq!(
         tx2,
         vec![SlotTransition::Update {
-            prev: shown[0],
-            next: shown2[0],
+            prev: shown[0].clone(),
+            next: shown2[0].clone(),
             diff: SlotDiff {
                 newly_shown: false,
                 clip_changed: false,
                 inner_changed: false,
                 region_changed: true,
+                clip_region_changed: false,
                 hit_changed: true,
                 went_inert: true,
             },
@@ -203,7 +206,7 @@ fn visibility_modal_unmount_and_inert_state_transitions() {
     let (shown4, tx4) = plan_visibility_step(&shown3, rt.native_views());
     assert_eq!(shown4.len(), 1);
     assert_eq!(shown4[0].view_id, modal_slot.id());
-    assert_eq!(tx4, vec![SlotTransition::Show(shown4[0]), SlotTransition::Hide(bg.id())]);
+    assert_eq!(tx4, vec![SlotTransition::Show(shown4[0].clone()), SlotTransition::Hide(bg.id())]);
 
     // 5. Close `El::modal` -> modal slot hides, background slot re-shows.
     rt.state.modal_open = false;
@@ -212,7 +215,7 @@ fn visibility_modal_unmount_and_inert_state_transitions() {
     let (shown5, tx5) = plan_visibility_step(&shown4, rt.native_views());
     assert_eq!(shown5.len(), 1);
     assert_eq!(shown5[0].view_id, bg.id());
-    assert_eq!(tx5, vec![SlotTransition::Show(shown5[0]), SlotTransition::Hide(modal_slot.id())]);
+    assert_eq!(tx5, vec![SlotTransition::Show(shown5[0].clone()), SlotTransition::Hide(modal_slot.id())]);
 
     // 6. Unmount -> background slot hides cleanly.
     rt.state.mounted = false;
@@ -294,4 +297,101 @@ fn inert_ex_style_and_tab_key_classification() {
     assert_eq!(classify_tab_key(VK_TAB, false, true, false, VK_TAB), None);
     assert_eq!(classify_tab_key(VK_TAB, false, false, true, VK_TAB), None);
     assert_eq!(classify_tab_key(0x0D, false, false, false, VK_TAB), None);
+}
+
+#[test]
+fn hwnd_plan_excludes_under_draws_and_dcomp_plan_handles_clip_radius_opacity_and_z_order() {
+    use super::plan::{DcompUnderState, dcomp_needs_opacity_effect, dcomp_under_plan_from_draws};
+    use crate::NativeViewPlacement;
+
+    let under_a = NativeView::new();
+    let under_b = NativeView::new();
+    let above_c = NativeView::new();
+
+    let mut rt = Runtime::new(
+        (under_a.clone(), under_b.clone(), above_c.clone()),
+        |(a, b, c), _| {
+            el().size(300.0, 200.0)
+                .child(
+                    el().key("a1")
+                        .absolute(10.0, 20.0)
+                        .size(100.0, 60.0)
+                        .radius(8.0)
+                        .native_view_with_placement(a, NativeViewPlacement::Under),
+                )
+                .child(
+                    el().key("b")
+                        .absolute(50.0, 40.0)
+                        .size(80.0, 40.0)
+                        .radius(99.0)
+                        .opacity(0.6)
+                        .native_view_with_placement(b, NativeViewPlacement::Under),
+                )
+                .child(
+                    el().key("c")
+                        .absolute(160.0, 10.0)
+                        .size(90.0, 50.0)
+                        .native_view_with_placement(c, NativeViewPlacement::Above),
+                )
+                .child(
+                    // Duplicate `a` later in painter's order wins and moves in front of `b`.
+                    el().key("a2")
+                        .absolute(12.0, 24.0)
+                        .size(120.0, 80.0)
+                        .radius(10.0)
+                        .native_view_with_placement(a, NativeViewPlacement::Under),
+                )
+        },
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // HWND planner keeps only `Above` draws.
+    let (hwnd_shown, _) = plan_visibility_step(&[], rt.native_views());
+    assert_eq!(hwnd_shown.len(), 1);
+    assert_eq!(hwnd_shown[0].view_id, above_c.id());
+    assert!(shown_matches_win_draws(&hwnd_shown, rt.native_views()));
+
+    // DirectComposition planner keeps only `Under` winners in back-to-front Z-order (`b` then `a`).
+    let mut draws = rt.native_views().to_vec();
+    draws[3].clip = Some([22.0, 30.0, 100.0, 60.0]);
+    let plan = dcomp_under_plan_from_draws(&draws);
+    assert_eq!(plan.len(), 2);
+    assert_eq!(plan[0].view_id, under_b.id());
+    assert_eq!(plan[0].radius, 20.0, "radius must clamp to half the shorter side");
+    assert!(dcomp_needs_opacity_effect(plan[0].opacity));
+    assert_eq!(plan[1].view_id, under_a.id());
+    assert_eq!(plan[1].clip_origin, [22.0, 30.0]);
+    assert_eq!(plan[1].clip_size, [100.0, 60.0]);
+    assert_eq!(plan[1].inner_offset, [-10.0, -6.0]);
+    assert_eq!(plan[1].inner_size, [120.0, 80.0]);
+    assert!(!dcomp_needs_opacity_effect(plan[1].opacity));
+
+    // Non-finite coords, zero-area, or dimmed opacity cull cleanly.
+    let mut bad_nan = draws[3].clone();
+    bad_nan.rect[0] = f32::NAN;
+    assert_eq!(DcompUnderState::from_draw(&bad_nan), None);
+    let mut bad_dim = draws[3].clone();
+    bad_dim.opacity = 0.001;
+    assert_eq!(DcompUnderState::from_draw(&bad_dim), None);
+    assert!(!dcomp_needs_opacity_effect(0.999));
+    assert!(dcomp_needs_opacity_effect(0.998));
+}
+
+#[test]
+fn child_resize_uses_async_pos_distinguishes_invalid_same_process_and_foreign_children() {
+    // Missing thread or process ID (`GetWindowThreadProcessId` failure / destroyed HWND) -> bail.
+    assert_eq!(child_resize_uses_async_pos(1000, 0, 1000), None);
+    assert_eq!(child_resize_uses_async_pos(1000, 0, 2000), None);
+    assert_eq!(child_resize_uses_async_pos(1000, 42, 0), None);
+    assert_eq!(child_resize_uses_async_pos(1000, 0, 0), None);
+
+    // Same-process child (including another thread in this process) stays synchronous.
+    assert_eq!(child_resize_uses_async_pos(1000, 42, 1000), Some(false));
+    assert_eq!(child_resize_uses_async_pos(1000, 99, 1000), Some(false));
+
+    // Cross-process child uses `SWP_ASYNCWINDOWPOS` so a stalled foreign loop cannot block us.
+    assert_eq!(child_resize_uses_async_pos(1000, 42, 2000), Some(true));
+    assert_eq!(child_resize_uses_async_pos(1000, 99, 1), Some(true));
 }

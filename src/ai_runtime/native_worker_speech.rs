@@ -21,7 +21,80 @@ pub(super) struct IndexedSpeechSession {
     family: String,
     asr_capabilities: Option<super::speech::AsrCapabilities>,
     observed: watch::Sender<NativeModelSnapshot>,
+    recovery: std::sync::Mutex<Option<super::runtime_status::RecoveryAttempts>>,
     _claim: WorkerClaim,
+}
+
+/// One admitted recovery holds the ASR transition gate. An abandoned future
+/// records that the attempt started but cannot claim a terminal failure.
+pub(super) struct AsrRecoveryAttempt<'a> {
+    recovery: &'a std::sync::Mutex<Option<super::runtime_status::RecoveryAttempts>>,
+    generation: uuid::Uuid,
+    replacement: Option<uuid::Uuid>,
+    failed: bool,
+}
+
+fn begin_asr_recovery(
+    recovery: &std::sync::Mutex<Option<super::runtime_status::RecoveryAttempts>>,
+    generation: uuid::Uuid,
+) -> AsrRecoveryAttempt<'_> {
+    *recovery.lock().expect("speech recovery poisoned") = Some(super::runtime_status::RecoveryAttempts {
+        generation, attempted: 1,
+        maximum: crate::audio::session::STREAM_RECOVERY_ATTEMPT_LIMIT,
+        exhausted: false,
+    });
+    AsrRecoveryAttempt { recovery, generation, replacement: None, failed: false }
+}
+
+impl AsrRecoveryAttempt<'_> {
+    pub fn recovered_with(&mut self, generation: uuid::Uuid) {
+        self.replacement = Some(generation);
+    }
+
+    pub fn failed(&mut self) {
+        self.failed = true;
+    }
+}
+
+impl Drop for AsrRecoveryAttempt<'_> {
+    fn drop(&mut self) {
+        let mut value = self.recovery.lock().expect("speech recovery poisoned");
+        if let Some(attempt) = value.as_mut().filter(|attempt| attempt.generation == self.generation) {
+            if let Some(generation) = self.replacement {
+                attempt.generation = generation;
+            } else if self.failed {
+                attempt.exhausted = true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn observed_asr_recovery_is_fenced_to_the_admitted_generation_and_replacement() {
+    let metric = std::sync::Mutex::new(None);
+    let initial = uuid::Uuid::new_v4();
+    let next = uuid::Uuid::new_v4();
+    assert!(metric.lock().unwrap().is_none());
+    {
+        let mut attempt = begin_asr_recovery(&metric, initial);
+        let status = metric.lock().unwrap().clone().unwrap();
+        assert_eq!((status.generation, status.attempted, status.maximum, status.exhausted), (initial, 1, 1, false));
+        attempt.recovered_with(next);
+    }
+    let status = metric.lock().unwrap().clone().unwrap();
+    assert_eq!((status.generation, status.attempted, status.maximum, status.exhausted), (next, 1, 1, false));
+    let mut stale = begin_asr_recovery(&metric, initial);
+    stale.failed();
+    let cancelled = begin_asr_recovery(&metric, next);
+    drop(stale);
+    drop(cancelled);
+    assert!(!metric.lock().unwrap().as_ref().unwrap().exhausted);
+    let mut current = begin_asr_recovery(&metric, next);
+    current.failed();
+    drop(current);
+    let status = metric.lock().unwrap().clone().unwrap();
+    assert_eq!((status.generation, status.attempted, status.maximum, status.exhausted), (next, 1, 1, true));
 }
 
 impl IndexedSpeechSession {
@@ -33,6 +106,7 @@ impl IndexedSpeechSession {
     ) -> Self {
         Self {
             observed: watch::channel(worker.snapshot()).0,
+            recovery: std::sync::Mutex::new(None),
             asr_capabilities: worker.asr_capabilities(),
             worker: Mutex::new(Some(worker)),
             choice,
@@ -47,11 +121,10 @@ impl IndexedSpeechSession {
         {
             self.observed.send_replace(worker.poll_liveness());
         }
-        NativeServiceWorkerSnapshot {
-            service,
-            choice: self.choice.clone(),
-            worker: Some(self.observed.borrow().clone()),
-        }
+        let worker = self.observed.borrow().clone();
+        let recovery = self.recovery.lock().expect("speech recovery poisoned")
+            .as_ref().filter(|attempt| attempt.generation == worker.session_id).cloned();
+        NativeServiceWorkerSnapshot { service, choice: self.choice.clone(), worker: Some(worker), recovery }
     }
 
     pub fn check(&self, model_id: &str, worker_id: &str) -> Result<(), String> {
@@ -66,6 +139,11 @@ impl IndexedSpeechSession {
             worker.stop().await.map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+
+    pub fn begin_asr_recovery(&self) -> AsrRecoveryAttempt<'_> {
+        let generation = self.observed.borrow().session_id;
+        begin_asr_recovery(&self.recovery, generation)
     }
 
     pub async fn replace_asr_worker(&self, replacement: IndexedWorkerSession) -> Result<(), String> {
@@ -181,14 +259,14 @@ impl IndexedSpeechSession {
         fn transport(error: super::native_model::NativeModelError) -> Error {
             use super::native_model::NativeModelError as Native;
             match error {
-                Native::Timeout { .. } | Native::Io(_) | Native::Exited | Native::Protocol | Native::Phase => Error::AsrTransport(error),
+                Native::Timeout { .. } | Native::Io(_) | Native::Exited | Native::Protocol | Native::Phase => Error::asr_transport(error),
                 other => Error::Asr(other.to_string()),
             }
         }
         self.check(model_id, revision).map_err(Error::Asr)?;
         let capability = self.asr_capabilities.and_then(|caps| caps.streaming).ok_or_else(|| Error::Asr("Selected ASR worker does not advertise streaming".into()))?;
         let mut guard = self.worker.lock().await;
-        let worker = guard.as_mut().ok_or_else(|| Error::AsrTransport(super::native_model::NativeModelError::Phase))?;
+        let worker = guard.as_mut().ok_or_else(|| Error::asr_transport(super::native_model::NativeModelError::Phase))?;
         if stop.is_cancelled() { return Err(Error::Asr("ASR streaming cancelled".into())); }
         let start = match worker.asr_stream_command("stream_start", json!({"gigaam_version":1,"word_timestamps":false})).await {
             Ok(start) => start,
@@ -198,7 +276,7 @@ impl IndexedSpeechSession {
         let Some(id) = id.filter(|_| start["next_packet_index"] == 0) else {
             worker.invalidate_asr_stream().await;
             self.observed.send_replace(worker.snapshot());
-            return Err(Error::AsrTransport(super::native_model::NativeModelError::Protocol));
+            return Err(Error::asr_transport(super::native_model::NativeModelError::Protocol));
         };
         let mut sequence = 0u64;
         let mut samples = 0usize;
@@ -211,13 +289,13 @@ impl IndexedSpeechSession {
                         if pcm.is_empty() || pcm.len() > capability.max_packet_samples || samples.saturating_add(pcm.len()) > capability.max_utterance_samples { return Err(Error::Asr("Invalid ASR PCM packet length".into())); }
                         samples += pcm.len();
                         let reply = worker.asr_stream_packet(json!({"stream_id":id,"packet_index":sequence}), &pcm).await.map_err(transport)?;
-                        append_stream_reply(&reply, id, sequence, samples, false, &mut text).map_err(|_| Error::AsrTransport(super::native_model::NativeModelError::Protocol))?;
+                        append_stream_reply(&reply, id, sequence, samples, false, &mut text).map_err(|_| Error::asr_transport(super::native_model::NativeModelError::Protocol))?;
                         sequence += 1;
                         partial.send_replace(text.clone());
                     }
                     Some(AsrStreamInput::Finish) => {
                         let reply = worker.asr_stream_command("stream_finish", json!({"stream_id":id,"packet_index":sequence})).await.map_err(transport)?;
-                        append_stream_reply(&reply, id, sequence, samples, true, &mut text).map_err(|_| Error::AsrTransport(super::native_model::NativeModelError::Protocol))?;
+                        append_stream_reply(&reply, id, sequence, samples, true, &mut text).map_err(|_| Error::asr_transport(super::native_model::NativeModelError::Protocol))?;
                         partial.send_replace(text.clone());
                         return Ok(Transcript { text, language: None });
                     }

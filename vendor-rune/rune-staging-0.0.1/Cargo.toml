@@ -28,40 +28,13 @@ license = "MIT"
 name = "rune_staging"
 path = "src/lib.rs"
 
-[dependencies.wgpu]
-version = "~30.0.1"
-features = [
-    "std",
-    "parking_lot",
-    "wgsl",
-]
+[dependencies.rune-gpu]
+path = '..\rune-gpu'
 default-features = false
 
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["vulkan"]
-default-features = false
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["webgpu"]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["dx12"]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.windows]
-version = "0.62"
-features = ["Win32_Graphics_Direct3D12"]
-
-[target.'cfg(target_vendor = "apple")'.dependencies.wgpu]
-version = "~30.0.1"
-features = [
-    "metal",
-    "custom",
-]
+[target.'cfg(target_vendor = "apple")'.dev-dependencies.rune-gpu]
+path = '..\rune-gpu'
+features = ["metal-backend"]
 default-features = false
 
 [lints.clippy]
@@ -99,3 +72,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

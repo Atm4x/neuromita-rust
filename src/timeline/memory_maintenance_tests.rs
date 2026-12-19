@@ -212,7 +212,7 @@ fn recall_is_tied_to_historical_prefix_without_restoring_it() {
         .unwrap();
     let recall = recall_forgotten(
         CharacterId::Crazy,
-        snapshot.history.at,
+        snapshot.read_version.anchor,
         &snapshot.memories,
         RecallSelector::Text {
             query: "blue umbrella".into(),
@@ -363,7 +363,7 @@ fn forgotten_recall_and_ttl_survive_sqlite_reopen_without_duplicate_expiration()
             .unwrap();
         let recalled = recall_forgotten(
             CharacterId::Crazy,
-            snap.history.at,
+            snap.read_version.anchor,
             &snap.memories,
             RecallSelector::Text {
                 query: "green umbrella".into(),

@@ -1,6 +1,5 @@
 use super::*;
-use winit::dpi::PhysicalPosition;
-use winit::event::MouseScrollDelta::{LineDelta, PixelDelta};
+use WheelScrollDelta::{Line, Pixel};
 
 fn wide_strip(s: &(f32, crate::Direction), _: &mut Cx<(f32, crate::Direction)>) -> El {
     crate::col().key("page").size(300.0, 300.0).scroll(crate::ScrollSpec { stick_bottom: false })
@@ -446,7 +445,7 @@ fn wheel_walk(acts: &[WAct]) {
             WAct::Ended { gap } => {
                 now += gap;
                 lock.ended_at(now, false);
-                dev.ended = Some(now);
+                if dev.ended.is_none() { dev.ended = Some(now); }
             }
             WAct::Lost { queued } => {
                 let pending = (*queued).then_some(running(&lock));
@@ -518,16 +517,16 @@ fn wheel_walk_all(acts: &[WAct], len: usize, prefix: &mut Vec<WAct>) {
 #[test]
 fn shift_turns_only_a_purely_vertical_wheel() {
     let wheel_delta = |delta, scale, shift| wheel_delta(delta, scale, shift, LINE_POINTS);
-    assert_eq!(wheel_delta(LineDelta(0.0, -1.0), 2.0, false), (0.0, -LINE_POINTS));
-    assert_eq!(wheel_delta(LineDelta(0.0, -1.0), 2.0, true), (-LINE_POINTS, 0.0), "Shift + mouse wheel");
-    assert_eq!(wheel_delta(LineDelta(0.5, 0.0), 2.0, false), (LINE_POINTS / 2.0, 0.0), "a fractional horizontal scroll increment");
-    let trackpad = PixelDelta(PhysicalPosition::new(-8.0, 20.0));
+    assert_eq!(wheel_delta(Line(0.0, -1.0), 2.0, false), (0.0, -LINE_POINTS));
+    assert_eq!(wheel_delta(Line(0.0, -1.0), 2.0, true), (-LINE_POINTS, 0.0), "Shift + mouse wheel");
+    assert_eq!(wheel_delta(Line(0.5, 0.0), 2.0, false), (LINE_POINTS / 2.0, 0.0), "a fractional horizontal scroll increment");
+    let trackpad = Pixel(-8.0, 20.0);
     assert_eq!(wheel_delta(trackpad, 2.0, true), (-4.0, 10.0), "a delta with a horizontal part stays as it is");
     assert!(SHIFT_TURNS_WHEEL != cfg!(target_os = "macos"));
-    assert_eq!(wheel_delta_routed(LineDelta(0.0, -1.0), 2.0, false, LINE_POINTS), (0.0, -LINE_POINTS, None));
-    assert_eq!(wheel_delta_routed(LineDelta(0.0, -1.0), 2.0, true, LINE_POINTS), (-LINE_POINTS, 0.0, Some(-LINE_POINTS)));
-    assert_eq!(wheel_delta_routed(LineDelta(-1.0, 0.0), 2.0, true, LINE_POINTS), (-LINE_POINTS, 0.0, None));
-    assert_eq!(wheel_delta_routed(LineDelta(0.0, 0.0), 2.0, true, LINE_POINTS), (0.0, 0.0, None));
+    assert_eq!(wheel_delta_routed(Line(0.0, -1.0), 2.0, false, LINE_POINTS), (0.0, -LINE_POINTS, None));
+    assert_eq!(wheel_delta_routed(Line(0.0, -1.0), 2.0, true, LINE_POINTS), (-LINE_POINTS, 0.0, Some(-LINE_POINTS)));
+    assert_eq!(wheel_delta_routed(Line(-1.0, 0.0), 2.0, true, LINE_POINTS), (-LINE_POINTS, 0.0, None));
+    assert_eq!(wheel_delta_routed(Line(0.0, 0.0), 2.0, true, LINE_POINTS), (0.0, 0.0, None));
     assert_eq!(wheel_delta_routed(trackpad, 2.0, true, LINE_POINTS), (-4.0, 10.0, None));
 }
 
@@ -742,4 +741,100 @@ fn scroll_x_wheel_ignores_precise_ctrl_two_axis_and_consumed_on_wheel() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.seen, [(0.0, -50.0), (0.0, -50.0)]);
     assert!((rt.scroll.scrolls[&strip].x.offset - 50.0).abs() < 0.1);
+}
+
+#[test]
+fn phased_hover_hold_slack_releases_within_one_microsecond_of_due() {
+    let vid = NodeId(7);
+    let hid = NodeId(11);
+    let plain = crate::Mods::default();
+
+    // 1. Vertical phased trackpad gesture + finger-lift MOMENTUM_GAP bridge.
+    let mut vlock = WheelLock::default();
+    vlock.began(1.0, false, false, None, true);
+    vlock.delta(1.0, 0.0, -12.0, plain, None);
+    vlock.set_owner(vlock.gesture, WheelOwner::Vertical);
+    vlock.ran_vertical(vid, 1.0, 50.0, 50.0, -12.0, plain, true, true, false);
+    let active_due = vlock
+        .phased_hover_hold_due(1.0)
+        .expect("active phased vertical scroll arms hold deadline");
+    assert_eq!(
+        vlock.phased_hover_hold_due(active_due - 2e-6),
+        Some(active_due),
+        "2 us before due stays outside 1e-6 slack"
+    );
+    assert!(vlock.phased_carrying(active_due - 2e-6));
+    assert!(vlock.phased_carries_viewport(vid, active_due - 2e-6));
+    assert_eq!(
+        vlock.phased_hover_hold_due(active_due - 1e-9),
+        None,
+        "1 ns before due (within 1e-6 slack) must release cleanly"
+    );
+    assert!(!vlock.phased_carrying(active_due - 1e-9));
+    assert!(!vlock.phased_carries_viewport(vid, active_due - 1e-9));
+
+    // Normal finger lift arms MOMENTUM_GAP bridge with the same 1e-6 slack.
+    vlock.ended_at(1.05, false);
+    let gap_due = vlock
+        .phased_hover_hold_due(1.05)
+        .expect("finger lift arms MOMENTUM_GAP bridge");
+    assert_eq!(vlock.phased_hover_hold_due(gap_due - 2e-6), Some(gap_due));
+    assert!(vlock.phased_carrying(gap_due - 2e-6));
+    assert_eq!(vlock.phased_hover_hold_due(gap_due - 1e-9), None);
+    assert!(!vlock.phased_carrying(gap_due - 1e-9));
+    assert!(!vlock.phased_carries_viewport(vid, gap_due - 1e-9));
+
+    // 2. Horizontal phased trackpad gesture.
+    let mut hlock = WheelLock::default();
+    hlock.began(3.3, false, false, None, true);
+    hlock.delta(3.3, -16.0, 0.0, plain, None);
+    hlock.set_owner(hlock.gesture, WheelOwner::Horizontal(hid));
+    let h_due = hlock
+        .phased_hover_hold_due(3.3)
+        .expect("active phased horizontal scroll arms hold deadline");
+    assert_eq!(hlock.phased_hover_hold_due(h_due - 2e-6), Some(h_due));
+    assert!(hlock.phased_carrying(h_due - 2e-6));
+    assert!(hlock.phased_carries_viewport(hid, h_due - 2e-6));
+    assert_eq!(hlock.phased_hover_hold_due(h_due - 1e-9), None);
+    assert!(!hlock.phased_carrying(h_due - 1e-9));
+    assert!(!hlock.phased_carries_viewport(hid, h_due - 1e-9));
+}
+#[test]
+fn windows_wheel_spi_cache_hits_preserves_page_scroll_and_invalidates() {
+    let cache = WindowsWheelSpiCache::new();
+    let mut queries = 0usize;
+
+    // 1. Cold vertical query runs once on success, then hits cache with zero queries.
+    let v1 = cache.get_or_query(false, 3, || { queries += 1; Some(5) });
+    let v2 = cache.get_or_query(false, 3, || { queries += 1; Some(9) });
+    assert_eq!((v1, v2, queries), (5, 5, 1));
+
+    // 2. Horizontal slot is independent and queries once.
+    let h1 = cache.get_or_query(true, 1, || { queries += 1; Some(2) });
+    let h2 = cache.get_or_query(true, 1, || { queries += 1; Some(7) });
+    assert_eq!((h1, h2, queries), (2, 2, 2));
+
+    // 3. Explicit invalidation forces an immediate fresh query, and u32::MAX (WHEEL_PAGESCROLL) caches cleanly.
+    cache.invalidate();
+    let p1 = cache.get_or_query(false, 3, || { queries += 1; Some(u32::MAX) });
+    let p2 = cache.get_or_query(false, 3, || { queries += 1; Some(3) });
+    assert_eq!((p1, p2, queries), (u32::MAX, u32::MAX, 3));
+
+    // 4. Failed SystemParametersInfoW (`None`) returns default without poisoning the cache.
+    cache.invalidate();
+    let f1 = cache.get_or_query(false, 3, || { queries += 1; None });
+    let f2 = cache.get_or_query(false, 3, || { queries += 1; Some(6) });
+    let f3 = cache.get_or_query(false, 3, || { queries += 1; Some(9) });
+    assert_eq!((f1, f2, f3, queries), (3, 6, 6, 5));
+
+    // 5. Concurrent `invalidate()` during an in-flight query prevents caching the stale result.
+    cache.invalidate();
+    let r1 = cache.get_or_query(false, 3, || {
+        queries += 1;
+        cache.invalidate();
+        Some(4)
+    });
+    let r2 = cache.get_or_query(false, 3, || { queries += 1; Some(8) });
+    let r3 = cache.get_or_query(false, 3, || { queries += 1; Some(1) });
+    assert_eq!((r1, r2, r3, queries), (4, 8, 8, 7));
 }

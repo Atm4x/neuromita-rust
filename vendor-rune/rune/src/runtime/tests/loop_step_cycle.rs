@@ -61,12 +61,14 @@ fn assert_instances_close(stepped: &[Instance], ordinary: &[Instance], eps: f32,
 fn assert_inh_close<S: 'static>(stepped: &Runtime<S>, ordinary: &Runtime<S>, node: usize, label: &str) {
     let s = stepped.core().paint.inh_scratch[node];
     let o = ordinary.core().paint.inh_scratch[node];
+    let sm = stepped.core().paint.inh_mod_of(&s);
+    let om = ordinary.core().paint.inh_mod_of(&o);
     assert!(
         (s.opacity - o.opacity).abs() <= 1e-5
-            && (s.paint_opacity - o.paint_opacity).abs() <= 1e-5
-            && (s.hit_opacity - o.hit_opacity).abs() <= 1e-5,
+            && (sm.paint_opacity - om.paint_opacity).abs() <= 1e-5
+            && (sm.hit_opacity - om.hit_opacity).abs() <= 1e-5,
         "{label}: inh_scratch[{node}] mismatch: stepped=({}, {}, {}) ordinary=({}, {}, {})",
-        s.opacity, s.paint_opacity, s.hit_opacity, o.opacity, o.paint_opacity, o.hit_opacity,
+        s.opacity, sm.paint_opacity, sm.hit_opacity, o.opacity, om.paint_opacity, om.hit_opacity,
     );
 }
 
@@ -802,7 +804,7 @@ fn visible_non_patchable_loop_still_refuses_beside_offscreen_loop() {
 
     // 2. Visible slide starting outside its clip beside a visible cycle must still refuse (loop_vis is true).
     fn slide_sweeping_into_view(_: &(), _: &mut Cx<()>) -> El {
-        let spec = rune_motion::LoopSpec::slide(1.0, [-1.0, 0.0], [4.0, 0.0]).easing(rune_motion::Easing::LINEAR);
+        let spec = rune_motion::LoopSpec::slide(1.0, [0.0, -1.5], [0.0, 4.0]).easing(rune_motion::Easing::LINEAR);
         col().size(200.0, 120.0)
             .child(el().key("dot").size(16.0, 16.0).fill(Color::WHITE).a11y_hidden().cycle(cycle(20.0)))
             .child(

@@ -13,49 +13,78 @@
 edition = "2024"
 name = "rune-render"
 version = "0.0.1"
-build = "build.rs"
+build = false
 autolib = false
 autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Window-free instanced wgpu renderer, offscreen layer compositor, partial-damage tracker, shader/pipeline caches, and GPU residency accounting for Rune."
+description = "Window-free instanced GPU renderer, offscreen layer compositor, partial-damage tracker, shader/pipeline caches, and GPU residency accounting for Rune."
 readme = false
 license = "MIT"
 
 [features]
 alloc-sites = [
     "procwatch/alloc-sites",
-    "wgpu/counters",
+    "rune-gpu/test-gpu-counters",
 ]
 default = [
+    "layer-effects",
+    "media",
     "metal-backend",
+    "metal-wgsl-compiler",
+    "partial-damage",
+    "uber-shaders",
+    "wgsl-compiler",
     "rune-core/default",
     "rune-gpu/default",
     "rune-image/default",
-    "rune-media/default",
-    "rune-text/default",
+    "rune-present/default",
 ]
+direct-dx12 = ["rune-gpu/direct-dx12"]
+direct-metal = ["metal-backend"]
+direct-vulkan = []
 frame-profile = []
+gles = []
+layer-effects = [
+    "uber-shaders",
+    "rune-gpu/effects-shaders",
+]
+media = []
 metal-backend = [
     "rune-gpu/metal-backend",
-    "rune-media/metal-backend",
+    "uber-shaders",
 ]
-test-gpu-counters = ["wgpu/counters"]
-test-gpu-noop = ["wgpu/noop"]
-test-hooks = []
-webgl = ["wgpu/webgl"]
+metal-wgsl-compiler = [
+    "wgsl-compiler",
+    "rune-gpu/metal-wgsl-compiler",
+]
+partial-damage = []
+test-gpu-counters = ["rune-gpu/test-gpu-counters"]
+test-gpu-noop = ["rune-gpu/test-gpu-noop"]
+test-hooks = [
+    "layer-effects",
+    "partial-damage",
+    "rune-image/test-hooks",
+    "rune-paint/test-hooks",
+    "uber-shaders",
+    "wgsl-compiler",
+]
+uber-shaders = ["rune-gpu/uber-shaders"]
+webgl = []
+wgpu-metal-fallback = []
+wgsl-compiler = [
+    "dep:rune-wgsl",
+    "rune-gpu/wgsl-compiler",
+]
 
 [lib]
 name = "rune_render"
 path = "src/lib.rs"
 
-[dependencies.blake3]
-version = "1"
-
 [dependencies.bytemuck]
 version = "1.25"
-features = ["derive"]
+features = ["min_const_generics"]
 
 [dependencies.procwatch]
 path = '..\procwatch'
@@ -72,10 +101,6 @@ default-features = false
 path = '..\rune-image'
 default-features = false
 
-[dependencies.rune-media]
-path = '..\rune-media'
-default-features = false
-
 [dependencies.rune-motion]
 path = '..\rune-motion'
 
@@ -84,81 +109,37 @@ path = '..\rune-paint'
 
 [dependencies.rune-present]
 path = '..\rune-present'
+default-features = false
 
 [dependencies.rune-staging]
 path = '..\rune-staging'
 
-[dependencies.rune-text]
+[dependencies.rune-wgsl]
+path = '..\rune-wgsl'
+optional = true
+
+[dev-dependencies.rune-shape]
+path = '..\rune-shape'
+
+[dev-dependencies.rune-text]
 path = '..\rune-text'
+features = ["embedded-fonts"]
 default-features = false
 
-[dependencies.rustc-hash]
-version = "2"
-
-[dependencies.wgpu]
-version = "~30.0.1"
-features = [
-    "std",
-    "parking_lot",
-    "wgsl",
-]
-default-features = false
-
-[dev-dependencies.naga]
-version = "~30.0.1"
-features = [
-    "wgsl-in",
-    "glsl-out",
-]
-default-features = false
-
-[build-dependencies.blake3]
-version = "1"
-
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["vulkan"]
-default-features = false
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.pollster]
-version = "1"
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 version = "0.3"
 features = ["console"]
 
-[target.'cfg(target_arch = "wasm32")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["webgpu"]
-default-features = false
+[target.'cfg(target_os = "windows")'.dependencies.rune-win32]
+path = '..\rune-win32'
 
-[target.'cfg(target_os = "android")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["gles"]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["dx12"]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
-version = "0.61"
-features = [
-    "Win32_Foundation",
-    "Win32_System_Threading",
-]
-
-[target.'cfg(target_vendor = "apple")'.dependencies.objc2]
-version = "0.6"
-
-[target.'cfg(target_vendor = "apple")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["metal"]
-default-features = false
+[target.'cfg(target_vendor = "apple")'.dependencies.rune-objc]
+path = '..\rune-objc'
 
 [target."cfg(unix)".dependencies.libc]
-version = "0.2"
+version = "0.2.191"
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -195,3 +176,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

@@ -1,17 +1,14 @@
 //! Application-owned transcript routing, shared by the GUI and local MCP administration.
 //! Recognition creates one ticket-admitted event, not a second chat submission path.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
-use tokio::sync::{broadcast, watch};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use super::{
-    session::{SpeechConversation, SpeechFuture},
+    session::{SpeechConversation, SpeechFuture, SpeechSessionError},
     ticket::SpeechTicket,
 };
-use crate::{ai_runtime::speech::Transcript, character::CharacterId, voice::AudioArtifact};
+use crate::{ai_contract::speech::Transcript, character::CharacterId, voice::AudioArtifact};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutedTranscript {
@@ -30,8 +27,11 @@ pub struct RoutedPartial {
     pub text: String,
 }
 
+const FINAL_CAPACITY: usize = 64;
+
 pub struct SpeechTranscriptHub {
-    revision: AtomicU64,
+    revision: Mutex<u64>,
+    final_consumer: OnceLock<mpsc::Sender<RoutedTranscript>>,
     stream: broadcast::Sender<RoutedTranscript>,
     latest: watch::Sender<Option<RoutedTranscript>>,
     partial: watch::Sender<Option<RoutedPartial>>,
@@ -39,10 +39,11 @@ pub struct SpeechTranscriptHub {
 
 impl Default for SpeechTranscriptHub {
     fn default() -> Self {
-        let (stream, _) = broadcast::channel(64);
+        let (stream, _) = broadcast::channel(FINAL_CAPACITY);
         let (latest, _) = watch::channel(None);
         Self {
-            revision: AtomicU64::new(0),
+            revision: Mutex::new(0),
+            final_consumer: OnceLock::new(),
             stream,
             latest,
             partial: watch::channel(None).0,
@@ -51,6 +52,14 @@ impl Default for SpeechTranscriptHub {
 }
 
 impl SpeechTranscriptHub {
+    /// Only the application draft owner consumes this bounded, reliable queue.
+    /// Public observation remains broadcast/latest and cannot block the draft owner.
+    pub(crate) fn bind_final_consumer(&self) -> mpsc::Receiver<RoutedTranscript> {
+        let (sender, receiver) = mpsc::channel(FINAL_CAPACITY);
+        assert!(self.final_consumer.set(sender).is_ok(), "one speech draft consumer");
+        receiver
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<RoutedTranscript> {
         self.stream.subscribe()
     }
@@ -79,14 +88,22 @@ impl SpeechTranscriptHub {
         })
     }
 
-    fn publish(&self, character: CharacterId, selection_revision: u64, transcript: Transcript, streamed: bool) {
+    fn publish(
+        &self, character: CharacterId, selection_revision: u64, transcript: Transcript, streamed: bool,
+        delivery: Option<mpsc::Permit<'_, RoutedTranscript>>,
+    ) {
+        let mut revision = self.revision.lock().expect("speech transcript revision poisoned");
+        *revision = revision.checked_add(1).expect("speech transcript revision exhausted");
         let event = RoutedTranscript {
-            revision: self.revision.fetch_add(1, Ordering::Relaxed) + 1,
+            revision: *revision,
             character,
             selection_revision,
             transcript,
             streamed,
         };
+        if let Some(delivery) = delivery {
+            delivery.send(event.clone());
+        }
         self.latest.send_replace(Some(event.clone()));
         let _ = self.stream.send(event);
     }
@@ -132,8 +149,22 @@ impl SpeechConversation for RoutedDestination {
 impl RoutedDestination {
     fn route<'a>(&'a self, ticket: &'a SpeechTicket, transcript: &'a Transcript, streamed: bool) -> SpeechFuture<'a, Option<AudioArtifact>> {
         Box::pin(async move {
-            let _ = ticket.admit(|| {
-                self.hub.publish(self.character, self.selection_revision, transcript.clone(), streamed)
+            if ticket.with_current(|| ()).is_none() { return Ok(None); }
+            let stop = ticket.cancellation();
+            let delivery = if let Some(sender) = self.hub.final_consumer.get() {
+                let permit = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(None),
+                    permit = sender.reserve() => permit.map_err(|_| SpeechSessionError::DispatchClosed)?,
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            // A wait for queue capacity never holds the ticket's generation lock.
+            // Revalidate after the wait before publishing to either observer.
+            ticket.admit(|| {
+                self.hub.publish(self.character, self.selection_revision, transcript.clone(), streamed, delivery)
             });
             Ok(None)
         })
@@ -174,6 +205,41 @@ mod tests {
         destination.reply(&stream.ticket(), &words).await.unwrap();
         assert_eq!(gui.try_recv().unwrap().revision, 2);
         assert_eq!(hub.latest().unwrap().revision, 2);
+    }
+
+    #[tokio::test]
+    async fn final_consumer_backpressure_preserves_order_and_honors_cancellation() {
+        let hub = Arc::new(SpeechTranscriptHub::default());
+        let mut final_consumer = hub.bind_final_consumer();
+        let mut observer = hub.subscribe();
+        let stream = SpeechStream::new(CancellationToken::new());
+        let destination = hub.destination(CharacterId::Kind, 7);
+        let words = Transcript { text: "fixture".into(), language: None };
+        for _ in 0..FINAL_CAPACITY {
+            destination.reply(&stream.ticket(), &words).await.unwrap();
+        }
+        let current = stream.ticket();
+        let accepted = destination.reply(&current, &words);
+        tokio::pin!(accepted);
+        let wait = std::time::Duration::from_millis(5);
+        assert!(tokio::time::timeout(wait, &mut accepted).await.is_err());
+        assert_eq!(hub.latest().unwrap().revision, FINAL_CAPACITY as u64);
+        assert_eq!(final_consumer.recv().await.unwrap().revision, 1);
+        accepted.await.unwrap();
+        assert_eq!(hub.latest().unwrap().revision, FINAL_CAPACITY as u64 + 1);
+
+        let stale = stream.ticket();
+        let cancelled = destination.reply(&stale, &words);
+        tokio::pin!(cancelled);
+        assert!(tokio::time::timeout(wait, &mut cancelled).await.is_err());
+        stream.invalidate();
+        cancelled.await.unwrap();
+        assert_eq!(hub.latest().unwrap().revision, FINAL_CAPACITY as u64 + 1);
+        for expected in 2..=(FINAL_CAPACITY as u64 + 1) {
+            assert_eq!(final_consumer.recv().await.unwrap().revision, expected);
+        }
+        assert!(final_consumer.try_recv().is_err());
+        assert!(matches!(observer.try_recv(), Err(broadcast::error::TryRecvError::Lagged(1))));
     }
 
     #[tokio::test]

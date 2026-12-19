@@ -36,6 +36,7 @@ fn a_group_is_closed_in_clones_and_holds_undo_until_it_closes() {
     assert_eq!(e.text, "c", "replace_text in the group discards the history before it");
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn a_stored_soft_break_past_u32_is_rejected_not_wrapped() {
     // A stored line index wider than the `u32` the model keeps must not wrap into a real line.
@@ -43,8 +44,9 @@ fn a_stored_soft_break_past_u32_is_rejected_not_wrapped() {
     e.set_caret(2);
     e.insert("c");
     let mut v = e.history_json(8, 1 << 20).expect("history json");
-    let after = v["undo"].as_array_mut().unwrap().last_mut().unwrap()["a"].as_object_mut().unwrap();
-    after.insert("s".into(), serde_json::json!([u64::from(u32::MAX) + 2]));
+    let after = &mut v["undo"].as_array_mut().unwrap().last_mut().unwrap()["a"];
+    assert!(after.is_object());
+    after["s"] = rune_json::json!([u64::from(u32::MAX) + 2]);
 
     // A document one keystroke ahead of the stored one, so the history would be taken.
     let mut target = TextEdit::new("a\ncb");
@@ -54,6 +56,7 @@ fn a_stored_soft_break_past_u32_is_rejected_not_wrapped() {
     assert_eq!(target.text, "a\ncbd");
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn a_stored_step_at_the_end_of_memory_is_rejected_not_overflowed() {
     // `"at": u64::MAX` fits `usize` on a 64-bit build; adding the inserted text's length to it
@@ -62,9 +65,10 @@ fn a_stored_step_at_the_end_of_memory_is_rejected_not_overflowed() {
     e.set_caret(1);
     e.insert("b");
     let mut v = e.history_json(8, 1 << 20).expect("history json");
-    let step = v["undo"].as_array_mut().unwrap().last_mut().unwrap().as_object_mut().unwrap();
-    step.insert("at".into(), serde_json::json!(u64::MAX));
-    step.insert("i".into(), serde_json::json!("x"));
+    let step = v["undo"].as_array_mut().unwrap().last_mut().unwrap();
+    assert!(step.is_object());
+    step["at"] = rune_json::json!(u64::MAX);
+    step["i"] = rune_json::json!("x");
 
     let mut target = TextEdit::new("ab");
     target.set_caret(2);
@@ -550,6 +554,7 @@ fn shared_rich_metadata_arcs_deduplicate_across_discrete_undo_steps() {
     assert!(e.blocks.ptr_eq(&initial_blocks));
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn history_json_emits_compact_plain_blocks_and_accepts_legacy_dense_paragraphs() {
     // Plain multi-line doc emits `"k": []` instead of repeating `"p"` per line.
@@ -558,8 +563,8 @@ fn history_json_emits_compact_plain_blocks_and_accepts_legacy_dense_paragraphs()
     plain.key(&key_text("!"), None);
     let json = plain.history_json(16, 1 << 20).expect("history json");
     let step = &json["undo"][0];
-    assert_eq!(step["b"]["k"], serde_json::json!([]));
-    assert_eq!(step["a"]["k"], serde_json::json!([]));
+    assert_eq!(step["b"]["k"], rune_json::json!([]));
+    assert_eq!(step["a"]["k"], rune_json::json!([]));
 
     let mut restored = TextEdit::new("a\nb\nc\nd!");
     assert!(restored.restore_history_json(&json));
@@ -569,8 +574,8 @@ fn history_json_emits_compact_plain_blocks_and_accepts_legacy_dense_paragraphs()
 
     // Legacy v2 JSON with explicit dense `["p", "p", "p", "p"]` restores cleanly and canonicalizes.
     let mut legacy = json.clone();
-    legacy["undo"][0]["b"]["k"] = serde_json::json!(["p", "p", "p", "p"]);
-    legacy["undo"][0]["a"]["k"] = serde_json::json!(["p", "p", "p", "p"]);
+    legacy["undo"][0]["b"]["k"] = rune_json::json!(["p", "p", "p", "p"]);
+    legacy["undo"][0]["a"]["k"] = rune_json::json!(["p", "p", "p", "p"]);
     let mut from_legacy = TextEdit::new("a\nb\nc\nd!");
     assert!(from_legacy.restore_history_json(&legacy));
     assert!(from_legacy.history.undo[0].before.blocks.is_empty());
@@ -578,7 +583,7 @@ fn history_json_emits_compact_plain_blocks_and_accepts_legacy_dense_paragraphs()
 
     // Legacy v2 JSON with wrong non-empty block array length is rejected.
     let mut bad = json;
-    bad["undo"][0]["a"]["k"] = serde_json::json!(["p", "p"]);
+    bad["undo"][0]["a"]["k"] = rune_json::json!(["p", "p"]);
     let mut target = TextEdit::new("a\nb\nc\nd!");
     assert!(!target.restore_history_json(&bad));
 
@@ -658,6 +663,7 @@ fn sparse_blocks_rule_navigation_and_unshared_history_eviction() {
     assert_eq!(e.text, after);
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn history_json_bounds_dense_block_output_on_10k_styled_doc() {
     let lines = 10_000usize;
@@ -676,7 +682,7 @@ fn history_json_bounds_dense_block_output_on_10k_styled_doc() {
     let bounded = styled.history_json(128, 65_536).expect("styled history json");
     let undo_steps = bounded["undo"].as_array().unwrap().len();
     assert_eq!(undo_steps, 1, "10k styled doc must not dump all 80 dense steps past 64 KiB");
-    let serialized_len = serde_json::to_string(&bounded).unwrap().len();
+    let serialized_len = rune_json::to_string(&bounded).unwrap().len();
     assert!(
         serialized_len < 200_000,
         "serialized JSON must stay bounded, got {serialized_len} bytes"
@@ -708,6 +714,7 @@ fn history_json_bounds_dense_block_output_on_10k_styled_doc() {
     assert_eq!(plain_json["undo"].as_array().unwrap().len(), 80);
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn history_partial_eq_ignores_arc_sharing_and_internal_watermarks() {
     let mut live = TextEdit::from_parts(
@@ -886,4 +893,87 @@ fn marks_are_canonical_matches_normalize_marks_and_splice_normalizes_blocks() {
     assert_eq!(sb.get(0), Block::Bullet(MAX_LIST_LEVEL));
     assert_eq!(sb.get(1), Block::Heading(MAX_HEADING_LEVEL));
     assert_eq!(sb.get(2), Block::Heading(MAX_HEADING_LEVEL));
+}
+#[test]
+fn sequential_typing_with_view_snapshots_keeps_history_cow_unshared() {
+    let mut edit = TextEdit::new("hello\nworld");
+    let other = TextEdit::new("hello\nworld");
+    assert!(!edit.same_model(&other), "distinct TextEdit models have distinct model_ids");
+    assert!(edit.same_model(&edit.view_snapshot()), "view_snapshot preserves model identity");
+    assert!(!edit.view_snapshot().same_model(&other.view_snapshot()), "two snapshots stay distinct");
+    let weak = edit.view_snapshot().weak_history();
+    assert!(edit.matches_history(&weak));
+    assert!(!other.matches_history(&weak));
+
+    edit.set_caret(5);
+    let rev0 = edit.content_revision();
+    let hash0 = edit.text_fingerprint().1;
+    assert_eq!(edit.last_edit(), None);
+
+    // First keystroke starts the typing run and allocates a private History Arc.
+    let key = |s: &str| KeyEvent { key: Key::Text(s.into()), mods: Mods::default() };
+    edit.key(&key("!"), None);
+    assert_eq!(edit.text, "hello!\nworld");
+    let rev1 = edit.content_revision();
+    let hash1 = edit.text_fingerprint().1;
+    assert_eq!(rev1, rev0 + 1);
+    assert_eq!(
+        edit.last_edit(),
+        Some(LastEdit { prev_rev: rev0, new_rev: rev1, prev_hash: hash0, new_hash: hash1, at: 5, removed: 0, inserted: 1 }),
+    );
+    assert_eq!(Arc::strong_count(&edit.history), 1);
+    assert_eq!(Arc::weak_count(&edit.history), 0);
+    let history_ptr = Arc::as_ptr(&edit.history);
+    let inserted_ptr = Arc::as_ptr(&edit.history.undo.back().unwrap().inserted);
+
+    // Interleave view snapshots on every frame while typing sequentially: detached history keeps
+    // `Arc::strong_count(&edit.history) == 1` and `weak_count == 0` so `Arc::make_mut` and
+    // `append_wiped` mutate in place.
+    for ch in ["a", "b", "c", "d"] {
+        let snap = edit.view_snapshot();
+        assert_eq!(snap.text, edit.text);
+        assert_eq!(snap.content_revision(), edit.content_revision());
+        assert_eq!(snap.last_edit(), edit.last_edit());
+        assert!(snap.same_model(&edit));
+        assert_eq!(Arc::strong_count(&edit.history), 1, "view_snapshot must not share app history Arc");
+        assert_eq!(Arc::weak_count(&edit.history), 0, "view_snapshot must not take weak ref to history");
+
+        let before_rev = edit.content_revision();
+        let before_hash = edit.text_fingerprint().1;
+        let before_pos = edit.focus;
+        let before_stamp = edit.caret_stamp();
+        edit.key(&key(ch), None);
+        drop(snap);
+
+        assert_eq!(Arc::strong_count(&edit.history), 1);
+        assert_eq!(Arc::as_ptr(&edit.history), history_ptr, "history Arc must mutate in place with 0 clones");
+        assert_eq!(edit.content_revision(), before_rev + 1);
+        let want = LastEdit { prev_rev: before_rev, new_rev: before_rev + 1, prev_hash: before_hash, new_hash: edit.text_fingerprint().1, at: before_pos as u32, removed: 0, inserted: ch.len() as u32 };
+        assert_eq!(edit.last_edit(), Some(want));
+        assert!(!before_stamp.same_carets(&edit.caret_stamp()));
+    }
+    assert_eq!(edit.text, "hello!abcd\nworld");
+    assert_eq!(edit.history_len(), (1, 0), "sequential typing coalesces into one undo step");
+    assert_eq!(Arc::as_ptr(&edit.history.undo.back().unwrap().inserted), inserted_ptr);
+
+    // Undo and redo remain exact and keep `content_revision` + `last_edit` accurate.
+    let (rev_u, hash_u) = (edit.content_revision(), edit.text_fingerprint().1);
+    edit.undo();
+    assert_eq!(edit.text, "hello\nworld");
+    assert_eq!(edit.content_revision(), rev_u + 1);
+    assert_eq!(edit.last_edit(), Some(LastEdit { prev_rev: rev_u, new_rev: rev_u + 1, prev_hash: hash_u, new_hash: edit.text_fingerprint().1, at: 5, removed: 5, inserted: 0 }));
+
+    let (rev_r, hash_r) = (edit.content_revision(), edit.text_fingerprint().1);
+    edit.redo();
+    assert_eq!(edit.text, "hello!abcd\nworld");
+    assert_eq!(edit.content_revision(), rev_r + 1);
+    assert_eq!(edit.last_edit(), Some(LastEdit { prev_rev: rev_r, new_rev: rev_r + 1, prev_hash: hash_r, new_hash: edit.text_fingerprint().1, at: 5, removed: 0, inserted: 5 }));
+
+    // Metadata-only undo (toggling a mark without changing text bytes) must not bump content_revision.
+    let mut rich = TextEdit::new("hello").rich();
+    rich.set_selection(0, 5);
+    rich.toggle_mark(Mark::Bold);
+    let rev_before_meta_undo = rich.content_revision();
+    rich.undo();
+    assert_eq!(rich.content_revision(), rev_before_meta_undo, "metadata-only undo must not bump content_revision");
 }

@@ -6,11 +6,14 @@
 
 use std::sync::Mutex;
 
+use rune_core::fx::FxHashMap;
+
 use super::Scene;
 use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, interior};
+use super::image_stamps::{CropKey, ImageStamps};
 use super::raster::Exec;
-use super::shade::Clip;
-use crate::render::{INSTANCE_WORDS, Kind};
+use super::shade::{Clip, is_slanted};
+use rune_paint::{INSTANCE_WORDS, Instance, Kind, shader_consts};
 
 /// Minimum instance count before per-instance damage hashing splits across pool workers.
 const PARALLEL_HASH_MIN: usize = 2048;
@@ -25,10 +28,40 @@ const TILE_HASH_CHUNK: usize = 16;
 #[inline]
 fn mix(h: u64, w: u64) -> u64 { (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95) }
 
+/// Mixes a layer's [`Show`] discriminant and inline cutout hole payload into `h`.
+#[inline]
+fn mix_show(mut h: u64, bins: &Bins, show: Show) -> u64 {
+    match show {
+        Show::Hidden => mix(h, 0),
+        Show::Flat => mix(h, 1),
+        Show::InlineCutout(slot) => {
+            h = mix(h, 2);
+            if let Some(spec) = bins.inline_cutouts.get(slot as usize) {
+                let count = usize::from(spec.hole_count).min(spec.holes.len());
+                h = mix(h, u64::from(spec.hole_count));
+                for &hole in &spec.holes[..count] {
+                    let b = hole.map(f32::to_bits);
+                    h = mix(
+                        mix(h, u64::from(b[0]) | (u64::from(b[1]) << 32)),
+                        u64::from(b[2]) | (u64::from(b[3]) << 32),
+                    );
+                }
+            } else {
+                h = mix(h, u64::from(slot));
+            }
+            h
+        }
+        Show::Render => mix(h, 3),
+    }
+}
+
 #[inline]
 fn base_hash(scene: &Scene<'_>) -> u64 {
     let clear = scene.clear.map(f32::to_bits);
-    mix(mix(0, u64::from(clear[0]) | u64::from(clear[1]) << 32), u64::from(clear[2]) | u64::from(clear[3]) << 32)
+    let stops = scene.fade_stops.map(f32::to_bits);
+    let h = mix(mix(0, u64::from(clear[0]) | u64::from(clear[1]) << 32), u64::from(clear[2]) | u64::from(clear[3]) << 32);
+    let h = mix(h, u64::from(stops[0]) | u64::from(stops[1]) << 32);
+    mix(h, u64::from(scene.lcd) | (u64::from(scene.srgb_blend) << 1))
 }
 
 /// Each tile's hash into `out`, from each instance's hash, made once into `each`.
@@ -38,12 +71,15 @@ pub(super) fn hashes(
     each: &mut Vec<u64>,
     out: &mut Vec<u64>,
     flats: &mut Vec<(u32, Flat)>,
+    stamps: &mut ImageStamps,
     exec: &dyn Exec,
 ) {
     each.clear();
     each.resize(scene.instances.len(), 0);
     if exec.threads() > 1 && scene.instances.len() >= PARALLEL_HASH_MIN {
         let work = Mutex::new((0usize, each.chunks_mut(HASH_CHUNK)));
+        let misses: Mutex<FxHashMap<CropKey, u64>> = Mutex::new(FxHashMap::default());
+        let stamps_ref: &ImageStamps = stamps;
         exec.run(&|| loop {
             let next = {
                 let mut guard = work.lock().unwrap_or_else(|e| e.into_inner());
@@ -58,24 +94,36 @@ pub(super) fn hashes(
                 let n = start + off;
                 let b = bins.bounds[n];
                 if b[2] > b[0] && b[3] > b[1] {
-                    *slot = instance(scene, bins, n);
+                    *slot = instance_shared(scene, bins, n, stamps_ref, &misses);
                 }
             }
         });
+        let collected = misses.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !collected.is_empty() {
+            stamps.absorb_misses(collected);
+        }
     } else {
         for (n, b) in bins.bounds.iter().enumerate() {
             if b[2] > b[0] && b[3] > b[1] {
-                each[n] = instance(scene, bins, n);
+                each[n] = instance(scene, bins, n, stamps);
             }
         }
     }
-    // A turned layer's contents draw only through its end (`raster::turn`): its end stands for
-    // all of them.
-    for l in bins.layers.iter().filter(|l| l.turn.is_some() && l.show == Show::Render) {
+    // Turned layers (`raster::turn`), CPU-effect layers, and inline leaf cutouts (`raster::cutout`)
+    // draw only through their end: their end stands for their whole scope. `bins.layers` is sorted
+    // by ascending `begin` with properly nested spans, so any matching inner scope inside an outer
+    // matching scope is skipped here (its `bounds[end]` is already empty), avoiding O(depth * N)
+    // re-hashing while computing each `k` at most once.
+    let mut covered_end = 0usize;
+    for l in bins.layers.iter().filter(|l| ((l.turn.is_some() || l.cpu_effect) && l.show == Show::Render) || matches!(l.show, Show::InlineCutout(_))) {
         let end = l.end as usize;
+        if end <= covered_end {
+            continue;
+        }
+        covered_end = end;
         let mut h = each[end];
         for k in l.begin as usize..end {
-            h = mix(h, instance(scene, bins, k));
+            h = mix(h, instance(scene, bins, k, stamps));
         }
         each[end] = h;
     }
@@ -84,7 +132,7 @@ pub(super) fn hashes(
     for l in bins.layers.iter().filter(|l| l.cache_ref.is_some() && l.show == Show::Render) {
         let Some(cr) = l.cache_ref else { continue };
         let end = l.end as usize;
-        let mut h = mix(each[end], instance(scene, bins, l.begin as usize));
+        let mut h = mix(each[end], instance(scene, bins, l.begin as usize, stamps));
         h = mix(mix(h, cr.key.0), cr.key.1);
         h = mix(h, cr.generation);
         h = mix(h, u64::from(cr.width) | (u64::from(cr.height) << 32));
@@ -107,7 +155,6 @@ pub(super) fn hashes(
         }
     }
     let flat_slice: &[(u32, Flat)] = flats;
-    let has_flat = !flat_slice.is_empty();
     let base = base_hash(scene);
     let tile_count = bins.tile_count();
     out.clear();
@@ -126,29 +173,37 @@ pub(super) fn hashes(
             };
             let Some((start, chunk)) = next else { break };
             for (off, slot) in chunk.iter_mut().enumerate() {
-                *slot = tile(scene, bins, each_slice, start + off, base, has_flat, |n| {
-                    flat_slice.binary_search_by_key(&n, |f| f.0).ok().map(|k| &flat_slice[k].1)
-                });
+                *slot = tile(scene, bins, each_slice, start + off, base, flat_slice);
             }
         });
     } else {
         for (t, slot) in out.iter_mut().enumerate() {
-            *slot = tile(scene, bins, each_slice, t, base, has_flat, |n| {
-                flat_slice.binary_search_by_key(&n, |f| f.0).ok().map(|k| &flat_slice[k].1)
-            });
+            *slot = tile(scene, bins, each_slice, t, base, flat_slice);
         }
     }
 }
 
-/// Tile `t`'s hash again, after instances in it changed (`each` already holds theirs).
-pub(super) fn rehash(scene: &Scene<'_>, bins: &Bins, each: &[u64], t: usize) -> u64 {
-    let flats: Vec<(u32, Flat)> = bins.tile(t).iter().filter_map(|&n| flat(&scene.instances[n as usize]).map(|f| (n, f))).collect();
-    tile(scene, bins, each, t, base_hash(scene), !flats.is_empty(), |n| flats.iter().find(|f| f.0 == n).map(|f| &f.1))
+/// Tile `t`'s hash again, after instances in it changed (`each` already holds theirs), reusing
+/// `flats` as scratch across dirty tiles.
+pub(super) fn rehash(
+    scene: &Scene<'_>,
+    bins: &Bins,
+    each: &[u64],
+    flats: &mut Vec<(u32, Flat)>,
+    t: usize,
+) -> u64 {
+    flats.clear();
+    for &n in bins.tile(t) {
+        if let Some(f) = flat(&scene.instances[n as usize]) {
+            flats.push((n, f));
+        }
+    }
+    tile(scene, bins, each, t, base_hash(scene), flats)
 }
 
-/// One instance's inputs: its bytes, and what they stand for elsewhere (a layer's plan, the
-/// atlas's evictions for a glyph, an image's texels).
-pub(super) fn instance(scene: &Scene<'_>, bins: &Bins, n: usize) -> u64 {
+/// Common non-image instance inputs: its 128 bytes, clipped bounds, layer plan, or glyph resets.
+#[inline]
+fn instance_base(scene: &Scene<'_>, bins: &Bins, n: usize) -> u64 {
     let i = &scene.instances[n];
     let words: &[u32; INSTANCE_WORDS] = bytemuck::cast_ref(i);
     let mut h = 0;
@@ -161,17 +216,55 @@ pub(super) fn instance(scene: &Scene<'_>, bins: &Bins, n: usize) -> u64 {
                 let l = &bins.layers[p as usize];
                 let b = l.bounds;
                 h = mix(mix(h, (b[0] as u32 as u64) | (b[1] as u32 as u64) << 32), (b[2] as u32 as u64) | (b[3] as u32 as u64) << 32);
-                h = mix(h, l.show as u64);
+                h = mix_show(h, bins, l.show);
             }
         }
         Some(Kind::Glyph) => { h = mix(h, scene.atlas_resets); }
-        Some(Kind::Image) => { h = image(scene, i, h); }
+        Some(Kind::Effect) if scene.cpu_effects => {
+            if let Some(d) = scene.effect_backdrop_at(n as u32) {
+                h = mix(h, u64::from(d.coalesce) | 2);
+                if let Some(r) = d.rect_px {
+                    let b = r.map(f32::to_bits);
+                    h = mix(mix(h, u64::from(b[0]) | (u64::from(b[1]) << 32)), u64::from(b[2]) | (u64::from(b[3]) << 32));
+                }
+            }
+        }
+        Some(Kind::BackdropBlur) if i.params[2] == rune_paint::BACKDROP_FILTER_PARAM => {
+            if let Some(m) = scene.backdrop_filter_at(n as u32) {
+                h = mix(h, 1);
+                for pair in m.as_slice().chunks_exact(2) {
+                    h = mix(h, u64::from(pair[0].to_bits()) | (u64::from(pair[1].to_bits()) << 32));
+                }
+            } else {
+                h = mix(h, 0);
+            }
+        }
         Some(
-            Kind::Rect | Kind::Shadow | Kind::Inset | Kind::Gradient | Kind::Segment
+            Kind::Image | Kind::Rect | Kind::Shadow | Kind::Inset | Kind::Gradient | Kind::Segment
             | Kind::Triangle | Kind::Dashed | Kind::Radial | Kind::Effect | Kind::BackdropBlur,
         ) | None => {}
     }
     h
+}
+
+/// One instance's inputs: its bytes, and what they stand for elsewhere (a layer's plan, the
+/// atlas's evictions for a glyph, an image's cached texel crop digest).
+pub(super) fn instance(scene: &Scene<'_>, bins: &Bins, n: usize, stamps: &mut ImageStamps) -> u64 {
+    let h = instance_base(scene, bins, n);
+    let i = &scene.instances[n];
+    if i.kind() == Some(Kind::Image) { stamps.hash_image(scene, i, h) } else { h }
+}
+
+fn instance_shared(
+    scene: &Scene<'_>,
+    bins: &Bins,
+    n: usize,
+    stamps: &ImageStamps,
+    misses: &Mutex<FxHashMap<CropKey, u64>>,
+) -> u64 {
+    let h = instance_base(scene, bins, n);
+    let i = &scene.instances[n];
+    if i.kind() == Some(Kind::Image) { stamps.hash_image_shared(scene, i, h, misses) } else { h }
 }
 
 /// A box whose one colour fills a whole tile draws only that colour there, wherever its edges
@@ -186,7 +279,7 @@ pub(super) struct Flat {
     sure: [f32; 4],
 }
 
-fn flat(i: &crate::render::Instance) -> Option<Flat> {
+fn flat(i: &Instance) -> Option<Flat> {
     if i.kind() != Some(Kind::Rect) || i.rect[2] < TILE_W as f32 || i.rect[3] < TILE_H as f32 { return None; }
     let solid = interior(i)?;
     let clip = Clip::of(i);
@@ -201,34 +294,145 @@ fn flat(i: &crate::render::Instance) -> Option<Flat> {
     Some(Flat { solid, clip, token, sure })
 }
 
+/// Advances `cur` to the first index in strictly ascending `flats[cur..]` with `entry.0 >= target`,
+/// using exponential (galloping) search (`1, 2, 4, 8, ...`) followed by `partition_point`.
+#[inline]
+fn gallop_flat(flats: &[(u32, Flat)], mut cur: usize, target: u32) -> usize {
+    let len = flats.len();
+    if cur >= len || flats[cur].0 >= target {
+        return cur;
+    }
+    let mut step = 1usize;
+    loop {
+        let next = cur.saturating_add(step);
+        if next >= len || flats[next].0 >= target {
+            let hi = next.min(len);
+            return cur + 1 + flats[cur + 1..hi].partition_point(|f| f.0 < target);
+        }
+        cur = next;
+        step <<= 1;
+    }
+}
+
+/// Whether `i` is a non-scope primitive whose clip evaluates to `0.0` at every pixel centre in `r`
+/// (e.g. a scrolling item reaching `r` only through `Instance::pixel_bounds`'s 1 px clip guard band).
+#[inline]
+fn clipped_out(i: &Instance, r: [u32; 4]) -> bool {
+    if r[2] <= r[0] || r[3] <= r[1] {
+        return true;
+    }
+    let c = i.clip;
+    let (x0, y0) = (r[0] as f32 + 0.5, r[1] as f32 + 0.5);
+    let (x1, y1) = ((r[2] - 1) as f32 + 0.5, (r[3] - 1) as f32 + 0.5);
+    let outside = !(c[2] > c[0] && c[3] > c[1])
+        || x1 - c[0] <= -0.5
+        || y1 - c[1] <= -0.5
+        || c[2] - x0 <= -0.5
+        || c[3] - y0 <= -0.5;
+    outside
+        && matches!(
+            i.kind(),
+            Some(
+                Kind::Rect | Kind::Shadow | Kind::Glyph | Kind::Inset | Kind::Gradient
+                | Kind::Segment | Kind::Triangle | Kind::Image | Kind::Dashed | Kind::Radial
+            )
+        )
+        && i.fill.iter().all(|v| v.is_finite())
+}
+
+/// Whether `i` is a non-rounded, axis-aligned `Kind::Rect` whose coverage evaluates to `0.0` at
+/// every pixel centre in `r` (e.g. a flush sibling reaching `r` only via `GROW_RECT_PAD`).
+#[inline]
+fn rect_outside(i: &Instance, r: [u32; 4]) -> bool {
+    if r[2] <= r[0] || r[3] <= r[1] {
+        return true;
+    }
+    if i.kind() != Some(Kind::Rect)
+        || i.radii != [0.0; 4]
+        || is_slanted(i)
+        || !(i.rect[2] >= 0.0 && i.rect[3] >= 0.0)
+        || !i.rect.iter().all(|v| v.is_finite())
+        || !i.params.iter().all(|v| v.is_finite())
+        || !i.fill.iter().all(|v| v.is_finite())
+        || (i.params[0] > 0.0
+            && (!i.border.iter().all(|v| v.is_finite()) || !i.uv.iter().all(|v| v.is_finite())))
+    {
+        return false;
+    }
+    let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
+    let center = [i.rect[0] + half[0], i.rect[1] + half[1]];
+    if !(center[0].is_finite() && center[1].is_finite()) {
+        return false;
+    }
+    let (x0, y0) = (r[0] as f32 + 0.5, r[1] as f32 + 0.5);
+    let (x1, y1) = ((r[2] - 1) as f32 + 0.5, (r[3] - 1) as f32 + 0.5);
+    let qx = (center[0].clamp(x0, x1) - center[0]).abs() - half[0];
+    let qy = (center[1].clamp(y0, y1) - center[1]).abs() - half[1];
+    let d = qx.max(qy);
+    let span = i.params[2].max(shader_consts::SOFT_MIN) * 2.0;
+    d.is_finite() && span.is_finite() && 0.5 - d / span <= 0.0
+}
+
+/// Whether `i` is a non-scope primitive guaranteed to contribute zero coverage to every pixel in `r`.
+#[inline]
+pub(super) fn invisible_in(i: &Instance, r: [u32; 4]) -> bool {
+    clipped_out(i, r) || rect_outside(i, r)
+}
+
+#[inline]
+fn mix_tail(scene: &Scene<'_>, each: &[u64], ri: [u32; 4], mut hash: u64, entries: &[u32]) -> u64 {
+    for &n in entries {
+        let idx = n as usize;
+        if !clipped_out(&scene.instances[idx], ri) {
+            hash = mix(hash, each[idx]);
+        }
+    }
+    hash
+}
+
 /// Tile `t`'s hash: how it starts, then each instance it draws, by its colour where it fills the
-/// tile (`flat_of`), else by its inputs.
-fn tile<'f>(
+/// tile (`flat_slice`, strictly sorted ascending alongside `bins.tile(t)`), else by its inputs.
+fn tile(
     scene: &Scene<'_>,
     bins: &Bins,
     each: &[u64],
     t: usize,
     base: u64,
-    has_flat: bool,
-    flat_of: impl Fn(u32) -> Option<&'f Flat>,
+    flat_slice: &[(u32, Flat)],
 ) -> u64 {
     let mut hash = mix(mix(base, u64::from(bins.covered[t])), u64::from(bins.quiet[t]));
-    if !has_flat {
-        for &n in bins.tile(t) {
-            hash = mix(hash, each[n as usize]);
-        }
+    let entries = bins.tile(t);
+    let Some(&first_n) = entries.first() else {
         return hash;
-    }
+    };
     let (w, h) = scene.size;
     let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
-    let r = [(tx * TILE_W) as f32, (ty * TILE_H) as f32, ((tx + 1) * TILE_W).min(w) as f32, ((ty + 1) * TILE_H).min(h) as f32];
-    for &n in bins.tile(t) {
+    let ri = [tx * TILE_W, ty * TILE_H, ((tx + 1) * TILE_W).min(w), ((ty + 1) * TILE_H).min(h)];
+    let Some(&(last_flat_idx, _)) = flat_slice.last().filter(|f| first_n <= f.0) else {
+        return mix_tail(scene, each, ri, hash, entries);
+    };
+    let r = ri.map(|v| v as f32);
+    let mut f_cur = flat_slice.partition_point(|f| f.0 < first_n);
+    for (pos, &n) in entries.iter().enumerate() {
+        if n > last_flat_idx {
+            return mix_tail(scene, each, ri, hash, &entries[pos..]);
+        }
         let idx = n as usize;
-        let token = if bounds_cover(bins.bounds[idx], r)
-            && let Some(f) = flat_of(n)
-            && (inside(r, f.sure) || covers(Some(&f.solid), &f.clip, r))
+        if clipped_out(&scene.instances[idx], ri) {
+            continue;
+        }
+        if flat_slice[f_cur].0 < n {
+            f_cur = gallop_flat(flat_slice, f_cur, n);
+            if f_cur == flat_slice.len() {
+                return mix_tail(scene, each, ri, hash, &entries[pos..]);
+            }
+        }
+        let token = if flat_slice[f_cur].0 == n
+            && bounds_cover(bins.bounds[idx], r)
+            && (inside(r, flat_slice[f_cur].1.sure)
+                || covers(Some(&flat_slice[f_cur].1.solid), &flat_slice[f_cur].1.clip, r))
         {
-            f.token
+            flat_slice[f_cur].1.token
         } else {
             each[idx]
         };
@@ -242,65 +446,211 @@ fn bounds_cover(b: [i32; 4], r: [f32; 4]) -> bool {
 }
 
 fn inside(r: [f32; 4], o: [f32; 4]) -> bool { r[0] >= o[0] && r[1] >= o[1] && r[2] <= o[2] && r[3] <= o[3] }
-/// The texels an image instance samples, hashed: an animated image writes its next frame into
-/// the same place.
-pub(super) fn image(scene: &Scene<'_>, i: &crate::render::Instance, mut h: u64) -> u64 {
-    let Some(page) = scene.images.get(i.params[0] as usize) else { return h };
-    let w = page.width as usize;
-    let (x0, y0) = (i.uv[0].max(0.0) as usize, i.uv[1].max(0.0) as usize);
-    let (x1, y1) = (x0 + i.uv[2].max(0.0) as usize, y0 + i.uv[3].max(0.0) as usize);
-    for y in y0..y1 {
-        let Some(row) = page.data.get((y * w + x0) * 4..(y * w + x1) * 4) else { break };
-        for c in row.chunks(8) {
-            let mut b = [0u8; 8];
-            b[..c.len()].copy_from_slice(c);
-            h = mix(h, u64::from_le_bytes(b));
+
+/// Rectangles a frame's damage is merged into at most.
+pub(super) const MAX_RECTS: usize = 8;
+
+/// Stack-backed list of up to [`MAX_RECTS`] damage rectangles (`[x0, y0, x1, y1)`), avoiding
+/// per-frame heap allocation when tracking or merging damage.
+#[derive(Clone, Copy, Default)]
+pub(super) struct RectList {
+    items: [[u32; 4]; MAX_RECTS],
+    len: u8,
+}
+
+impl PartialEq for RectList {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for RectList {}
+
+impl std::fmt::Debug for RectList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
+impl RectList {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[[u32; 4]] {
+        &self.items[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub(super) fn to_vec(self) -> Vec<[u32; 4]> {
+        if self.len == 0 {
+            Vec::new()
+        } else {
+            self.as_slice().to_vec()
         }
     }
-    h
+
+    /// Adds `r`, merging the least-wasteful pair inline on the stack when full.
+    pub(super) fn add_merged(&mut self, r: [u32; 4]) {
+        let len = usize::from(self.len);
+        if len < MAX_RECTS {
+            self.items[len] = r;
+            self.len += 1;
+            return;
+        }
+        let mut buf = [[0u32; 4]; MAX_RECTS + 1];
+        buf[..MAX_RECTS].copy_from_slice(&self.items);
+        buf[MAX_RECTS] = r;
+        let mut count = MAX_RECTS + 1;
+        merge_slice(&mut buf, &mut count, MAX_RECTS);
+        self.items.copy_from_slice(&buf[..MAX_RECTS]);
+        self.len = count as u8;
+    }
 }
 
-/// Adds `r` to `rects`, merging the closest pair while there are more than `max`.
-pub(super) fn add(rects: &mut Vec<[u32; 4]>, r: [u32; 4], max: usize) {
-    rects.push(r);
-    merge(rects, max);
+impl std::ops::Deref for RectList {
+    type Target = [[u32; 4]];
+
+    #[inline]
+    fn deref(&self) -> &[[u32; 4]] {
+        self.as_slice()
+    }
 }
 
-/// Dirty tiles as at most `max` rectangles of pixels `[x0, y0, x1, y1)`: runs along each tile row,
-/// stacked where consecutive rows have the same run, then merged into their bounding boxes
-/// pairwise (the closest first) until few enough.
-pub(super) fn rects(dirty: &[u32], cols: u32, size: (u32, u32), max: usize) -> Vec<[u32; 4]> {
-    let mut runs: Vec<[u32; 4]> = Vec::new();
+/// Reusable spill scratch and peak-demand tracker for [`rects_into`].
+#[derive(Default)]
+pub(super) struct RectScratch {
+    runs: Vec<[u32; 4]>,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_runs: usize,
+}
+
+impl RectScratch {
+    pub(super) fn clear(&mut self) {
+        self.runs.clear();
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn trim_unused(&mut self) {
+        let peak = if self.peak_runs > MAX_RECTS { self.peak_runs } else { 0 };
+        self.peak_runs = 0;
+        super::shrink_hysteresis(&mut self.runs, peak);
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn release_all(&mut self) {
+        self.peak_runs = 0;
+        super::clear_and_release(&mut self.runs);
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.runs.capacity()
+    }
+}
+
+/// Dirty tiles as at most [`MAX_RECTS`] pixel rectangles `[x0, y0, x1, y1)` written into `out`:
+/// runs along each tile row, stacked where consecutive rows have the same run, staying inline on
+/// the stack for `<= MAX_RECTS` runs and spilling into reusable `scratch` only when merging is
+/// required.
+pub(super) fn rects_into(
+    dirty: &[u32],
+    cols: u32,
+    size: (u32, u32),
+    scratch: &mut RectScratch,
+    out: &mut RectList,
+) {
+    out.clear();
+    if dirty.is_empty() {
+        return;
+    }
+    let runs = &mut scratch.runs;
+    let mut spilled = false;
     let mut k = 0;
     while k < dirty.len() {
         let (t0, row) = (dirty[k], dirty[k] / cols);
         let mut t1 = t0;
-        while k + 1 < dirty.len() && dirty[k + 1] == t1 + 1 && dirty[k + 1] / cols == row { k += 1; t1 += 1; }
+        while k + 1 < dirty.len() && dirty[k + 1] == t1 + 1 && dirty[k + 1] / cols == row {
+            k += 1;
+            t1 += 1;
+        }
         k += 1;
-        let r = [(t0 % cols) * TILE_W, row * TILE_H, ((t1 % cols + 1) * TILE_W).min(size.0), ((row + 1) * TILE_H).min(size.1)];
-        match runs.iter_mut().find(|p| p[0] == r[0] && p[2] == r[2] && p[3] == r[1]) {
-            Some(p) => p[3] = r[3],
-            None => runs.push(r),
+        let r = [
+            (t0 % cols) * TILE_W,
+            row * TILE_H,
+            ((t1 % cols + 1) * TILE_W).min(size.0),
+            ((row + 1) * TILE_H).min(size.1),
+        ];
+        if !spilled {
+            let len = usize::from(out.len);
+            if let Some(p) =
+                out.items[..len].iter_mut().find(|p| p[0] == r[0] && p[2] == r[2] && p[3] == r[1])
+            {
+                p[3] = r[3];
+            } else if len < MAX_RECTS {
+                out.items[len] = r;
+                out.len += 1;
+            } else {
+                runs.clear();
+                runs.extend_from_slice(&out.items);
+                runs.push(r);
+                spilled = true;
+            }
+        } else if let Some(p) =
+            runs.iter_mut().find(|p| p[0] == r[0] && p[2] == r[2] && p[3] == r[1])
+        {
+            p[3] = r[3];
+        } else {
+            runs.push(r);
         }
     }
-    merge(&mut runs, max);
-    runs
+    if spilled {
+        let mut len = runs.len();
+        scratch.peak_runs = scratch.peak_runs.max(len);
+        merge_slice(runs, &mut len, MAX_RECTS);
+        runs.truncate(len);
+        out.items[..len].copy_from_slice(&runs[..len]);
+        out.len = len as u8;
+    }
 }
 
 /// Merges rectangles into their bounding boxes pairwise, the pair that wastes least first, until
 /// at most `max` are left.
-fn merge(runs: &mut Vec<[u32; 4]>, max: usize) {
-    while runs.len() > max {
+fn merge_slice(runs: &mut [[u32; 4]], len: &mut usize, max: usize) {
+    while *len > max {
         let area = |r: &[u32; 4]| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]);
-        let union = |a: &[u32; 4], b: &[u32; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+        let union = |a: &[u32; 4], b: &[u32; 4]| {
+            [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+        };
         let mut best = (0, 1, u64::MAX);
-        for a in 0..runs.len() {
-            for b in a + 1..runs.len() {
-                let waste = area(&union(&runs[a], &runs[b])).saturating_sub(area(&runs[a]) + area(&runs[b]));
-                if waste < best.2 { best = (a, b, waste); }
+        for a in 0..*len {
+            for b in a + 1..*len {
+                let waste = area(&union(&runs[a], &runs[b]))
+                    .saturating_sub(area(&runs[a]) + area(&runs[b]));
+                if waste < best.2 {
+                    best = (a, b, waste);
+                }
             }
         }
-        let b = runs.swap_remove(best.1);
+        *len -= 1;
+        let b = runs[best.1];
+        runs[best.1] = runs[*len];
         runs[best.0] = union(&runs[best.0], &b);
     }
 }
+
+#[cfg(test)]
+#[path = "damage_tests.rs"]
+mod tests;

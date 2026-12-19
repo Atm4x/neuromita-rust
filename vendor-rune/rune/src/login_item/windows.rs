@@ -1,6 +1,8 @@
 //! Windows login-item backend via per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 //! and `Explorer\StartupApproved\Run` (for detecting entries disabled in Task Manager / Settings).
 
+use std::borrow::Cow;
+
 use super::LoginItemStatus;
 
 /// Per-user Run key executed at interactive Windows logon.
@@ -20,9 +22,9 @@ pub(super) const HRESULT_PATH_NOT_FOUND: i32 = 0x8007_0003_u32 as i32;
 pub(super) const HRESULT_ACCESS_DENIED: i32 = 0x8007_0005_u32 as i32;
 
 /// Quotes one command-line argument according to Win32 `CommandLineToArgvW` rules.
-pub(super) fn quote_win32_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
-        return arg.to_owned();
+pub(super) fn quote_win32_arg(arg: &str) -> Cow<'_, str> {
+    if !arg.is_empty() && !arg.as_bytes().iter().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return Cow::Borrowed(arg);
     }
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('"');
@@ -50,7 +52,7 @@ pub(super) fn quote_win32_arg(arg: &str) -> String {
         out.push('\\');
     }
     out.push('"');
-    out
+    Cow::Owned(out)
 }
 
 /// Formats a Windows `Run` registry value: quoted executable path followed by quoted arguments.
@@ -119,6 +121,8 @@ pub(super) mod live {
     };
     use crate::login_item::{LoginItemError, LoginItemOptions, LoginItemStatus, resolve_app_id};
 
+    #[cold]
+    #[inline(never)]
     fn map_reg_err(what: &str, code: i32, err: &dyn std::fmt::Display) -> LoginItemError {
         if is_hresult_access_denied(code) {
             LoginItemError::Denied(format!("{what}: {err}"))
@@ -128,16 +132,21 @@ pub(super) mod live {
     }
 
     fn read_status_for_id(id: &str) -> LoginItemStatus {
-        let run_value = windows_registry::CURRENT_USER
+        use rune_core::win_reg::CURRENT_USER;
+        use rune_win32::Win32::System::Registry::REG_BINARY;
+        let run_value = CURRENT_USER
             .open(RUN_KEY)
             .and_then(|key| key.get_string(id))
             .ok();
-        let approved_value = windows_registry::CURRENT_USER
+        let approved_value = CURRENT_USER
             .open(STARTUP_APPROVED_RUN_KEY)
             .and_then(|key| key.get_value(id))
             .ok()
-            .filter(|v| v.ty() == windows_registry::Type::Bytes);
-        classify_registry_state(run_value.as_deref(), approved_value.as_deref())
+            .filter(|v| v.ty() == REG_BINARY);
+        classify_registry_state(
+            run_value.as_deref(),
+            approved_value.as_ref().map(|v| v.as_bytes()),
+        )
     }
 
     pub(in super::super) fn status(options: &LoginItemOptions) -> LoginItemStatus {
@@ -162,10 +171,10 @@ pub(super) mod live {
             ));
         }
         let cmd = format_command(&exe_str, options.launch_args());
-        let key = windows_registry::CURRENT_USER
+        let key = rune_core::win_reg::CURRENT_USER
             .create(RUN_KEY)
-            .map_err(|e| map_reg_err("open Run key", e.code().0, &e))?;
-        key.set_string(&id, &cmd).map_err(|e| map_reg_err("set Run value", e.code().0, &e))?;
+            .map_err(|e| map_reg_err("open Run key", e.code(), &e))?;
+        key.set_string(&id, &cmd).map_err(|e| map_reg_err("set Run value", e.code(), &e))?;
         Ok(read_status_for_id(&id))
     }
 
@@ -173,15 +182,15 @@ pub(super) mod live {
         options: &LoginItemOptions,
     ) -> Result<LoginItemStatus, LoginItemError> {
         let id = resolve_app_id(options)?;
-        let key = match windows_registry::CURRENT_USER.options().write().open(RUN_KEY) {
+        let key = match rune_core::win_reg::CURRENT_USER.open_write(RUN_KEY) {
             Ok(key) => key,
-            Err(e) if is_hresult_not_found(e.code().0) => return Ok(LoginItemStatus::Disabled),
-            Err(e) => return Err(map_reg_err("open Run key", e.code().0, &e)),
+            Err(e) if is_hresult_not_found(e.code()) => return Ok(LoginItemStatus::Disabled),
+            Err(e) => return Err(map_reg_err("open Run key", e.code(), &e)),
         };
         match key.remove_value(&id) {
             Ok(()) => Ok(LoginItemStatus::Disabled),
-            Err(e) if is_hresult_not_found(e.code().0) => Ok(LoginItemStatus::Disabled),
-            Err(e) => Err(map_reg_err("remove Run value", e.code().0, &e)),
+            Err(e) if is_hresult_not_found(e.code()) => Ok(LoginItemStatus::Disabled),
+            Err(e) => Err(map_reg_err("remove Run value", e.code(), &e)),
         }
     }
 

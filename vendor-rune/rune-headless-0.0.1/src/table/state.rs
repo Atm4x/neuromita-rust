@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use rune::{Direction, Drag, KeyEvent, Mods};
+use rune::{Direction, Drag, KeyEvent, Mods, Tx};
 
 use crate::Grip;
 
@@ -89,6 +89,7 @@ pub struct TableState {
     row_anchor: Option<String>,
     focused_row: Option<usize>,
     cells: CellSelection,
+    cell_dragging: bool,
 }
 
 impl TableState {
@@ -183,10 +184,9 @@ impl TableState {
     /// Indices into `declared_ids` for every currently visible column, ordered by
     /// [`Self::column_order`].
     pub fn visible_column_indices(&self, declared_ids: &[&str]) -> Vec<usize> {
-        ordered_column_indices(declared_ids, &self.order)
-            .into_iter()
-            .filter(|&idx| !self.hidden.contains(declared_ids[idx]))
-            .collect()
+        let mut indices = ordered_column_indices(declared_ids, &self.order);
+        indices.retain(|&idx| !self.hidden.contains(declared_ids[idx]));
+        indices
     }
 
     /// Reorders visible column `from_visible` to `to_visible` while preserving hidden columns next
@@ -310,16 +310,66 @@ impl TableState {
         self.row_anchor = Some(id);
     }
 
-    /// Clears all selected rows, cursor, and anchor.
+    /// Clears all selected rows, [`Self::row_cursor`], and [`Self::row_anchor`] (and
+    /// [`Self::focused_row`] when no active 2D grid cell is set).
+    ///
+    /// Preserves column widths, order, visibility, sort, active resize drag, and 2D cell
+    /// selection. Use [`Self::reset_selection`] to clear both row and 2D cell selection together.
     pub fn clear_row_selection(&mut self) {
         self.selected_rows.clear();
-        self.row_cursor = None;
-        self.row_anchor = None;
+        self.clear_row_cursor();
     }
 
     /// Current row cursor ID, if set.
     pub fn row_cursor(&self) -> Option<&str> {
         self.row_cursor.as_deref()
+    }
+
+    /// Current multi-select row range anchor ID, if set.
+    pub fn row_anchor(&self) -> Option<&str> {
+        self.row_anchor.as_deref()
+    }
+
+    /// Clears [`Self::row_anchor`] without changing selected rows, [`Self::row_cursor`],
+    /// [`Self::focused_row`], or 2D cell selection.
+    pub fn clear_row_anchor(&mut self) {
+        self.row_anchor = None;
+    }
+
+    /// Clears [`Self::row_cursor`] and [`Self::row_anchor`] without changing selected rows or 2D
+    /// cell selection.
+    ///
+    /// Also clears [`Self::focused_row`] when no active 2D grid cell is set.
+    pub fn clear_row_cursor(&mut self) {
+        self.row_cursor = None;
+        self.row_anchor = None;
+        if self.cells.active.is_none() {
+            self.focused_row = None;
+        }
+    }
+
+    /// Clears the 2D [`CellSelection`] and ends any active cell drag without changing row
+    /// selection or column/sort state.
+    ///
+    /// Also clears [`Self::focused_row`] when no [`Self::row_cursor`] is set.
+    pub fn clear_cell_selection(&mut self) {
+        self.cells.clear();
+        self.cell_dragging = false;
+        if self.row_cursor.is_none() {
+            self.focused_row = None;
+        }
+    }
+
+    /// Clears all row and 2D cell selection, cursors, range anchors, [`Self::focused_row`], and
+    /// active cell-drag state while preserving column widths, order, visibility, sort, and any
+    /// active column resize grip.
+    pub fn reset_selection(&mut self) {
+        self.selected_rows.clear();
+        self.row_cursor = None;
+        self.row_anchor = None;
+        self.cells.clear();
+        self.cell_dragging = false;
+        self.focused_row = None;
     }
 
     /// Currently focused 0-based row index, if tracked.
@@ -345,10 +395,28 @@ impl TableState {
         if index >= row_count {
             return None;
         }
-        let anchor_index = self
-            .row_anchor
-            .as_deref()
-            .and_then(|a| (0..row_count).find(|&i| id_at(i) == a));
+        let anchor_index = (multi && mods.shift)
+            .then(|| {
+                self.row_anchor
+                    .as_deref()
+                    .and_then(|a| (0..row_count).find(|&i| id_at(i) == a))
+            })
+            .flatten();
+        self.click_row_with_anchor(row_count, index, anchor_index, multi, mods, id_at)
+    }
+
+    pub(super) fn click_row_with_anchor(
+        &mut self,
+        row_count: usize,
+        index: usize,
+        anchor_index: Option<usize>,
+        multi: bool,
+        mods: Mods,
+        id_at: impl Fn(usize) -> String,
+    ) -> Option<(usize, usize)> {
+        if index >= row_count {
+            return None;
+        }
         let res = apply_row_click(
             &mut self.selected_rows,
             &mut self.row_cursor,
@@ -375,6 +443,52 @@ impl TableState {
         &mut self.cells
     }
 
+    /// Currently active grid cell coordinate, if set.
+    pub fn active_cell(&self) -> Option<CellCoord> {
+        self.cells.active
+    }
+
+    /// Returns `true` when `coord` is the active grid cell.
+    pub fn is_cell_active(&self, coord: CellCoord) -> bool {
+        self.cells.is_active(coord)
+    }
+
+    /// Returns `true` when `coord` lies inside the active [`CellSelection`] rectangle.
+    pub fn is_cell_selected(&self, coord: CellCoord) -> bool {
+        self.cells.contains(coord)
+    }
+
+    /// Applies a pointer press on `coord` (`Shift` extends from the existing anchor; a plain press
+    /// places both `active` and `anchor` on `coord`), updates [`Self::focused_row`], and arms
+    /// drag-over selection until [`Self::end_cell_drag`] is called.
+    pub fn press_cell(&mut self, coord: CellCoord, mods: Mods) -> CellCoord {
+        let next = self.cells.press(coord, mods);
+        self.focused_row = Some(next.row);
+        self.cell_dragging = true;
+        next
+    }
+
+    /// Extends the active [`CellSelection`] rectangle to `coord` while a pointer drag initiated by
+    /// [`Self::press_cell`] is active. Returns `true` when the active cell changed.
+    pub fn drag_over_cell(&mut self, coord: CellCoord) -> bool {
+        if !self.cell_dragging || self.cells.active == Some(coord) {
+            return false;
+        }
+        self.cells.extend_to(coord);
+        self.focused_row = Some(coord.row);
+        true
+    }
+
+    /// Ends an active pointer cell-selection drag.
+    pub fn end_cell_drag(&mut self) {
+        self.cell_dragging = false;
+    }
+
+    /// Returns `true` while a pointer cell-selection drag is in progress.
+    pub fn is_cell_dragging(&self) -> bool {
+        self.cell_dragging
+    }
+
     /// Handles arrow/`Home`/`End`/`PageUp`/`PageDown` navigation over `(rows, cols)` cells,
     /// updating [`Self::focused_row`] to match when handled.
     pub fn handle_cell_key(
@@ -387,6 +501,67 @@ impl TableState {
     ) -> Option<CellCoord> {
         let next = self.cells.handle_key(ev, dir, rows, cols, page_rows)?;
         self.focused_row = Some(next.row);
+        self.cell_dragging = false;
         Some(next)
+    }
+
+    /// Like [`Self::handle_cell_key`], and when handled also queues [`Tx::scroll_into_view`] (or
+    /// [`Tx::scroll_into_view_in`] when `scope` is non-empty) for the destination row key produced
+    /// by `row_key`, revealing both normal and virtualized rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_cell_key_and_reveal(
+        &mut self,
+        ev: &KeyEvent,
+        dir: Direction,
+        rows: usize,
+        cols: usize,
+        page_rows: usize,
+        scope: Option<&str>,
+        row_key: impl FnOnce(usize) -> String,
+        tx: &mut Tx,
+    ) -> Option<CellCoord> {
+        let next = self.handle_cell_key(ev, dir, rows, cols, page_rows)?;
+        let key = row_key(next.row);
+        match scope.filter(|s| !s.is_empty()) {
+            Some(s) => tx.scroll_into_view_in(s, key),
+            None => tx.scroll_into_view(key),
+        }
+        Some(next)
+    }
+
+    /// Advances the active cell in row-major order (`Tab` when `!backward`, `Shift+Tab` when
+    /// `backward`), wrapping across row boundaries and updating [`Self::focused_row`]. Returns
+    /// `None` when the grid is empty or already at the first/last cell.
+    pub fn step_cell_tab(
+        &mut self,
+        backward: bool,
+        rows: usize,
+        cols: usize,
+    ) -> Option<CellCoord> {
+        let cur = self.cells.active.unwrap_or(CellCoord::new(0, 0));
+        let mv = if backward { super::GridMove::PrevCell } else { super::GridMove::NextCell };
+        let next = super::step_cell_coord(cur, mv, rows, cols)?;
+        self.cells.select(next);
+        self.focused_row = Some(next.row);
+        self.cell_dragging = false;
+        Some(next)
+    }
+
+    /// Queues scoped `Tx::scroll_into_view_in` requests for both the target virtual row and cell
+    /// inside `scope` (falling back to unscoped `Tx::scroll_into_view` when `scope` is empty).
+    pub fn reveal_cell_in(
+        &self,
+        scope: &str,
+        row_key: String,
+        cell_key: String,
+        tx: &mut Tx,
+    ) {
+        if scope.is_empty() {
+            tx.scroll_into_view(row_key);
+            tx.scroll_into_view(cell_key);
+        } else {
+            tx.scroll_into_view_in(scope, row_key);
+            tx.scroll_into_view_in(scope, cell_key);
+        }
     }
 }

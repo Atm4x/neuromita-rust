@@ -91,7 +91,6 @@ async fn game_camera_transfers_private_verified_observations_and_reacts_only_exp
     let jpeg = include_bytes!("../assets/launcher_ui/bg.jpg").as_slice();
     let file = temp.0.join("same-image.jpg");
     std::fs::write(&file, jpeg).unwrap();
-    let file_part = neuromita::timeline::file_attachments::import_local_file(&assets, &file).unwrap();
     let mut a = Client::connect(address).await;
     let hello = a.command(json!({"command":"hello"})).await;
     assert_eq!(hello["type"], "hello_ack");
@@ -103,6 +102,18 @@ async fn game_camera_transfers_private_verified_observations_and_reacts_only_exp
     let settings = a.command(json!({"command":"get_game_settings"})).await;
     assert_eq!(settings["game_camera"]["enabled"],true);
     assert_eq!(settings["revision"], revision());
+    let invalid_jpeg = [255,216,1,2,255,217];
+    let mut mixed = descriptor(Uuid::new_v4(), revision(), jpeg, 1);
+    mixed["frames"].as_array_mut().unwrap().push(descriptor(Uuid::new_v4(), revision(), &invalid_jpeg, 2)["frames"][1].clone());
+    let inventory_before = assets.inventory(&[]).unwrap();
+    assert!(inventory_before.orphan_candidates.is_empty());
+    let upload = a.begin(mixed).await["upload_id"].clone();
+    a.fill(&upload, 0, 0, jpeg).await;
+    a.fill(&upload, 1, 0, &invalid_jpeg).await;
+    assert_eq!(a.command(json!({"command":"commit_camera_observation","upload_id":upload})).await["code"], "camera_rejected");
+    assert_eq!(assets.inventory(&[]).unwrap(), inventory_before);
+    assert_eq!(app.at().through, 0);
+    let file_part = neuromita::timeline::file_attachments::import_local_file(&assets, &file).unwrap();
     let desc = descriptor(event,revision(),jpeg,2);
     let mut bad = desc.clone(); bad["mode"] = json!("continuous");
     assert_eq!(a.begin(bad).await["code"], "camera_rejected");

@@ -366,19 +366,6 @@ impl<T> From<T> for Tracked<T> {
     }
 }
 
-/// Serializes the value, recording a read.
-impl<T: serde::Serialize> serde::Serialize for Tracked<T> {
-    fn serialize<Z: serde::Serializer>(&self, s: Z) -> Result<Z::Ok, Z::Error> {
-        (**self).serialize(s)
-    }
-}
-
-impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Tracked<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        T::deserialize(d).map(Tracked::new)
-    }
-}
-
 #[inline]
 fn bump(key: CellKey) {
     if bump_cell(key) {
@@ -411,6 +398,16 @@ pub fn key_slot(key: u64) -> u32 {
 #[inline]
 pub fn key_version(version: u64) -> u64 {
     version & !DEAD
+}
+
+/// Approximate retained heap bytes of the global [`Tracked`] slot table and free-slot pool.
+pub fn tracked_slab_bytes() -> usize {
+    slab::tracked_slab_bytes()
+}
+
+/// Shrinks the global [`Tracked`] free-slot pool with 4×/2× hysteresis when oversized.
+pub fn shrink_tracked_slab() {
+    slab::shrink_tracked_slab();
 }
 
 /// Whether raw tracked reads currently contribute to a recording scope.
@@ -453,16 +450,21 @@ pub fn resume(recording: u32) {
     RECORDING.set(recording);
 }
 
-fn end_frame() -> (Vec<(CellKey, u64)>, Vec<RecordedDep>) {
+fn pop_frame() -> ReadFrame {
     RECORDING.set(RECORDING.get().saturating_sub(1));
     let mut frame = READS
         .try_with(|r| r.borrow_mut().pop())
         .ok()
         .flatten()
         .unwrap_or_default();
-    frame.keys.sort_unstable();
+    crate::sort::small_sort_unstable_by(&mut frame.keys, |a, b| a < b);
     frame.keys.dedup();
     dedup_deps(&mut frame.deps);
+    frame
+}
+
+fn end_frame() -> (Vec<(CellKey, u64)>, Vec<RecordedDep>) {
+    let frame = pop_frame();
     let keys = frame.keys.into_iter().map(|key| (key, snapshot_version(key))).collect();
     (keys, frame.deps)
 }
@@ -472,15 +474,24 @@ fn end_frame() -> (Vec<(CellKey, u64)>, Vec<RecordedDep>) {
 /// drop-and-reuse) never aliases a stale dependency.
 #[doc(hidden)]
 pub fn end_generational() -> Vec<(u64, u64)> {
-    end_frame().0.into_iter().map(|(key, ver)| (key.pack(), ver)).collect()
+    pop_frame()
+        .keys
+        .into_iter()
+        .map(|key| (key.pack(), snapshot_version(key)))
+        .collect()
 }
 
 /// Like [`end_generational`], also returning deduplicated pull-validated
 /// [`Selector`](crate::Selector) dependencies recorded inside the frame.
 #[doc(hidden)]
 pub fn end_generational_with_deps() -> (Vec<(u64, u64)>, Vec<RecordedDep>) {
-    let (keys, deps) = end_frame();
-    (keys.into_iter().map(|(key, ver)| (key.pack(), ver)).collect(), deps)
+    let frame = pop_frame();
+    let keys = frame
+        .keys
+        .into_iter()
+        .map(|key| (key.pack(), snapshot_version(key)))
+        .collect();
+    (keys, frame.deps)
 }
 
 /// The [`Tracked`] values and [`Selector`](crate::Selector) outputs a closure read, at the
@@ -529,7 +540,7 @@ impl Reads {
                 .try_with(|r| {
                     if let Some(frame) = r.borrow_mut().last_mut() {
                         frame.keys.extend(self.keys.iter().map(|&(key, _)| key));
-                        frame.deps.extend(self.deps.iter().cloned());
+                        frame.deps.extend_from_slice(&self.deps);
                     }
                 })
                 .ok();

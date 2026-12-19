@@ -24,43 +24,41 @@ readme = false
 license = "MIT"
 
 [features]
-audio-decode = [
-    "dep:symphonia",
-    "dep:opuscule",
-    "symphonia?/aac",
-    "symphonia?/aiff",
-    "symphonia?/flac",
-    "symphonia?/isomp4",
-    "symphonia?/mkv",
-    "symphonia?/mp3",
-    "symphonia?/ogg",
-    "symphonia?/pcm",
-    "symphonia?/vorbis",
-    "symphonia?/wav",
-]
+audio-decode = ["dep:rune-audio"]
 default = [
+    "ios-media",
     "macos-media",
     "metal-backend",
     "web-video",
+    "wgsl-compiler",
+    "windows-media",
     "rune-gpu/default",
 ]
+ios-media = [
+    "rune-objc/av-foundation",
+    "rune-objc/core-media",
+]
 macos-media = [
-    "dep:dispatch2",
-    "dep:objc2-av-foundation",
-    "dep:objc2-core-media",
+    "rune-objc/av-foundation",
+    "rune-objc/core-media",
 ]
 metal-backend = ["rune-gpu/metal-backend"]
 ogg-audio = [
+    "ios-media",
     "macos-media",
-    "dep:symphonia",
-    "dep:opuscule",
+    "dep:rune-audio",
 ]
 web-video = [
     "dep:js-sys",
     "dep:wasm-bindgen",
-    "dep:wasm-bindgen-futures",
     "dep:web-sys",
 ]
+wgpu-metal-fallback = []
+wgsl-compiler = [
+    "dep:rune-wgsl",
+    "rune-gpu/wgsl-compiler",
+]
+windows-media = []
 
 [lib]
 name = "rune_media"
@@ -84,6 +82,7 @@ required-features = ["macos-media"]
 name = "media_stream_windows"
 path = "tests/media_stream_windows.rs"
 harness = false
+required-features = ["windows-media"]
 
 [[test]]
 name = "native_surface_external_texture"
@@ -98,6 +97,10 @@ name = "native_surface_orient"
 path = "tests/native_surface_orient.rs"
 
 [[test]]
+name = "playback_gate"
+path = "tests/playback_gate.rs"
+
+[[test]]
 name = "step_after_seek_macos"
 path = "tests/step_after_seek_macos.rs"
 harness = false
@@ -106,6 +109,7 @@ required-features = ["macos-media"]
 [[test]]
 name = "step_after_seek_windows"
 path = "tests/step_after_seek_windows.rs"
+required-features = ["windows-media"]
 
 [[test]]
 name = "two_players_macos"
@@ -115,10 +119,10 @@ required-features = ["macos-media"]
 
 [dependencies.bytemuck]
 version = "1.25"
-features = ["derive"]
+features = ["min_const_generics"]
 
-[dependencies.opuscule]
-version = "0.2.2"
+[dependencies.rune-audio]
+path = '..\rune-audio'
 optional = true
 
 [dependencies.rune-core]
@@ -136,28 +140,13 @@ default-features = false
 [dependencies.rune-staging]
 path = '..\rune-staging'
 
-[dependencies.symphonia]
-version = "0.5.5"
-features = [
-    "ogg",
-    "vorbis",
-    "mkv",
-]
+[dependencies.rune-wgsl]
+path = '..\rune-wgsl'
 optional = true
-default-features = false
 
-[dependencies.wgpu]
-version = "~30.0.1"
-features = [
-    "std",
-    "parking_lot",
-    "wgsl",
-]
-default-features = false
-
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["vulkan"]
+[dev-dependencies.rune-gpu]
+path = '..\rune-gpu'
+features = ["test-shader-archives"]
 default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
@@ -168,230 +157,46 @@ optional = true
 version = "0.2"
 optional = true
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen-futures]
-version = "0.4"
-optional = true
-
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
 version = "0.3"
 features = [
     "Blob",
     "BlobPropertyBag",
+    "CanvasRenderingContext2d",
     "Document",
     "Element",
     "Event",
     "EventTarget",
+    "HtmlCanvasElement",
     "HtmlElement",
     "HtmlMediaElement",
     "HtmlVideoElement",
+    "ImageBitmap",
     "MediaError",
+    "OffscreenCanvas",
     "Url",
+    "VideoFrame",
     "Window",
 ]
 optional = true
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["webgpu"]
-default-features = false
-
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-ash = "0.38"
-
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.libc]
-version = "0.2"
+version = "0.2.191"
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.pollster]
-version = "1"
-
-[target.'cfg(target_os = "ios")'.dependencies.block2]
-version = "0.6"
-
-[target.'cfg(target_os = "ios")'.dependencies.objc2]
-version = "0.6"
-
-[target.'cfg(target_os = "ios")'.dependencies.objc2-foundation]
-version = "0.3"
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.rune-objc]
+path = '..\rune-objc'
 features = [
-    "std",
-    "NSError",
-    "NSObject",
-    "NSString",
-    "NSValue",
-]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.block2]
-version = "0.6"
-
-[target.'cfg(target_os = "macos")'.dependencies.dispatch2]
-version = "0.3"
-features = ["std"]
-optional = true
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2]
-version = "0.6"
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-av-foundation]
-version = "0.3"
-features = [
-    "std",
-    "AVAsset",
-    "AVAssetImageGenerator",
-    "AVAssetResourceLoader",
-    "AVAssetTrack",
-    "AVMediaFormat",
-    "AVPlayer",
-    "AVPlayerItem",
-    "AVPlayerItemOutput",
-    "dispatch2",
-    "objc2-core-foundation",
-    "objc2-core-graphics",
-    "objc2-core-media",
-    "objc2-core-video",
-]
-optional = true
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-core-foundation]
-version = "0.3"
-features = [
-    "std",
-    "CFData",
-    "CFCGTypes",
-    "CFDictionary",
-    "CFNumber",
-    "CFString",
-    "objc2",
-]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-core-graphics]
-version = "0.3"
-features = [
-    "std",
-    "CGBitmapContext",
-    "CGColorSpace",
-    "CGContext",
-    "CGImage",
-]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-core-media]
-version = "0.3"
-features = [
-    "std",
-    "CMFormatDescription",
-    "CMTime",
-]
-optional = true
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-core-video]
-version = "0.3"
-features = [
-    "std",
-    "CVBase",
-    "CVBuffer",
-    "CVHostTime",
-    "CVImageBuffer",
-    "CVMetalTexture",
-    "CVMetalTextureCache",
-    "CVPixelBuffer",
-    "CVPixelBufferIOSurface",
-    "CVReturn",
-    "objc2",
-    "objc2-io-surface",
-    "objc2-metal",
-]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
-version = "0.3"
-features = [
-    "std",
-    "NSArray",
-    "NSData",
-    "NSDictionary",
-    "NSError",
-    "NSObject",
-    "NSString",
-    "NSURL",
-    "NSURLConnection",
-    "NSURLRequest",
-    "NSURLResponse",
-    "NSValue",
-]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-io-surface]
-version = "0.3"
-features = [
-    "std",
-    "IOSurfaceRef",
-    "objc2-core-foundation",
-]
-default-features = false
-
-[target.'cfg(target_os = "macos")'.dependencies.objc2-metal]
-version = "0.3"
-features = [
-    "std",
-    "MTLAllocation",
-    "MTLDevice",
-    "MTLEvent",
-    "MTLPixelFormat",
-    "MTLResource",
-    "MTLTexture",
-]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.blake3]
-version = "1"
-
-[target.'cfg(target_os = "windows")'.dependencies.pollster]
-version = "1"
-
-[target.'cfg(target_os = "windows")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["dx12"]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.windows]
-version = "0.62"
-features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Media_Audio",
-    "Win32_Media_MediaFoundation",
-    "Win32_Security",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Threading",
-    "Win32_System_Variant",
-    "Win32_UI_Shell_PropertiesSystem",
+    "core-graphics",
+    "core-video",
+    "foundation",
+    "io-surface",
+    "metal",
 ]
 
-[target.'cfg(target_os = "windows")'.dependencies.windows-core]
-version = "0.62"
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 
-[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
-version = "0.61"
-features = [
-    "Win32_Graphics_Dwm",
-    "Win32_System_Performance",
-]
-
-[target.'cfg(target_vendor = "apple")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["metal"]
-default-features = false
+[target.'cfg(target_os = "windows")'.dependencies.rune-win32]
+path = '..\rune-win32'
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -428,3 +233,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

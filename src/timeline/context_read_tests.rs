@@ -201,7 +201,7 @@ fn context_uses_one_prefix_read_for_history_state_and_memory() {
         .capture_context(CharacterId::Crazy, ContextPosition::Latest)
         .unwrap();
     assert_eq!(reads.load(Ordering::Relaxed), 1);
-    assert_eq!(capture.history.at.through, 3);
+    assert_eq!(capture.read_version.anchor.through, 3);
     assert_eq!(capture.state.accepted_replies, 0);
     assert_eq!(capture.memories.list()[0].content, "known memory");
     let rendered = format!("{:?}", capture.view.context_entries());

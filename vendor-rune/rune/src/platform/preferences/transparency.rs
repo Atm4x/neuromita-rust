@@ -2,7 +2,15 @@
 
 /// `RUNE_REDUCE_TRANSPARENCY=1`: [`super::reduced_transparency`] on, for captures and checks.
 pub(crate) fn reduced_transparency_preset() -> bool {
-    std::env::var_os("RUNE_REDUCE_TRANSPARENCY").is_some_and(|v| v == "1")
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("RUNE_REDUCE_TRANSPARENCY").is_some_and(|v| v == "1"))
+    }
+    #[cfg(test)]
+    {
+        std::env::var_os("RUNE_REDUCE_TRANSPARENCY").is_some_and(|v| v == "1")
+    }
 }
 
 /// Decodes Windows' `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
@@ -16,13 +24,13 @@ pub(crate) fn windows_enable_transparency_is_reduced(value: Option<u32>) -> bool
 #[cfg(target_os = "windows")]
 pub(super) fn read_windows() -> bool {
     #[cfg(feature = "windows-system-material")]
-    if let Some(enabled) = crate::system_material::windows::advanced_effects_if_started() {
+    if let Some(enabled) = crate::window::shell_hooks::system_material_windows_advanced_effects_if_started() {
         return !enabled;
     }
-    let val = windows_registry::CURRENT_USER
+    let val = rune_core::win_reg::CURRENT_USER
         .open(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-        .and_then(|key| key.get_u32("EnableTransparency"))
-        .ok();
+        .ok()
+        .and_then(|key| crate::platform::win32::win_com::read_u32_lossless(&key, "EnableTransparency"));
     windows_enable_transparency_is_reduced(val)
 }
 

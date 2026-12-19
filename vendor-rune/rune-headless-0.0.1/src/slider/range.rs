@@ -22,6 +22,16 @@ pub enum RangeHandle {
     High,
 }
 
+impl RangeHandle {
+    /// Returns `low` for [`Self::Low`] and `high` for [`Self::High`].
+    const fn pick(self, low: f32, high: f32) -> f32 {
+        match self {
+            Self::Low => low,
+            Self::High => high,
+        }
+    }
+}
+
 /// Type-erased change callback for a headless [`RangeSlider`]:
 /// `(state, handle, value, done, tx)`.
 pub type RangeSliderChangeHandler = Rc<dyn Fn(StateAccess<'_>, RangeHandle, f32, bool, &mut Tx)>;
@@ -72,32 +82,15 @@ impl RangeSliderSpec {
         };
         let explicit_step = positive_step(step);
         let kbd_step = explicit_step.unwrap_or_else(|| default_kbd_step(span));
-        let mut lo = if low.is_nan() {
-            min
-        } else {
-            low.clamp(min, max)
-        };
-        let mut hi = if high.is_nan() {
-            max
-        } else {
-            high.clamp(min, max)
-        };
+        let mut lo = if low.is_nan() { min } else { low }.clamp(min, max);
+        let mut hi = if high.is_nan() { max } else { high }.clamp(min, max);
         if f64::from(hi) - f64::from(lo) < gap {
             hi = (f64::from(lo) + gap).min(max64) as f32;
             lo = (f64::from(hi) - gap).max(min64) as f32;
         }
         lo = lo.clamp(min, max);
         hi = hi.clamp(lo, max);
-        let knob = if knob.is_finite() && knob > 0.0 {
-            knob
-        } else {
-            0.0
-        };
-        let fallback_w = if fallback_w.is_finite() && fallback_w > 0.0 {
-            fallback_w
-        } else {
-            0.0
-        };
+        let positive = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
         RangeSliderSpec {
             low: lo,
             high: hi,
@@ -106,8 +99,8 @@ impl RangeSliderSpec {
             gap,
             explicit_step,
             kbd_step,
-            knob,
-            fallback_w,
+            knob: positive(knob),
+            fallback_w: positive(fallback_w),
         }
     }
 
@@ -115,38 +108,49 @@ impl RangeSliderSpec {
 
     /// Active `(min, max)` bounds for `handle` given current `(low, high)` and `gap`.
     pub fn bounds(self, handle: RangeHandle, low: f32, high: f32) -> (f64, f64) {
-        let (min64, max64) = (self.min64(), self.max64());
+        let (min, max) = self.ordered_bounds();
+        let (min64, max64) = (f64::from(min), f64::from(max));
+        let gap = if self.gap.is_finite() && self.gap > 0.0 {
+            self.gap.min(max64 - min64)
+        } else {
+            0.0
+        };
         match handle {
-            RangeHandle::Low => (min64, (f64::from(high) - self.gap).clamp(min64, max64)),
-            RangeHandle::High => ((f64::from(low) + self.gap).clamp(min64, max64), max64),
+            RangeHandle::Low => {
+                let hi = if high.is_nan() { max64 } else { f64::from(high) };
+                (min64, (hi - gap).clamp(min64, max64))
+            }
+            RangeHandle::High => {
+                let lo = if low.is_nan() { min64 } else { f64::from(low) };
+                ((lo + gap).clamp(min64, max64), max64)
+            }
         }
     }
 
     /// Clamps `target` into `[bound_min, bound_max]` and snaps to `explicit_step` without crossing
     /// either bound.
     pub fn snap_in(self, target: f64, bound_min: f64, bound_max: f64) -> f32 {
-        let lo = bound_min.min(bound_max);
-        let hi = bound_max.max(bound_min);
-        let lo_f = (lo as f32).clamp(self.min, self.max);
-        let hi_f = (hi as f32).clamp(lo_f, self.max);
-        let clamped = target.clamp(lo, hi);
+        let (min, max) = self.ordered_bounds();
+        let (min64, max64) = (f64::from(min), f64::from(max));
+        let b_lo = if bound_min.is_nan() { min64 } else { bound_min };
+        let b_hi = if bound_max.is_nan() { max64 } else { bound_max };
+        let lo = b_lo.min(b_hi).clamp(min64, max64);
+        let hi = b_hi.max(b_lo).clamp(lo, max64);
+        let lo_f = (lo as f32).clamp(min, max);
+        let hi_f = (hi as f32).clamp(lo_f, max);
+        let clamped = if target.is_nan() { lo } else { target.clamp(lo, hi) };
         let snapped = match self.explicit_step {
-            Some(step) if step > 0.0 => {
-                let min64 = self.min64();
+            Some(step) if step.is_finite() && step > 0.0 => {
                 let n = ((clamped - min64) / step).round();
                 if !n.is_finite() {
                     (clamped as f32).clamp(lo_f, hi_f)
                 } else {
-                    let cand = (min64 + n * step).clamp(min64, self.max64()) as f32;
+                    let cand = (min64 + n * step).clamp(min64, max64) as f32;
                     if cand > hi_f {
-                        let down = (min64 + (n - 1.0) * step).clamp(min64, self.max64()) as f32;
-                        if down >= lo_f && down <= hi_f {
-                            down
-                        } else {
-                            hi_f
-                        }
+                        let dn = (min64 + (n - 1.0) * step).clamp(min64, max64) as f32;
+                        if dn >= lo_f && dn <= hi_f { dn } else { hi_f }
                     } else if cand < lo_f {
-                        let up = (min64 + (n + 1.0) * step).clamp(min64, self.max64()) as f32;
+                        let up = (min64 + (n + 1.0) * step).clamp(min64, max64) as f32;
                         if up >= lo_f && up <= hi_f { up } else { lo_f }
                     } else {
                         cand
@@ -160,46 +164,49 @@ impl RangeSliderSpec {
 
     /// Maps a normalized `0.0..=1.0` fraction onto a snapped value inside `[bound_min, bound_max]`.
     pub fn value_from_frac(self, frac: f32, bound_min: f64, bound_max: f64) -> f32 {
-        let f = f64::from(frac.clamp(0.0, 1.0));
-        self.snap_in(self.min64() + f * self.span64(), bound_min, bound_max)
+        let f = if frac.is_nan() { 0.0 } else { f64::from(frac.clamp(0.0, 1.0)) };
+        let (min, max) = self.ordered_bounds();
+        let (min64, max64) = (f64::from(min), f64::from(max));
+        self.snap_in(min64 + f * (max64 - min64), bound_min, bound_max)
     }
 
     /// Steps `handle` by `delta` keyboard increments while respecting `gap` and `step`.
     pub fn step_by(self, handle: RangeHandle, low: f32, high: f32, delta: i32) -> f32 {
         let (bound_min, bound_max) = self.bounds(handle, low, high);
-        let current = match handle {
-            RangeHandle::Low => low,
-            RangeHandle::High => high,
-        };
-        if self.span64() <= 0.0 || self.kbd_step <= 0.0 {
-            return current;
+        let current = handle.pick(low, high);
+        let (min, max) = self.ordered_bounds();
+        let (min64, max64) = (f64::from(min), f64::from(max));
+        if max64 - min64 <= 0.0 || !self.kbd_step.is_finite() || self.kbd_step <= 0.0 {
+            return if current.is_finite() { current.clamp(min, max) } else { min };
         }
-        self.snap_in(
-            f64::from(current) + f64::from(delta) * self.kbd_step,
-            bound_min,
-            bound_max,
-        )
+        let base = if current.is_nan() {
+            match handle {
+                RangeHandle::Low => bound_min,
+                RangeHandle::High => bound_max,
+            }
+        } else {
+            f64::from(current)
+        };
+        let target = base + f64::from(delta) * self.kbd_step;
+        self.snap_in(target, bound_min, bound_max)
     }
 
     /// Resolves `Home` (`to_max = false`) or `End` (`to_max = true`) for `handle`.
     pub fn limit_for(self, handle: RangeHandle, low: f32, high: f32, to_max: bool) -> f32 {
+        let (min, max) = self.ordered_bounds();
         let (bound_min, bound_max) = self.bounds(handle, low, high);
         match (handle, to_max) {
-            (RangeHandle::Low, false) => self.min,
+            (RangeHandle::Low, false) => min,
             (RangeHandle::Low, true) => self.snap_in(bound_max, bound_min, bound_max),
             (RangeHandle::High, false) => self.snap_in(bound_min, bound_min, bound_max),
-            (RangeHandle::High, true) => self.max,
+            (RangeHandle::High, true) => max,
         }
     }
 
     /// Resolves an assistive `SetValue` request for `handle`, ignoring non-finite targets.
     pub fn value_from_a11y(self, handle: RangeHandle, low: f32, high: f32, target: f64) -> f32 {
-        let current = match handle {
-            RangeHandle::Low => low,
-            RangeHandle::High => high,
-        };
         if !target.is_finite() {
-            return current;
+            return handle.pick(low, high);
         }
         let (bound_min, bound_max) = self.bounds(handle, low, high);
         self.snap_in(target, bound_min, bound_max)
@@ -245,11 +252,7 @@ fn handle_drag(
             (RangeHandle::Low, true) => d.w - d.start_x,
             (RangeHandle::High, true) => rail_w - d.start_x,
         };
-        let cur_lx = if rtl {
-            start_lx - d.dx
-        } else {
-            start_lx + d.dx
-        };
+        let cur_lx = start_lx + if rtl { -d.dx } else { d.dx };
         (rail_w, start_lx, cur_lx)
     };
     let travel = (rail_w - b.knob).max(0.0);
@@ -310,9 +313,14 @@ pub struct RangeSlider {
 
 impl RangeSlider {
     /// Creates a headless range slider keyed `key` with current `(low, high)` values.
+    #[inline]
     pub fn new(key: impl Into<String>, low: f32, high: f32) -> RangeSlider {
+        Self::new_inner(key.into(), low, high)
+    }
+
+    fn new_inner(key: String, low: f32, high: f32) -> RangeSlider {
         RangeSlider {
-            key: key.into(),
+            key,
             low,
             high,
             range: 0.0..=1.0,
@@ -404,51 +412,35 @@ impl RangeSlider {
     /// arrange additional siblings inside `group_container`.
     pub fn build_parts(self) -> (El, El, El) {
         let b = self.spec();
-        let (low_min, low_max) = b.bounds(RangeHandle::Low, b.low, b.high);
-        let (high_min, high_max) = b.bounds(RangeHandle::High, b.low, b.high);
         let disabled = self.disabled;
-        let prep_handle = |handle: Option<El>,
-                           suffix: &str,
-                           value: f32,
-                           min: f64,
-                           max: f64,
-                           label: Option<String>,
-                           default_label: &str,
-                           value_text: Option<String>| {
-            let mut h_el = handle.unwrap_or_else(el);
+        let prep = |h_el: Option<El>, kind: RangeHandle, label: Option<String>, text| {
+            let (suffix, default_label) = match kind {
+                RangeHandle::Low => ("low", "Minimum"),
+                RangeHandle::High => ("high", "Maximum"),
+            };
+            let (min, max) = b.bounds(kind, b.low, b.high);
+            let mut h_el = h_el.unwrap_or_else(el);
             if h_el.key_ref().is_none() {
                 h_el = h_el.key(format!("{}-{suffix}", self.key));
             }
             wire_slider_semantics(
                 h_el,
-                f64::from(value),
+                f64::from(kind.pick(b.low, b.high)),
                 min,
                 max,
                 b.kbd_step,
                 Some(label.unwrap_or_else(|| default_label.to_owned())),
-                value_text,
+                text,
                 disabled,
             )
         };
-        let mut low_el = prep_handle(
-            self.low_handle,
-            "low",
-            b.low,
-            low_min,
-            low_max,
-            self.low_label,
-            "Minimum",
-            self.low_value_text,
-        );
-        let mut high_el = prep_handle(
+        let (lo_text, hi_text) = (self.low_value_text, self.high_value_text);
+        let mut low_el = prep(self.low_handle, RangeHandle::Low, self.low_label, lo_text);
+        let mut high_el = prep(
             self.high_handle,
-            "high",
-            b.high,
-            high_min,
-            high_max,
+            RangeHandle::High,
             self.high_label,
-            "Maximum",
-            self.high_value_text,
+            hi_text,
         );
 
         let has_handlers = self.on_change.is_some() || self.on_cancel.is_some();
@@ -485,21 +477,9 @@ impl RangeSlider {
                         RangeHandle::Low => lo.set(v),
                         RangeHandle::High => hi.set(v),
                     };
-                    let (f_step, lo_s, hi_s) = (
-                        Rc::clone(change),
-                        Rc::clone(&live_low),
-                        Rc::clone(&live_high),
-                    );
-                    let (f_lim, lo_l, hi_l) = (
-                        Rc::clone(change),
-                        Rc::clone(&live_low),
-                        Rc::clone(&live_high),
-                    );
-                    let (f_set, lo_v, hi_v) = (
-                        Rc::clone(change),
-                        Rc::clone(&live_low),
-                        Rc::clone(&live_high),
-                    );
+                    let rcs = || (Rc::clone(change), live_low.clone(), live_high.clone());
+                    let ((f_step, lo_s, hi_s), (f_lim, lo_l, hi_l)) = (rcs(), rcs());
+                    let (f_set, lo_v, hi_v) = rcs();
                     h_el = wire_slider_actions(
                         h_el,
                         move |s, delta, tx| {

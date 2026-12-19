@@ -195,11 +195,16 @@ fn try_run_windows_with_args_returns_err_for_outer_and_per_window_arg_errors() {
 #[test]
 fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
     std::thread::spawn(|| {
+        let _turn = crate::app::headless_run::test_turn();
         let dir = TempDir::new("scoped");
+        rune_core::headless::set_headless_for_thread(Some(false));
+        #[cfg(feature = "media")]
         crate::audio::set_headless_audio_for_thread(Some(false));
         assert!(!crate::credentials::headless_runtime_noted());
+        assert!(!rune_core::headless::is_headless());
+        #[cfg(feature = "media")]
         assert!(!crate::audio::is_headless_audio());
-        assert!(crate::tooling::headless_run().is_none());
+        assert!(crate::app::headless_run().is_none());
         assert!(crate::displays().is_empty());
 
         let run_html = |name: &str, extra: &[&str]| -> (Vec<String>, bool, bool) {
@@ -210,10 +215,14 @@ fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
             argv.extend(extra.iter().map(|s| (*s).to_owned()));
             App::new(AppSpec::new("scoped", (80.0, 40.0), || 0u8, |_, _| el().key("root")))
                 .init(move || {
+                    #[cfg(feature = "media")]
+                    let audio_headless = crate::audio::is_headless_audio();
+                    #[cfg(not(feature = "media"))]
+                    let audio_headless = true;
                     *seen_in.lock().unwrap() = Some((
                         crate::extra_args().to_vec(),
                         crate::credentials::headless_runtime_noted(),
-                        crate::audio::is_headless_audio(),
+                        audio_headless,
                     ));
                     0
                 })
@@ -223,8 +232,9 @@ fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
             assert!(out.exists(), "html output should exist");
             let observed = seen.lock().unwrap().take().expect("init ran");
             assert!(!crate::credentials::headless_runtime_noted(), "headless runtime flag must restore");
+            #[cfg(feature = "media")]
             assert!(!crate::audio::is_headless_audio(), "headless audio override must restore to Some(false)");
-            assert!(crate::tooling::headless_run().is_none(), "headless_run must restore");
+            assert!(crate::app::headless_run().is_none(), "headless_run must restore");
             assert!(crate::displays().is_empty(), "virtual displays must restore");
             observed
         };
@@ -240,8 +250,9 @@ fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
             .try_run()
             .expect_err("expected scene error");
         assert!(!crate::credentials::headless_runtime_noted());
+        #[cfg(feature = "media")]
         assert!(!crate::audio::is_headless_audio());
-        assert!(crate::tooling::headless_run().is_none());
+        assert!(crate::app::headless_run().is_none());
         assert!(crate::displays().is_empty());
 
         // Panic inside init unwinds cleanly and restores every guard.
@@ -251,6 +262,8 @@ fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
                 .init(|| -> u8 {
                     assert_eq!(crate::extra_args(), ["--delta", "4"].as_slice());
                     assert!(crate::credentials::headless_runtime_noted());
+                    assert!(rune_core::headless::is_headless());
+                    #[cfg(feature = "media")]
                     assert!(crate::audio::is_headless_audio());
                     panic!("deliberate unwind inside try_run");
                 })
@@ -259,14 +272,18 @@ fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
         }));
         assert!(caught.is_err(), "panic must propagate out of try_run");
         assert!(!crate::credentials::headless_runtime_noted(), "headless runtime must restore after unwind");
+        assert!(!rune_core::headless::is_headless(), "rune_core headless must restore after unwind");
+        #[cfg(feature = "media")]
         assert!(!crate::audio::is_headless_audio(), "headless audio must restore after unwind");
-        assert!(crate::tooling::headless_run().is_none(), "headless_run must restore after unwind");
+        assert!(crate::app::headless_run().is_none(), "headless_run must restore after unwind");
         assert!(crate::displays().is_empty(), "virtual displays must restore after unwind");
 
         // Next run sees its own extra args, not the unwound run's args.
         assert_eq!(run_html("d.html", &["--epsilon", "5"]), (vec!["--epsilon".into(), "5".into()], true, true));
 
+        #[cfg(feature = "media")]
         crate::audio::set_headless_audio_for_thread(None);
+        rune_core::headless::set_headless_for_thread(None);
     })
     .join()
     .expect("scoped isolation thread panicked");
@@ -281,6 +298,7 @@ fn parallel_try_run_threads_isolate_extra_args() {
             let dir = Arc::clone(&dir);
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
+                #[cfg(feature = "media")]
                 crate::audio::set_headless_audio_for_thread(Some(false));
                 let out = dir.join(format!("w{idx}.html"));
                 let tag = format!("worker-{idx}");
@@ -298,8 +316,10 @@ fn parallel_try_run_threads_isolate_extra_args() {
                     .try_run()
                     .expect("parallel html run should succeed");
                 assert_eq!(*seen.lock().unwrap(), vec!["--tag".to_owned(), tag]);
+                #[cfg(feature = "media")]
                 assert!(!crate::audio::is_headless_audio());
                 assert!(!crate::credentials::headless_runtime_noted());
+                #[cfg(feature = "media")]
                 crate::audio::set_headless_audio_for_thread(None);
             })
         })
@@ -311,7 +331,7 @@ fn parallel_try_run_threads_isolate_extra_args() {
 
 #[test]
 fn finish_try_start_maps_help_to_ok_and_errors_to_err() {
-    use crate::tooling::{StartError, finish_try_start};
+    use crate::app::{StartError, finish_try_start};
     assert_eq!(finish_try_start(Ok(())), Ok(()));
     assert_eq!(finish_try_start(Err(StartError::Help)), Ok(()));
     assert_eq!(
@@ -333,8 +353,8 @@ const CHILD_MODE_ENV: &str = "RUNE_TRY_RUN_CHILD_MODE";
 #[test]
 fn child_app_run_exit_codes() {
     let Some(mode) = std::env::var_os(CHILD_MODE_ENV) else { return };
-    let _turn = crate::tooling::headless_run::test_turn();
-    match mode.to_string_lossy().as_ref() {
+    let _turn = crate::app::headless_run::test_turn();
+    crate::app::with_process_exit_allowed(|| match mode.to_string_lossy().as_ref() {
         "help" => scene_app(None).args(["--help".into()]).run(),
         "bad-flag" => scene_app(None).args(["--size".into(), "bad".into()]).run(),
         "bad-scene" => {
@@ -345,12 +365,12 @@ fn child_app_run_exit_codes() {
                 .run();
         }
         "check-failed" => {
-            crate::tooling::finish_start(Err(crate::tooling::StartError::CheckFailed(
+            crate::app::finish_start(Err(crate::app::StartError::CheckFailed(
                 "loop check failed: synthetic".into(),
             )));
         }
         other => panic!("unknown child mode: {other}"),
-    }
+    });
 }
 
 #[test]

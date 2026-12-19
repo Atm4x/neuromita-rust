@@ -1,55 +1,98 @@
 //! Fail-closed verification and telemetry for skipping `Baseline::Shadow` block comparisons over
-//! a `PaintKeep`-certified, same-offset unchanged UI instance prefix (`[0..prefix_len)`).
-//!
-//! Keeps `Baseline::Shadow` (`Vec<Instance>`) completely intact for partial `Damage`, `arm_loop`,
-//! `arm_cycle`, and draw telemetry while avoiding redundant word comparisons across unchanged
-//! leading blocks when every device, buffer, stream, atlas, image, viewport, scale, blend, and
-//! nonlayered invariant holds.
+//! `PaintKeep`-certified, same-offset unchanged UI instance prefixes and suffixes while keeping
+//! `Baseline::Shadow` intact for partial `Damage`, `arm_loop`, `arm_cycle`, and telemetry.
 
 #![forbid(unsafe_code)]
 
-use crate::{DeviceKey, Instance, Kind, Renderer};
+use crate::{DeviceKey, Instance, Renderer};
 
 use super::Uploads;
-use super::block_hash::same;
+
+mod spans;
+pub use spans::{
+    MAX_EXCLUSION_RANGES, MAX_NORMALIZED_CLEAN_SPANS, MAX_UPLOAD_CLEAN_SPANS,
+    PrefixExclusionRanges, PrefixScopeContext, UploadCleanSpan, UploadCleanSpans,
+    assert_prefix_matches_shadow, assert_span_matches_shadow, assert_suffix_matches_shadow,
+    check_release_boundary_guard, check_release_span_guard, check_release_suffix_guard,
+    prefix_at_layer_depth_zero, span_disjoint_from_ranges, span_has_no_layers,
+    span_inside_top_scope, tail_layers_valid,
+};
 
 const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
 
-/// Process-unique monotonic epoch assigned to each [`Uploads`] counter interval (creation, park,
-/// or explicit reset/take) so observers detect counter resets even on a reused `DeviceKey`.
+/// Process-unique monotonic epoch assigned to each [`Uploads`] counter interval.
 #[inline]
 pub(crate) fn next_upload_stats_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Certified proof from `PaintKeep` that `[0..prefix_len)` in the upcoming UI `Instance` slice
-/// was copied verbatim at identical `[0..prefix_len)` offsets from the prior UI stream
-/// `(base_paint, base_stream_gen, base_len)` under unchanged inherited clip/transform/opacity and
-/// window paint state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Process-unique monotonic stream gen (bit 63 set) for in-place `write_patched_slots` / `loop_step`.
+#[inline]
+pub fn next_patched_stream_gen() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    (1u64 << 63) | NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Certified proof from `PaintKeep` that leading `[0..prefix_len)`, optional interior
+/// same-offset `clean_spans[..span_count]`, and optional trailing
+/// `[new_len - suffix_len .. new_len)` instances match the prior UI stream bit-for-bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UploadPrefixProof {
-    /// `RuntimeCore::paint_count()` of the baseline frame `PaintKeep` copied from.
+    /// Baseline `RuntimeCore::paint_count()` copied from.
     pub base_paint: u64,
-    /// Monotonic per-runtime stream generation of the exact unmutated baseline `Vec<Instance>`
-    /// swapped into `PaintKeep::instances` at the start of the paint pass (`0` = none).
+    /// Baseline stream generation (`0` = none).
     pub base_stream_gen: u64,
-    /// Instance count of the baseline stream `PaintKeep` copied from.
+    /// Baseline instance count.
     pub base_len: usize,
-    /// Monotonic per-runtime stream generation assigned to the newly built UI `Vec<Instance>`.
+    /// Monotonic stream generation assigned to the new UI `Vec<Instance>`.
     pub next_stream_gen: u64,
-    /// Contiguous unshifted `[0..prefix_len)` instance count certified unchanged from baseline.
+    /// Certified unchanged leading `[0..prefix_len)` instance count.
     pub prefix_len: usize,
-    /// Device-pixel scale factor (`f32::to_bits`) active during the paint pass.
+    /// Certified unchanged trailing `[new_len - suffix_len .. new_len)` count (`new_len == base_len`).
+    pub suffix_len: usize,
+    /// Certified unchanged same-offset interior spans (sorted, disjoint, strictly between
+    /// `prefix_len` and any trailing suffix; zero heap allocations).
+    pub clean_spans: [UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS],
+    /// Number of active entries in [`Self::clean_spans`] (`0..=MAX_UPLOAD_CLEAN_SPANS`).
+    pub span_count: u8,
+    /// Whether `[0..prefix_len)` or [`Self::clean_spans`] may contain balanced
+    /// `Kind::Layer..Kind::LayerEnd` scopes.
+    pub prefix_has_layers: bool,
+    /// Active scale (`f32::to_bits`).
     pub scale_bits: u32,
-    /// Physical device-pixel viewport `[width_px, height_px]` (`f32::to_bits`) painted against.
+    /// Active physical paint viewport `[w, h]` (`f32::to_bits`).
     pub paint_vp_bits: [u32; 2],
-    /// `TextSystem::emit_key()` active during the paint pass.
+    /// Active `TextSystem::emit_key()`.
     pub text_emit_key: u64,
-    /// Open-ancestor pre-child box instances compared when constructing this proof.
+    /// Open-ancestor box instances compared while building this proof.
     pub proof_compared_instances: u64,
-    /// Force full bit-exact `[0..prefix_len)` shadow assertion even when `debug_assertions` is off.
+    /// Force full bit-exact shadow assertion even outside debug builds.
     pub strict_verify: bool,
+}
+
+impl UploadPrefixProof {
+    /// Active interior clean spans slice (`0..=MAX_UPLOAD_CLEAN_SPANS`).
+    #[inline]
+    pub fn clean_spans(&self) -> &[UploadCleanSpan] {
+        let n = (self.span_count as usize).min(MAX_UPLOAD_CLEAN_SPANS);
+        &self.clean_spans[..n]
+    }
+
+    /// Whether this proof carries at least one non-empty leading prefix, interior span, or suffix.
+    #[inline]
+    pub const fn has_clean_ranges(&self) -> bool {
+        self.prefix_len > 0 || self.suffix_len > 0 || self.span_count > 0
+    }
+
+    /// Total certified unchanged instances across leading prefix, interior spans, and suffix.
+    #[inline]
+    pub fn total_clean_instances(&self) -> usize {
+        let interior: usize = self.clean_spans().iter().map(|s| s.len()).sum();
+        self.prefix_len
+            .saturating_add(self.suffix_len)
+            .saturating_add(interior)
+    }
 }
 
 /// Snapshot of renderer-owned buffer, device, atlas, image, surface, and layer epochs recorded
@@ -64,7 +107,7 @@ pub struct ShadowPrefixStamp {
     pub atlas_resets: u64,
     pub atlas_binding_gen: u64,
     pub atlas_page_count: usize,
-    pub atlas_content_gen: u64,
+    pub atlas_structural_gen: u64,
     pub lcd_frame: bool,
     pub text_emit_key: u64,
     pub image_epoch: u64,
@@ -73,6 +116,7 @@ pub struct ShadowPrefixStamp {
     pub target_viewport: (u32, u32),
     pub srgb_mode: (bool, bool, [u32; 2]),
     pub nonlayered: bool,
+    pub has_effect_or_backdrop: bool,
 }
 
 /// Per-reason counters for candidate prefix proofs (`prefix_len > 0`) that failed closed to full
@@ -83,19 +127,15 @@ pub struct UploadPrefixRejectReasons {
     pub no_shadow_baseline: u64,
     /// `held_paint`, `stream_gen`, `base_len`, or `prefix_len` bounds did not match the shadow.
     pub stream_or_paint_mismatch: u64,
-    /// Device key, buffer generation/capacity, buffer reallocation/trim, staging loss, or an
-    /// unsubmitted encoder flush invalidated the GPU buffer proof.
+    /// Device, buffer gen/capacity, reallocation, staging loss, or unsubmitted flush invalidated buffer.
     pub device_or_buffer_changed: u64,
-    /// Glyph atlas reset, page count/growth/rebind, LCD mode, `text_emit_key`, or external
-    /// `atlas_content_gen` changed.
+    /// Glyph atlas reset, page count/rebind, LCD mode, `text_emit_key`, or `atlas_structural_gen` changed.
     pub atlas_epoch_changed: u64,
-    /// Image atlas `image_content_gen` changed (upload, in-place refresh, page resize, or prune).
+    /// Image atlas `image_structural_gen` changed (drop, unbind, resize, compaction, relocation, or prune).
     pub image_epoch_changed: u64,
-    /// Viewport, scale, sRGB/byte-source/fade-stops mode, native video surfaces, or custom layer
-    /// shaders/masks/blurs changed.
+    /// Viewport, scale, sRGB/fade mode, or custom layer draws changed.
     pub surface_or_env_changed: u64,
-    /// Baseline or current stream contained `Kind::Layer`, `Kind::LayerEnd`, `Kind::Effect`, or
-    /// `Kind::BackdropBlur`.
+    /// Effect/BackdropBlur, unbalanced layers, or half-open layer crossing prefix/suffix boundary.
     pub layer_or_effect_active: u64,
     /// Release boundary sentinel spot-check found a difference and fell back to full diff.
     pub guard_mismatch: u64,
@@ -182,7 +222,7 @@ pub struct PrefixEnv {
     pub unsubmitted_flush: bool,
     pub host_lost: bool,
     pub atlas_reset_or_rebound: bool,
-    pub atlas_gen_before: u64,
+    pub atlas_structural_gen_before: u64,
     pub atlas_resets: u64,
     pub atlas_binding_gen: u64,
     pub atlas_page_count: usize,
@@ -191,8 +231,10 @@ pub struct PrefixEnv {
     pub target_viewport: (u32, u32),
     pub srgb_mode: (bool, bool, [u32; 2]),
     pub has_surfaces: bool,
-    pub has_custom_layer_draws: bool,
+    pub first_custom_layer_draw: usize,
+    pub last_custom_layer_draw_end: usize,
     pub baseline_nonlayered: bool,
+    pub baseline_has_effect_or_backdrop: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,77 +254,15 @@ pub enum PrefixDecision {
     NoCandidate,
     Admitted {
         prefix_len: usize,
+        suffix_len: usize,
+        clean_spans: [UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS],
+        span_count: u8,
         guard_compared: u64,
     },
     Rejected {
         reason: RejectReason,
         guard_compared: u64,
     },
-}
-
-#[inline]
-pub fn has_layer_or_effect(slice: &[Instance]) -> bool {
-    slice.iter().any(|inst| {
-        matches!(
-            inst.kind(),
-            Some(Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur)
-        )
-    })
-}
-
-#[cold]
-#[inline(never)]
-fn panic_prefix_shadow_mismatch(instances: &[Instance], held: &[Instance], prefix_len: usize) -> ! {
-    let bad = (0..prefix_len)
-        .find(|&idx| !same(&instances[idx..=idx], &held[idx..=idx]))
-        .unwrap_or(0);
-    panic!(
-        "rune-render: verified upload prefix mismatch at instance {bad}/{prefix_len}: \
-         live={:?} shadow={:?}",
-        instances[bad], held[bad]
-    );
-}
-
-/// Asserts that every single skipped instance in `[0..prefix_len)` is bit-for-bit identical to
-/// `Baseline::Shadow`. Panics with the exact offending index if any word differs.
-#[inline]
-pub fn assert_prefix_matches_shadow(instances: &[Instance], held: &[Instance], prefix_len: usize) {
-    if prefix_len > 0 && !same(&instances[..prefix_len], &held[..prefix_len]) {
-        panic_prefix_shadow_mismatch(instances, held, prefix_len);
-    }
-}
-
-/// Cheap `O(1)` release boundary spot-check (`0`, `prefix_len / 2`, `prefix_len - 1`) returning
-/// `(all_matched, instances_compared)`.
-#[inline]
-pub fn check_release_boundary_guard(
-    instances: &[Instance],
-    held: &[Instance],
-    prefix_len: usize,
-) -> (bool, u64) {
-    if prefix_len == 0 {
-        return (true, 0);
-    }
-    let a = 0usize;
-    let b = prefix_len / 2;
-    let c = prefix_len - 1;
-    let mut compared = 1u64;
-    if !same(&instances[a..=a], &held[a..=a]) {
-        return (false, compared);
-    }
-    if b != a {
-        compared += 1;
-        if !same(&instances[b..=b], &held[b..=b]) {
-            return (false, compared);
-        }
-    }
-    if c != a && c != b {
-        compared += 1;
-        if !same(&instances[c..=c], &held[c..=c]) {
-            return (false, compared);
-        }
-    }
-    (true, compared)
 }
 
 /// Validates `proof` fail-closed against `held`, `held_paint`, `shadow_stamp`, and `env`.
@@ -294,135 +274,184 @@ pub fn validate_prefix_proof(
     shadow: Option<(&[Instance], Option<u64>)>,
     shadow_stamp: Option<&ShadowPrefixStamp>,
     env: &PrefixEnv,
+    baseline_top_scopes: Option<&[(u32, u32)]>,
     instances: &[Instance],
     strict_check: bool,
 ) -> PrefixDecision {
-    let full_assert =
-        cfg!(debug_assertions) || strict_check || proof.is_some_and(|p| p.strict_verify);
-    validate_prefix_proof_with_mode(
+    validate_prefix_proof_with_context(
         proof,
         is_ui,
         shadow,
         shadow_stamp,
         env,
+        baseline_top_scopes,
+        None,
         instances,
-        full_assert,
+        strict_check,
+    )
+}
+
+/// Validates `proof` with optional exact custom-draw and effect-scope exclusion context.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn validate_prefix_proof_with_context(
+    proof: Option<&UploadPrefixProof>,
+    is_ui: bool,
+    shadow: Option<(&[Instance], Option<u64>)>,
+    shadow_stamp: Option<&ShadowPrefixStamp>,
+    env: &PrefixEnv,
+    baseline_top_scopes: Option<&[(u32, u32)]>,
+    scope_ctx: Option<&PrefixScopeContext<'_>>,
+    instances: &[Instance],
+    strict_check: bool,
+) -> PrefixDecision {
+    let full = cfg!(debug_assertions) || strict_check || proof.is_some_and(|p| p.strict_verify);
+    validate_prefix_proof_with_mode_and_context(
+        proof,
+        is_ui,
+        shadow,
+        shadow_stamp,
+        env,
+        baseline_top_scopes,
+        scope_ctx,
+        instances,
+        full,
     )
 }
 
 /// Inner validation entry point parameterized over `full_assert` (`true` for debug/strict bit-exact
 /// `[0..prefix_len)` assertion; `false` for the 3-point release boundary guard).
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn validate_prefix_proof_with_mode(
     proof: Option<&UploadPrefixProof>,
     is_ui: bool,
     shadow: Option<(&[Instance], Option<u64>)>,
     shadow_stamp: Option<&ShadowPrefixStamp>,
     env: &PrefixEnv,
+    baseline_top_scopes: Option<&[(u32, u32)]>,
     instances: &[Instance],
     full_assert: bool,
 ) -> PrefixDecision {
-    let Some(proof) = proof else {
+    validate_prefix_proof_with_mode_and_context(
+        proof,
+        is_ui,
+        shadow,
+        shadow_stamp,
+        env,
+        baseline_top_scopes,
+        None,
+        instances,
+        full_assert,
+    )
+}
+
+/// Inner validation entry point parameterized over both `full_assert` and exact exclusion context.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_prefix_proof_with_mode_and_context(
+    proof: Option<&UploadPrefixProof>,
+    is_ui: bool,
+    shadow: Option<(&[Instance], Option<u64>)>,
+    shadow_stamp: Option<&ShadowPrefixStamp>,
+    env: &PrefixEnv,
+    baseline_top_scopes: Option<&[(u32, u32)]>,
+    scope_ctx: Option<&PrefixScopeContext<'_>>,
+    instances: &[Instance],
+    full_assert: bool,
+) -> PrefixDecision {
+    let rej = |reason| PrefixDecision::Rejected {
+        reason,
+        guard_compared: 0,
+    };
+    let Some(proof) = proof.filter(|p| p.has_clean_ranges()) else {
         return PrefixDecision::NoCandidate;
     };
-    if proof.prefix_len == 0 {
-        return PrefixDecision::NoCandidate;
-    }
     if !is_ui {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::NoShadowBaseline,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::NoShadowBaseline);
     }
     if env.buffer_reallocated || env.staging_lost || env.unsubmitted_flush || env.host_lost {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::DeviceOrBufferChanged,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::DeviceOrBufferChanged);
     }
     let (Some((held, held_paint)), Some(stamp)) = (shadow, shadow_stamp) else {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::NoShadowBaseline,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::NoShadowBaseline);
     };
     if env.device_key != stamp.device_key
         || env.buffer_gen != stamp.buffer_gen
         || env.buffer_size != stamp.buffer_size
         || env.buffer_capacity != stamp.buffer_capacity
     {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::DeviceOrBufferChanged,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::DeviceOrBufferChanged);
     }
     if proof.base_stream_gen == 0
         || held_paint != Some(proof.base_paint)
         || stamp.stream_gen != proof.base_stream_gen
         || held.len() != proof.base_len
-        || proof.prefix_len > instances.len().min(held.len())
     {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::StreamOrPaintMismatch,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::StreamOrPaintMismatch);
     }
-    if env.target_viewport != stamp.target_viewport
-        || proof.paint_vp_bits != stamp.paint_vp_bits
-        || proof.scale_bits != stamp.scale_bits
+    let Some(suffix_start) = spans::validate_clean_spans_bounds(proof, instances.len(), held.len())
+    else {
+        return rej(RejectReason::StreamOrPaintMismatch);
+    };
+    let ctx = scope_ctx.copied().unwrap_or_default();
+    // Instances store device pixels normalized by Globals.viewport, so viewport resizes stay valid.
+    if proof.scale_bits != stamp.scale_bits
         || env.srgb_mode != stamp.srgb_mode
-        || env.has_surfaces
-        || env.has_custom_layer_draws
+        || !spans::clean_spans_clear_of_custom_draws(
+            proof,
+            env,
+            suffix_start,
+            instances.len(),
+            ctx.custom_ranges,
+        )
     {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::SurfaceOrEnvChanged,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::SurfaceOrEnvChanged);
     }
+    // Admit append-only secondary glyph atlas growth (`env.atlas_page_count >= stamp.atlas_page_count`)
+    // whenever existing pages preserved their generations (no reset, eviction, rebind, or LCD shift).
     if env.atlas_reset_or_rebound
-        || env.atlas_gen_before != stamp.atlas_content_gen
+        || env.atlas_structural_gen_before != stamp.atlas_structural_gen
         || env.atlas_resets != stamp.atlas_resets
         || env.atlas_binding_gen != stamp.atlas_binding_gen
-        || env.atlas_page_count != stamp.atlas_page_count
+        || env.atlas_page_count < stamp.atlas_page_count
         || env.lcd_frame != stamp.lcd_frame
         || proof.text_emit_key != stamp.text_emit_key
     {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::AtlasEpochChanged,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::AtlasEpochChanged);
     }
     if env.image_epoch != stamp.image_epoch {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::ImageEpochChanged,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::ImageEpochChanged);
     }
-    if !stamp.nonlayered
-        || !env.baseline_nonlayered
-        || has_layer_or_effect(&instances[proof.prefix_len..])
-    {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::LayerOrEffectActive,
-            guard_compared: 0,
-        };
+    let baseline_layered = !stamp.nonlayered || !env.baseline_nonlayered;
+    let baseline_fx_ok = (!stamp.has_effect_or_backdrop && !env.baseline_has_effect_or_backdrop)
+        || ctx.effect_ranges.is_some();
+    let layer_ok = baseline_fx_ok
+        && spans::clean_spans_layers_valid(
+            proof,
+            instances,
+            baseline_layered,
+            baseline_top_scopes,
+            suffix_start,
+            &ctx,
+        );
+    if !layer_ok {
+        return rej(RejectReason::LayerOrEffectActive);
     }
-    if full_assert {
-        assert_prefix_matches_shadow(instances, held, proof.prefix_len);
-        return PrefixDecision::Admitted {
-            prefix_len: proof.prefix_len,
-            guard_compared: 0,
+    let guard_compared =
+        match spans::verify_clean_spans_against_shadow(proof, instances, held, full_assert) {
+            Ok(cmp) => cmp,
+            Err(total_cmp) => {
+                return PrefixDecision::Rejected {
+                    reason: RejectReason::GuardMismatch,
+                    guard_compared: total_cmp,
+                };
+            }
         };
-    }
-    let (ok, guard_compared) = check_release_boundary_guard(instances, held, proof.prefix_len);
-    if !ok {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::GuardMismatch,
-            guard_compared,
-        };
-    }
     PrefixDecision::Admitted {
         prefix_len: proof.prefix_len,
+        suffix_len: proof.suffix_len,
+        clean_spans: proof.clean_spans,
+        span_count: proof.span_count,
         guard_compared,
     }
 }
@@ -461,33 +490,34 @@ impl Uploads {
             PrefixDecision::NoCandidate => (0u64, 0u64),
             PrefixDecision::Admitted {
                 prefix_len,
+                suffix_len,
+                clean_spans,
+                span_count,
                 guard_compared,
             } => {
                 s.prefix_hits += 1;
-                (prefix_len as u64, guard_compared)
+                let interior: usize = clean_spans
+                    [..(span_count as usize).min(MAX_UPLOAD_CLEAN_SPANS)]
+                    .iter()
+                    .map(|sp| sp.len())
+                    .sum();
+                ((prefix_len + suffix_len + interior) as u64, guard_compared)
             }
             PrefixDecision::Rejected {
                 reason,
                 guard_compared,
             } => {
                 s.prefix_fallbacks += 1;
+                let r = &mut s.reject_reasons;
                 match reason {
-                    RejectReason::NoShadowBaseline => s.reject_reasons.no_shadow_baseline += 1,
-                    RejectReason::StreamOrPaintMismatch => {
-                        s.reject_reasons.stream_or_paint_mismatch += 1;
-                    }
-                    RejectReason::DeviceOrBufferChanged => {
-                        s.reject_reasons.device_or_buffer_changed += 1;
-                    }
-                    RejectReason::AtlasEpochChanged => s.reject_reasons.atlas_epoch_changed += 1,
-                    RejectReason::ImageEpochChanged => s.reject_reasons.image_epoch_changed += 1,
-                    RejectReason::SurfaceOrEnvChanged => {
-                        s.reject_reasons.surface_or_env_changed += 1;
-                    }
-                    RejectReason::LayerOrEffectActive => {
-                        s.reject_reasons.layer_or_effect_active += 1;
-                    }
-                    RejectReason::GuardMismatch => s.reject_reasons.guard_mismatch += 1,
+                    RejectReason::NoShadowBaseline => r.no_shadow_baseline += 1,
+                    RejectReason::StreamOrPaintMismatch => r.stream_or_paint_mismatch += 1,
+                    RejectReason::DeviceOrBufferChanged => r.device_or_buffer_changed += 1,
+                    RejectReason::AtlasEpochChanged => r.atlas_epoch_changed += 1,
+                    RejectReason::ImageEpochChanged => r.image_epoch_changed += 1,
+                    RejectReason::SurfaceOrEnvChanged => r.surface_or_env_changed += 1,
+                    RejectReason::LayerOrEffectActive => r.layer_or_effect_active += 1,
+                    RejectReason::GuardMismatch => r.guard_mismatch += 1,
                 }
                 (0u64, guard_compared)
             }
@@ -517,9 +547,10 @@ impl Renderer {
         prefix: Option<UploadPrefixProof>,
         instances: &[Instance],
     ) {
-        let id = (instances.as_ptr() as usize, instances.len());
+        let id = (instances.as_ptr().addr(), instances.len());
         self.uploads.next = Some((paint, patched, id));
         self.uploads.next_prefix = prefix.map(|p| (p, id));
+        self.clear_damage_verified_prefix();
     }
 
     /// Cumulative telemetry for verified same-offset prefix skipping and shadow diffing.
@@ -528,8 +559,7 @@ impl Renderer {
         self.uploads.prefix_stats
     }
 
-    /// Monotonic producer epoch for [`Self::upload_prefix_stats`]; advances on renderer creation,
-    /// parking reset, [`Self::take_upload_prefix_stats`], and [`Self::reset_upload_prefix_stats`].
+    /// Monotonic producer epoch for [`Self::upload_prefix_stats`].
     #[inline]
     pub fn upload_stats_epoch(&self) -> u64 {
         self.uploads.stats_epoch
@@ -549,11 +579,63 @@ impl Renderer {
         self.uploads.prefix_stats = UploadPrefixStats::new();
     }
 
-    /// Forces full bit-for-bit `[0..prefix_len)` shadow comparison whenever a prefix skip fires,
-    /// even when `debug_assertions` are disabled.
+    /// Forces full bit-exact shadow comparison whenever a prefix/suffix skip fires.
     #[inline]
     pub fn set_strict_upload_prefix_check(&mut self, strict: bool) {
         self.uploads.strict_prefix_check = strict;
+    }
+
+    /// Returns the certified unchanged leading instance count `[0..skip_prefix)` shared between
+    /// [`Self::last_instances`] and `instances` when `proof` matches the renderer's currently
+    /// held UI shadow generation, or `0` otherwise.
+    #[inline]
+    pub fn damage_skip_prefix(
+        &self,
+        proof: Option<UploadPrefixProof>,
+        instances: &[Instance],
+    ) -> usize {
+        let id = (instances.as_ptr().addr(), instances.len());
+        let Some(proof) = proof else {
+            self.clear_damage_verified_prefix();
+            return 0;
+        };
+        let verified = match (&self.uploads.baseline, self.uploads.shadow_stamp.as_ref()) {
+            (
+                super::Baseline::Shadow {
+                    instances: held,
+                    held_paint,
+                    ..
+                },
+                Some(stamp),
+            ) if proof.prefix_len > 0
+                && proof.base_stream_gen != 0
+                && *held_paint == Some(proof.base_paint)
+                && stamp.stream_gen == proof.base_stream_gen
+                && held.len() == proof.base_len
+                && proof.prefix_len <= instances.len().min(held.len())
+                && proof.scale_bits == stamp.scale_bits
+                && proof.paint_vp_bits == stamp.paint_vp_bits
+                && proof.text_emit_key == stamp.text_emit_key =>
+            {
+                if cfg!(debug_assertions) || self.uploads.strict_prefix_check || proof.strict_verify
+                {
+                    assert_prefix_matches_shadow(instances, held, proof.prefix_len);
+                    proof.prefix_len
+                } else if check_release_boundary_guard(instances, held, proof.prefix_len).0 {
+                    proof.prefix_len
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        let base_gen = if verified > 0 {
+            proof.base_stream_gen
+        } else {
+            0
+        };
+        self.set_damage_verified_prefix(base_gen, proof.next_stream_gen, id, verified);
+        verified
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -566,17 +648,52 @@ impl Renderer {
         unsubmitted_flush: bool,
         host_lost: bool,
         atlas_reset_or_rebound: bool,
-        atlas_gen_before: u64,
+        atlas_structural_gen_before: u64,
     ) -> PrefixEnv {
-        let has_surfaces = self.surfaces.as_ref().is_some_and(|s| s.len() > 0);
-        let has_custom_layer_draws = !self.layers.pending_shaders.is_empty()
-            || !self.layers.pending_masks.is_empty()
-            || !self.layers.pending_motion_blurs.is_empty()
-            || !self.layers.pending_scroll_fade_blurs.is_empty();
+        let has_surfaces = self.has_any_surfaces();
+        let mut first_custom_layer_draw = usize::MAX;
+        let mut last_custom_layer_draw_end = 0usize;
+        let mut note_custom = |start: usize, end_excl: usize| {
+            first_custom_layer_draw = first_custom_layer_draw.min(start);
+            last_custom_layer_draw_end = last_custom_layer_draw_end.max(end_excl);
+        };
+        for l in &self.layers.plan {
+            if l.shader.is_some()
+                || l.mask.is_some()
+                || l.motion_blur.is_some()
+                || l.scroll_fade_blur.is_some()
+                || l.drop_shadow.is_some()
+            {
+                note_custom(l.begin as usize, l.end as usize + 1);
+            }
+        }
+        let mut note_idx = |idx: u32| note_custom(idx as usize, idx as usize + 1);
+        let ly = &self.layers;
+        for d in &ly.pending_shaders {
+            note_idx(d.layer_instance);
+        }
+        for d in &ly.pending_masks {
+            note_idx(d.layer_instance);
+        }
+        for d in &ly.pending_motion_blurs {
+            note_idx(d.layer_instance);
+        }
+        for d in &ly.pending_scroll_fade_blurs {
+            note_idx(d.layer_instance);
+        }
+        for d in &ly.pending_drop_shadows {
+            note_idx(d.layer_instance);
+        }
+        for d in &ly.pending_backdrop_filters {
+            note_idx(d.instance);
+        }
+        for d in &ly.effect_backdrops.pending {
+            note_idx(d.at);
+        }
+        let baseline_has_effect_or_backdrop = !self.effects.is_empty() || self.backdrop_used;
         let baseline_nonlayered = !self.uploads.has_layers
-            && self.effects.is_empty()
-            && self.layers.plan_is_empty()
-            && !self.backdrop_used;
+            && !baseline_has_effect_or_backdrop
+            && self.layers.plan_is_empty();
         PrefixEnv {
             device_key: self.device_key,
             buffer_gen: self.uploads.buffer_gen,
@@ -587,17 +704,19 @@ impl Renderer {
             unsubmitted_flush,
             host_lost,
             atlas_reset_or_rebound,
-            atlas_gen_before,
+            atlas_structural_gen_before,
             atlas_resets: self.uploads.atlas_resets,
             atlas_binding_gen: self.layers.binding_generation(),
             atlas_page_count: self.atlas_pages.len(),
             lcd_frame: self.lcd_frame,
-            image_epoch: self.layers.image_content_gen,
+            image_epoch: self.layers.image_structural_gen,
             target_viewport,
             srgb_mode,
             has_surfaces,
-            has_custom_layer_draws,
+            first_custom_layer_draw,
+            last_custom_layer_draw_end,
             baseline_nonlayered,
+            baseline_has_effect_or_backdrop,
         }
     }
 
@@ -607,23 +726,25 @@ impl Renderer {
         target_viewport: (u32, u32),
         srgb_mode: (bool, bool, [u32; 2]),
     ) {
-        let Some(proof) = installed_proof.filter(|p| p.next_stream_gen != 0) else {
+        self.clear_damage_verified_prefix();
+        let Some(proof) = installed_proof.filter(|p| {
+            p.next_stream_gen != 0
+                && matches!(self.uploads.baseline, super::Baseline::Shadow { .. })
+        }) else {
             self.uploads.shadow_stamp = None;
             return;
         };
-        if !matches!(self.uploads.baseline, super::Baseline::Shadow { .. }) {
-            self.uploads.shadow_stamp = None;
-            return;
-        }
+        let has_effect_or_backdrop = !self.effects.is_empty() || self.backdrop_used;
         let nonlayered = !self.uploads.has_layers
-            && self.effects.is_empty()
+            && !has_effect_or_backdrop
             && self.layers.plan_is_empty()
-            && !self.backdrop_used
-            && self.surfaces.as_ref().is_none_or(|s| s.len() == 0)
             && self.layers.pending_shaders.is_empty()
             && self.layers.pending_masks.is_empty()
             && self.layers.pending_motion_blurs.is_empty()
-            && self.layers.pending_scroll_fade_blurs.is_empty();
+            && self.layers.pending_scroll_fade_blurs.is_empty()
+            && self.layers.pending_drop_shadows.is_empty()
+            && self.layers.pending_backdrop_filters.is_empty()
+            && self.layers.effect_backdrops.pending.is_empty();
         self.uploads.shadow_stamp = Some(ShadowPrefixStamp {
             device_key: self.device_key,
             buffer_gen: self.uploads.buffer_gen,
@@ -633,15 +754,16 @@ impl Renderer {
             atlas_resets: self.uploads.atlas_resets,
             atlas_binding_gen: self.layers.binding_generation(),
             atlas_page_count: self.atlas_pages.len(),
-            atlas_content_gen: self.layers.atlas_content_gen,
+            atlas_structural_gen: self.layers.atlas_structural_gen,
             lcd_frame: self.lcd_frame,
             text_emit_key: proof.text_emit_key,
-            image_epoch: self.layers.image_content_gen,
+            image_epoch: self.layers.image_structural_gen,
             scale_bits: proof.scale_bits,
             paint_vp_bits: proof.paint_vp_bits,
             target_viewport,
             srgb_mode,
             nonlayered,
+            has_effect_or_backdrop,
         });
     }
 }

@@ -5,37 +5,10 @@ use std::{
 };
 
 use super::{SettingsError, SpeechSettings};
-use crate::generation::{ModelMemoryAddPolicy, PresetId, ToolSettings};
-use crate::reminders::{LocalTimePolicy, TimeZoneId};
+use crate::generation_contract::{ModelMemoryAddPolicy, ToolSettings};
+use crate::reminder_contract::{LocalTimePolicy, TimeZoneId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "u8", into = "u8")]
-pub struct Volume(u8);
-
-impl Volume {
-    pub fn new(value: u8) -> Result<Self, SettingsError> {
-        if value > 100 {
-            return Err(SettingsError::Validation(
-                "volume must be between 0 and 100".into(),
-            ));
-        }
-        Ok(Self(value))
-    }
-    pub fn get(self) -> u8 {
-        self.0
-    }
-}
-impl TryFrom<u8> for Volume {
-    type Error = SettingsError;
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-impl From<Volume> for u8 {
-    fn from(value: Volume) -> Self {
-        value.0
-    }
-}
+pub use crate::voice::Volume;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -273,91 +246,9 @@ impl From<SettingsVisibility> for BTreeMap<SettingsArea, bool> {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PresetSelection {
-    #[default]
-    Active,
-    Specific(PresetId),
-}
+pub use crate::generation_contract::{OperationPresets, PresetSelection};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OperationPresets {
-    pub reply: PresetSelection,
-    pub react: PresetSelection,
-    pub initiate: PresetSelection,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CharacterSettings {
-    pub presets: OperationPresets,
-    #[serde(default)]
-    pub prompt_set: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CharactersSettings {
-    #[serde(rename = "Crazy")]
-    pub crazy: CharacterSettings,
-    #[serde(rename = "Kind")]
-    pub kind: CharacterSettings,
-    #[serde(rename = "Cappie")]
-    pub cappie: CharacterSettings,
-    #[serde(rename = "ShortHair")]
-    pub short_hair: CharacterSettings,
-    #[serde(rename = "Mila")]
-    pub mila: CharacterSettings,
-    #[serde(rename = "Sleepy")]
-    pub sleepy: CharacterSettings,
-    #[serde(rename = "Ghost")]
-    pub ghost: CharacterSettings,
-    #[serde(rename = "Creepy")]
-    pub creepy: CharacterSettings,
-    #[serde(rename = "GameMaster")]
-    pub game_master: CharacterSettings,
-}
-
-impl CharactersSettings {
-    pub fn for_character(&self, id: crate::character::CharacterId) -> &CharacterSettings {
-        match id {
-            crate::character::CharacterId::Crazy => &self.crazy,
-            crate::character::CharacterId::Kind => &self.kind,
-            crate::character::CharacterId::Cappie => &self.cappie,
-            crate::character::CharacterId::ShortHair => &self.short_hair,
-            crate::character::CharacterId::Mila => &self.mila,
-            crate::character::CharacterId::Sleepy => &self.sleepy,
-            crate::character::CharacterId::Ghost => &self.ghost,
-            crate::character::CharacterId::Creepy => &self.creepy,
-            crate::character::CharacterId::GameMaster => &self.game_master,
-        }
-    }
-
-    pub fn for_character_mut(
-        &mut self,
-        id: crate::character::CharacterId,
-    ) -> &mut CharacterSettings {
-        match id {
-            crate::character::CharacterId::Crazy => &mut self.crazy,
-            crate::character::CharacterId::Kind => &mut self.kind,
-            crate::character::CharacterId::Cappie => &mut self.cappie,
-            crate::character::CharacterId::ShortHair => &mut self.short_hair,
-            crate::character::CharacterId::Mila => &mut self.mila,
-            crate::character::CharacterId::Sleepy => &mut self.sleepy,
-            crate::character::CharacterId::Ghost => &mut self.ghost,
-            crate::character::CharacterId::Creepy => &mut self.creepy,
-            crate::character::CharacterId::GameMaster => &mut self.game_master,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PresetSettings {
-    pub active: PresetId,
-}
+pub use crate::generation_contract::{CharacterSettings, PresetDeletion};
 
 /// Model-proposed facts only; manual edits use their explicit MemoryCommand.
 /// Disabled by default to preserve existing Rust memory-write behavior.
@@ -595,10 +486,10 @@ impl Default for MinigameSettings {
 }
 
 impl MinigameSettings {
-    pub fn permits_start(self, game: crate::games::GameId, unity_connected: bool) -> bool {
+    pub fn permits_start(self, game: crate::identity::GameId, unity_connected: bool) -> bool {
         self.enabled && (!unity_connected || self.allow_with_unity) && match game {
-            crate::games::GameId::Chess => self.chess,
-            crate::games::GameId::SeaBattle => self.sea_battle,
+            crate::identity::GameId::Chess => self.chess,
+            crate::identity::GameId::SeaBattle => self.sea_battle,
         }
     }
 }
@@ -631,10 +522,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub game_link: GameLinkSettings,
     pub mcp: super::McpSettings,
-    pub presets: PresetSettings,
     #[serde(default)]
     pub onboarding: OnboardingSettings,
-    pub characters: CharactersSettings,
     pub voice: VoiceSettings,
     pub capture: CaptureSettings,
     pub interface: InterfaceSettings,
@@ -664,12 +553,10 @@ impl AppSettings {
             beats: BeatSettings::default(),
             game_link: GameLinkSettings::default(),
             minigames: MinigameSettings::default(),
-            presets: PresetSettings::default(),
             mcp: super::McpSettings::default(),
             onboarding: OnboardingSettings::default(),
-            characters: CharactersSettings::default(),
             voice: VoiceSettings {
-                volume: Volume(80),
+                volume: Volume::new(80).expect("valid default volume"),
                 in_launcher: false,
                 in_game: false,
                 voice: "default".into(),
@@ -705,32 +592,9 @@ impl AppSettings {
             tools: ToolSettings::default(),
         }
     }
-    pub fn selected_preset(
-        &self,
-        character: crate::character::CharacterId,
-        intent: crate::interaction::TurnIntent,
-    ) -> PresetId {
-        let assigned = &self.characters.for_character(character).presets;
-        let selection = match intent {
-            crate::interaction::TurnIntent::Reply(_) => assigned.reply,
-            crate::interaction::TurnIntent::React(_) => assigned.react,
-            crate::interaction::TurnIntent::Initiate => assigned.initiate,
-        };
-        match selection {
-            PresetSelection::Active => self.presets.active,
-            PresetSelection::Specific(id) => id,
-        }
-    }
-
     pub fn validate(&self) -> Result<(), SettingsError> {
         self.beats.validate()?;
         self.mcp.validate()?;
-        for character in crate::character::CharacterId::ALL {
-            if let Some(name) = &self.characters.for_character(character).prompt_set {
-                crate::prompts::PromptCatalog::validate_set_name(name)
-                    .map_err(|error| SettingsError::Validation(error.to_string()))?;
-            }
-        }
         self.speech.validate()?;
         self.native_workers.validate()?;
         self.worker_inference.validate()?;
@@ -766,39 +630,51 @@ pub trait SettingsSection: sealed::Sealed + Clone + PartialEq + Send + Sync + 's
     fn replace(self, settings: &mut AppSettings);
 }
 
-macro_rules! section {
-    ($ty:ty, $field:ident) => {
-        impl sealed::Sealed for $ty {}
-        impl SettingsSection for $ty {
-            fn read(settings: &AppSettings) -> Self {
-                settings.$field.clone()
+#[derive(Default)]
+pub(super) struct SectionVersions(std::collections::HashMap<std::any::TypeId, u64>);
+
+macro_rules! sections {
+    ($($ty:ty => $field:ident),* $(,)?) => {
+        $(
+            impl sealed::Sealed for $ty {}
+            impl SettingsSection for $ty {
+                fn read(settings: &AppSettings) -> Self { settings.$field.clone() }
+                fn replace(self, settings: &mut AppSettings) { settings.$field = self; }
             }
-            fn replace(self, settings: &mut AppSettings) {
-                settings.$field = self;
+        )*
+        impl SectionVersions {
+            pub(super) fn record(&mut self, before: &AppSettings, after: &AppSettings, revision: u64) {
+                $(if before.$field != after.$field {
+                    self.0.insert(std::any::TypeId::of::<$ty>(), revision);
+                })*
+            }
+            pub(super) fn last(&self, section: std::any::TypeId, initial: u64) -> u64 {
+                self.0.get(&section).copied().unwrap_or(initial)
             }
         }
     };
 }
-section!(PresetSettings, presets);
-section!(OnboardingSettings, onboarding);
-section!(CharactersSettings, characters);
-section!(VoiceSettings, voice);
-section!(SpeechSettings, speech);
-section!(super::NativeWorkerSettings, native_workers);
-section!(super::WorkerInferenceSettings, worker_inference);
-section!(super::NativeKnowledgeSettings, native_knowledge);
-section!(super::TensorRtSettings, tensorrt);
-section!(MemorySettings, memory);
-section!(HistoryGenerationSettings, history_generation);
-section!(DocumentGenerationSettings, document_generation);
-section!(CaptureSettings, capture);
-section!(InterfaceSettings, interface);
-section!(RemindersSettings, reminders);
-section!(ToolSettings, tools);
-section!(super::McpSettings, mcp);
-section!(GameLinkSettings, game_link);
-section!(MinigameSettings, minigames);
-section!(BeatSettings, beats);
+
+sections! {
+    OnboardingSettings => onboarding,
+    VoiceSettings => voice,
+    SpeechSettings => speech,
+    super::NativeWorkerSettings => native_workers,
+    super::WorkerInferenceSettings => worker_inference,
+    super::NativeKnowledgeSettings => native_knowledge,
+    super::TensorRtSettings => tensorrt,
+    MemorySettings => memory,
+    HistoryGenerationSettings => history_generation,
+    DocumentGenerationSettings => document_generation,
+    CaptureSettings => capture,
+    InterfaceSettings => interface,
+    RemindersSettings => reminders,
+    ToolSettings => tools,
+    super::McpSettings => mcp,
+    GameLinkSettings => game_link,
+    MinigameSettings => minigames,
+    BeatSettings => beats,
+}
 
 #[derive(Debug, Clone)]
 pub struct SectionSnapshot<T> {

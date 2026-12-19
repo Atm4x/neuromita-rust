@@ -3,15 +3,15 @@
 //! Two classes of Windows DX12 adapters exhibit blank frames, stale surfaces, or clipped/garbled
 //! top-left glyphs under partial-damage redraws, `IDXGISwapChain1::Present1` dirty rectangles
 //! (`pDirtyRects`), or mid-session DirectComposition handover:
-//! - Legacy Intel Haswell (Gen7.5) and WDDM 1.3/2.0 Intel DX12 drivers (`major < 21`, including
-//!   the EOL `20.19.15.x` branch on Windows 10), which drop or corrupt partial updates on
-//!   `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` swap chains.
+//! - Legacy Intel Haswell (Gen7.5) and pre-DCH WDDM 1.3–2.5 Intel DX12 drivers (`major < 26`,
+//!   including EOL `20.19.15.x` and `21.20.16.4550` on Windows 10), which drop or corrupt partial
+//!   updates on `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` swap chains.
 //! - Microsoft WARP software fallback (`DeviceType::Cpu` / `0x1414:0x008C`), commonly reached on
 //!   legacy non-D3D12 hardware (WDDM 1.x / Direct3D 10.1 GPUs), where both `Present1` partial
 //!   dirty rects and mid-session DirectComposition composition swap chains can corrupt output.
 //!
-//! Modern Windows 10/11 hardware adapters (Intel driver `>= 21.*` Skylake+/Iris Xe/Arc, AMD, and
-//! NVIDIA) and all non-DX12 backends return `None` / `DxgiFromVisual` with zero behavior change.
+//! Modern Windows 10/11 hardware adapters (Intel DCH driver `>= 26.*` Skylake+/Iris Xe/Arc, AMD,
+//! and NVIDIA) and all non-DX12 backends return `None` / `DxgiFromVisual` with zero behavior change.
 
 /// PCI vendor ID for Intel GPUs.
 pub const INTEL_VENDOR_ID: u32 = 0x8086;
@@ -23,8 +23,20 @@ const WARP_VENDOR_ID: u32 = 0x1414;
 const WARP_DEVICE_ID: u32 = 0x008C;
 
 /// Lowest Intel Windows WDDM/DX12 driver major version allowed to use partial frames and DX12
-/// `Present1` `pDirtyRects` (`20.19.15.x` is WDDM 2.0 EOL; `21.20.x.x` is WDDM 2.1+).
-pub const MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR: u16 = 21;
+/// `Present1` `pDirtyRects` (`20.19`–`25.20` are pre-DCH WDDM 2.0–2.5; `26.20.100.x` is DCH).
+pub const MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR: u16 = 26;
+
+/// Lowest Intel Windows DX12 driver major version allowed to run GPU Windfoil glyph-atlas fills
+/// and the multi-root-signature compact glyph pipeline.
+const MIN_INTEL_DX12_GPU_GLYPH_FILL_MAJOR: u16 = 27;
+
+/// Lowest Intel Windows DX12 driver major version allowed to issue sub-4-byte (`R8Unorm`)
+/// texture-to-texture `CopyTextureRegion` copies on non-legacy Intel PCI IDs.
+const MIN_INTEL_DX12_SUB4BYTE_T2T_COPY_MAJOR: u16 = 31;
+
+/// Environment variable overriding [`dx12_uses_cpu_glyph_atlas_fills`] (`"0"` disables CPU glyph
+/// atlas fills on DX12; `"1"` forces them on).
+pub const DX12_CPU_GLYPH_FILL_ENV: &str = "RUNE_DX12_CPU_GLYPH_FILL";
 
 /// Parses a Windows DX12 driver version formatted by `wgpu-hal` as `a.b.c.d` (from
 /// `IDXGIAdapter::CheckInterfaceSupport(&IDXGIDevice::IID)`).
@@ -45,8 +57,25 @@ pub fn parse_dx12_driver_version(driver: &str) -> Option<[u16; 4]> {
     parts.next().is_none().then_some(out)
 }
 
-/// Whether `driver` names a legacy Intel Windows DX12 driver (`1 <= major < 21`, such as
-/// `20.19.15.5126` or `10.18.15.4248`).
+/// Extracts the Windows DX12 `a.b.c.d` driver version from `info.driver` or `info.driver_info`.
+///
+/// `wgpu-hal` populates `info.driver` (with empty `driver_info`), whereas Rune's direct DX12
+/// backend populates `info.driver_info` (with empty `driver`). Prefers a non-zero major version
+/// (`major >= 1`) when either field reports `"0.0.0.0"`.
+pub fn dx12_driver_version(info: &crate::AdapterInfo) -> Option<[u16; 4]> {
+    let from_driver = parse_dx12_driver_version(&info.driver);
+    if matches!(from_driver, Some([major, ..]) if major >= 1) {
+        return from_driver;
+    }
+    let from_info = parse_dx12_driver_version(&info.driver_info);
+    if matches!(from_info, Some([major, ..]) if major >= 1) {
+        return from_info;
+    }
+    from_driver.or(from_info)
+}
+
+/// Whether `driver` names a legacy Intel Windows DX12 driver (`1 <= major < 26`, such as
+/// `20.19.15.5126`, `21.20.16.4550`, or `10.18.15.4248`).
 ///
 /// Treats `"0.0.0.0"` (used by `wgpu-hal` when `CheckInterfaceSupport` fails) and unparseable
 /// strings as unknown (`false`) so modern Intel adapters never trip a false positive.
@@ -80,24 +109,83 @@ pub const fn is_intel_haswell_device_id(device_id: u32) -> bool {
 
 /// Whether `info` describes a Windows DX12 WARP software rasterizer adapter (`DeviceType::Cpu` or
 /// Microsoft's `0x1414:0x008C` Basic Render Driver PCI ID).
-pub fn is_dx12_warp(info: &wgpu::AdapterInfo) -> bool {
-    info.backend == wgpu::Backend::Dx12
-        && (info.device_type == wgpu::DeviceType::Cpu
+pub fn is_dx12_warp(info: &crate::AdapterInfo) -> bool {
+    info.backend == crate::Backend::Dx12
+        && (info.device_type == crate::DeviceType::Cpu
             || (info.vendor == WARP_VENDOR_ID && info.device == WARP_DEVICE_ID))
 }
 
 /// Whether `info` describes a legacy Intel Windows DX12 adapter (Haswell Gen7.5 PCI device ID or
-/// Intel DX12 driver version `< 21.*`).
-pub fn is_legacy_intel_dx12(info: &wgpu::AdapterInfo) -> bool {
-    info.backend == wgpu::Backend::Dx12
+/// Intel DX12 driver version `< 26.*`).
+pub fn is_legacy_intel_dx12(info: &crate::AdapterInfo) -> bool {
+    info.backend == crate::Backend::Dx12
         && info.vendor == INTEL_VENDOR_ID
-        && (is_intel_haswell_device_id(info.device) || is_legacy_intel_dx12_driver(&info.driver))
+        && (is_intel_haswell_device_id(info.device)
+            || matches!(
+                dx12_driver_version(info),
+                Some([major, ..]) if (1..MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR).contains(&major)
+            ))
+}
+
+/// Whether `info` is a pre-27 or Haswell Intel Windows DX12 adapter.
+///
+/// Requires `major >= 1` so `"0.0.0.0"` (unknown driver version) on modern Intel GPUs never trips
+/// a false positive.
+fn is_pre_27_or_haswell_intel_dx12(info: &crate::AdapterInfo) -> bool {
+    info.backend == crate::Backend::Dx12
+        && info.vendor == INTEL_VENDOR_ID
+        && (matches!(
+            dx12_driver_version(info),
+            Some([major, ..]) if (1..MIN_INTEL_DX12_GPU_GLYPH_FILL_MAJOR).contains(&major)
+        ) || is_intel_haswell_device_id(info.device))
+}
+
+/// Whether `info` disables sub-4-byte (`R8Unorm`) texture-to-texture `CopyTextureRegion` copies
+/// for glyph atlas page growth and shrink on legacy Intel DX12 GPUs (Gen7–Gen11 PCI IDs or driver
+/// major `1..31`), routing page growth through buffer-to-texture `resend_page` uploads instead.
+pub fn dx12_disables_sub4byte_t2t_copy(info: &crate::AdapterInfo) -> bool {
+    info.backend == crate::Backend::Dx12
+        && info.vendor == INTEL_VENDOR_ID
+        && (is_legacy_intel_igpu_device_id(info.device)
+            || matches!(
+                dx12_driver_version(info),
+                Some([major, ..]) if (1..MIN_INTEL_DX12_SUB4BYTE_T2T_COPY_MAJOR).contains(&major)
+            ))
+}
+
+/// Whether `info` rasterizes Windfoil glyph atlas masks on the CPU (avoiding `R8Unorm`
+/// `RENDER_ATTACHMENT` GPU `FillPass` writes), honoring an explicit `RUNE_DX12_CPU_GLYPH_FILL`
+/// override (`env_override`) on DX12 adapters.
+pub fn dx12_uses_cpu_glyph_atlas_fills_with(
+    info: &crate::AdapterInfo,
+    env_override: Option<bool>,
+) -> bool {
+    if info.backend != crate::Backend::Dx12 {
+        return false;
+    }
+    if let Some(explicit) = env_override {
+        return explicit;
+    }
+    is_pre_27_or_haswell_intel_dx12(info)
+}
+
+/// Resolves [`dx12_uses_cpu_glyph_atlas_fills_with`] using the process's
+/// [`DX12_CPU_GLYPH_FILL_ENV`] (`RUNE_DX12_CPU_GLYPH_FILL=0|1`) environment override, if set.
+pub fn dx12_uses_cpu_glyph_atlas_fills(info: &crate::AdapterInfo) -> bool {
+    let env_val = rune_core::env::var(DX12_CPU_GLYPH_FILL_ENV);
+    dx12_uses_cpu_glyph_atlas_fills_with(info, parse_bool_override(env_val.as_deref()))
+}
+
+/// Whether `info` disables the 2-group compact glyph pipeline so early WDDM 2.x Intel DX12
+/// drivers (pre-27 or Haswell) stay on the 1-group wide `128 B` `uber` pipeline.
+pub fn dx12_disables_compact_glyphs(info: &crate::AdapterInfo) -> bool {
+    is_pre_27_or_haswell_intel_dx12(info)
 }
 
 /// Returns the static diagnostic reason when `info` requires whole-frame redraws and whole-frame
 /// presents (disabling partial damage and DX12 `Present1` `pDirtyRects`), or `None` when partial
 /// presentation is safe.
-pub fn whole_frames_reason(info: &wgpu::AdapterInfo) -> Option<&'static str> {
+pub fn whole_frames_reason(info: &crate::AdapterInfo) -> Option<&'static str> {
     if is_dx12_warp(info) {
         Some("dx12 warp")
     } else if is_legacy_intel_dx12(info) {
@@ -108,7 +196,7 @@ pub fn whole_frames_reason(info: &wgpu::AdapterInfo) -> Option<&'static str> {
 }
 
 /// Whether `info` forces whole-frame redraws and whole-frame presents.
-pub fn forces_whole_frames(info: &wgpu::AdapterInfo) -> bool {
+pub fn forces_whole_frames(info: &crate::AdapterInfo) -> bool {
     whole_frames_reason(info).is_some()
 }
 
@@ -119,8 +207,8 @@ pub fn forces_whole_frames(info: &wgpu::AdapterInfo) -> bool {
 /// Honors an explicit `WGPU_DX12_PRESENTATION_SYSTEM=visual` opt-in; when unset (or `hwnd`),
 /// WARP uses a plain HWND swap chain to avoid DirectComposition corruption on legacy WDDM 1.x
 /// display drivers.
-pub const fn warp_handover_prefers_hwnd(env_override: Option<wgpu::Dx12SwapchainKind>) -> bool {
-    !matches!(env_override, Some(wgpu::Dx12SwapchainKind::DxgiFromVisual))
+pub const fn warp_handover_prefers_hwnd(env_override: Option<crate::Dx12SwapchainKind>) -> bool {
+    !matches!(env_override, Some(crate::Dx12SwapchainKind::DxgiFromVisual))
 }
 
 /// Selects the DX12 swap-chain presentation system for an opaque Windows `Cpu -> Gpu` handover
@@ -130,17 +218,193 @@ pub const fn warp_handover_prefers_hwnd(env_override: Option<wgpu::Dx12Swapchain
 /// Hardware GPUs remain on DirectComposition (`DxgiFromVisual`); DX12 WARP defaults to a plain
 /// HWND swap chain (`DxgiFromHwnd`) unless the caller explicitly forces `visual`.
 pub fn dx12_handover_swapchain_kind(
-    info: &wgpu::AdapterInfo,
-    env_override: Option<wgpu::Dx12SwapchainKind>,
-) -> wgpu::Dx12SwapchainKind {
+    info: &crate::AdapterInfo,
+    env_override: Option<crate::Dx12SwapchainKind>,
+) -> crate::Dx12SwapchainKind {
     if let Some(explicit) = env_override {
         return explicit;
     }
     if is_dx12_warp(info) {
-        wgpu::Dx12SwapchainKind::DxgiFromHwnd
+        crate::Dx12SwapchainKind::DxgiFromHwnd
     } else {
-        wgpu::Dx12SwapchainKind::DxgiFromVisual
+        crate::Dx12SwapchainKind::DxgiFromVisual
     }
+}
+
+/// Environment variable overriding [`outline_gliding_for_adapter`] (`"0"` / `"false"` / `"off"` /
+/// `"no"` disables fixed-scale outline glides; `"1"` / `"true"` / `"on"` / `"yes"` forces them on).
+pub const OUTLINE_GLIDE_ENV: &str = "RUNE_OUTLINE_GLIDE";
+
+/// Whether `text` contains `word` as an ASCII alphanumeric token (case-insensitive), so `"arc"`,
+/// `"xe2"`, `"xe3"`, and `"warp"` match whole tokens without matching substrings inside unrelated
+/// words.
+fn has_ascii_word_ignore_case(text: &str, word: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token.eq_ignore_ascii_case(word))
+}
+
+/// Whether `device_id` (paired with [`INTEL_VENDOR_ID`]) is a legacy Intel Gen7–Gen11 integrated
+/// GPU (Ivy Bridge, Haswell, Broadwell/Cherryview, Skylake/Apollo Lake, Kaby/Coffee/Whiskey/Comet/
+/// Amber/Gemini Lake, or Ice/Elkhart/Jasper Lake).
+pub const fn is_legacy_intel_igpu_device_id(device_id: u32) -> bool {
+    is_intel_haswell_device_id(device_id)
+        || matches!(
+            device_id,
+            0x0150..=0x016F // Gen7 Ivy Bridge
+                | 0x1600..=0x16FF // Gen8 Broadwell
+                | 0x22B0..=0x22B3 // Gen8 Cherryview / Braswell
+                | 0x1900..=0x19FF // Gen9 Skylake
+                | 0x5A84..=0x5A85 // Gen9 Apollo Lake
+                | 0x5900..=0x59FF // Gen9.5 Kaby Lake / Amber Lake (HD 610/615/620/630, Iris Plus 640/650)
+                | 0x3E90..=0x3EFF // Gen9.5 Coffee Lake / Whiskey Lake (UHD 610/620/630, Iris Plus 655)
+                | 0x9B00..=0x9BFF // Gen9.5 Comet Lake (UHD 610/630)
+                | 0x3184..=0x3185 // Gen9.5 Gemini Lake (UHD 600/605)
+                | 0x87C0 | 0x87CA // Gen9.5 Amber Lake / Whiskey Lake
+                | 0x8A50..=0x8A7F // Gen11 Ice Lake (Iris Plus / UHD)
+                | 0x4540..=0x457F // Gen11 Elkhart Lake
+                | 0x4E50..=0x4E7F // Gen11 Jasper Lake
+        )
+}
+
+/// Case-insensitive ASCII substring search without allocation.
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// Whether `info` describes a low-fill-rate Intel integrated GPU (Gen7–Gen12 Xe-LP: HD,
+/// UHD 6xx/7xx, bare UHD Graphics, Iris Plus/Pro, Iris Xe, and non-Arc Intel Graphics) where
+/// per-pixel Windfoil outline evaluation during fixed-scale glides saturates fragment throughput.
+///
+/// High-tier Intel integrated GPUs (`Arc`, `Xe2`, `Xe3`), all discrete Intel GPUs (including
+/// discrete Arc), Apple Silicon, NVIDIA, and AMD adapters return `false`.
+pub fn is_low_fill_rate_intel_igpu(info: &crate::AdapterInfo) -> bool {
+    if info.vendor != INTEL_VENDOR_ID || info.device_type != crate::DeviceType::IntegratedGpu {
+        return false;
+    }
+    !(has_ascii_word_ignore_case(&info.name, "arc")
+        || has_ascii_word_ignore_case(&info.name, "xe2")
+        || has_ascii_word_ignore_case(&info.name, "xe3"))
+}
+
+/// Known software rasterizer name/driver substrings, including WebGL/ANGLE and headless
+/// `DeviceType::Other` adapter strings on native and wasm32.
+const SOFTWARE_RASTERIZER_SUBSTRINGS: &[&str] = &[
+    "swiftshader",
+    "llvmpipe",
+    "lavapipe",
+    "softpipe",
+    "swrast",
+    "microsoft basic render",
+    "mesa offscreen",
+    "software renderer",
+    "software rasterizer",
+];
+
+fn has_software_rasterizer_name(text: &str) -> bool {
+    !text.is_empty()
+        && (SOFTWARE_RASTERIZER_SUBSTRINGS
+            .iter()
+            .any(|token| contains_ascii_ignore_case(text, token))
+            || has_ascii_word_ignore_case(text, "warp"))
+}
+
+fn is_software_rasterizer(info: &crate::AdapterInfo) -> bool {
+    let named =
+        has_software_rasterizer_name(&info.name) || has_software_rasterizer_name(&info.driver);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        named || crate::pick::is_software_info(info)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        named || info.device_type == crate::DeviceType::Cpu || is_dx12_warp(info)
+    }
+}
+
+/// Parses a boolean environment-variable override (`1/true/on/yes` or `0/false/off/no`).
+fn parse_bool_override(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim();
+    if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parses an explicit [`OUTLINE_GLIDE_ENV`] (`RUNE_OUTLINE_GLIDE`) override value.
+pub fn parse_outline_glide_override(raw: Option<&str>) -> Option<bool> {
+    parse_bool_override(raw)
+}
+
+/// PCI/Khronos vendor ID for Qualcomm Adreno mobile GPUs.
+pub const QUALCOMM_VENDOR_ID: u32 = 0x5143;
+
+/// PCI/Khronos vendor ID for ARM Mali / Immortalis mobile GPUs.
+pub const ARM_VENDOR_ID: u32 = 0x13B5;
+
+/// PCI/Khronos vendor ID for Imagination PowerVR mobile GPUs.
+pub const IMAGINATION_VENDOR_ID: u32 = 0x1010;
+
+/// Whether `info` describes a mobile tile-based GPU (Qualcomm Adreno, ARM Mali / Immortalis,
+/// Imagination PowerVR, or Samsung Xclipse) where per-pixel Windfoil outline evaluation during
+/// fixed-scale glides saturates fragment throughput and memory bandwidth.
+pub fn is_mobile_gpu(info: &crate::AdapterInfo) -> bool {
+    matches!(
+        info.vendor,
+        QUALCOMM_VENDOR_ID | ARM_VENDOR_ID | IMAGINATION_VENDOR_ID
+    ) || contains_ascii_ignore_case(&info.name, "adreno")
+        || has_ascii_word_ignore_case(&info.name, "mali")
+        || has_ascii_word_ignore_case(&info.name, "immortalis")
+        || contains_ascii_ignore_case(&info.name, "powervr")
+        || contains_ascii_ignore_case(&info.name, "xclipse")
+}
+
+/// Whether fixed-scale text glides (translation/scroll/`RigidGlide`) should evaluate per-pixel
+/// Windfoil outlines (`Emit::Outline`) on `info`, honoring an explicit `RUNE_OUTLINE_GLIDE`
+/// override (`env_override`).
+///
+/// Defaults to `true` on desktop Apple Silicon, discrete GPUs, high-tier Intel Arc/Xe2/Xe3
+/// integrated GPUs, and desktop AMD/NVIDIA adapters; returns `false` on mobile targets
+/// (Android / iOS), mobile GPUs (Qualcomm Adreno, ARM Mali / Immortalis, PowerVR, Xclipse),
+/// Gen7–Gen12 Xe-LP Intel integrated GPUs (HD, UHD 6xx/7xx, bare UHD, Iris Plus/Pro, Iris Xe,
+/// and non-Arc Intel Graphics), and software/CPU rasterizers so fixed-scale glides stay on cached
+/// atlas quads (`Emit::Atlas` / `TextQuads`) while actual scale motion still evaluates outlines.
+pub fn outline_gliding_for_adapter_with(
+    info: &crate::AdapterInfo,
+    env_override: Option<bool>,
+) -> bool {
+    if let Some(explicit) = env_override {
+        return explicit;
+    }
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return false;
+    }
+    !is_software_rasterizer(info)
+        && !is_low_fill_rate_intel_igpu(info)
+        && !is_mobile_gpu(info)
+}
+
+/// Resolves [`outline_gliding_for_adapter_with`] using the process's [`OUTLINE_GLIDE_ENV`]
+/// (`RUNE_OUTLINE_GLIDE=0|1`) environment override, if set.
+pub fn outline_gliding_for_adapter(info: &crate::AdapterInfo) -> bool {
+    let env_val = rune_core::env::var(OUTLINE_GLIDE_ENV);
+    outline_gliding_for_adapter_with(info, parse_outline_glide_override(env_val.as_deref()))
 }
 
 #[cfg(test)]

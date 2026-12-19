@@ -6,56 +6,87 @@
 //! and routes pointer, wheel, keyboard, and IME events to the topmost / focused in-canvas frame.
 
 use std::cell::RefCell;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
 
-use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::EventLoopProxy;
-use winit::window::Window;
+use rune_window::event::{ElementState, WindowEvent};
+use rune_window::event_loop::EventLoopProxy;
+use rune_window::window::Window;
 
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::render::{Instance, Renderer};
+use crate::window::{RestEffect, RestEvent};
 use crate::Waker;
 
 use super::gpu::GpuSide;
 use super::web_math::in_canvas::{
     InCanvasManager, PendingWebOverlay, WebOverlayDefaults,
     compose::{build_window_instances, composite_bgra_over, padded_shadow_bounds_px},
+    machine::InCanvasRestOutcome,
 };
-use super::{Running, Wake, after, input, web_math};
+use super::{Running, Wake, input, web_math};
 
 thread_local! {
     static OPENED_WAKE: RefCell<Option<EventLoopProxy<Wake>>> = const { RefCell::new(None) };
 }
+static NOTIFY_OPENED: OnceLock<fn()> = OnceLock::new();
 
 /// Registers the primary browser event loop proxy so [`crate::open_window`] wakes the loop even
 /// when called from timers, `on_ready`, or async tasks.
 pub(super) fn install_wake(proxy: &EventLoopProxy<Wake>) {
-    OPENED_WAKE.with(|slot| {
-        *slot.borrow_mut() = Some(proxy.clone());
-    });
+    NOTIFY_OPENED.set(notify_opened_impl).ok();
+    OPENED_WAKE.with(|slot| *slot.borrow_mut() = Some(proxy.clone()));
 }
 
 /// Clears the thread-local wake proxy when the browser event loop exits.
-pub(super) fn clear_wake() {
-    OPENED_WAKE.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+pub(super) fn clear_wake() { OPENED_WAKE.with(|slot| *slot.borrow_mut() = None); }
+
+fn notify_opened_impl() {
+    OPENED_WAKE.with(|slot| { if let Some(proxy) = slot.borrow().as_ref() { proxy.send_event(Wake::App).ok(); } });
 }
 
 /// Wakes the running browser event loop when [`crate::open_window`] queues a window spec.
 pub(crate) fn notify_opened() {
-    OPENED_WAKE.with(|slot| {
-        if let Some(proxy) = slot.borrow().as_ref() {
-            proxy.send_event(Wake::App).ok();
-        }
-    });
+    if let Some(&hook) = NOTIFY_OPENED.get() { hook(); }
 }
 
 struct SlotGpu {
     renderer: Renderer,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     srgb_blend: bool,
+}
+
+impl SlotGpu {
+    fn finish_cache_trim(
+        rt: &mut crate::runtime::RuntimeCore,
+        caches_before: usize,
+        tiles_before: usize,
+    ) -> bool {
+        let atlas = &mut rt.text.atlas;
+        let resident = &atlas.resident_caches;
+        atlas.resident_cache_tiles.retain(|node, _| resident.contains_key(node));
+        let evicted = atlas.resident_caches.len() != caches_before
+            || atlas.resident_cache_tiles.len() != tiles_before;
+        if evicted {
+            rt.invalidate();
+        }
+        evicted
+    }
+
+    fn trim_unused(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        let (cb, tb) = (rt.text.atlas.resident_caches.len(), rt.text.atlas.resident_cache_tiles.len());
+        self.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+        self.renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
+        Self::finish_cache_trim(rt, cb, tb)
+    }
+
+    fn give_back(&mut self, all: bool, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        let (cb, tb) = (rt.text.atlas.resident_caches.len(), rt.text.atlas.resident_cache_tiles.len());
+        self.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+        let _ = self.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+        let _ = self.renderer.core.shrink_empty_glyph_atlas(&rt.text.atlas);
+        self.renderer.trim_uploads();
+        Self::finish_cache_trim(rt, cb, tb)
+    }
 }
 
 struct SlotCpu {
@@ -74,7 +105,7 @@ impl SlotCpu {
 #[derive(Default)]
 pub(super) struct WebWindows {
     pub(super) manager: InCanvasManager,
-    overlay_defaults: WebOverlayDefaults,
+    pub(super) overlay_defaults: WebOverlayDefaults,
     gpu: Vec<Option<SlotGpu>>,
     cpu: Vec<Option<SlotCpu>>,
     staged: Vec<Instance>,
@@ -83,7 +114,7 @@ pub(super) struct WebWindows {
     last_live_pending: bool,
     last_deadline: Option<f64>,
     /// True for the primary canvas that drains global [`crate::open_window`] calls.
-    owns_global_opened: bool,
+    pub(super) owns_global_opened: bool,
 }
 
 impl WebWindows {
@@ -131,14 +162,133 @@ impl WebWindows {
         }
     }
 
-    /// Releases every per-window GPU `Renderer` (on GPU loss, fallback to CPU, or teardown) and
-    /// hands each live window's glyph/image atlases back to the CPU painter.
+    /// Releases retained CPU painter caches and BGRA buffers across all live slots on tab hide.
+    pub(super) fn give_back_cpu(&mut self) {
+        let mut resident = std::collections::HashMap::new();
+        let mut dropped_active = false;
+        for slot in self.cpu.iter_mut().flatten() {
+            dropped_active |= slot.painter.give_back(true, &mut resident);
+            slot.buffer = Vec::new();
+            slot.size = (0, 0);
+        }
+        if dropped_active {
+            self.manager.for_each_rt_mut(|rt| {
+                rt.text.atlas.resident_caches.clear();
+                rt.invalidate();
+            });
+        }
+    }
+
+    fn give_back_slot_renderers(&mut self, idx: usize, all: bool) -> bool {
+        let Some(rt) = self.manager.slot_rt_mut(idx) else { return false };
+        let mut evicted = false;
+        if let Some(cpu) = self.cpu.get_mut(idx).and_then(Option::as_mut) {
+            if cpu.painter.give_back(all, &mut rt.text.atlas.resident_caches) {
+                rt.invalidate();
+                evicted = true;
+            }
+            if all {
+                cpu.buffer = Vec::new();
+                cpu.size = (0, 0);
+            }
+        }
+        if let Some(gpu) = self.gpu.get_mut(idx).and_then(Option::as_mut) {
+            evicted |= gpu.give_back(all, rt);
+        }
+        evicted
+    }
+
+    fn apply_rest_outcome(&mut self, outcome: InCanvasRestOutcome) -> (bool, bool) {
+        let (mut needs_redraw, mut dirty_unseen) = (outcome.needs_redraw, outcome.dirty_unseen);
+        for action in outcome.actions {
+            let all = matches!(action.effect, RestEffect::GiveBackAll);
+            let evicted = match action.effect {
+                RestEffect::TrimUnused => self
+                    .gpu
+                    .get_mut(action.slot)
+                    .and_then(Option::as_mut)
+                    .zip(self.manager.slot_rt_mut(action.slot))
+                    .is_some_and(|(gpu, rt)| gpu.trim_unused(rt)),
+                RestEffect::GiveBackUnused | RestEffect::GiveBackAll => {
+                    self.give_back_slot_renderers(action.slot, all)
+                }
+            };
+            if evicted {
+                if all { dirty_unseen = true; } else { needs_redraw = true; }
+            }
+        }
+        self.refresh_deadline();
+        (needs_redraw, dirty_unseen)
+    }
+
+    /// Refreshes cached earliest child wake deadline after callbacks or covered wakes.
+    pub(super) fn refresh_deadline(&mut self) {
+        self.last_deadline = self.manager.earliest_wake_deadline();
+    }
+
+    /// Advances due child timers while covered without drawing and refreshes `last_deadline`.
+    pub(super) fn covered_wake_due(&mut self, now: crate::time::Instant) -> bool {
+        let (dirty, next_deadline) = self.manager.covered_wake_due(now);
+        self.last_deadline = next_deadline;
+        dirty
+    }
+
+    pub(super) fn step_rest(&mut self, event: RestEvent) -> bool {
+        let outcome = self.manager.step_rest_windows(event);
+        self.apply_rest_outcome(outcome).0
+    }
+
+    pub(super) fn step_rest_unseen(&mut self) -> bool {
+        let outcome = self.manager.step_rest_windows(RestEvent::Unseen);
+        self.apply_rest_outcome(outcome).1
+    }
+
+    pub(super) fn trim_unused_covered(&mut self) -> bool {
+        let dirty = self.manager.trim_unused_covered();
+        self.refresh_deadline();
+        dirty
+    }
+
+    pub(super) fn give_back_slots(&mut self, slots: &[usize]) {
+        for &idx in slots { let _ = self.give_back_slot_renderers(idx, true); }
+        self.refresh_deadline();
+    }
+
+    /// Releases retained GPU caches on every live in-canvas slot when the browser tab is hidden.
+    pub(super) fn give_back_gpu(&mut self) {
+        let _ = self.step_rest_unseen();
+        if self.gpu.iter().any(Option::is_some) {
+            let gpu_slots = &mut self.gpu;
+            self.manager.for_each_slot_rt_mut(|idx, rt| {
+                let Some(slot) = gpu_slots.get_mut(idx).and_then(Option::as_mut) else { return };
+                let had_images = !rt.images.pages.is_empty();
+                rt.drop_images();
+                rt.rest();
+                if had_images | slot.give_back(true, rt) {
+                    rt.invalidate();
+                }
+            });
+        }
+        self.staged = Vec::new();
+    }
+
+    pub(super) fn poll_gpu_checks(&mut self, gpu: &crate::render::Gpu) -> bool {
+        let mut settled = false;
+        for slot in self.gpu.iter_mut().flatten() {
+            settled |= slot.renderer.poll_breaker_checks(&gpu.device);
+        }
+        settled
+    }
+
     pub(super) fn release_gpu(&mut self) {
         self.gpu.clear();
         self.manager.for_each_rt_mut(|rt| {
             crate::window::cpu_takes_atlases_back(rt);
             rt.set_renderer_kind(crate::RendererKind::Cpu);
+            rt.set_gpu_adapter_info(None);
+            rt.reset_shader_statuses();
         });
+        self.manager.sync_window_gpu_adapter_info(None, |_| false);
     }
 
     /// Drops GPU & CPU resources and marks every live window/overlay permanently closed.
@@ -149,23 +299,26 @@ impl WebWindows {
         self.manager.shutdown();
     }
 
-    pub(super) fn wants_redraw(&self) -> bool {
-        self.last_wants_redraw
-    }
-
-    pub(super) fn has_live_pending(&self) -> bool {
-        self.last_live_pending
-    }
-
-    pub(super) fn earliest_deadline(&self) -> Option<f64> {
-        self.last_deadline
+    pub(super) fn wants_redraw(&self) -> bool { self.last_wants_redraw }
+    pub(super) fn has_live_pending(&self) -> bool { self.last_live_pending }
+    pub(super) fn earliest_deadline(&self) -> Option<f64> { self.last_deadline }
+    pub(super) fn has_live_renderer(&self, idx: usize) -> bool { self.gpu.get(idx).is_some_and(Option::is_some) }
+    pub(super) fn sync_handover_gpu(&mut self, adapter_info: Option<Arc<rune_gpu::AdapterInfo>>) {
+        if !self.manager.has_visible() { return; }
+        let gpu = &self.gpu;
+        self.manager.for_each_slot_rt_mut(|idx, child| {
+            let live = gpu.get(idx).is_some_and(Option::is_some);
+            if child.renderer_kind() != crate::RendererKind::Gpu {
+                child.invalidate_text_atlas(); child.set_renderer_kind(crate::RendererKind::Gpu);
+            }
+            child.set_gpu_adapter_info(live.then(|| adapter_info.clone()).flatten());
+        });
+        self.manager.sync_window_gpu_adapter_info(adapter_info.as_ref(), |idx| self.has_live_renderer(idx));
     }
 
     pub(super) fn step(&mut self, dt: f64) -> bool {
         if !self.manager.has_visible() {
-            self.last_wants_redraw = false;
-            self.last_live_pending = false;
-            self.last_deadline = None;
+            (self.last_wants_redraw, self.last_live_pending, self.last_deadline) = (false, false, None);
             return false;
         }
         let summary = self.manager.step_all(dt);
@@ -180,22 +333,17 @@ impl WebWindows {
     pub(super) fn draw_gpu_over(
         &mut self,
         side: &GpuSide,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        target: &rune_gpu::TextureView,
         canvas_px: (u32, u32),
         proxy: &EventLoopProxy<Wake>,
     ) {
-        if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 {
-            return;
-        }
-        let format = side.renderer.format();
-        let srgb_blend = side.renderer.srgb_blend();
-        let gpu_slots = &mut self.gpu;
-        let staged = &mut self.staged;
+        if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 { return; }
+        let (format, srgb_blend) = (side.renderer.format(), side.renderer.srgb_blend());
+        let adapter_info = Arc::new(side.gpu.adapter.get_info());
+        let (gpu_slots, staged) = (&mut self.gpu, &mut self.staged);
         self.manager.for_each_visible_draw(srgb_blend, |idx, style, rt| {
-            if gpu_slots.len() <= idx {
-                gpu_slots.resize_with(idx + 1, || None);
-            }
+            if gpu_slots.len() <= idx { gpu_slots.resize_with(idx + 1, || None); }
             let needs_new = gpu_slots[idx]
                 .as_ref()
                 .is_none_or(|g| g.format != format || g.srgb_blend != srgb_blend);
@@ -209,13 +357,22 @@ impl WebWindows {
                         }));
                         renderer.set_srgb_blend(srgb_blend);
                         renderer.attach_text(&mut rt.text.atlas);
+                        rt.set_outline_gliding(side.gpu.outline_gliding());
                         rt.invalidate_text_atlas();
                         rt.set_renderer_kind(crate::RendererKind::Gpu);
+                        rt.set_gpu_adapter_info(Some(adapter_info.clone()));
                         gpu_slots[idx] = Some(SlotGpu { renderer, format, srgb_blend });
                     }
                     Err(err) => {
-                        web_sys::console::warn_1(
-                            &format!("rune: failed to build renderer for in-canvas window: {err}").into(),
+                        gpu_slots[idx] = None; rt.set_gpu_adapter_info(None);
+                        let msg = format!("failed to build renderer for in-canvas window: {err}");
+                        web_sys::console::warn_1(&format!("rune: {msg}").into());
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                            rt.window_key(),
+                            &msg,
                         );
                         return;
                     }
@@ -224,24 +381,33 @@ impl WebWindows {
             let Some(slot_gpu) = gpu_slots[idx].as_mut() else { return };
             if rt.renderer_kind() != crate::RendererKind::Gpu {
                 slot_gpu.renderer.attach_text(&mut rt.text.atlas);
+                rt.set_outline_gliding(side.gpu.outline_gliding());
                 rt.invalidate_text_atlas();
                 rt.set_renderer_kind(crate::RendererKind::Gpu);
+                rt.set_gpu_adapter_info(Some(adapter_info.clone()));
             }
             slot_gpu.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
             slot_gpu.renderer.set_frame_wake(rt.live_wake());
-            build_window_instances(&rt.instances, style, staged);
-            if staged.is_empty() {
-                return;
+            for spec in rt.take_prewarm_shaders() {
+                slot_gpu.renderer.prewarm_shader(&side.gpu.device, &spec);
             }
+            crate::frame::host_step::watch_element_shaders(&mut slot_gpu.renderer, &side.gpu, rt);
+            build_window_instances(&rt.instances, style, staged);
+            if staged.is_empty() { return; }
             slot_gpu.renderer.set_fade_stops(rt.fade_stops());
             slot_gpu.renderer.set_element_shaders(rt.element_shaders());
             slot_gpu.renderer.set_layer_masks(rt.layer_masks());
             slot_gpu.renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
             slot_gpu.renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+            slot_gpu.renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
+            slot_gpu.renderer.set_backdrop_filters(rt.backdrop_filters());
+            slot_gpu.renderer.set_effect_backdrops(rt.effect_backdrops());
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });
+        self.manager.sync_window_gpu_adapter_info(Some(&adapter_info), |idx| self.has_live_renderer(idx));
     }
+    pub(super) fn before_submit(&self, enc: &mut rune_gpu::CommandEncoder) { for s in self.gpu.iter().flatten() { s.renderer.before_submit(enc); } }
 
     /// Paints every visible in-canvas window and overlay onto `dst` (premultiplied BGRA8) in
     /// bottom-to-top z-order and returns the dirty pixel rects that were modified.
@@ -274,6 +440,7 @@ impl WebWindows {
             if rt.renderer_kind() != crate::RendererKind::Cpu {
                 crate::window::cpu_takes_atlases_back(rt);
                 rt.set_renderer_kind(crate::RendererKind::Cpu);
+                rt.set_gpu_adapter_info(None);
             }
             if slot_cpu.size != (bw, bh) {
                 slot_cpu.buffer.clear();
@@ -293,6 +460,7 @@ impl WebWindows {
             let scene = Scene::new(staged, &rt.text.atlas, &rt.images, (bw, bh), [0.0; 4])
                 .srgb_blend(rt.srgb_blend())
                 .fade_stops(rt.fade_stops())
+                .backdrop_filters(rt.backdrop_filters())
                 .lcd(false)
                 .font_smoothing(rt.font_smoothing());
             let painted_ok = slot_cpu.painter.paint(&scene, &mut Target::new(&mut slot_cpu.buffer, bw, bh)).is_ok()
@@ -303,71 +471,19 @@ impl WebWindows {
                 any = true;
             }
         });
+        self.manager.sync_window_gpu_adapter_info(None, |_| false);
         any
     }
 }
 
 impl Running {
-    /// Drains queued `AppHandle::overlay` builders, global `open_window` specs (on the primary
-    /// host), `WindowHandle` requests, per-window `AppHandle` requests/updates, and cross-window
-    /// focus changes. Returns `(changed, should_quit)`.
-    pub(super) fn drain_in_canvas(&mut self) -> (bool, bool) {
-        let mut added_overlay = false;
-        let builders = self.shared.take_web_overlays();
-        for build in builders {
-            let pending = build(&self.in_canvas.overlay_defaults);
-            self.in_canvas.manager.add_overlay(pending);
-            added_overlay = true;
-        }
-        let primary_focus_req = self.app.rt_mut().host.pending_focus_window.take();
-        if !self.in_canvas.owns_global_opened
-            && self.in_canvas.manager.is_empty()
-            && primary_focus_req.is_none()
-        {
-            return (added_overlay, false);
-        }
-        if self.in_canvas.owns_global_opened && self.in_canvas.manager.drain_opened() {
-            added_overlay = true;
-        }
-        let res = self.in_canvas.manager.drain_all(primary_focus_req);
-        if !res.removed_slots.is_empty() {
-            self.in_canvas.drop_slot_caches(&res.removed_slots);
-        }
-        if res.focus_changed {
-            self.app.set_window_focus(res.primary_focused);
-            self.input.mirror.invalidate();
-        }
-        if added_overlay || res.changed {
-            self.last_presented = None;
-            self.full_redraw = true;
-        }
-        (added_overlay || res.changed, res.should_quit)
-    }
-
-    /// Runs a catch-up drain + `step(0.0)` right after primary stepped so windows/overlays opened
-    /// inside this frame's handlers render on the same frame without a one-frame flash.
-    pub(super) fn drain_and_catch_up_in_canvas(&mut self) -> bool {
-        let (changed, quit) = self.drain_in_canvas();
-        if changed && self.in_canvas.manager.has_visible() {
-            let _ = self.in_canvas.step(0.0);
-        }
-        quit
-    }
-
-    /// Notifies newly presented in-canvas windows/overlays and schedules their `on_ready` hooks.
-    pub(super) fn finish_in_canvas_present(&mut self) {
-        let ready = self.in_canvas.manager.mark_presented();
-        for (handle, mut cb) in ready {
-            after(Duration::ZERO, move || cb(&handle));
-        }
-    }
-
     /// Routes winit window input to visible/focused in-canvas windows before the primary app sees
     /// it. Returns `Some(redraw)` when handled here, or `None` to fall through to the primary app.
     pub(super) fn in_canvas_window_input(
         &mut self,
         event: &WindowEvent,
         window: &Arc<Window>,
+        wheel_meta: Option<crate::input::host_events::WebWheelMeta>,
     ) -> Option<bool> {
         if !self.in_canvas.manager.has_visible() && self.in_canvas.manager.focused_slot().is_none() {
             return None;
@@ -388,13 +504,13 @@ impl Running {
                     return Some(out.redraw);
                 }
                 if out.redraw {
-                    self.full_redraw = true;
+                    self.frame_touch.mark_full();
                 }
                 None
             }
             WindowEvent::CursorLeft { .. } if !self.app.rt().touching() => {
                 if self.in_canvas.manager.pointer_leave() {
-                    self.full_redraw = true;
+                    self.frame_touch.mark_full();
                 }
                 None
             }
@@ -438,14 +554,14 @@ impl Running {
                     return Some(out.redraw || drained);
                 }
                 if out.redraw || drained {
-                    self.full_redraw = true;
+                    self.frame_touch.mark_full();
                 }
                 None
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
                 let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
-                let wheel = crate::input::host_events::web_mouse_wheel_input_with_cancel(
+                let wheel = crate::input::host_events::web_mouse_wheel_input_with_meta(
                     *delta,
                     phase,
                     cancelled,
@@ -453,6 +569,7 @@ impl Running {
                     crate::window::map_mods(self.input.mods),
                     self.input.is_mac,
                     points,
+                    wheel_meta,
                 );
                 let (redraw, used) = self.in_canvas.manager.mouse_wheel(wheel, self.input.document, self.input.fit_height)?;
                 if let Some(used) = used {
@@ -466,14 +583,31 @@ impl Running {
                 let is_down = event.state == ElementState::Pressed;
                 if is_down && let Some((rt, _)) = self.in_canvas.manager.focused_rt_mut() {
                     let _ = rt.take_key_consumed();
+                    let _ = rt.take_tab_exit();
                 }
                 let redraw = self.in_canvas.manager.keyboard(event, self.input.mods)?;
                 if is_down && let Some((rt, _)) = self.in_canvas.manager.focused_rt_mut() {
                     input::sync_key(&self.input.handle, rt.take_key_consumed());
+                    if rt.take_tab_exit().is_some() {
+                        input::sync_tab_exit(&self.input.handle);
+                    }
                 }
                 let (drained, _) = self.drain_in_canvas();
                 if redraw || drained {
-                    self.sync_input(is_down);
+                    let activate = if is_down {
+                        let phf = self.input.preserve_host_focus;
+                        self.in_canvas
+                            .manager
+                            .focused_rt()
+                            .is_some_and(|(rt, _)| web_math::focus_policy::should_activate_web_for_policy(
+                                crate::input::host_events::WebActivate::Always,
+                                rt,
+                                phf,
+                            ))
+                    } else {
+                        false
+                    };
+                    self.sync_input(activate);
                 }
                 Some(redraw || drained)
             }
@@ -485,23 +619,24 @@ impl Running {
     /// keyboard focus. Returns `Some(redraw)` when handled here.
     pub(super) fn in_canvas_bridge_event(
         &mut self,
-        event: &mut serde_json::Value,
+        event: &mut rune_json::Value,
         window: &Arc<Window>,
     ) -> Option<bool> {
         let kind = event["kind"].as_str()?;
         if kind == "focus" {
             let focused = event["focused"].as_bool().unwrap_or(false);
             if !self.in_canvas.manager.set_host_focused(focused) {
-                self.full_redraw = true;
+                self.frame_touch.mark_full();
                 return Some(true);
             }
             return None;
         }
         if kind == "leave" && self.in_canvas.manager.pointer_leave() {
-            self.full_redraw = true;
+            self.frame_touch.mark_full();
         }
         self.in_canvas.manager.focused_slot()?;
         let mut activate_field = false;
+        let mut escape_blur = false;
         let is_key = kind == "key";
         match kind {
             "edit" | "selection" | "preedit" => {
@@ -512,15 +647,12 @@ impl Running {
                 });
             }
             "ime" => {
-                let changed = self
-                    .in_canvas
-                    .manager
-                    .with_focused_driver(|rt, app, _| {
-                        let ok = rt.web_ime(app, event);
-                        if ok { let _ = rt.frame(app, 0.0); }
-                        ok
-                    })
-                    .unwrap_or(false);
+                let mirror = &mut self.input.mirror;
+                let changed = self.in_canvas.manager.with_focused_driver(|rt, app, _| {
+                    let ok = rt.web_ime(app, event, mirror);
+                    if ok { let _ = rt.frame(app, 0.0); }
+                    ok
+                }).unwrap_or(false);
                 if !changed {
                     return Some(false);
                 }
@@ -531,6 +663,7 @@ impl Running {
                     .manager
                     .with_focused_driver(|rt, app, _| {
                         let _ = rt.take_key_consumed();
+                        let _ = rt.take_tab_exit();
                         let act = rt.web_key(app, event);
                         let _ = rt.frame(app, 0.0);
                         act
@@ -539,36 +672,72 @@ impl Running {
             }
             "field_blur" => {
                 let key = event["key"].as_str().unwrap_or_default();
+                let escape = event["escape"].as_bool().unwrap_or(false);
                 let changed = self
                     .in_canvas
                     .manager
-                    .focused_rt_mut()
-                    .is_some_and(|(rt, _)| rt.web_field_blur(key));
+                    .with_focused_driver(|rt, app, _| {
+                        if !rt.web_field_blur_with_escape(key, escape) {
+                            return false;
+                        }
+                        let _ = rt.frame(app, 0.0);
+                        true
+                    })
+                    .unwrap_or(false);
                 if !changed {
                     return Some(false);
                 }
+                escape_blur = escape;
             }
             "canvas_blur" => {
+                let escape = event["escape"].as_bool().unwrap_or(false);
                 let changed = self
                     .in_canvas
                     .manager
-                    .focused_rt_mut()
-                    .is_some_and(|(rt, _)| rt.web_canvas_blur());
+                    .with_focused_driver(|rt, app, _| {
+                        if !rt.web_canvas_blur_with_escape(escape) {
+                            return false;
+                        }
+                        let _ = rt.frame(app, 0.0);
+                        true
+                    })
+                    .unwrap_or(false);
                 if !changed {
                     return Some(false);
                 }
+                escape_blur = escape;
             }
             _ => return None,
         }
         if is_key && let Some((rt, _)) = self.in_canvas.manager.focused_rt_mut() {
             input::sync_key(&self.input.handle, rt.take_key_consumed());
+            if rt.take_tab_exit().is_some() {
+                input::sync_tab_exit(&self.input.handle);
+            }
+        } else if escape_blur
+            && self
+                .in_canvas
+                .manager
+                .focused_rt()
+                .is_some_and(|(rt, _)| web_math::focus_policy::has_rune_focus(rt))
+        {
+            input::sync_key(&self.input.handle, true);
+            activate_field = true;
         }
         let _ = self.drain_in_canvas();
+        if self.input.preserve_host_focus {
+            activate_field = activate_field
+                && self
+                    .in_canvas
+                    .manager
+                    .focused_rt()
+                    .is_some_and(|(rt, _)| web_math::focus_policy::has_rune_focus(rt));
+        }
         self.sync_input(activate_field);
         if let Some((rt, _)) = self.in_canvas.manager.focused_rt() {
             self.cursor.apply(window, rt.cursor(), rt.pointer().is_some());
         }
-        self.full_redraw = true;
+        self.frame_touch.mark_full();
         Some(true)
     }
 
@@ -580,9 +749,6 @@ impl Running {
         };
         let rune_focused = web_math::focus_policy::has_rune_focus(rt);
         let (reset, caret) = crate::input::host_events::ime_sync_state(rt);
-        if reset {
-            input::cancel_ime(&self.input.handle);
-        }
         let shifted = caret.map(|[x, y, w, h]| [x + content[0], y + content[1], w, h]);
         if self.input.caret != shifted {
             self.input.caret = shifted;
@@ -591,18 +757,30 @@ impl Running {
             }
         }
         self.input.sync_rune_focus_state(rune_focused);
-        if rt.web_context(&mut self.input.mirror) || reset {
-            self.input.sync_mirror();
-        }
-        let next_copy = self
-            .in_canvas
-            .manager
-            .with_focused_driver(|rt, app, _| rt.copy_text(app))
-            .flatten()
-            .unwrap_or_default();
-        if self.input.copy_cache != next_copy {
-            self.input.copy_cache = next_copy;
-            input::sync_copy(&self.input.handle, &self.input.copy_cache);
+        let step = rt.web_context_step(&mut self.input.mirror, reset);
+        if step.cancel_ime { input::cancel_ime(&self.input.handle); }
+        if step.sync_mirror { self.input.sync_mirror(); }
+        let copy_rev = rt.web_copy_stamp();
+        let slot_id = self.in_canvas.manager.focused_slot();
+        let next_stamp = match (slot_id, copy_rev) {
+            (Some(slot), Some(rev)) => input::CopyStamp::Active { owner: input::CopyOwner::InCanvas(slot), rev },
+            _ => input::CopyStamp::Empty,
+        };
+        if self.input.copy_stamp != next_stamp {
+            self.input.copy_stamp = next_stamp;
+            let next_copy = match next_stamp {
+                input::CopyStamp::Unchecked | input::CopyStamp::Empty => String::new(),
+                input::CopyStamp::Active { .. } => self
+                    .in_canvas
+                    .manager
+                    .with_focused_driver(|rt, app, _| rt.copy_text(app))
+                    .flatten()
+                    .unwrap_or_default(),
+            };
+            if self.input.copy_cache != next_copy {
+                self.input.copy_cache = next_copy;
+                input::sync_copy(&self.input.handle, &self.input.copy_cache);
+            }
         }
         if focus {
             input::activate(&self.input.handle);

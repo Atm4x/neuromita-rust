@@ -1,13 +1,13 @@
 use std::{
     fs,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
-use super::{FineTuneError, Retention};
+use super::{FineTuneError, FineTuneStore, Retention, RetentionOutcome};
+use crate::portable::file_publication::{atomic_create, atomic_replace, writer_lock};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,23 +68,45 @@ impl FineTuneSettings {
         Ok(settings)
     }
 
-    /// Creates a new settings file without replacing an existing one.
-    pub fn create_new(path: &Path, settings: &Self) -> Result<(), FineTuneError> {
-        settings.validate()?;
-        let bytes = serde_json::to_vec_pretty(settings).map_err(|error| {
-            FineTuneError::SettingsInvalid(format!("cannot encode settings: {error}"))
-        })?;
-        publish_new(path, &bytes)
+    pub fn load_optional(path: &Path) -> Result<Option<Self>, FineTuneError> {
+        match Self::load(path) {
+            Ok(value) => Ok(Some(value)),
+            Err(FineTuneError::SettingsNotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
-    /// Replaces an existing settings file atomically. The caller must load and
-    /// validate the file first, so corrupt settings are never replaced blindly.
-    pub fn save(&self, path: &Path) -> Result<(), FineTuneError> {
+    pub fn create_new(path: &Path, settings: &Self) -> Result<(), FineTuneError> {
+        settings.save_if_current(path, None)
+    }
+
+    /// All cooperating writers validate and publish under the same sidecar lock.
+    pub fn save_if_current(&self, path: &Path, expected: Option<&Self>) -> Result<(), FineTuneError> {
+        let _lease = writer_lock(path).map_err(|error| io_error(path, error))?;
+        self.save_locked(path, expected)
+    }
+
+    /// CLI retention is applied in the order configuration writes are committed.
+    /// A failed retention operation does not roll back an already published file.
+    pub(super) fn save_and_apply_retention_if_current(&self, path: &Path, expected: &Self) -> Result<Result<RetentionOutcome, FineTuneError>, FineTuneError> {
+        let _lease = writer_lock(path).map_err(|error| io_error(path, error))?;
+        self.save_locked(path, Some(expected))?;
+        Ok(FineTuneStore::open(self.data_dir.clone()).and_then(|store| store.enforce_retention(self.retention)))
+    }
+
+    fn save_locked(&self, path: &Path, expected: Option<&Self>) -> Result<(), FineTuneError> {
         self.validate()?;
+        if Self::load_optional(path)?.as_ref() != expected {
+            return Err(FineTuneError::SettingsChanged);
+        }
         let bytes = serde_json::to_vec_pretty(self).map_err(|error| {
             FineTuneError::SettingsInvalid(format!("cannot encode settings: {error}"))
         })?;
-        replace_atomically(path, &bytes)
+        if expected.is_some() {
+            atomic_replace(path, &bytes)
+        } else {
+            atomic_create(path, &bytes)
+        }.map_err(|error| io_error(path, error))
     }
 
     pub fn set_data_dir(&mut self, data_dir: PathBuf) -> Result<(), FineTuneError> {
@@ -103,79 +125,41 @@ fn io_error(path: &Path, source: io::Error) -> FineTuneError {
     }
 }
 
-fn parent(path: &Path) -> Result<&Path, FineTuneError> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    let parent = parent.ok_or_else(|| {
-        FineTuneError::SettingsInvalid(format!(
-            "settings path has no parent directory: {}",
-            path.display()
-        ))
-    })?;
-    if !parent.is_dir() {
-        return Err(FineTuneError::NotDirectory(parent.to_path_buf()));
-    }
-    Ok(parent)
-}
-
-fn temporary_path(directory: &Path, stem: &str) -> PathBuf {
-    directory.join(format!(".{stem}.{}.tmp", Uuid::new_v4()))
-}
-
-fn write_temporary(path: &Path, bytes: &[u8]) -> Result<(), FineTuneError> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| io_error(path, error))?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(io_error(path, error));
-    }
-    Ok(())
-}
-
-fn publish_new(path: &Path, bytes: &[u8]) -> Result<(), FineTuneError> {
-    let directory = parent(path)?;
-    let temporary = temporary_path(directory, "finetune-settings");
-    write_temporary(&temporary, bytes)?;
-    match fs::hard_link(&temporary, path) {
-        Ok(()) => {
-            let _ = fs::remove_file(&temporary);
-            Ok(())
-        }
-        Err(error) => {
-            let _ = fs::remove_file(&temporary);
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                Err(FineTuneError::SettingsInvalid(format!(
-                    "settings file already exists: {}",
-                    path.display()
-                )))
-            } else {
-                Err(io_error(path, error))
-            }
-        }
-    }
-}
-
-fn replace_atomically(path: &Path, bytes: &[u8]) -> Result<(), FineTuneError> {
-    let directory = parent(path)?;
-    let temporary = temporary_path(directory, "finetune-settings");
-    write_temporary(&temporary, bytes)?;
-    match fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = fs::remove_file(&temporary);
-            Err(io_error(path, error))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_configuration_saves_reject_the_stale_draft() {
+        let root = std::env::temp_dir().join(format!("dataset-config-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("finetune.json");
+        let initial = FineTuneSettings::new(root.join("records"), false, Retention::Unlimited).unwrap();
+        FineTuneSettings::create_new(&path, &initial).unwrap();
+        let mut desktop = initial.clone();
+        desktop.enabled = true;
+        let mut cli = initial.clone();
+        cli.retention = Retention::limited(10).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| { barrier.wait(); desktop.save_if_current(&path, Some(&initial)) });
+            let right = scope.spawn(|| { barrier.wait(); cli.save_if_current(&path, Some(&initial)) });
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        let saved = FineTuneSettings::load(&path).unwrap();
+        match (left, right) {
+            (Ok(()), Err(FineTuneError::SettingsChanged)) => assert_eq!(saved, desktop),
+            (Err(FineTuneError::SettingsChanged), Ok(())) => assert_eq!(saved, cli),
+            result => panic!("expected one winner and one conflict: {result:?}"),
+        }
+        assert!(matches!(initial.save_if_current(&path, Some(&initial)), Err(FineTuneError::SettingsChanged)));
+        assert!(matches!(FineTuneSettings::create_new(&path, &initial), Err(FineTuneError::SettingsChanged)));
+        assert_eq!(FineTuneSettings::load(&path).unwrap(), saved);
+        fs::write(&path, b"{broken").unwrap();
+        assert!(matches!(initial.save_if_current(&path, Some(&saved)), Err(FineTuneError::SettingsCorrupt(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"{broken");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn retention_and_absolute_directory_are_validated() {

@@ -17,26 +17,14 @@ foundation crates beneath it (`rune-core`, `rune-motion`, `rune-gpu`, `rune-imag
 
 ## Depending on Rune
 
-Pin Rune to a `dev` revision. Cargo does not inherit `[patch.crates-io]` from a git dependency, so
-copy every patch listed in Rune's [root `Cargo.toml`](../../Cargo.toml) into your workspace root
-`Cargo.toml` at the exact same `rev`:
+Pin Rune to a `dev` revision. Rune ships zero vendored crates and requires no `[patch.crates-io]` entries:
 
 ```toml
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
-Patch `winit` and `sctk-adwaita` together: Rune's `winit` calls
-`AdwaitaFrame::content_corner_radius`. Rune's other forks — the AccessKit adapters
-(`rune-accesskit-*`) and `tiny-skia-path` — are path dependencies inside the Rune checkout, so no
-patch entry is needed for them (an old workspace listing `accesskit_*` must remove those entries when bumping, or Cargo will fail to match the renamed packages).
+All GPU backends (`crates/rune-gpu`), accessibility bridges (`crates/rune-a11y`), windowing (`crates/rune-window`), text (`crates/rune-text`), and SVG (`crates/rune-svg`) live in first-party workspace crates with zero vendored forks.
 
 ### From a mirror or without network
 
@@ -60,7 +48,9 @@ build with `--offline` or `--frozen`.
 
 1. Read `git show <rev>:Cargo.toml` and align `rev` and the `[patch.crates-io]` crate list across
    your workspace.
-2. Run `cargo check` and verify zero `Patch ... was not used` warnings.
+2. Run `cargo check` and verify zero `Patch ... was not used` warnings. If Cargo warns that a patch
+   was unused because a newer compatible point release exists on crates.io, pin the lockfile to the
+   patched version with `cargo update -p <crate> --precise <patched-version>`.
 3. On web targets, match `wasm-bindgen-cli` to the locked `wasm-bindgen` version (see
    [`WEB.md`](../../WEB.md)).
 4. Verify in CI with [`scripts/check_rune_pins.py`](../../scripts/check_rune_pins.py):
@@ -89,7 +79,7 @@ libraries at runtime. Windowed binaries on musl distributions (such as Alpine) n
 Headless `--snap` runs need no display server. Visible opaque and transparent windows fall back to
 `CpuPainter` when no Vulkan driver is present unless `CpuFirst::Off` or `WGPU_ADAPTER_NAME` is set.
 Wayland-only apps can disable the default `x11` feature (`default-features = false`) so no X11
-libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-control).
+libraries are linked (clipboard then uses Wayland data-control directly).
 
 ## Core model
 
@@ -114,7 +104,7 @@ libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-co
   flows as pure `step(&mut State, Event) -> Effects<Effect>` state machines fenced by `Attempt`.
 - **Large lists and caching:** `El::virtual_rows` mounts only visible rows plus overscan (skipping
   `view` during pure scroll remounts when `&S` is unchanged), and `rune::memo` shares unchanged
-  subtrees, flattened nodes, and Taffy layout subtrees across commits.
+  subtrees, flattened nodes, and retained layout subtrees across commits.
 
 ### Derived data and reactive regions
 
@@ -164,7 +154,7 @@ fn rows() -> El {
 
 ### Layout rules
 
-Rune uses Taffy 0.15 (Flexbox and CSS Grid) over `rune-taffy::LayoutStore`. Every element defaults
+Rune uses its zero-dependency, iterative SoA `rune-layout` engine (Flexbox, CSS Grid, and Block) over `rune_layout::LayoutStore`. Every element defaults
 to `display: flex`, `position: relative`, `flex-shrink: 0`, and `box-sizing: border-box` (`col()`
 is `column`; `row()`, `el()`, and `text()` are `row`). Borders paint inside the box with zero
 layout width unless `.border_layout()` is set.
@@ -179,6 +169,80 @@ layout width unless `.border_layout()` is set.
   key, flipping and clamping inside the window (or `.anchored_in(key)` boundary; `.anchored_fit`
   clamps both axes so long menus scroll). `.sticky_top`, `.sticky_bottom`, and `.sticky_left` pin
   headers during paint and hit testing without re-running layout.
+
+#### Layout differences from CSS
+
+- **Items do not shrink by default (`flex-shrink: 0`):** unlike browser Flexbox (`flex-shrink: 1`),
+  children overflow a narrow row or column unless you opt in with `.shrink()`, `.grow(..)`, or a
+  truncation helper (`.truncate()`, `.truncate_middle()`, `.truncate_head()`, `.truncate_fade()`).
+- **Content-hugging items need an explicit cap:** a `.self_start()` or `.w_fit()` chip inside a
+  column does not clamp to its parent automatically; add `.max_w_full()` (CSS `max-width: 100%`)
+  or `.max_h_full()` (CSS `max-height: 100%`) to keep it within the parent bounds.
+- **Text stays single-line until `.wrap()` is set**, and **borders consume `0 pt`** of layout
+  space unless `.border_layout()` is set.
+
+#### Centering & alignment traps
+
+Every flex container defaults to cross-axis `stretch` and main-axis `flex-start`. `items_center()`
+and `center_y()` are aliases for CSS `align-items: center`, so `center_y()` centers *horizontally*
+inside a `col()`.
+
+| Method | Axis (CSS) | In `row()` / `el()` | In `col()` |
+| --- | --- | --- | --- |
+| `.items_center()` / `.center_y()` | Cross (`align-items`) | Vertical | Horizontal |
+| `.justify_center()` | Main (`justify-content`) | Horizontal | Vertical |
+| `.center()` | Both axes | Both | Both |
+| `.self_center()` | Child cross (`align-self`) | Vertical | Horizontal |
+
+`El::align` and `El::align_y` only align text inside text nodes (`text()`, `rich()`,
+`text_input()`); calling them on a container has no effect on child elements.
+
+- **Alignment does not propagate through wrappers:** each container applies its own defaults
+  independently. Any intermediate wrapper that grows larger than its child (from default stretch,
+  `.h_full()` / `.w_full()`, or a taller sibling) re-anchors the child to `stretch` / `flex-start`
+  unless that wrapper sets its own alignment or the child calls `.self_center()`.
+
+```rust
+// 60 pt tab-underline strip — wrong: `row()` stretches `col()` to 60 pt; `items_center()`
+// centers only horizontally, leaving the stack pinned to the top edge (main-axis flex-start).
+row().h(60.0).child(col().items_center().gap(4.0).child(text("Files")).child(underline));
+// Right: center `col()`'s main axis too, or hug content height with `.h_fit().self_center()`
+// (or `.h_fit()` inside `row().h(60.0).items_center()`).
+row().h(60.0).child(col().items_center().justify_center().gap(4.0).child(text("Files")).child(underline));
+
+// Fixed-height slider in a padded capsule row — wrong: `el().px(2.0)` stretches to 38 pt
+// and top-pins `slider_16pt` (same trap if a wrapper inside `items_center()` sets `.h_full()`).
+row().h(38.0).child(el().px(2.0).child(slider_16pt));
+// Right: center inside the wrapper, or override the child's cross axis with `.self_center()`.
+row().h(38.0).child(row().px(2.0).items_center().child(slider_16pt));
+row().h(38.0).child(el().px(2.0).child(slider_16pt.self_center()));
+```
+
+- **Fluid-width slider knob:** for standard sliders, use
+  `rune_kit::Slider::new("volume", value).fill().on_change(|s: &mut S, v: f32, _done: bool| s.volume = v).build(k)` (`rune-kit`), which provides pointer
+  drag, keyboard stepping, and accessibility. For a custom fluid-width track whose knob follows the
+  laid-out width, split the track into three CSS Grid columns (`GridTrack::new(0.0, share)` is
+  `minmax(0, share fr)`, so the side tracks can collapse to `0 pt`), scaling `frac` (`0.0..=1.0`)
+  and `1.0 - frac` by `2.0` so CSS Grid distributes 100% of the travel width under `f32` rounding
+  (matching `crates/rune-kit-core/src/controls/slider.rs`):
+
+```rust
+use rune::{GridTrack, el};
+
+let lead_share = frac * 2.0;
+let trail_share = (1.0 - frac).max(0.0) * 2.0;
+let track_y = (hit_h - bar_h) * 0.5;
+let knob_y = (hit_h - knob_d) * 0.5;
+
+el().w_full().min_w(knob_d).h(hit_h).shrink()
+    .grid_columns(&[
+        GridTrack::new(0.0, lead_share),
+        GridTrack::fixed(knob_d),
+        GridTrack::new(0.0, trail_share),
+    ])
+    .child(el().grid_place(0, 3, 0, 1).h(bar_h).mt(track_y).radius(bar_h * 0.5).fill(track_color))
+    .child(el().grid_place(1, 1, 0, 1).size(knob_d, knob_d).mt(knob_y).radius(knob_d * 0.5).fill(knob_color))
+```
 
 ### Motion, rendering, and materials
 
@@ -217,6 +281,19 @@ clauses and reconversion), Wayland (`zwp_text_input_v3`), Android (`InputConnect
 (sliding-window `<textarea>`), plus platform spellchecking (`rune-spell`), cross-block
 `selectable(true)` text, and `positioned_text(&PositionedText)` for glyph-less selectable and
 accessible text layers over externally rendered pages (such as PDF bitmaps).
+
+`text_input(&state.body, style)` is multi-line by default, but multi-line layout does not imply
+newline insertion on Return: plain Return follows the submit or `default_button` path (while
+Shift+Return and Option+Return insert `\n`). Document and code editors should opt in with
+`.return_inserts_newline(true)` so plain Return inserts a newline and `⌘Return` / `Ctrl+Return`
+submits:
+
+```rust
+text_input(&state.body, type_::BODY)
+    .min_h(160.0)
+    .return_inserts_newline(true)
+    .on_edit(|s: &mut State| &mut s.body)
+```
 
 ### Key routing
 
@@ -279,8 +356,9 @@ consumes them:
 
 ## Accessibility
 
-Every window and overlay exposes its tree through [AccessKit](https://accesskit.dev) (macOS
-`NSAccessibility` / VoiceOver, Windows UI Automation / Narrator & NVDA, Linux AT-SPI / Orca) via
+Every window and overlay exposes its tree through Rune's owned `rune-a11y` bridges (macOS
+`NSAccessibility` / VoiceOver, Windows UI Automation / Narrator & NVDA, Linux AT-SPI2 / Orca,
+Android `AccessibilityNodeProvider` / TalkBack, and iOS `UIAccessibility`) via
 the default `accessibility` feature (`crates/rune/src/a11y/`), and browser builds maintain a
 semantic DOM mirror (`WEB.md`).
 
@@ -338,8 +416,10 @@ Run `scripts/app-audit <repo>` to scan an app for common startup and frame-budge
 ## Agent tooling
 
 Debug builds always include headless CLI flags; release builds opt in with
-`features = ["tooling"]`. Headless runs use the real renderer and layout engine on a deterministic
-virtual clock with no display server:
+`features = ["tooling"]`. The `--keys` and `--pointer` screencast overlays require
+`features = ["keys-overlay"]` (for example `--features keys-overlay`) in both debug and release
+builds. Headless runs use the real renderer and layout engine on a deterministic virtual clock
+with no display server:
 
 ```sh
 S=target/debug/settings
@@ -359,6 +439,43 @@ $S --window KEY --list-windows                 # select a secondary window or ov
 - **Playground (`App::playground`):** register component stories via `rune-register` and launch
   with `--playground` to browse stories across themes, scales, and reduced motion, or snapshot
   them headlessly by story ID.
+
+### Headless input scripts
+
+`--script FILE.json` replays a JSON array (or `{"events": [...]}`) of timestamped steps against
+the virtual clock.
+
+- **Focus before `type`:** A `"type"` step sends character key events to whichever element
+  currently has focus. Unlike pointer steps (`"tap"`, `"click"`, `"drag"`, `"wheel"`, `"scroll"`),
+  `"type"` does not focus or target an element named by a `"key"` field — a `"key"` field on
+  `"type"` is ignored as a typing target. Focus the editor first with `"tap"` or `"focus_key"`:
+
+  ```json
+  [
+    {"t": 0.10, "type": "tap", "key": "body-editor"},
+    {"t": 0.25, "type": "type", "text": "hello", "every": 0.02}
+  ]
+  ```
+
+  Use `{"t": 0.10, "focus_key": "body-editor"}` to move focus directly without a pointer click.
+
+- **Modifier flags (`cmd` versus `ctrl`):** `"key"`, `"key-up"`, and `"wheel"` steps accept
+  boolean modifier flags mapped through `mods_from_script`:
+
+  | Flag | Meaning | Use for |
+  | --- | --- | --- |
+  | `"cmd": true` | Cross-platform primary shortcut modifier (`Mods::cmd`, paired with `logo` / Command on macOS and iOS, and with `ctrl` / Control on Linux and Windows; dispatches `Key::Command` for single-byte ASCII `"name"` values) | Portable application shortcuts such as Save (`⌘S` / `Ctrl+S`) |
+  | `"ctrl": true` | Physical Control key only (`Mods::ctrl`; leaves `Mods::cmd` false — still matches `mod+...` via `Chord::matches` on Linux/Windows, but not `Mods::cmd` / `Key::Command` checks or `mod+...` on macOS/iOS) | Shortcuts that intentionally distinguish physical Control from the primary modifier (such as `Ctrl+Tab`) |
+  | `"shift": true` | Shift (`Mods::shift`) | Shifted chords and selection |
+  | `"alt": true` | Alt / Option (`Mods::alt`) | Alternate chords |
+  | `"logo": true` | Physical Super / Windows / Command key (`Mods::logo`; leaves `Mods::cmd` false) | Explicit Super / Win / Command bindings |
+
+  On Linux and Windows, use `"cmd": true` — not `"ctrl": true` — to exercise primary shortcuts
+  like Ctrl+S on the application command path:
+
+  ```json
+  {"t": 0.50, "type": "key", "name": "s", "cmd": true}
+  ```
 
 ### Recording clips
 

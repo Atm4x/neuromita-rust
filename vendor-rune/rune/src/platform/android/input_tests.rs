@@ -2,7 +2,7 @@
 //! and end-to-end `InputConnection` text editing through `Runtime` and `ImeSync`.
 
 use crate::edit::{Ime, TextEdit};
-use crate::runtime::HostRuntime;
+use crate::app::shared_runtime::HostRuntime;
 use crate::{
     Cx, El, Env, Key, KeyEvent, KeyPlatform, Keybind, MediaKey, Mods, PhysicalKeyCode, Runtime,
     TextStyle, col, el, row, text_input,
@@ -275,6 +275,7 @@ fn end_to_end_input_connection_flow_and_ime_sync_on_host() {
     let effects: Vec<_> = machine::step(
         &mut host,
         Event::FrameDone {
+            drew: true,
             animating: false,
             wake_after_secs: None,
             editor: snap.config,
@@ -378,6 +379,7 @@ fn end_to_end_input_connection_flow_and_ime_sync_on_host() {
     let effects: Vec<_> = machine::step(
         &mut host,
         Event::FrameDone {
+            drew: true,
             animating: false,
             wake_after_secs: None,
             editor: snap.config,

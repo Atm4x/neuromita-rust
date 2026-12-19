@@ -16,37 +16,95 @@ pub struct RgbaImageF32 {
     pub pixels: Vec<[f32; 4]>,
 }
 
+/// Maximum byte size allowed for a CPU [`RgbaImageF32`] buffer on the current target.
+fn max_rgba_budget_bytes() -> u64 {
+    let pixel_bytes = std::mem::size_of::<[f32; 4]>() as u64;
+    let max_dim = u64::from(crate::frame::MAX_FRAME_DIMENSION);
+    max_dim
+        .saturating_mul(max_dim)
+        .saturating_mul(pixel_bytes)
+        .min(isize::MAX as u64)
+}
+
+/// Validates that `width × height` RGBA `f32` pixels are non-zero, within
+/// [`crate::frame::MAX_FRAME_DIMENSION`], and fit within `isize::MAX` bytes.
+fn validate_rgba_dimensions(width: u32, height: u32) -> Result<usize, GradeError> {
+    if width == 0 || height == 0 {
+        return Err(GradeError::ZeroDimensions);
+    }
+    let pixel_bytes = std::mem::size_of::<[f32; 4]>();
+    let budget = max_rgba_budget_bytes();
+    let required = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(pixel_bytes as u64);
+    if width.max(height) > crate::frame::MAX_FRAME_DIMENSION {
+        return Err(GradeError::PoolBudgetExceeded { required, budget });
+    }
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(GradeError::PoolBudgetExceeded { required, budget })?;
+    let bytes = count
+        .checked_mul(pixel_bytes)
+        .ok_or(GradeError::PoolBudgetExceeded { required, budget })?;
+    if bytes > isize::MAX as usize {
+        return Err(GradeError::PoolBudgetExceeded { required, budget });
+    }
+    Ok(count)
+}
+
+/// Validates an [`RgbaImageF32`]'s dimensions and exact backing slice length.
+fn validate_rgba_image(img: &RgbaImageF32) -> Result<(), GradeError> {
+    let expected = validate_rgba_dimensions(img.width, img.height)?;
+    if img.pixels.len() != expected {
+        return Err(GradeError::DimensionMismatch {
+            expected: [img.width, img.height],
+            actual: [u32::try_from(img.pixels.len()).unwrap_or(u32::MAX), 1],
+        });
+    }
+    Ok(())
+}
+
+/// Replaces `NaN` with `0.0` and clamps extreme magnitudes (including `±Inf`) into `[-1e16, 1e16]`, leaving
+/// ordinary finite HDR samples unchanged while preventing `Inf - Inf = NaN`.
+#[inline]
+fn sanitize_sample_f32(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(-1e16, 1e16) }
+}
+
 impl RgbaImageF32 {
-    /// Creates an RGBA `f32` image after verifying non-zero dimensions and exact pixel count.
+    /// Creates an RGBA `f32` image after verifying non-zero, bounded dimensions and exact pixel count.
     pub fn new(width: u32, height: u32, pixels: Vec<[f32; 4]>) -> Result<Self, GradeError> {
-        if width == 0 || height == 0 {
-            return Err(GradeError::ZeroDimensions);
-        }
-        let expected = (width as usize).saturating_mul(height as usize);
-        if pixels.len() != expected {
-            return Err(GradeError::DimensionMismatch {
-                expected: [width, height],
-                actual: [pixels.len() as u32, 1],
-            });
-        }
-        Ok(Self { width, height, pixels })
+        let img = Self { width, height, pixels };
+        validate_rgba_image(&img)?;
+        Ok(img)
     }
 
     /// Creates a solid-color `width × height` image.
     pub fn solid(width: u32, height: u32, rgba: [f32; 4]) -> Result<Self, GradeError> {
-        if width == 0 || height == 0 {
-            return Err(GradeError::ZeroDimensions);
-        }
-        let len = (width as usize).saturating_mul(height as usize);
-        Ok(Self { width, height, pixels: vec![rgba; len] })
+        let len = validate_rgba_dimensions(width, height)?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(len).map_err(|_| GradeError::PoolBudgetExceeded {
+            required: (len as u64).saturating_mul(std::mem::size_of::<[f32; 4]>() as u64),
+            budget: max_rgba_budget_bytes(),
+        })?;
+        pixels.resize(len, rgba);
+        Ok(Self { width, height, pixels })
     }
 
-    /// Returns the pixel at `(x, y)`, clamping to image bounds.
+    /// Returns the pixel at `(x, y)`, clamping to image bounds and returning `[0.0; 4]` if the
+    /// dimensions are zero or the backing buffer does not cover the computed index.
     #[must_use]
     pub fn pixel(&self, x: u32, y: u32) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 {
+            return [0.0; 4];
+        }
         let cx = x.min(self.width - 1) as usize;
         let cy = y.min(self.height - 1) as usize;
-        self.pixels[cy * self.width as usize + cx]
+        let Some(idx) = cy.checked_mul(self.width as usize).and_then(|row| row.checked_add(cx))
+        else {
+            return [0.0; 4];
+        };
+        self.pixels.get(idx).copied().unwrap_or([0.0; 4])
     }
 }
 
@@ -56,6 +114,7 @@ pub fn eval_primary(rgb: [f32; 3], params: &PrimaryGrade) -> [f32; 3] {
     if params.is_identity() {
         return rgb;
     }
+    let rgb = rgb.map(sanitize_sample_f32);
     let exp_scale = sanitize_clamped(params.exposure, -16.0, 16.0, 0.0).exp2();
     let wb = params.white_balance_rgb();
     let lift = [
@@ -82,14 +141,21 @@ pub fn eval_primary(rgb: [f32; 3], params: &PrimaryGrade) -> [f32; 3] {
         rgb[1] * exp_scale * wb[1],
         rgb[2] * exp_scale * wb[2],
     ];
+    let max_f32 = f64::from(f32::MAX);
     for ch in 0..3 {
-        c[ch] = c[ch] * gain[ch] + lift[ch] * (1.0 - c[ch]);
-        c[ch] = safe_pow_signed(c[ch], inv_gamma[ch]);
+        let x = f64::from(c[ch]);
+        let lg = (x * f64::from(gain[ch]) + f64::from(lift[ch]) * (1.0 - x))
+            .clamp(-max_f32, max_f32) as f32;
+        c[ch] = safe_pow_signed(lg, inv_gamma[ch]);
     }
+    c = c.map(sanitize_sample_f32);
     if (contrast - 1.0).abs() > 1e-6 {
+        let pivot = f64::from(pivot);
+        let contrast = f64::from(contrast);
         for v in &mut c {
-            *v = (*v - pivot) * contrast + pivot;
+            *v = ((f64::from(*v) - pivot) * contrast + pivot).clamp(-max_f32, max_f32) as f32;
         }
+        c = c.map(sanitize_sample_f32);
     }
     if (sat - 1.0).abs() > 1e-6 {
         let luma = dot3(c, LUMA_W);
@@ -97,7 +163,7 @@ pub fn eval_primary(rgb: [f32; 3], params: &PrimaryGrade) -> [f32; 3] {
             *v = luma + (*v - luma) * sat;
         }
     }
-    c
+    c.map(sanitize_sample_f32)
 }
 
 /// Evaluates [`AscCdl`] on one RGB triple, matching `pass_single.wgsl::fs_cdl`.
@@ -106,6 +172,7 @@ pub fn eval_cdl(rgb: [f32; 3], params: &AscCdl) -> [f32; 3] {
     if params.is_identity() {
         return rgb;
     }
+    let rgb = rgb.map(sanitize_sample_f32);
     let slope = [
         sanitize_finite(params.slope[0], 1.0).max(0.0),
         sanitize_finite(params.slope[1], 1.0).max(0.0),
@@ -124,17 +191,20 @@ pub fn eval_cdl(rgb: [f32; 3], params: &AscCdl) -> [f32; 3] {
     let sat = sanitize_finite(params.saturation, 1.0).max(0.0);
 
     let mut c = [0.0f32; 3];
+    let max_f32 = f64::from(f32::MAX);
     for ch in 0..3 {
-        let v = (rgb[ch] * slope[ch] + offset[ch]).max(0.0);
+        let v = (f64::from(rgb[ch]) * f64::from(slope[ch]) + f64::from(offset[ch]))
+            .clamp(0.0, max_f32) as f32;
         c[ch] = safe_pow_pos(v, power[ch]);
     }
+    c = c.map(sanitize_sample_f32);
     if (sat - 1.0).abs() > 1e-6 {
         let luma = dot3(c, LUMA_W);
         for v in &mut c {
             *v = luma + (*v - luma) * sat;
         }
     }
-    c
+    c.map(sanitize_sample_f32)
 }
 
 /// Evaluates [`LutStage`] on one RGB triple, matching `pass_lut.wgsl`.
@@ -143,13 +213,10 @@ pub fn eval_lut(rgb: [f32; 3], stage: &LutStage) -> [f32; 3] {
     if stage.is_identity() {
         return rgb;
     }
+    let rgb = rgb.map(sanitize_sample_f32);
     let intensity = sanitize_clamped(stage.intensity, 0.0, 1.0, 1.0);
     let graded = stage.lut.sample(rgb, stage.interpolation);
-    [
-        rgb[0] + (graded[0] - rgb[0]) * intensity,
-        rgb[1] + (graded[1] - rgb[1]) * intensity,
-        rgb[2] + (graded[2] - rgb[2]) * intensity,
-    ]
+    mix3(rgb, graded, intensity).map(sanitize_sample_f32)
 }
 
 /// Evaluates deterministic [`FilmGrain`] at integer pixel `(px, py)`, bit-matching
@@ -159,6 +226,7 @@ pub fn eval_grain_pixel(rgb: [f32; 3], px: u32, py: u32, params: &FilmGrain) -> 
     if params.is_identity() {
         return rgb;
     }
+    let rgb = rgb.map(sanitize_sample_f32);
     let amount = sanitize_clamped(params.amount, 0.0, 1.0, 0.0);
     let inv_cell = 1.0 / sanitize_clamped(params.size, 0.5, 8.0, 1.0);
     let roughness = sanitize_clamped(params.roughness, 0.0, 1.0, 0.5);
@@ -185,6 +253,7 @@ pub fn eval_grain_pixel(rgb: [f32; 3], px: u32, py: u32, params: &FilmGrain) -> 
         rgb[1] + noise[1] * strength,
         rgb[2] + noise[2] * strength,
     ]
+    .map(sanitize_sample_f32)
 }
 
 /// Evaluates separable 2-pass Gaussian [`PreviewBlur`], matching `pass_single.wgsl::fs_blur`.
@@ -220,10 +289,15 @@ pub fn eval_blur_separable(src: &RgbaImageF32, params: &PreviewBlur) -> RgbaImag
 
     // Horizontal pass: accumulate taps `-radius..=radius` across contiguous row sub-slices.
     let mut horiz = vec![[0.0f32; 4]; total];
+    let mut clean_row = vec![[0.0f32; 4]; w];
     for (src_row, dst_row) in src.pixels[..total]
         .chunks_exact(w)
         .zip(horiz.chunks_exact_mut(w))
     {
+        for (dst, &p) in clean_row.iter_mut().zip(src_row) {
+            *dst = p.map(sanitize_sample_f32);
+        }
+        let src_row = clean_row.as_slice();
         let first = src_row[0];
         let last = src_row[w - 1];
         for (tap_idx, &weight) in weights.iter().enumerate() {
@@ -304,10 +378,10 @@ pub fn eval_blur_separable(src: &RgbaImageF32, params: &PreviewBlur) -> RgbaImag
             }
         }
         for acc in out_row.iter_mut() {
-            acc[0] *= inv;
-            acc[1] *= inv;
-            acc[2] *= inv;
-            acc[3] *= inv;
+            for ch in acc.iter_mut() {
+                let v = *ch * inv;
+                *ch = if v.is_finite() { v } else { sanitize_sample_f32(v) };
+            }
         }
     }
 
@@ -322,6 +396,9 @@ pub fn eval_wipe_pixel(
     uv: [f32; 2],
     params: &WipeComposite,
 ) -> [f32; 4] {
+    let primary = primary.map(sanitize_sample_f32);
+    let secondary = secondary.map(sanitize_sample_f32);
+    let uv = uv.map(sanitize_sample_f32);
     let (a, b) = if params.swap_ab { (secondary, primary) } else { (primary, secondary) };
     let position = sanitize_clamped(params.position, 0.0, 1.0, 0.5);
     let feather = sanitize_clamped(params.feather, 0.0, 0.5, 0.0);
@@ -341,8 +418,8 @@ pub fn eval_wipe_pixel(
                 WipeMode::Vertical => uv[0] - position,
                 WipeMode::Horizontal => uv[1] - position,
                 WipeMode::Diagonal { angle_rad } => {
-                    let ang = sanitize_finite(angle_rad, 0.0);
-                    (uv[0] - position) * ang.cos() + (uv[1] - 0.5) * ang.sin()
+                    let (sin, cos) = sanitize_finite(angle_rad, 0.0).sin_cos();
+                    (uv[0] - position) * cos + (uv[1] - 0.5) * sin
                 }
                 WipeMode::Blend | WipeMode::Difference => 0.0,
             };
@@ -370,6 +447,7 @@ pub fn eval_wipe_pixel(
             out
         }
     }
+    .map(sanitize_sample_f32)
 }
 
 /// Evaluates an ordered [`GradeChain`] on CPU in `f32` precision, bypassing all identity stages.
@@ -378,10 +456,12 @@ pub fn evaluate_chain(
     secondary: Option<&RgbaImageF32>,
     chain: &GradeChain,
 ) -> Result<RgbaImageF32, GradeError> {
+    validate_rgba_image(primary)?;
     if chain.uses_secondary() {
         let Some(sec) = secondary else {
             return Err(GradeError::MissingSecondaryInput);
         };
+        validate_rgba_image(sec)?;
         if sec.width != primary.width || sec.height != primary.height {
             return Err(GradeError::DimensionMismatch {
                 expected: [primary.width, primary.height],
@@ -399,19 +479,19 @@ pub fn evaluate_chain(
             GradeStage::Primary(p) => {
                 for px in &mut cur.pixels {
                     let rgb = eval_primary([px[0], px[1], px[2]], p);
-                    *px = [rgb[0], rgb[1], rgb[2], px[3]];
+                    *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
                 }
             }
             GradeStage::Cdl(cdl) => {
                 for px in &mut cur.pixels {
                     let rgb = eval_cdl([px[0], px[1], px[2]], cdl);
-                    *px = [rgb[0], rgb[1], rgb[2], px[3]];
+                    *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
                 }
             }
             GradeStage::Lut3d(lut) => {
                 for px in &mut cur.pixels {
                     let rgb = eval_lut([px[0], px[1], px[2]], lut);
-                    *px = [rgb[0], rgb[1], rgb[2], px[3]];
+                    *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
                 }
             }
             GradeStage::Grain(grain) => {
@@ -421,7 +501,7 @@ pub fn evaluate_chain(
                         let y = y as u32;
                         for (x, px) in row.iter_mut().enumerate() {
                             let rgb = eval_grain_pixel([px[0], px[1], px[2]], x as u32, y, grain);
-                            *px = [rgb[0], rgb[1], rgb[2], px[3]];
+                            *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
                         }
                     }
                 }
@@ -504,7 +584,28 @@ fn grain_sample(cx: u32, cy: u32, seed: u32, channel: u32) -> f32 {
 }
 
 #[inline]
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[inline]
 fn mix4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
     [
         a[0] + (b[0] - a[0]) * t,
         a[1] + (b[1] - a[1]) * t,
@@ -607,6 +708,16 @@ mod tests {
                         "mismatch at w={w} h={h} c={c}"
                     );
                 }
+            }
+        }
+
+        let boundary = RgbaImageF32::solid(3, 3, [1e16, -1e16, 0.5, 1e16]).unwrap();
+        let blur = PreviewBlur::new(2.0);
+        let actual = eval_blur_separable(&boundary, &blur);
+        let expected = eval_blur_naive_ref(&boundary, &blur);
+        for (a, e) in actual.pixels.iter().zip(&expected.pixels) {
+            for c in 0..4 {
+                assert_eq!(a[c].to_bits(), e[c].to_bits(), "boundary mismatch c={c}");
             }
         }
     }

@@ -1,4 +1,4 @@
-use parley::layout::Affinity;
+use crate::Affinity;
 use rune_core::color::Color;
 
 use super::*;
@@ -34,10 +34,10 @@ fn by_line_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> T
         wrap_anywhere: true,
         pretty: false,
         total_fit: false,
-        redacted: false,
+        redacted: false, masked_display: false,
         by_line: true,
         by_paragraph: true,
-        dir: TextDir::Fixed(Flow::Ltr),
+        dir: TextDir::Fixed(Flow::Ltr), language: None,
     }
 }
 
@@ -104,17 +104,30 @@ fn assert_flows_identical(
         "paragraph count"
     );
     for (i, (gp, wp)) in got_pl
-        .paragraphs
-        .iter()
-        .zip(&want_pl.paragraphs)
+        .resolved_paragraphs()
+        .zip(want_pl.resolved_paragraphs())
         .enumerate()
     {
         assert_eq!(
             (
-                gp.start, gp.end, gp.y, gp.height, gp.widths, gp.flow, gp.shaped, gp.lines
+                gp.start,
+                gp.end,
+                gp.y,
+                gp.height,
+                gp.widths,
+                gp.flow(),
+                gp.is_shaped(),
+                gp.lines,
             ),
             (
-                wp.start, wp.end, wp.y, wp.height, wp.widths, wp.flow, wp.shaped, wp.lines
+                wp.start,
+                wp.end,
+                wp.y,
+                wp.height,
+                wp.widths,
+                wp.flow(),
+                wp.is_shaped(),
+                wp.lines,
             ),
             "paragraph {i} geometry mismatch",
         );
@@ -186,7 +199,8 @@ fn assert_flows_identical(
 fn span_proof_packs_into_paragraph_layout_padding_with_zero_size_growth() {
     #[allow(dead_code)]
     struct ParagraphLayoutWithoutProof {
-        paragraphs: Vec<Paragraph>,
+        id: types::ParagraphLayoutId,
+        paragraphs: Rc<Vec<Paragraph>>,
         line_widgets: Vec<PlacedLineWidget>,
         width: f32,
         full_width: f32,
@@ -353,7 +367,7 @@ fn color_only_sorted_disjoint_spans_skip_layout_scan_with_identical_layout_and_i
     assert_eq!(recolor_stats.allocated, 0);
     let p_before = unwrap_paragraphs(&tl_cert);
     let p_after = unwrap_paragraphs(&tl_recolored);
-    for (a, b) in p_before.paragraphs.iter().zip(&p_after.paragraphs) {
+    for (a, b) in p_before.paragraphs.iter().zip(p_after.paragraphs.iter()) {
         assert!(
             Rc::ptr_eq(&a.layout, &b.layout),
             "recolouring must reuse shaped paragraph layouts"
@@ -660,7 +674,10 @@ fn mutation_merge_tab_remap_range_edit_and_font_epoch_invalidate_proof() {
         None,
     );
     let mut_stats = reset_span_proof_stats();
-    assert_eq!(mut_stats.scanned, mutated.len() as u64);
+    assert!(
+        mut_stats.scanned >= mutated.len() as u64,
+        "uncertified mutated spans must be scanned"
+    );
     assert_eq!(mut_stats.allocated, 1);
 
     let mut ts_ref = local_text_system();

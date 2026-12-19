@@ -8,9 +8,12 @@
 //! thread and a duplicate second link. On macOS 12–13 or views without an `NSView`, `CVDisplayLink`
 //! remains the runtime fallback.
 //!
-//! When a visible window settles idle after presenting, the link coasts briefly (`LinkState::Coasting`,
-//! ~150 ms) without waking the main thread, drawing, or presenting, so trackpad wheel deltas and
-//! steady `NativeSurface` pushes resume without cold start stalls. Low Power Mode caps frame pacing
+//! When a visible window settles idle after presenting, macOS 14+ `CADisplayLink` pauses
+//! immediately (`setPaused(true)`) with zero main-thread coasting wakeups and drops any ProMotion
+//! vote at once, while macOS 12–13 `CVDisplayLink` coasts briefly (`LinkState::Coasting`, ~150 ms)
+//! on its background thread without waking the main thread (and still drops ProMotion immediately,
+//! voting only in `LinkState::Active`) so trackpad wheel deltas and steady `NativeSurface` pushes
+//! resume without CoreVideo thread-restart stalls. Low Power Mode caps frame pacing
 //! at 60 Hz across both built-in ProMotion panels and high-refresh external displays; thermal
 //! pressure (`NSProcessInfo.thermalState`) steps pacing down automatically and active links re-poll
 //! both once a second.
@@ -18,36 +21,52 @@
 mod backend;
 mod callback;
 mod slots;
+mod stats;
 #[cfg(test)]
 mod tests;
 mod timing;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use winit::platform::macos::MonitorHandleExtMacOS;
 use winit::window::Window;
 
-use self::backend::{
-    NativeBackend, create_backend, host_clock_frequency, power_state, resolve_tick,
-};
+use self::backend::{NativeBackend, create_backend, host_clock_frequency, power_state};
 use self::callback::{Callback, INITIAL_PERIOD_NS};
+pub(crate) use self::stats::DisplayLinkStats;
 use self::timing::millihertz_period_ns;
 pub(crate) use super::display_link_machine::Opportunity;
 use super::display_link_machine::{
-    DisplayLinkCore, LinkEffect, pacing_of, power_poll_due, tick_is_fresh_for_scroll,
+    ClaimRollback, DisplayLinkCore, LinkEffect, PromotionWatchdog, PromotionWatchdogEvent,
+    pacing_of, step_promotion_watchdog,
 };
 use super::macos::display_link_recovery::{
     AttachmentEffect, AttachmentEvent, AttachmentState, DisplayWakeObserver, WakeSignal, retry_due,
     step_attachment,
 };
 use super::promotion::{
-    compute_promotion_range, effective_refresh_hz, hz_period_ns, screen_max_refresh_hz,
+    FrameRateRange, ProMotionWatchdog, compute_promotion_range, effective_refresh_hz, hz_period_ns,
+    is_sub_60_cap, screen_max_refresh_hz,
 };
 use crate::time::Instant;
 
+static NEXT_DISPLAY_LINK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Saved pre-claim state so an unchanged quiet `DisplayTick` can release its vsync slot without
+/// advancing `last_target`, shifting `CADisplayLink` phase, losing the tick/interval, or dropping
+/// the prior frame's CPU measurement.
+pub(super) struct LastClaim {
+    pub(super) rollback: ClaimRollback,
+    pub(super) consumed: Option<(u64, u64)>,
+    pub(super) claimed_interval: Option<Duration>,
+    pub(super) ca_phase_shift: bool,
+    pub(super) consumed_cpu_work: Option<Duration>,
+}
+
 pub(crate) struct DisplayLink {
+    id: u64,
     observers: Option<DisplayWakeObserver>,
     backend: Option<NativeBackend>,
     // Stable heap allocation; `CVDisplayLink` is always stopped, callback-detached, and dropped
@@ -59,6 +78,24 @@ pub(crate) struct DisplayLink {
     display: Option<u32>,
     screen_max_hz: Option<f64>,
     last_power_check: Option<Instant>,
+    /// Saved rollback for the most recent `next_frame_with_retry` claim so an unchanged quiet
+    /// `DisplayTick` can release the vsync slot without advancing `last_target` or losing the tick
+    /// or its delivered interval.
+    last_claim: Option<LastClaim>,
+    /// True only once the host explicitly configures/updates window focus (`with_focused` or
+    /// `set_focused`), keeping unfocused non-activating overlays out of watchdog rebuilds.
+    focus_tracked: bool,
+    watchdog: PromotionWatchdog,
+    watchdog_origin: Instant,
+    /// Previous `(callback_seq, target_or_fired_secs)` sample used to measure actual inter-callback
+    /// cadence; cleared on pause, stop, detach, and rebuild so resume gaps are never counted.
+    prev_watchdog_tick: Option<(u64, f64)>,
+    stats: DisplayLinkStats,
+    cadence_watchdog: ProMotionWatchdog,
+    last_cpu_work: Option<Duration>,
+    ca_phase_shift: bool,
+    pub(super) last_tick_interval: Option<Duration>,
+    pub(super) unclaimed_tick_interval: Option<(u64, Duration)>,
 }
 
 static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -123,21 +160,44 @@ impl DisplayLink {
         self.core.set_period(Duration::from_nanos(ns));
     }
 
-    fn sync_promotion(&mut self, now: Instant) {
-        let running = self.core.hardware_running();
-        let desired = running
+    fn desired_promotion_range(&self, active: bool, now: Instant) -> Option<FrameRateRange> {
+        active
             .then(|| {
-                let hz = effective_refresh_hz(
-                    self.core.hw_period(),
-                    self.core.cap_period_at(now),
-                    self.screen_max_hz,
-                );
-                compute_promotion_range(hz, true)
+                let cap_period = self.core.cap_period_at(now);
+                let hz =
+                    effective_refresh_hz(self.core.hw_period(), cap_period, self.screen_max_hz);
+                compute_promotion_range(hz, true, is_sub_60_cap(cap_period))
             })
-            .flatten();
+            .flatten()
+    }
+
+    fn sync_promotion(&mut self, now: Instant) -> Option<FrameRateRange> {
+        // Vote ProMotion and hardware sub-60 Hz `CAFrameRateRange`s strictly in `LinkState::Active`
+        // (never `Coasting` or `Stopped`) so ProMotion drops immediately when motion settles.
+        let active = self.core.paced();
+        let desired = self.desired_promotion_range(active, now);
         if let Some(backend) = &mut self.backend {
-            backend.sync_promotion(running, desired);
+            backend.sync_promotion(active, desired);
         }
+        desired
+    }
+
+    fn reassert_promotion(&mut self, now: Instant) {
+        let active = self.core.paced();
+        let desired = self.desired_promotion_range(active, now);
+        if let Some(backend) = &mut self.backend {
+            backend.reassert_promotion(active, desired);
+        }
+    }
+
+    pub(super) fn reset_watchdog(&mut self) {
+        let _ = step_promotion_watchdog(&mut self.watchdog, PromotionWatchdogEvent::Reset);
+        self.cadence_watchdog.reset();
+    }
+
+    pub(super) fn watchdog_now_ns(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.watchdog_origin).as_nanos())
+            .unwrap_or(u64::MAX)
     }
 
     /// Whether a non-zero CoreVideo status broke this handle and its `Option<DisplayLink>` slot
@@ -160,8 +220,9 @@ impl DisplayLink {
             }
         };
         let wake_signal = Arc::new(WakeSignal::default());
-        let observers = DisplayWakeObserver::new(Arc::clone(&wake_signal), observer_wake);
+        let observers = DisplayWakeObserver::new(window, Arc::clone(&wake_signal), observer_wake);
         let mut pacing = Self {
+            id: NEXT_DISPLAY_LINK_ID.fetch_add(1, Ordering::Relaxed),
             observers,
             backend: Some(backend),
             callback,
@@ -171,6 +232,17 @@ impl DisplayLink {
             display: None,
             screen_max_hz: None,
             last_power_check: None,
+            last_claim: None,
+            focus_tracked: false,
+            watchdog: PromotionWatchdog::Idle,
+            watchdog_origin: crate::time::now(),
+            prev_watchdog_tick: None,
+            stats: DisplayLinkStats::default(),
+            cadence_watchdog: ProMotionWatchdog::new(),
+            last_cpu_work: None,
+            ca_phase_shift: false,
+            last_tick_interval: None,
+            unclaimed_tick_interval: None,
         };
         pacing.apply_display(window);
         Some(pacing)
@@ -199,10 +271,19 @@ impl DisplayLink {
             backend.detach();
         }
         self.callback.reset();
+        self.prev_watchdog_tick = None;
+        self.unclaimed_tick_interval = None;
         self.wake_signal.set_hw_running(false);
     }
 
     fn reset_core_for_rebuild(&mut self) {
+        self.last_claim = None;
+        self.prev_watchdog_tick = None;
+        self.last_cpu_work = None;
+        self.ca_phase_shift = false;
+        self.last_tick_interval = None;
+        self.unclaimed_tick_interval = None;
+        self.cadence_watchdog.reset_streak();
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
                 self.stop_backend();
@@ -212,6 +293,9 @@ impl DisplayLink {
     }
 
     fn record_attachment_failure(&mut self, what: &str, status: i32) {
+        self.last_claim = None;
+        self.last_tick_interval = None;
+        self.unclaimed_tick_interval = None;
         let now = crate::time::now();
         for effect in step_attachment(&mut self.attachment, AttachmentEvent::Failed { status }) {
             match effect {
@@ -242,6 +326,17 @@ impl DisplayLink {
     /// Unconditionally stops/detaches or invalidates the current display link and recreates it for
     /// `window` — even when `CGDirectDisplayID` and `NSView*` stay unchanged after sleep/wake.
     fn rebuild(&mut self, window: &Window) -> bool {
+        self.rebuild_inner(window, true)
+    }
+
+    /// Rebuilds the native display link, optionally resetting the ProMotion cadence watchdog
+    /// (`true` for external wake/display/occlusion/view rebuilds, `false` for watchdog-initiated
+    /// rebuilds so cooldown and per-display rebuild budgets are preserved).
+    pub(super) fn rebuild_inner(&mut self, window: &Window, reset_watchdog: bool) -> bool {
+        if reset_watchdog {
+            self.reset_watchdog();
+        }
+        self.prev_watchdog_tick = None;
         let _ = self.wake_signal.take_stale();
         let was_active = self.core.paced();
         let mut create_restart = None;
@@ -312,7 +407,8 @@ impl DisplayLink {
         self.screen_max_hz = screen_max_refresh_hz(window);
         let monitor = window.current_monitor();
         let display = monitor.as_ref().map(|m| m.native_id());
-        let changed = display != self.display;
+        let previous_display = self.display;
+        let changed = display != previous_display;
         let hardware_running = self.core.hardware_running();
         let nominal = self
             .backend
@@ -321,6 +417,9 @@ impl DisplayLink {
         if changed {
             self.display = display;
             self.core.reset_display_drain();
+            if previous_display.is_some() {
+                self.reset_watchdog();
+            }
         }
         if (changed || !self.core.hardware_running())
             && let Some(ns) = nominal
@@ -346,115 +445,6 @@ impl DisplayLink {
         self.sync_promotion(now);
     }
 
-    /// Starts or resumes the link into `Active`; false if Core Video refused `CVDisplayLinkStart`
-    /// or this handle is already broken/detached.
-    pub(crate) fn start(&mut self) -> bool {
-        if !self.attachment.is_attached() {
-            return false;
-        }
-        self.sync_period();
-        for effect in self.core.start() {
-            match effect {
-                LinkEffect::StartLink => match self.backend.as_ref().map(NativeBackend::is_ca) {
-                    Some(true) => {
-                        self.callback.arm_active();
-                        // Refresh power/thermal and sync CAFrameRateRange BEFORE unpausing.
-                        self.refresh_power_state(crate::time::now());
-                        if let Some(backend) = &mut self.backend {
-                            backend.unpause_ca();
-                        }
-                        self.wake_signal.set_hw_running(true);
-                    }
-                    Some(false) => {
-                        self.callback.arm_active();
-                        let status = self
-                            .backend
-                            .as_ref()
-                            .and_then(NativeBackend::start_cv)
-                            .unwrap_or(-1);
-                        if status != 0 {
-                            self.record_attachment_failure("start", status);
-                            return false;
-                        }
-                        self.wake_signal.set_hw_running(true);
-                        self.refresh_power_state(crate::time::now());
-                    }
-                    None => {
-                        self.record_attachment_failure("start", -1);
-                        return false;
-                    }
-                },
-                LinkEffect::ResumeActive => {
-                    self.callback.arm_active();
-                    self.sync_promotion(crate::time::now());
-                }
-                LinkEffect::ArmCoast { .. } | LinkEffect::StopLink | LinkEffect::WakeToStop => {}
-            }
-        }
-        true
-    }
-
-    /// Arms one-shot urgent admission so the next frame may bypass `Opportunity::Wait` once.
-    /// Duplicate calls before the next frame coalesce into a single admission.
-    pub(crate) fn admit_once(&mut self) {
-        self.core.admit_once();
-    }
-
-    /// Consumes any pending one-shot urgent admission when a frame draws without `next_frame`.
-    pub(crate) fn consume_urgent(&mut self) {
-        let _ = self.core.take_urgent();
-    }
-
-    /// Whether a one-shot urgent admission is currently armed.
-    pub(crate) fn is_urgent(&self) -> bool {
-        self.core.is_urgent()
-    }
-
-    /// Claims one display opportunity: a tick and its target presentation time, or at once
-    /// when the surface has rested (`rested`) or one-shot urgent admission bypassed `Wait`.
-    /// Consume before rendering so a tick arriving during rendering can queue the next opportunity.
-    fn next_frame_with_retry(
-        &mut self,
-        slot_retry: Option<(Option<Instant>, bool)>,
-    ) -> Opportunity {
-        let was_coasting = !self.core.paced();
-        if !self.start() {
-            let _ = self.core.take_urgent();
-            return Opportunity::Now;
-        }
-        let (raw_target, raw_fired) = self.callback.take_target();
-        let now = crate::time::now();
-        if power_poll_due(self.last_power_check, now) {
-            self.refresh_power_state(now);
-        }
-        self.sync_period();
-        let precise_scroll = self.core.is_precise_scrolling(now);
-        let hw_period = self.core.hw_period();
-        let (tick, stale_tick) = resolve_tick(
-            self.backend.as_ref(),
-            now,
-            raw_target,
-            raw_fired,
-            self.callback.host_frequency,
-            |age| tick_is_fresh_for_scroll(age, hw_period, was_coasting, precise_scroll),
-        );
-        let (opportunity, skip) = match slot_retry {
-            Some((retry_target, retry_urgent)) => {
-                self.core
-                    .claim_slot_retry(tick, stale_tick, now, retry_target, retry_urgent)
-            }
-            None => self.core.claim_with_skip(tick, stale_tick, now),
-        };
-        #[cfg(feature = "frame-profile")]
-        if let Some(reason) = skip {
-            crate::frame::live_log::pacing_skip(reason);
-        }
-        #[cfg(not(feature = "frame-profile"))]
-        let _ = skip;
-        self.sync_promotion(now);
-        opportunity
-    }
-
     /// Whether a frame that may draw nothing (a timer's, on a resting surface) can decide that
     /// before starting or resuming the link: it's not actively pacing, and `next_frame` would
     /// answer `Now` whenever asked from here on.
@@ -478,13 +468,24 @@ impl DisplayLink {
     }
 
     pub(crate) fn with_focused(mut self, focused: bool) -> Self {
+        self.focus_tracked = true;
         self.core.set_focused(focused);
         self
     }
 
     pub(crate) fn set_focused(&mut self, focused: bool) {
+        let was_focused = self.focus_tracked && self.core.focused();
+        self.focus_tracked = true;
         self.core.set_focused(focused);
-        self.sync_promotion(crate::time::now());
+        let now = crate::time::now();
+        if focused {
+            if !was_focused {
+                self.reset_watchdog();
+            }
+            self.reassert_promotion(now);
+        } else {
+            self.sync_promotion(now);
+        }
     }
 
     pub(crate) fn note_input(&mut self, at: Instant) {
@@ -497,8 +498,16 @@ impl DisplayLink {
     }
 
     pub(crate) fn presented(&mut self, at: Instant) {
+        self.last_claim = None;
         self.core.presented(at);
         self.sync_promotion(at);
+    }
+
+    /// Records the most recent non-transactional frame's post-acquire CPU work so
+    /// `ProMotionWatchdog` retains CPU-budget evidence even after `Opportunity::Now` or
+    /// `Opportunity::UrgentNow` submissions that do not enter FIFO drain tracking.
+    pub(crate) fn note_cpu_work(&mut self, cpu_work: Duration) {
+        self.last_cpu_work = Some(cpu_work);
     }
 
     pub(crate) fn note_submitted(
@@ -507,8 +516,11 @@ impl DisplayLink {
         target: Instant,
         cpu_work: Duration,
     ) {
+        self.last_cpu_work = Some(cpu_work);
+        let tick_interval = self.last_tick_interval.take();
         self.sync_period();
-        self.core.note_submitted(drawable_seq, target, cpu_work);
+        self.core
+            .note_submitted_with_interval(drawable_seq, target, cpu_work, tick_interval);
     }
 
     pub(crate) fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) {
@@ -517,53 +529,60 @@ impl DisplayLink {
     }
 
     pub(crate) fn note_transactional_frame(&mut self) {
+        self.last_cpu_work = None;
+        self.last_tick_interval = None;
+        self.cadence_watchdog.reset_streak();
         self.core.note_transactional_frame();
+        self.stats.record_transactional();
     }
 
     pub(crate) fn reset_drain(&mut self) {
         self.core.reset_drain();
     }
 
-    /// Keeps an active link coasting briefly (~150 ms) with zero draws and zero presents after
-    /// a visible window settles idle. A stopped link stays stopped.
-    pub(crate) fn coast(&mut self) {
-        self.sync_period();
-        for effect in self.core.coast() {
-            if let LinkEffect::ArmCoast { ticks_left } = effect {
-                self.callback.arm_coast(ticks_left);
-            }
-        }
-        self.sync_promotion(crate::time::now());
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
-    /// Stops a coasting link once its keep-alive tick budget hits zero (zero redraws).
-    pub(crate) fn stop_expired(&mut self) -> bool {
-        let expired = self.callback.coast_expired();
-        let mut stopped = false;
-        for effect in self.core.stop_if_expired(expired) {
-            if effect == LinkEffect::StopLink {
-                self.stop_backend();
-                self.wake_signal.set_hw_running(false);
-                self.callback.reset();
-                stopped = true;
-            }
-        }
-        stopped
+    #[inline]
+    pub(crate) fn stats(&self) -> DisplayLinkStats {
+        let mut stats = self.stats;
+        stats.drain = self.core.drain_diagnostics();
+        stats
     }
 
-    /// Hard-stops the link immediately (occlusion, hide, minimize, backoff, zero resize,
-    /// prewarm, device loss, or drop).
-    pub(crate) fn stop(&mut self) {
-        for effect in self.core.stop() {
-            if effect == LinkEffect::StopLink {
-                self.stop_backend();
-            }
-        }
-        self.wake_signal.set_hw_running(false);
-        self.callback.reset();
-        if let Some(backend) = &mut self.backend {
-            backend.clear_cv_promotion();
-        }
+    #[inline]
+    pub(crate) fn last_pacing_code(&self) -> crate::frame::stage::FramePacingCode {
+        self.stats.last_pacing_code
+    }
+
+    #[inline]
+    pub(crate) fn drain_gate_skips(
+        &mut self,
+        emit: impl FnMut(crate::frame::stage::FramePacingCode),
+    ) {
+        self.stats.drain_gate_skips(emit);
+    }
+
+    #[inline]
+    pub(crate) fn hw_period(&self) -> Duration {
+        self.synced_core().hw_period()
+    }
+
+    #[inline]
+    pub(crate) fn effective_period_at(&self, now: Instant) -> Duration {
+        self.synced_core().frame_period_at(now)
+    }
+
+    /// Exports this display link's monotonic pacing counters as a `PacingFastPathSnapshot`
+    /// with zero heap allocations.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn pacing_snapshot(&self, now: Instant) -> crate::frame::stage::PacingFastPathSnapshot {
+        let core = self.synced_core();
+        self.stats()
+            .to_snapshot(self.id, core.hw_period(), core.frame_period_at(now))
     }
 }
 

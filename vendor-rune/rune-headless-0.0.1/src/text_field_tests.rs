@@ -1,16 +1,16 @@
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{AutoComplete, Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, col, text};
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -721,4 +721,246 @@ fn text_field_on_edit_opt_edits_some_and_drops_none() {
     rt.frame(0.0);
     assert_eq!(rt.state.fallback.text, "snap");
     assert!(!rt.state.fallback.focused);
+}
+
+#[test]
+fn text_field_and_edit_acts_forward_multi_caret_click_and_default_off() {
+    struct State {
+        default_off: TextEdit,
+        primary: TextEdit,
+        alt_acts: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut acts = EditActs::new();
+        acts.edit(|s: &mut State| &mut s.alt_acts);
+        acts.multi_caret_click(rune::MultiCaretClick::Alt);
+        col()
+            .size(320.0, 140.0)
+            .gap(6.0)
+            .child(
+                TextField::input(&s.default_off, style())
+                    .key("off")
+                    .on_edit(|s: &mut State| &mut s.default_off)
+                    .build()
+                    .size(280.0, 32.0),
+            )
+            .child(
+                TextField::input(&s.primary, style())
+                    .key("primary")
+                    .multi_caret_click(true)
+                    .on_edit(|s: &mut State| &mut s.primary)
+                    .build()
+                    .size(280.0, 32.0),
+            )
+            .child(
+                TextField::input(&s.alt_acts, style())
+                    .key("alt")
+                    .with_edits(acts)
+                    .build()
+                    .size(280.0, 32.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            default_off: TextEdit::new("alpha beta gamma"),
+            primary: TextEdit::new("alpha beta gamma"),
+            alt_acts: TextEdit::new("alpha beta gamma"),
+        },
+        view,
+        (320.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_key_platform(rune::KeyPlatform::Linux);
+    rt.frame(0.0);
+
+    let click = |rt: &mut Runtime<State>, key: &str, dx: f32, mods: Mods| {
+        let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        let (x, y) = (r[0] + dx, r[1] + r[3] * 0.5);
+        rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(1.0);
+    };
+    let ctrl = Mods { ctrl: true, cmd: true, ..Mods::default() };
+    let alt = Mods { alt: true, ..Mods::default() };
+
+    click(&mut rt, "off", 2.0, Mods::default());
+    click(&mut rt, "off", 70.0, ctrl);
+    assert_eq!(rt.state.default_off.carets().len(), 1, "TextField defaults to MultiCaretClick::Off");
+
+    click(&mut rt, "primary", 2.0, Mods::default());
+    click(&mut rt, "primary", 70.0, ctrl);
+    assert_eq!(rt.state.primary.carets().len(), 2, "TextField::multi_caret_click(true) enables Primary");
+
+    click(&mut rt, "alt", 2.0, Mods::default());
+    click(&mut rt, "alt", 70.0, ctrl);
+    assert_eq!(rt.state.alt_acts.carets().len(), 1, "Alt mode ignores Ctrl+click");
+    click(&mut rt, "alt", 2.0, alt);
+    assert_eq!(rt.state.alt_acts.carets().len(), 2, "EditActs::multi_caret_click(Alt) enables Alt+click");
+}
+
+#[test]
+fn headless_text_field_required_and_required_opt_forward_and_toggle() {
+    struct State {
+        unset: TextEdit,
+        req_input: TextEdit,
+        req_area: TextEdit,
+        opt_field: TextEdit,
+        wrapped_keep: TextEdit,
+        wrapped_clear: TextEdit,
+        ortho: TextEdit,
+        required: bool,
+        opt_required: Option<bool>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let st = style();
+        col()
+            .size(320.0, 260.0)
+            .child(
+                TextField::input(&s.unset, st)
+                    .key("unset")
+                    .label("Unset")
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::input(&s.req_input, st)
+                    .key("req-input")
+                    .label("Email")
+                    .required(s.required)
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::area(&s.req_area, st)
+                    .key("req-area")
+                    .label("Summary")
+                    .required(true)
+                    .build()
+                    .size(200.0, 48.0),
+            )
+            .child(
+                TextField::input(&s.opt_field, st)
+                    .key("opt-field")
+                    .label("Optional")
+                    .required_opt(s.opt_required)
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::wrap(text_input(&s.wrapped_keep, st).single_line().required(true))
+                    .key("wrapped-keep")
+                    .label("Keep")
+                    .required_opt(None)
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::wrap(text_input(&s.wrapped_clear, st).single_line().required(true))
+                    .key("wrapped-clear")
+                    .label("Clear")
+                    .required_opt(Some(false))
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::input(&s.ortho, st)
+                    .key("ortho")
+                    .label("Locked")
+                    .required(true)
+                    .invalid(true)
+                    .read_only(true)
+                    .disabled(true)
+                    .build()
+                    .size(200.0, 24.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            unset: TextEdit::default(),
+            req_input: TextEdit::default(),
+            req_area: TextEdit::default(),
+            opt_field: TextEdit::default(),
+            wrapped_keep: TextEdit::default(),
+            wrapped_clear: TextEdit::default(),
+            ortho: TextEdit::default(),
+            required: true,
+            opt_required: Some(true),
+        },
+        view,
+        (320.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let tree = rt.accessibility_json();
+    assert!(!has_state(find_a11y(&tree, "unset").unwrap(), "required"));
+    assert!(has_state(find_a11y(&tree, "req-input").unwrap(), "required"));
+    assert!(has_state(find_a11y(&tree, "req-area").unwrap(), "required"));
+    assert!(has_state(find_a11y(&tree, "opt-field").unwrap(), "required"));
+    assert!(has_state(find_a11y(&tree, "wrapped-keep").unwrap(), "required"));
+    assert!(!has_state(find_a11y(&tree, "wrapped-clear").unwrap(), "required"));
+
+    let ortho = find_a11y(&tree, "ortho").unwrap();
+    assert!(has_state(ortho, "required"));
+    assert!(has_state(ortho, "invalid"));
+    assert!(has_state(ortho, "read-only"));
+    assert!(has_state(ortho, "disabled"));
+
+    // Toggle `required(false)` and `required_opt(Some(false))` / `required_opt(None)`.
+    rt.update(|s, _| {
+        s.required = false;
+        s.opt_required = Some(false);
+    });
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    assert!(!has_state(find_a11y(&tree, "req-input").unwrap(), "required"));
+    assert!(!has_state(find_a11y(&tree, "opt-field").unwrap(), "required"));
+
+    rt.update(|s, _| s.opt_required = None);
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    assert!(!has_state(find_a11y(&tree, "opt-field").unwrap(), "required"));
+}
+
+#[test]
+fn text_field_and_edit_acts_forward_physical_input_and_drop_when_disabled() {
+    use rune::{PhysicalInput, PhysicalInputHandler, PhysicalKeyCode};
+    #[derive(Default)]
+    struct S { a: TextEdit, b: TextEdit, c: TextEdit, dis: TextEdit, hits: Vec<&'static str> }
+    fn hit(ev: &PhysicalInput, tx: &rune::Tx) -> bool {
+        tx.key_fallback().is_none() && matches!(ev, PhysicalInput::Key { key: PhysicalKeyCode::KeyA, pressed: true, .. })
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let st = style();
+        let mut acts = EditActs::new();
+        acts.edit(|s: &mut S| &mut s.c);
+        acts.on_physical_input(|s: &mut S, ev, tx| { if hit(ev, tx) { s.hits.push("acts"); return true; } false });
+        col()
+            .child(TextField::input(&s.a, st).key("a").on_edit(|s: &mut S| &mut s.a)
+                .on_physical_input(|s: &mut S, ev, tx| { if hit(ev, tx) { s.hits.push("fn"); return true; } false })
+                .build().size(120.0, 24.0))
+            .child(TextField::input(&s.b, st).key("b").on_edit(|s: &mut S| &mut s.b)
+                .on_physical_input_handler(PhysicalInputHandler::new(|s: &mut S, ev, tx| { if hit(ev, tx) { s.hits.push("handler"); return true; } false }))
+                .build().size(120.0, 24.0))
+            .child(TextField::input(&s.c, st).key("c").with_edits(acts).build().size(120.0, 24.0))
+            .child(TextField::input(&s.dis, st).key("dis").disabled(true).on_edit(|s: &mut S| &mut s.dis)
+                .on_physical_input(|s: &mut S, _, _| { s.hits.push("dis"); true }).build().size(120.0, 24.0))
+    }
+    let mut rt = Runtime::new(S::default(), view, (200.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for key in ["a", "b", "c", "dis"] {
+        rt.update(|_, tx| tx.blur());
+        rt.frame(0.0);
+        rt.update(move |_, tx| tx.focus(key, true));
+        rt.frame(0.0);
+        rt.physical_input(PhysicalInput::Key { key: PhysicalKeyCode::KeyA, mods: Mods::default(), pressed: true, repeat: false, text: None, consumed_mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.hits, vec!["fn", "handler", "acts"]);
 }

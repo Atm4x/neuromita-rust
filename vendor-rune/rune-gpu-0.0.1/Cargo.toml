@@ -19,229 +19,135 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "GPU adapter selection, backend dispatch, and native Apple Metal backend for Rune."
+description = "Direct GPU backends (Metal, DX12, Vulkan, WebGPU, Noop), adapter selection, and pure-data WGSL compiler hook table for Rune."
 readme = false
 license = "MIT"
 
 [features]
-default = ["metal-backend"]
-metal-backend = [
-    "dep:blake3",
-    "dep:libc",
-    "dep:objc2-core-foundation",
-    "dep:objc2-core-graphics",
-    "dep:objc2-foundation",
-    "dep:objc2-metal",
-    "dep:objc2-quartz-core",
-    "dep:parking_lot",
-    "dep:raw-window-metal",
-    "dep:wgpu-naga-bridge",
+default = [
+    "effects-shaders",
+    "metal-backend",
+    "metal-wgsl-compiler",
+    "uber-shaders",
+    "wgsl-compiler",
 ]
-test-gpu-counters = ["wgpu/counters"]
+direct-dx12 = []
+direct-vulkan = []
+direct-webgpu = []
+effects-shaders = []
+gles = []
+metal-backend = [
+    "dep:libc",
+    "rune-objc/core-graphics",
+    "rune-objc/foundation",
+    "rune-objc/metal",
+    "rune-objc/quartz-core",
+    "uber-shaders",
+]
+metal-ray-query = []
+metal-wgsl-compiler = ["wgsl-compiler"]
+test-gpu-counters = []
+test-gpu-noop = []
+test-shader-archives = []
+uber-shaders = []
+webgl = []
+wgpu-metal-fallback = []
+wgpu-webgpu = []
+wgsl-compiler = []
 
 [lib]
 name = "rune_gpu"
 path = "src/lib.rs"
 
+[[test]]
+name = "dx12_backend"
+path = "tests/dx12_backend.rs"
+
+[[test]]
+name = "dx12_swapchain_resize"
+path = "tests/dx12_swapchain_resize.rs"
+
+[[test]]
+name = "dx12_upload_barriers"
+path = "tests/dx12_upload_barriers.rs"
+
+[[test]]
+name = "metal_staging"
+path = "tests/metal_staging.rs"
+
+[[test]]
+name = "vulkan_backend"
+path = "tests/vulkan_backend.rs"
+
 [dependencies.bytemuck]
 version = "1.25"
-features = ["derive"]
+features = ["min_const_generics"]
+
+[dependencies.procwatch]
+path = '..\procwatch'
+
+[dependencies.raw-window-handle]
+version = "0.6"
+features = ["alloc"]
+default-features = false
+
+[dependencies.rune-alloc]
+path = '..\rune-alloc'
 
 [dependencies.rune-core]
 path = '..\rune-core'
 default-features = false
 
-[dependencies.rune-staging]
+[dev-dependencies.rune-wgsl]
+path = '..\rune-wgsl'
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
+version = "0.3"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
+version = "0.2"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
+version = "0.3"
+features = [
+    "DomException",
+    "Event",
+    "EventTarget",
+    "HtmlCanvasElement",
+    "HtmlVideoElement",
+    "ImageBitmap",
+    "OffscreenCanvas",
+    "VideoFrame",
+    "Window",
+    "WorkerGlobalScope",
+]
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.libc]
+version = "0.2.191"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.rune-vk-ffi]
+path = '..\rune-vk-ffi'
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.rune-staging]
 path = '..\rune-staging'
 
-[dependencies.wgpu]
-version = "~30.0.1"
-features = [
-    "std",
-    "parking_lot",
-    "wgsl",
-]
+[target.'cfg(target_os = "linux")'.dependencies.rune-wayland]
+path = '..\rune-wayland'
+features = ["wayland"]
 default-features = false
 
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["vulkan"]
-default-features = false
+[target.'cfg(target_os = "windows")'.dependencies.rune-win-com]
+path = '..\rune-win-com'
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["webgpu"]
-default-features = false
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.pollster]
-version = "1"
-
-[target.'cfg(target_os = "android")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["gles"]
-default-features = false
-
-[target.'cfg(target_os = "linux")'.dependencies]
-wayland-client = "0.31"
-
-[target.'cfg(target_os = "linux")'.dependencies.wayland-protocols]
-version = "0.32"
-features = [
-    "client",
-    "staging",
-]
-
-[target.'cfg(target_os = "windows")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["dx12"]
-default-features = false
-
-[target.'cfg(target_os = "windows")'.dependencies.windows]
-version = "0.62"
-features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Security",
-    "Win32_System_LibraryLoader",
-]
-
-[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
-version = "0.61"
-features = ["Win32_Graphics_Gdi"]
-
-[target.'cfg(target_vendor = "apple")'.dependencies.blake3]
-version = "1"
-optional = true
+[target.'cfg(target_os = "windows")'.dependencies.rune-win32]
+path = '..\rune-win32'
 
 [target.'cfg(target_vendor = "apple")'.dependencies.libc]
-version = "0.2"
+version = "0.2.191"
 optional = true
 
-[target.'cfg(target_vendor = "apple")'.dependencies.objc2]
-version = "0.6"
-
-[target.'cfg(target_vendor = "apple")'.dependencies.objc2-core-foundation]
-version = "0.3"
-features = [
-    "std",
-    "CFCGTypes",
-    "CFString",
-    "objc2",
-]
-optional = true
-default-features = false
-
-[target.'cfg(target_vendor = "apple")'.dependencies.objc2-core-graphics]
-version = "0.3"
-features = [
-    "std",
-    "CGColorSpace",
-]
-optional = true
-default-features = false
-
-[target.'cfg(target_vendor = "apple")'.dependencies.objc2-foundation]
-version = "0.3"
-features = [
-    "std",
-    "NSArray",
-    "NSData",
-    "NSError",
-    "NSObject",
-    "NSProcessInfo",
-    "NSRange",
-    "NSString",
-    "NSURL",
-]
-optional = true
-default-features = false
-
-[target.'cfg(target_vendor = "apple")'.dependencies.objc2-metal]
-version = "0.3"
-features = [
-    "std",
-    "MTLAccelerationStructure",
-    "MTLAccelerationStructureCommandEncoder",
-    "MTLAccelerationStructureTypes",
-    "MTLAllocation",
-    "MTLArgument",
-    "MTLBinaryArchive",
-    "MTLBlitCommandEncoder",
-    "MTLBlitPass",
-    "MTLBuffer",
-    "MTLCommandBuffer",
-    "MTLCommandEncoder",
-    "MTLCommandQueue",
-    "MTLComputeCommandEncoder",
-    "MTLComputePass",
-    "MTLComputePipeline",
-    "MTLCounters",
-    "MTLDepthStencil",
-    "MTLDevice",
-    "MTLDrawable",
-    "MTLEvent",
-    "MTLLibrary",
-    "MTLPixelFormat",
-    "MTLRenderCommandEncoder",
-    "MTLRenderPass",
-    "MTLRenderPipeline",
-    "MTLResidencySet",
-    "MTLResource",
-    "MTLSampler",
-    "MTLStageInputOutputDescriptor",
-    "MTLTexture",
-    "MTLTypes",
-    "MTLVertexDescriptor",
-]
-optional = true
-default-features = false
-
-[target.'cfg(target_vendor = "apple")'.dependencies.objc2-quartz-core]
-version = "0.3.2"
-features = [
-    "std",
-    "bitflags",
-    "CAEDRMetadata",
-    "CALayer",
-    "CAMetalLayer",
-    "objc2-core-foundation",
-    "objc2-core-graphics",
-    "objc2-metal",
-]
-optional = true
-default-features = false
-
-[target.'cfg(target_vendor = "apple")'.dependencies.parking_lot]
-version = "0.12"
-optional = true
-
-[target.'cfg(target_vendor = "apple")'.dependencies.raw-window-metal]
-version = "1.1"
-optional = true
-
-[target.'cfg(target_vendor = "apple")'.dependencies.wgpu]
-version = "~30.0.1"
-features = [
-    "metal",
-    "custom",
-]
-default-features = false
-
-[target.'cfg(target_vendor = "apple")'.dependencies.wgpu-naga-bridge]
-version = "~30.0.1"
-optional = true
-
-[target.'cfg(target_vendor = "apple")'.dev-dependencies.objc2-core-foundation]
-version = "0.3"
-features = [
-    "std",
-    "CFString",
-]
-default-features = false
+[target.'cfg(target_vendor = "apple")'.dependencies.rune-objc]
+path = '..\rune-objc'
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -278,3 +184,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

@@ -44,7 +44,32 @@ pub struct SettingsTransfer {
     stored: StoredSettings,
 }
 
+impl super::AppSettings {
+    pub(super) fn retain_local(&mut self, local: &Self) {
+        self.mcp = local.mcp.clone();
+        self.capture.camera.device_id.clone_from(&local.capture.camera.device_id);
+        self.native_workers.clone_from(&local.native_workers);
+        self.native_knowledge.clone_from(&local.native_knowledge);
+        self.tensorrt.clone_from(&local.tensorrt);
+        let speech = &mut self.speech;
+        let here = &local.speech;
+        speech.asr.device_id.clone_from(&here.asr.device_id);
+        speech.asr.audio_backend.clone_from(&here.asr.audio_backend);
+        speech.asr.enabled = here.asr.enabled;
+        speech.asr_model.clone_from(&here.asr_model);
+        speech.tts_model.clone_from(&here.tts_model);
+        speech.voice_set.clone_from(&here.voice_set);
+        speech.rvc_model.clone_from(&here.rvc_model);
+        speech.tts_conversion.clone_from(&here.tts_conversion);
+    }
+}
+
 impl SettingsTransfer {
+    pub(super) fn portable(mut stored: StoredSettings) -> Result<Self, SettingsTransferError> {
+        stored.settings.retain_local(&super::AppSettings::initial_profile());
+        Self::new(stored)
+    }
+
     pub fn new(stored: StoredSettings) -> Result<Self, SettingsTransferError> {
         stored
             .settings

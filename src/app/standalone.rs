@@ -9,12 +9,33 @@ use crate::{
 };
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
+pub const GAME_LINK_PORT: u16 = 12345;
+
 pub async fn start(
     directory: &std::path::Path,
     model: Option<&str>,
     telegram_voice: Arc<DynamicTelegramVoice>,
     telegram_admin: Arc<TelegramAdmin>,
     video_capture: Option<crate::video_capture::VideoCapture>,
+) -> Result<ApplicationLifecycle, String> {
+    start_with_game_link_port(
+        directory,
+        model,
+        telegram_voice,
+        telegram_admin,
+        video_capture,
+        GAME_LINK_PORT,
+    )
+    .await
+}
+
+pub async fn start_with_game_link_port(
+    directory: &std::path::Path,
+    model: Option<&str>,
+    telegram_voice: Arc<DynamicTelegramVoice>,
+    telegram_admin: Arc<TelegramAdmin>,
+    video_capture: Option<crate::video_capture::VideoCapture>,
+    game_link_port: u16,
 ) -> Result<ApplicationLifecycle, String> {
     tracing::debug!(directory = %directory.display(), "desktop application initialization started");
     let provider: Arc<dyn GenerationProvider> =
@@ -65,9 +86,7 @@ pub async fn start(
     config.download_sources_root = Some(directory.to_owned());
     config.video_capture = video_capture;
     config.game_link = Some(crate::game_link::GameLinkConfig::new(
-        "127.0.0.1:12345"
-            .parse()
-            .expect("valid Unity loopback endpoint"),
+        (std::net::Ipv4Addr::LOCALHOST, game_link_port).into(),
     ));
     config.profile_beat_cache = Some(directory.join("cache").join("beats"));
     config.voice = telegram_voice;

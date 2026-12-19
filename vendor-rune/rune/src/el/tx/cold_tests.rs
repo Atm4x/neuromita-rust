@@ -32,6 +32,7 @@ fn hot_requests_and_reads_box_nothing() {
     tx.blur();
     tx.trace_event("ignored");
     tx.trace_channel("ignored", "level", 1.0);
+    assert_eq!(tx.frame_id(), 0);
     assert!(!tx.tracing());
     assert!(!tx.text_focused());
     assert!(!tx.frame_work());
@@ -43,6 +44,7 @@ fn hot_requests_and_reads_box_nothing() {
     assert_eq!(tx.input_visual_line("field"), None);
     assert_eq!(tx.input_at_visual_edge("field", true), None);
     assert_eq!(tx.input_at_visual_edge("field", false), None);
+    assert_eq!(tx.input_caret("field"), None);
     assert_eq!(tx.press_activation(), None);
     assert!(tx.active_app_drag().is_none());
     assert_eq!(tx.take_cold(|cold| &mut cold.title), None);
@@ -56,7 +58,7 @@ fn hot_requests_and_reads_box_nothing() {
 #[test]
 fn drag_context_stays_inline() {
     let tx = Tx {
-        drop_point: Some(Box::new(PointerEvent { x: 1.0, y: 2.0, w: 3.0, h: 4.0, window_x: 1.0, window_y: 2.0, ..PointerEvent::default() })),
+        drop_point: Some(Box::new({ let mut _v = PointerEvent::default(); _v.x = 1.0; _v.y = 2.0; _v.w = 3.0; _v.h = 4.0; _v.window_x = 1.0; _v.window_y = 2.0; _v })),
         drag_mods: crate::Mods { shift: true, ..crate::Mods::default() },
         drop_operation: Some(crate::DragOperation::Copy),
         ..Tx::default()
@@ -72,7 +74,7 @@ fn drag_context_stays_inline() {
 #[test]
 fn scroll_flight_growth_appearance_and_drop_requests_box() {
     type Ask = fn(&mut Tx);
-    let frame_work: [(&str, Ask); 19] = [
+    let frame_work: [(&str, Ask); 20] = [
         ("read_highlights_after_layout", |tx| tx.read_highlights_after_layout("list", ["m0"], |_: &mut (), _, _| {})),
         ("scroll_to_bottom", |tx| tx.scroll_to_bottom("list")),
         ("scroll_into_view", |tx| tx.scroll_into_view("row")),
@@ -85,6 +87,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         ("scroll_to_glide", |tx| tx.scroll_to_glide("list", 0.0, 10.0, crate::ScrollGlide::new().pre_jump(false))),
         ("scroll_page", |tx| tx.scroll_page("list", 1)),
         ("stop_scroll", |tx| tx.stop_scroll("list")),
+        ("fling", |tx| tx.fling("list", [0.0, -900.0])),
         ("release_stick_bottom", |tx| tx.release_stick_bottom("list")),
         ("keep_on_screen", |tx| tx.keep_on_screen("row")),
         ("fly_text", |tx| tx.fly_text("a", "b")),
@@ -99,8 +102,9 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         assert!(tx.cold.is_some(), "{name} boxes");
         assert!(tx.frame_work(), "{name} is frame work");
     }
-    let others: [(&str, Ask); 19] = [
+    let others: [(&str, Ask); 20] = [
         ("drag_repeat_after", |tx| tx.drag_repeat_after(std::time::Duration::from_millis(60))),
+        ("defer_hover_enter", |tx| tx.defer_hover_enter(std::time::Duration::from_millis(50))),
         ("forward_wheel_to", |tx| tx.forward_wheel_to("list")),
         ("release_wheel_owner", |tx| tx.release_wheel_owner()),
         ("drag_repeat_next_frame", |tx| tx.drag_repeat_next_frame()),
@@ -154,7 +158,7 @@ fn return_focus_keeps_a_focus_already_asked() {
     assert!(tx.cold.is_some());
     tx.focus("picked", true);
     tx.return_focus("trigger", false);
-    assert_eq!(tx.cold().and_then(|cold| cold.focus_to.clone()), Some(("picked".into(), true, FocusAsk::Focus)));
+    assert_eq!(tx.cold().and_then(|cold| cold.focus_to.clone()), Some((None, "picked".into(), true, FocusAsk::Focus)));
 }
 
 #[test]
@@ -165,4 +169,83 @@ fn return_focus_respects_explicit_blur() {
     tx.return_focus("trigger", false);
     assert!(tx.cold().and_then(|cold| cold.focus_to.as_ref()).is_none());
     assert!(tx.blur);
+}
+
+#[test]
+fn fling_boxes_into_cold_and_merges_in_call_order() {
+    assert!(!ScrollFling::new().keeps_under_reduced_motion());
+    assert!(!ScrollFling::default().keeps_under_reduced_motion());
+    assert!(!ScrollFling::deceleration(1500.0).keeps_under_reduced_motion());
+    let kept_default = ScrollFling::new().keep_under_reduced_motion(true);
+    assert!(kept_default.keeps_under_reduced_motion());
+    assert_eq!(kept_default.constant_deceleration(), None);
+    assert_ne!(kept_default, ScrollFling::new());
+    assert_eq!(kept_default.keep_under_reduced_motion(false), ScrollFling::new());
+    let kept_decel = ScrollFling::deceleration(1500.0).keep_under_reduced_motion(true);
+    assert!(kept_decel.keeps_under_reduced_motion());
+    assert_eq!(kept_decel.constant_deceleration(), Some(1500.0));
+    assert_ne!(kept_decel, ScrollFling::deceleration(1500.0));
+    assert_eq!(
+        kept_decel.keep_under_reduced_motion(false),
+        ScrollFling::deceleration(1500.0)
+    );
+
+    let mut base = Tx::default();
+    base.fling("list", [120.0, -900.0]);
+    base.fling_with("feed", [0.0, -600.0], kept_default);
+    assert!(base.cold.is_some());
+    assert!(base.scroll_asked());
+    assert!(base.frame_work());
+
+    let mut later = Tx::default();
+    later.fling_with("board", [-450.0, 300.0], kept_decel);
+    base.cold_mut().merge(*later.cold.take().expect("later boxed"));
+
+    let cold = base.cold().expect("boxed");
+    assert_eq!(
+        cold.scroll_flings,
+        [
+            ("list".to_owned(), [120.0, -900.0], ScrollFling::new()),
+            ("feed".to_owned(), [0.0, -600.0], kept_default),
+            ("board".to_owned(), [-450.0, 300.0], kept_decel),
+        ]
+    );
+}
+
+#[test]
+fn touch_handle_ops_box_merge_in_order_and_drain() {
+    use crate::runtime::selection::touch_ui::TouchHandleOp;
+    use crate::TouchSelectionHandle;
+
+    let mut base = Tx::default();
+    base.touch_handle_grab(TouchSelectionHandle::End, 24.0, 12.0);
+    base.touch_handle_drag(48.0, 12.0);
+    assert!(base.cold.is_some());
+    assert!(base.frame_work());
+    assert!(!base.is_only_instant_vertical_scroll_offsets());
+    assert!(base.cold().unwrap().non_reveal_frame_work());
+
+    let mut scroll_and_handle = Tx::default();
+    scroll_and_handle.scroll_to_y("list", 10.0);
+    assert!(scroll_and_handle.is_only_instant_vertical_scroll_offsets());
+    scroll_and_handle.touch_handle_release();
+    assert!(!scroll_and_handle.is_only_instant_vertical_scroll_offsets());
+
+    let mut later = Tx::default();
+    later.touch_handle_drag(72.0, 12.0);
+    later.touch_handle_release();
+    base.cold_mut().merge(*later.cold.take().expect("later boxed"));
+
+    let ops = base.take_cold(|cold| &mut cold.touch_handle_ops);
+    assert_eq!(
+        ops,
+        [
+            TouchHandleOp::Grab(TouchSelectionHandle::End, 24.0, 12.0),
+            TouchHandleOp::Drag(48.0, 12.0),
+            TouchHandleOp::Drag(72.0, 12.0),
+            TouchHandleOp::Release,
+        ]
+    );
+    assert!(base.take_cold(|cold| &mut cold.touch_handle_ops).is_empty());
+    assert!(!base.frame_work());
 }

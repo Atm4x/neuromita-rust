@@ -4,12 +4,14 @@
 //! tests verify them on every host. The live override-redirect X11 window is gated behind
 //! `#[cfg(x11)]`.
 
-use crate::drag_out::DragImage;
+use rune_transfer::drag_out::DragImage;
 
 /// Hard pixel dimension cap for an X11 floating drag preview window.
+#[cfg(feature = "png")]
 pub(crate) const MAX_ICON_DIM: u32 = 2048;
 
 /// Hard decoded byte cap for an X11 drag preview window (16 MiB).
+#[cfg(feature = "png")]
 pub(crate) const MAX_ICON_BYTES: usize = 16 * 1024 * 1024;
 
 /// Decoded premultiplied BGRA8 icon ready to upload to a 32-bit ARGB (or 24-bit BGRX) X11 pixmap.
@@ -24,49 +26,70 @@ pub(crate) struct PreparedX11Icon {
 }
 
 /// Converts straight RGBA8 pixels to premultiplied BGRA8 (X11 32-bit TrueColor LSB-first).
+#[cfg_attr(not(any(feature = "png", test)), allow(dead_code))]
 pub(crate) fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
     crate::pixels::to_bgra_premul(rgba)
 }
 
 /// Decodes `image` into a [`PreparedX11Icon`] with its physical hotspot offset.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) fn prepare_x11_icon(
     image: &DragImage,
     bounds: [f32; 4],
     press: (f32, f32),
     window_scale: f32,
 ) -> Option<PreparedX11Icon> {
-    let decoded = image::load_from_memory(image.png_data()).ok()?.to_rgba8();
-    let (w, h) = decoded.dimensions();
-    if w == 0 || h == 0 || w > MAX_ICON_DIM || h > MAX_ICON_DIM {
-        return None;
-    }
-    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-    if byte_len > MAX_ICON_BYTES {
-        return None;
-    }
-    let scale = if window_scale.is_finite() && window_scale > 0.0 { window_scale } else { 1.0 };
-    let natural_points = (w as f32 / scale, h as f32 / scale);
-    let (hx, hy) = match image.hotspot_point() {
-        Some((x, y)) => (
-            (x * scale).round().clamp(0.0, w as f32) as i16,
-            (y * scale).round().clamp(0.0, h as f32) as i16,
-        ),
-        None => {
-            let [fx, fy, fw, fh] = image.frame(bounds, press, natural_points);
-            (
-                (((press.0 - fx) / fw.max(1.0)) * w as f32).round().clamp(0.0, w as f32) as i16,
-                (((press.1 - fy) / fh.max(1.0)) * h as f32).round().clamp(0.0, h as f32) as i16,
-            )
+    #[cfg(feature = "png")]
+    {
+        let decoded = crate::image::png_rgba8(image.png_data()).ok()?;
+        let (w, h) = decoded.dimensions();
+        if w == 0 || h == 0 || w > MAX_ICON_DIM || h > MAX_ICON_DIM {
+            return None;
         }
-    };
-    let bgra_premul = rgba_to_premultiplied_bgra(decoded.as_raw());
-    Some(PreparedX11Icon {
-        width: w as u16,
-        height: h as u16,
-        bgra_premul,
-        hotspot: (hx, hy),
-    })
+        let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        if byte_len > MAX_ICON_BYTES {
+            return None;
+        }
+        let scale = if window_scale.is_finite() && window_scale > 0.0 { window_scale } else { 1.0 };
+        let natural_points = (w as f32 / scale, h as f32 / scale);
+        let (hx, hy) = match image.hotspot_point() {
+            Some((x, y)) => (
+                (x * scale).round().clamp(0.0, w as f32) as i16,
+                (y * scale).round().clamp(0.0, h as f32) as i16,
+            ),
+            None => {
+                let [fx, fy, fw, fh] = image.frame(bounds, press, natural_points);
+                (
+                    (((press.0 - fx) / fw.max(1.0)) * w as f32).round().clamp(0.0, w as f32) as i16,
+                    (((press.1 - fy) / fh.max(1.0)) * h as f32).round().clamp(0.0, h as f32) as i16,
+                )
+            }
+        };
+        let bgra_premul = rgba_to_premultiplied_bgra(decoded.as_raw());
+        Some(PreparedX11Icon {
+            width: w as u16,
+            height: h as u16,
+            bgra_premul,
+            hotspot: (hx, hy),
+        })
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        let _ = (image, bounds, press, window_scale);
+        None
+    }
+}
+
+/// Computes the clamped X11 `INT16` top-left window origin placing an icon with `hotspot` under
+/// `(root_x, root_y)` so `CreateWindow` and `ConfigureWindow` cannot wrap past `i16::MIN..=i16::MAX`.
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
+#[inline]
+pub(crate) const fn icon_window_origin(
+    root_x: i16,
+    root_y: i16,
+    hotspot: (i16, i16),
+) -> (i16, i16) {
+    (root_x.saturating_sub(hotspot.0), root_y.saturating_sub(hotspot.1))
 }
 
 /// Pure X11 visual entry for picking a 32-bit ARGB or 24-bit BGRX visual without a live X server.
@@ -104,19 +127,19 @@ pub(crate) fn choose_drag_visual(
         .map(|v| (v.visual_id, 24))
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(super) mod window {
-    use x11rb::connection::{Connection, RequestConnection};
-    use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
-    use x11rb::protocol::xproto::{
-        AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
-        ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, ImageFormat, ImageOrder,
-        PropMode, StackMode, VisualClass, WindowClass,
+    use rune_x11::{
+        ConnectionError, XcbConn,
+        shape::{SK, SO},
+        xproto::{
+            AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
+            CreateGCAux, CreateWindowAux, EventMask, ImageFormat, ImageOrder, PropMode, StackMode,
+            VisualClass, WindowClass,
+        },
     };
-    use x11rb::rust_connection::RustConnection;
-    use x11rb::wrapper::ConnectionExt as _;
 
-    use super::{PreparedX11Icon, VisualCandidate, choose_drag_visual};
+    use super::{PreparedX11Icon, VisualCandidate, choose_drag_visual, icon_window_origin};
 
     const PUT_IMAGE_HEADER: usize = 24;
 
@@ -129,7 +152,7 @@ pub(super) mod window {
 
     impl DragIconWindow {
         pub(crate) fn create(
-            conn: &RustConnection,
+            conn: &XcbConn,
             screen_index: usize,
             icon: &PreparedX11Icon,
             root_x: i16,
@@ -178,8 +201,7 @@ pub(super) mod window {
             if let Some(cm) = colormap {
                 aux = aux.colormap(cm);
             }
-            let x = root_x.saturating_sub(icon.hotspot.0);
-            let y = root_y.saturating_sub(icon.hotspot.1);
+            let (x, y) = icon_window_origin(root_x, root_y, icon.hotspot);
             if conn
                 .create_window(
                     depth,
@@ -281,16 +303,24 @@ pub(super) mod window {
             self.window
         }
 
-        pub(crate) fn move_to(&self, conn: &RustConnection, root_x: i16, root_y: i16) {
-            let x = i32::from(root_x) - i32::from(self.hotspot.0);
-            let y = i32::from(root_y) - i32::from(self.hotspot.1);
+        pub(crate) fn move_to(
+            &self,
+            conn: &XcbConn,
+            root_x: i16,
+            root_y: i16,
+        ) -> Result<(), ConnectionError> {
+            let (x, y) = icon_window_origin(root_x, root_y, self.hotspot);
             conn.configure_window(
                 self.window,
-                &ConfigureWindowAux::new().x(x).y(y).stack_mode(StackMode::ABOVE),
-            ).ok();
+                &ConfigureWindowAux::new()
+                    .x(i32::from(x))
+                    .y(i32::from(y))
+                    .stack_mode(StackMode::ABOVE),
+            )?;
+            Ok(())
         }
 
-        pub(crate) fn destroy(self, conn: &RustConnection) {
+        pub(crate) fn destroy(self, conn: &XcbConn) {
             conn.destroy_window(self.window).ok();
             if let Some(cm) = self.colormap {
                 conn.free_colormap(cm).ok();

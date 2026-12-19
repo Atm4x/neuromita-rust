@@ -27,7 +27,8 @@ fn ready_playing_control(now: Instant, rate: f32, time: f64, duration: f64) -> C
         output: c.output_generation,
         rate,
         settle: Settle::Still,
-        shown: Some(time),
+        shown_at: time,
+        has_shown: true,
         cursor: FrameCursor::OffBoundary,
     };
     c
@@ -604,11 +605,11 @@ fn eviction_guard_protects_only_pinned_pip_phases() {
 
 #[test]
 fn stall_tracker_never_kills_player_during_or_right_after_pip() {
-    #[cfg(all(target_os = "macos", feature = "macos-media"))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
     use crate::video::macos::playback::{
         STALL_NUDGE_DELAY, STALL_RECREATE_DELAY, StallAction, StallSample, StallTracker,
     };
-    #[cfg(not(all(target_os = "macos", feature = "macos-media")))]
+    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))))]
     use crate::video::mac_playback::{
         STALL_NUDGE_DELAY, STALL_RECREATE_DELAY, StallAction, StallSample, StallTracker,
     };
@@ -678,9 +679,8 @@ fn pip_slot_and_layer_bounds_helpers() {
 #[test]
 #[allow(unsafe_code)]
 fn macos_pip_delegate_registers_selectors_and_distinct_kvo_contexts() {
-    use crate::video::macos::pip;
-    use objc2::runtime::Bool;
-    use objc2::{MainThreadMarker, msg_send, sel};
+    use crate::video::macos::{MainThreadMarker, pip};
+    use rune_objc::{BOOL, from_objc_bool, msg_send, sel};
 
     let cls = pip::delegate_class();
     let selectors = [
@@ -692,9 +692,9 @@ fn macos_pip_delegate_registers_selectors_and_distinct_kvo_contexts() {
         sel!(observeValueForKeyPath:ofObject:change:context:),
     ];
     for s in selectors {
-        // SAFETY: `cls` is the live Objective-C class registered by `define_class!(PipDelegate)`.
-        let responds: Bool = unsafe { msg_send![cls, instancesRespondToSelector: s] };
-        assert!(responds.as_bool(), "PipDelegate missing selector {s:?}");
+        // SAFETY: `cls` is the live Objective-C class registered by `pip_delegate_class()`.
+        let responds: BOOL = unsafe { msg_send![cls, instancesRespondToSelector: s] };
+        assert!(from_objc_bool(responds), "PipDelegate missing selector {s:?}");
     }
     assert!(pip::kvo_contexts_distinct(), "controller and player KVO contexts must be distinct");
 
@@ -706,4 +706,17 @@ fn macos_pip_delegate_registers_selectors_and_distinct_kvo_contexts() {
         assert!(!pip::has_host_content_view(mtm));
         assert!(pip::nsapp_is_null(), "find_host_content_view must not instantiate NSApp");
     }
+}
+
+#[cfg(all(target_os = "ios", feature = "ios-media"))]
+#[test]
+fn ios_pip_stub_reports_unavailable_and_ignores_requests() {
+    let player = crate::video::Video::url("https://example.com/clip.mp4");
+    assert!(!player.can_enter_picture_in_picture());
+    assert!(!player.is_picture_in_picture());
+    player.request_picture_in_picture();
+    assert!(!player.can_enter_picture_in_picture());
+    assert!(!player.is_picture_in_picture());
+    player.exit_picture_in_picture();
+    assert!(!player.is_picture_in_picture());
 }

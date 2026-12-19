@@ -1,5 +1,6 @@
 export const DEFAULT_MAX_FETCH_BYTES = 256 * 1024 * 1024;
 export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+export const DEFAULT_SVG_DECODE_TIMEOUT_MS = 15_000;
 
 const inFlightFetches = new Map();
 
@@ -265,8 +266,135 @@ export async function decodeImage(
     resizeWidth = 0,
     resizeHeight = 0,
 ) {
+    if (mime === 'image/svg+xml') {
+        if (resizeWidth > 0 && resizeHeight > 0) {
+            return decodeSvg(bytes, resizeWidth, resizeHeight, maxSide);
+        }
+        return decodeSvgNatural(bytes, maxSide, maxRasterPx);
+    }
     const blob = mime ? new Blob([bytes], { type: mime }) : new Blob([bytes]);
     const reply = await blobRgba(blob, maxSide, maxSourceSide, maxRasterPx, resizeWidth, resizeHeight);
+    await nextTask();
+    return reply;
+}
+
+function validateMaxSide(maxSide) {
+    if (typeof maxSide !== 'number' || !Number.isFinite(maxSide)) {
+        throw new Error('invalid SVG maxSide');
+    }
+    const maxSideInt = Math.trunc(maxSide);
+    if (maxSideInt <= 0) {
+        throw new Error('invalid SVG maxSide');
+    }
+    return maxSideInt;
+}
+
+async function loadSvgImage(copy, timeoutMs, render) {
+    if (typeof globalThis.Image !== 'function') {
+        throw new Error('SVG Image decoding is unavailable in this environment');
+    }
+    const timeout = timeoutMs == null ? DEFAULT_SVG_DECODE_TIMEOUT_MS : timeoutMs;
+    if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
+        throw new RangeError(`invalid timeoutMs: ${timeout}`);
+    }
+    const blob = new Blob([copy], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    try {
+        const img = new globalThis.Image();
+        img.decoding = 'async';
+        let timer = null;
+        try {
+            await new Promise((resolve, reject) => {
+                let settled = false;
+                const finish = (fn, arg) => {
+                    if (settled) return;
+                    settled = true;
+                    if (timer !== null) {
+                        clearTimeout(timer);
+                        timer = null;
+                    }
+                    fn(arg);
+                };
+                timer = setTimeout(() => {
+                    const err = new Error(`SVG decode timed out after ${timeout}ms`);
+                    err.name = 'TimeoutError';
+                    finish(reject, err);
+                }, timeout);
+                img.onload = () => finish(resolve);
+                img.onerror = () => finish(reject, new Error('SVG failed to decode'));
+                img.src = url;
+            });
+            if (!(img.naturalWidth > 0 && img.naturalHeight > 0)) {
+                throw new Error('SVG has zero natural dimensions');
+            }
+            return render(img);
+        } finally {
+            if (timer !== null) clearTimeout(timer);
+            img.onload = null;
+            img.onerror = null;
+            img.src = '';
+        }
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+function drawSvgToRgba(img, outW, outH) {
+    const { context } = createCanvas2d(outW, outH);
+    context.clearRect(0, 0, outW, outH);
+    context.drawImage(img, 0, 0, outW, outH);
+    const data = context.getImageData(0, 0, outW, outH).data;
+    return [outW, outH, new Uint8Array(data.buffer, data.byteOffset, data.byteLength)];
+}
+
+// Rasterizes validated SVG bytes natively through an isolated browser `<img>` + offscreen 2D
+// canvas at `(targetWidth, targetHeight)`, returning `[width, height, rgba]` (straight-alpha sRGB
+// RGBA8). Loading through `<img>` enforces strict SVG-as-image isolation (zero script execution
+// and zero external subresource fetches) while rasterizing vectors natively at the requested DPI.
+export async function decodeSvg(
+    bytes,
+    targetWidth,
+    targetHeight,
+    maxSide,
+    timeoutMs = DEFAULT_SVG_DECODE_TIMEOUT_MS,
+) {
+    // Copy synchronously out of wasm linear memory before any `await`, since wasm memory growth
+    // or returning from the extern call invalidates the borrowed `Uint8Array` view.
+    const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+    const maxSideInt = validateMaxSide(maxSide);
+    if (!Number.isFinite(targetWidth) || !Number.isFinite(targetHeight)) {
+        throw new Error('invalid SVG target dimensions');
+    }
+    const outW = Math.trunc(targetWidth);
+    const outH = Math.trunc(targetHeight);
+    if (outW <= 0 || outH <= 0) {
+        throw new Error('invalid SVG target dimensions');
+    }
+    if (outW > maxSideInt || outH > maxSideInt) {
+        throw new Error(`${outW}×${outH} is over ${maxSideInt} pixels a side`);
+    }
+    const reply = await loadSvgImage(copy, timeoutMs, (img) => drawSvgToRgba(img, outW, outH));
+    await nextTask();
+    return reply;
+}
+
+async function decodeSvgNatural(
+    bytes,
+    maxSide,
+    maxRasterPx = 0,
+    timeoutMs = DEFAULT_SVG_DECODE_TIMEOUT_MS,
+) {
+    const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+    const maxSideInt = validateMaxSide(maxSide);
+    const rasterCap = Number.isFinite(maxRasterPx) && Math.trunc(maxRasterPx) > 0
+        ? Math.min(Math.trunc(maxRasterPx), maxSideInt)
+        : maxSideInt;
+    const reply = await loadSvgImage(copy, timeoutMs, (img) => {
+        const natW = Math.max(1, Math.round(img.naturalWidth));
+        const natH = Math.max(1, Math.round(img.naturalHeight));
+        const [outW, outH] = scaledDimensions(natW, natH, rasterCap);
+        return drawSvgToRgba(img, outW, outH);
+    });
     await nextTask();
     return reply;
 }
@@ -336,9 +464,9 @@ export async function decodeAnimatedFrame(session, frameIndex, maxSide) {
             throw err;
         }
         if (!session.canvas || session.width !== width || session.height !== height) {
-            session.canvas = createCanvas(width, height);
-            session.context = session.canvas.getContext('2d', { willReadFrequently: true });
-            if (!session.context) throw new Error('2d canvas context unavailable');
+            const { canvas, context } = createCanvas2d(width, height);
+            session.canvas = canvas;
+            session.context = context;
             session.width = width;
             session.height = height;
         }
@@ -368,10 +496,232 @@ export function closeAnimatedDecoder(session) {
     session.canvas = null;
 }
 
-function createCanvas(width, height) {
-    return typeof OffscreenCanvas === 'function'
-        ? new OffscreenCanvas(width, height)
-        : Object.assign(document.createElement('canvas'), { width, height });
+const STANDALONE_BITMAP_THRESHOLD = 512;
+const MAX_BITMAP_ID = 0xffff_ffff;
+const liveBitmaps = new Map();
+let nextBitmapId = 1;
+let gpuSourceScratchCanvas = null;
+
+// Number of live `ImageBitmap` handles currently registered (exported for unit tests).
+export function liveBitmapCount() {
+    return liveBitmaps.size;
+}
+
+function registerBitmap(bitmap) {
+    if (liveBitmaps.size >= MAX_BITMAP_ID) {
+        throw new Error('live bitmap registry is full');
+    }
+    while (nextBitmapId === 0 || liveBitmaps.has(nextBitmapId)) {
+        nextBitmapId = nextBitmapId >= MAX_BITMAP_ID ? 1 : nextBitmapId + 1;
+    }
+    const id = nextBitmapId;
+    nextBitmapId = nextBitmapId >= MAX_BITMAP_ID ? 1 : nextBitmapId + 1;
+    liveBitmaps.set(id, bitmap);
+    return id;
+}
+
+function safeCloseBitmap(bitmap) {
+    if (bitmap && typeof bitmap.close === 'function') {
+        try { bitmap.close(); } catch {}
+    }
+}
+
+// Closes and removes a registered `ImageBitmap` created by `decodeStillImage`.
+export function closeBitmap(id) {
+    if (!id) return;
+    const bitmap = liveBitmaps.get(id);
+    if (bitmap) {
+        liveBitmaps.delete(id);
+        safeCloseBitmap(bitmap);
+    }
+}
+
+function validateBitmapSide(value, name) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new Error(`invalid ${name}: ${value}`);
+    }
+    const n = Math.trunc(value);
+    if (n <= 0) {
+        throw new Error(`invalid ${name}: ${value}`);
+    }
+    return n;
+}
+
+// Decodes a still raster image off the main thread. When `allowBitmap` is true and either side is
+// over 512 px, the decoded `ImageBitmap` stays in `liveBitmaps` and returns
+// `[width, height, id, null]` (zero `OffscreenCanvas` / `getImageData` readback) so WebGPU uploads
+// it directly via `copyExternalImageToTexture`. Smaller images (`<= 512 × 512`) or images with
+// `allowBitmap === false` return `[width, height, 0, Uint8Array]` and close their `ImageBitmap`.
+export async function decodeStillImage(
+    bytes,
+    mime,
+    maxSide,
+    maxSourceSide = maxSide,
+    maxRasterPx = 0,
+    resizeWidth = 0,
+    resizeHeight = 0,
+    allowBitmap = true,
+) {
+    const src = typeof SharedArrayBuffer === 'function' && bytes?.buffer instanceof SharedArrayBuffer
+        ? bytes.slice()
+        : bytes;
+    const blob = mime ? new Blob([src], { type: mime }) : new Blob([src]);
+    const opts = { imageOrientation: 'from-image', colorSpaceConversion: 'default' };
+    const useResize = resizeWidth > 0 && resizeHeight > 0;
+    if (useResize) {
+        opts.resizeWidth = resizeWidth;
+        opts.resizeHeight = resizeHeight;
+        opts.resizeQuality = 'high';
+    }
+    let bitmap = await createImageBitmap(blob, opts);
+    try {
+        const maxSideInt = validateBitmapSide(maxSide, 'maxSide');
+        const maxSourceInt = validateBitmapSide(maxSourceSide == null ? maxSideInt : maxSourceSide, 'maxSourceSide');
+        const rasterCap = Number.isFinite(maxRasterPx) && Math.trunc(maxRasterPx) > 0 ? Math.trunc(maxRasterPx) : 0;
+        const { width, height } = bitmap;
+        if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+            throw new Error(`${width}×${height} has zero dimension`);
+        }
+        if (!useResize && (width > maxSourceInt || height > maxSourceInt)) {
+            throw new Error(`${width}×${height} is over ${maxSourceInt} pixels a side`);
+        }
+        const limit = !useResize && rasterCap > 0 ? maxSourceInt : maxSideInt;
+        if (width > limit || height > limit) {
+            throw new Error(`${width}×${height} is over ${limit} pixels a side`);
+        }
+        const [outW, outH] = !useResize && rasterCap > 0
+            ? scaledDimensions(width, height, rasterCap)
+            : [width, height];
+        if (outW <= 0 || outH <= 0) {
+            throw new Error(`${outW}×${outH} has zero dimension`);
+        }
+        if (outW > maxSideInt || outH > maxSideInt) {
+            throw new Error(`${outW}×${outH} is over ${maxSideInt} pixels a side`);
+        }
+        if (allowBitmap && (outW > STANDALONE_BITMAP_THRESHOLD || outH > STANDALONE_BITMAP_THRESHOLD)) {
+            if (!useResize && rasterCap > 0 && (outW !== width || outH !== height)) {
+                const resized = await createImageBitmap(bitmap, {
+                    resizeWidth: outW,
+                    resizeHeight: outH,
+                    resizeQuality: 'high',
+                });
+                safeCloseBitmap(bitmap);
+                bitmap = resized;
+                if (!Number.isFinite(bitmap.width) || !Number.isFinite(bitmap.height)
+                    || bitmap.width <= 0 || bitmap.height <= 0) {
+                    throw new Error(`${bitmap.width}×${bitmap.height} has zero dimension`);
+                }
+                if (bitmap.width > maxSideInt || bitmap.height > maxSideInt) {
+                    throw new Error(`${bitmap.width}×${bitmap.height} is over ${maxSideInt} pixels a side`);
+                }
+            }
+            // Yield before registering so a rejected/aborted scheduler yield closes `bitmap`
+            // instead of leaving an unowned entry in `liveBitmaps`.
+            await nextTask();
+            const finalW = bitmap.width;
+            const finalH = bitmap.height;
+            const id = registerBitmap(bitmap);
+            bitmap = null;
+            return [finalW, finalH, id, null];
+        }
+        let reply;
+        const { canvas, context } = createCanvas2d(outW, outH, true);
+        try {
+            if (outW !== width || outH !== height) {
+                context.drawImage(bitmap, 0, 0, outW, outH);
+            } else {
+                context.drawImage(bitmap, 0, 0);
+            }
+            const data = context.getImageData(0, 0, outW, outH).data;
+            reply = [outW, outH, 0, new Uint8Array(data.buffer, data.byteOffset, data.byteLength)];
+        } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+        }
+        safeCloseBitmap(bitmap);
+        bitmap = null;
+        await nextTask();
+        return reply;
+    } catch (err) {
+        safeCloseBitmap(bitmap);
+        throw err;
+    }
+}
+
+// Reads straight-alpha sRGB RGBA8 bytes from live `ImageBitmap` `id` at `(outW, outH)` without
+// closing it, returning `null` if `id` is no longer registered.
+export function readBitmapRgba(id, outW, outH) {
+    const bitmap = liveBitmaps.get(id);
+    if (!bitmap) return null;
+    const w = validateBitmapSide(outW, 'outW');
+    const h = validateBitmapSide(outH, 'outH');
+    const { canvas, context } = createCanvas2d(w, h, true);
+    try {
+        context.clearRect(0, 0, w, h);
+        if (w !== bitmap.width || h !== bitmap.height) {
+            context.drawImage(bitmap, 0, 0, w, h);
+        } else {
+            context.drawImage(bitmap, 0, 0);
+        }
+        const data = context.getImageData(0, 0, w, h).data;
+        return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+    }
+}
+
+// Returns the registered `ImageBitmap` directly when `(targetW, targetH)` matches its dimensions,
+// or blits it onto a temporary GPU-accelerated (`willReadFrequently: false`) canvas when clamped.
+export function acquireBitmapGpuSource(id, targetW, targetH) {
+    const bitmap = liveBitmaps.get(id);
+    if (!bitmap) return null;
+    const w = validateBitmapSide(targetW, 'targetW');
+    const h = validateBitmapSide(targetH, 'targetH');
+    if (w === bitmap.width && h === bitmap.height) {
+        return bitmap;
+    }
+    releaseBitmapGpuSource();
+    const { canvas, context } = createCanvas2d(w, h, false);
+    try {
+        context.clearRect(0, 0, w, h);
+        context.drawImage(bitmap, 0, 0, w, h);
+    } catch (err) {
+        canvas.width = 0;
+        canvas.height = 0;
+        throw err;
+    }
+    gpuSourceScratchCanvas = canvas;
+    return canvas;
+}
+
+// Resets the temporary clamped canvas created by `acquireBitmapGpuSource` so its backing store is
+// released immediately after `copyExternalImageToTexture`.
+export function releaseBitmapGpuSource() {
+    if (gpuSourceScratchCanvas) {
+        gpuSourceScratchCanvas.width = 0;
+        gpuSourceScratchCanvas.height = 0;
+        gpuSourceScratchCanvas = null;
+    }
+}
+
+function createCanvas2d(width, height, willReadFrequently = true) {
+    const opts = { willReadFrequently };
+    if (typeof OffscreenCanvas === 'function') {
+        try {
+            const canvas = new OffscreenCanvas(width, height);
+            const context = canvas.getContext('2d', opts);
+            if (context) return { canvas, context };
+        } catch {}
+    }
+    if (typeof globalThis.document?.createElement === 'function') {
+        const canvas = globalThis.document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d', opts);
+        if (context) return { canvas, context };
+    }
+    throw new Error('2d canvas context unavailable');
 }
 
 function scaledDimensions(w, h, maxPx) {
@@ -409,9 +759,7 @@ async function blobRgba(
             ? scaledDimensions(width, height, maxRasterPx)
             : [width, height];
         if (outW > maxSide || outH > maxSide) throw new Error(`${outW}×${outH} is over ${maxSide} pixels a side`);
-        const canvas = createCanvas(outW, outH);
-        const context = canvas.getContext('2d', { willReadFrequently: true });
-        if (!context) throw new Error('2d canvas context unavailable');
+        const { context } = createCanvas2d(outW, outH);
         if (outW !== width || outH !== height) {
             context.drawImage(bitmap, 0, 0, outW, outH);
         } else {

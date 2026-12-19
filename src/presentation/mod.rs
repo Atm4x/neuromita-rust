@@ -13,6 +13,8 @@ pub mod character_inspector;
 mod characters;
 pub mod memory_graph;
 mod chess;
+mod game_snapshot;
+pub use game_snapshot::GameSnapshot;
 pub use audio_input::AudioInputPresenter;
 pub use character_debug::project_character_debug;
 mod chat;
@@ -31,8 +33,8 @@ pub use prompt_folder::{PromptFolderPresenter, PromptInventory};
 pub use selection::{ChatRoster, ChatScope, ChatSelection, ChatSelectionPresenter};
 mod group_dialogue;
 mod launcher_history;
-pub use launcher_history::ParticipantHistory;
-pub use group_dialogue::{GroupTurn, GroupPhase};
+pub use launcher_history::{ParticipantHistory, AcceptedReplyHistory};
+pub use group_dialogue::{GroupAttemptId, GroupTurn, GroupPhase};
 mod presets;
 mod remote_voice;
 mod telegram;
@@ -42,6 +44,7 @@ mod releases;
 mod runtime;
 mod settings;
 mod speech;
+pub(crate) mod speech_capture;
 mod speech_chat;
 pub use speech_chat::{SpeechChatPresenter, SpeechDraftSnapshot, SpeechReview};
 
@@ -52,7 +55,7 @@ pub use characters::{
 pub(crate) use chat::PresenterRunner;
 pub use chat::{ChatModel, ChatPresenter, PresenterError, RequestView};
 pub use chess::ChessAction;
-pub use connections::ConnectionsPresenter;
+pub use connections::{ConnectionsPresenter, ServerSnapshot};
 pub use conversation::{
     CapturePreview, ConversationChange, ConversationChangePreview, ConversationError,
     ConversationHistoryPage, ConversationPresenter, ConversationSnapshot, RegeneratePreview,
@@ -65,15 +68,18 @@ pub use presets::{
 pub use releases::{
     ReleaseCommandError, ReleaseLoadState, ReleasesLifecycle, ReleasesPresenter, ReleasesSnapshot,
 };
-pub use runtime::RuntimeStatePresenter;
+pub use runtime::{RuntimeObservation, RuntimeStatePresenter};
 pub use settings::{
     AsrSettingsPresenter, BoundProperty, CharacterSettingsPresenter, CharactersSettingsPresenter,
-    InterfaceSettingsPresenter, OnboardingSettingsPresenter, PresetSlot, PresetsSettingsPresenter,
-    PropertyObserver, SettingsPresenter, StandardSettingsEdit, TtsSettingsPresenter, VoiceSettingsPresenter,
+    InterfaceSettingsPresenter, ObservedProperty, OnboardingSettingsPresenter, PresetSlot, PresetsSettingsPresenter,
+    PropertyObserver, SettingsPresenter, StandardSettingsEdit, ToolOption, TtsSettingsPresenter, VoiceSettingsPresenter,
 };
 pub use speech::SpeechSessionPresenter;
 
 pub struct GuiPresenter {
+    pub updater: Option<crate::updater::application::ApplicationUpdater>,
+    pub games: crate::request::GameActions,
+    pub memory: crate::knowledge::actions::MemoryActions,
     pub native_hub: Option<NativeHubApi>,
     pub selection: std::sync::Arc<ChatSelectionPresenter>,
     pub audio_input: AudioInputPresenter,
@@ -94,3 +100,5 @@ pub struct GuiPresenter {
     pub telegram: Option<TelegramPresenter>,
     pub remote_voice: Option<RemoteVoicePresenter>,
 }
+
+pub(crate) use settings::catalog_error;

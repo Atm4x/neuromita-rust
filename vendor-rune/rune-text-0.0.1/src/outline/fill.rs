@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 
 use super::cover::{hint_y, integrate_x, moved, y_lanes_on};
-use super::lanes::{F4, Lanes};
+use super::lanes::{F8, Lanes, MAX_LANES};
 use super::store::OutlineStore;
 use crate::atlas::fill::{Fill, QueuedFill};
 
@@ -18,7 +18,7 @@ use crate::atlas::fill::{Fill, QueuedFill};
 /// root and fused multiply-adds, round differently. A subpixel mask (coverage 3) is three texels
 /// a pixel, each one subpixel's pixel-wide box.
 ///
-/// Texels are filled four at a time ([`F4`]), every lane the same arithmetic as one texel alone,
+/// Texels are filled eight at a time ([`F8`]), every lane the same arithmetic as one texel alone,
 /// so the bytes don't depend on the lanes. A piece wholly right of a texel adds a constant and one
 /// wholly left adds nothing, judged by the piece's whole extent as the shader judges it; and within
 /// a row a piece is only the stretch between its two y crossings, so a texel clear of that stretch
@@ -27,9 +27,131 @@ use crate::atlas::fill::{Fill, QueuedFill};
 /// meets a piece's stretch.
 pub(crate) fn fill_mask(store: &OutlineStore, fill: &Fill, at: [u32; 2], w: u32, h: u32, out: &mut Vec<u8>) {
     SCRATCH.with_borrow_mut(|s| {
-        rows_in::<F4>(s, store, fill, at[1], h);
-        texels_in::<F4>(s, fill.coverage, fill.pen[0], at[0], w, h, out, None);
+        rows_in::<F8>(s, store, fill, at[1], h);
+        texels_in::<F8>(s, fill.coverage, fill.pen[0], at[0], w, h, out, None);
     });
+}
+
+type RowKey = [u32; 7];
+
+/// Reusable CSR scratch buffers for [`share_rows_into`], holding contiguous index slices for each
+/// row-sharing group without per-group `Vec` allocations or a hash map.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct RowGroupsScratch {
+    entries: Vec<(RowKey, u32)>,
+    ranges: Vec<(u32, u32)>,
+    indices: Vec<u32>,
+}
+
+impl RowGroupsScratch {
+    /// Clears all groups while preserving backing capacities.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.ranges.clear();
+        self.indices.clear();
+    }
+
+    /// Number of row-sharing groups currently stored.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// Whether zero groups are currently stored.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// Returns the index slice for group `index`, if in range.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&[u32]> {
+        let &(start, end) = self.ranges.get(index)?;
+        Some(&self.indices[start as usize..end as usize])
+    }
+
+    /// Iterates over every group's index slice in order.
+    #[inline]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[u32]> {
+        self.ranges.iter().map(|&(start, end)| &self.indices[start as usize..end as usize])
+    }
+
+    /// Reorders stored groups by `key` without reallocating or changing within-group order.
+    pub fn sort_by_key<K: Ord>(&mut self, mut key: impl FnMut(&[u32]) -> K) {
+        let indices = &self.indices;
+        rune_core::sort::small_sort_unstable_by(&mut self.ranges, |&(sa, ea), &(sb, eb)| {
+            key(&indices[sa as usize..ea as usize]) < key(&indices[sb as usize..eb as usize])
+        });
+    }
+
+    /// Clears groups and shrinks oversized capacities to `peak_*` when exceeding `2×` peak.
+    pub fn trim_hysteresis(&mut self, peak_fills: usize, peak_groups: usize) {
+        self.clear();
+        if self.entries.capacity() > peak_fills.saturating_mul(2) {
+            self.entries.shrink_to(peak_fills);
+        }
+        if self.ranges.capacity() > peak_groups.saturating_mul(2) {
+            self.ranges.shrink_to(peak_groups);
+        }
+        if self.indices.capacity() > peak_fills.saturating_mul(2) {
+            self.indices.shrink_to(peak_fills);
+        }
+    }
+
+    /// Clears groups and shrinks capacities down to the requested element floors.
+    pub fn shrink_to(&mut self, fills_floor: usize, groups_floor: usize) {
+        shrink_clear(&mut self.entries, fills_floor);
+        shrink_clear(&mut self.ranges, groups_floor);
+        shrink_clear(&mut self.indices, fills_floor);
+    }
+
+    /// Clears groups and releases every backing allocation to zero capacity.
+    pub fn release(&mut self) {
+        self.shrink_to(0, 0);
+    }
+
+    /// Total heap capacity retained across scratch vectors, in bytes.
+    #[inline]
+    pub fn retained_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<(RowKey, u32)>()
+            + self.ranges.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.indices.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
+/// Partitions `fills` into contiguous groups whose masks share their rows (record, hint, scale,
+/// radius, coverage function, height, and pen y), storing slices in `scratch` in first-seen group
+/// order with ascending original indices inside each group.
+#[doc(hidden)]
+pub fn share_rows_into(fills: &[QueuedFill], scratch: &mut RowGroupsScratch) {
+    scratch.clear();
+    if fills.is_empty() {
+        return;
+    }
+    scratch.entries.reserve(fills.len());
+    scratch.indices.reserve(fills.len());
+    for (i, q) in fills.iter().enumerate() {
+        let f = &q.fill;
+        let key = [f.record, f.hint, f.scale.to_bits(), f.radius.to_bits(), f.coverage, q.rect[3], f.pen[1].to_bits()];
+        scratch.entries.push((key, i as u32));
+    }
+    rune_core::sort::small_sort_unstable_by(&mut scratch.entries, |a, b| a < b);
+    let mut start = 0u32;
+    let mut prev = scratch.entries[0].0;
+    for &(key, idx) in &scratch.entries {
+        if key != prev {
+            let end = scratch.indices.len() as u32;
+            scratch.ranges.push((start, end));
+            start = end;
+            prev = key;
+        }
+        scratch.indices.push(idx);
+    }
+    scratch.ranges.push((start, scratch.indices.len() as u32));
+    let indices = &scratch.indices;
+    rune_core::sort::small_sort_unstable_by(&mut scratch.ranges, |&(a, _), &(b, _)| indices[a as usize] < indices[b as usize]);
 }
 
 /// Groups of `fills` whose masks share their rows, as indices, in first-seen order: one outline
@@ -37,15 +159,9 @@ pub(crate) fn fill_mask(store: &OutlineStore, fill: &Fill, at: [u32; 2], w: u32,
 /// drawn at several x phases is one group; only its texels' x differ.
 #[doc(hidden)]
 pub fn share_rows(fills: &[QueuedFill]) -> Vec<Vec<u32>> {
-    let mut groups: Vec<Vec<u32>> = Vec::new();
-    let mut index: std::collections::HashMap<[u32; 7], usize> = std::collections::HashMap::with_capacity(fills.len());
-    for (i, q) in fills.iter().enumerate() {
-        let f = &q.fill;
-        let key = [f.record, f.hint, f.scale.to_bits(), f.radius.to_bits(), f.coverage, q.rect[3], f.pen[1].to_bits()];
-        let k = *index.entry(key).or_insert_with(|| { groups.push(Vec::new()); groups.len() - 1 });
-        groups[k].push(i as u32);
-    }
-    groups
+    let mut scratch = RowGroupsScratch::default();
+    share_rows_into(fills, &mut scratch);
+    scratch.iter().map(<[u32]>::to_vec).collect()
 }
 
 /// Fills one group of [`share_rows`] (`group` indexes `fills`), each mask into its `outs` entry
@@ -107,9 +223,10 @@ struct Scratch {
     by_min: Vec<u32>,
     tail: Vec<f32>,
     ly: Vec<f32>,
-    /// Per group of texels and piece, the piece's term in each lane; the integrals to fill in.
-    slots: Vec<[f32; 4]>,
-    started: Vec<[f32; 4]>,
+    /// Compact active per-group piece terms indexed by `group_slot_starts`; integrals to fill in.
+    slots: Vec<[f32; MAX_LANES]>,
+    group_slot_starts: Vec<u32>,
+    started: Vec<[f32; MAX_LANES]>,
     jobs: Vec<Job>,
 }
 
@@ -226,7 +343,7 @@ fn rows_in<L: Lanes>(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u
         }
     }
     for chunk in s.cands.chunks_mut(L::N) {
-        let mut v = [[0.0f32; 4]; 5];
+        let mut v = [[0.0f32; MAX_LANES]; 5];
         for k in 0..L::N {
             let c = &chunk[k.min(chunk.len() - 1)];
             [v[0][k], v[1][k], v[2][k], v[3][k], v[4][k]] = [c.q[0], c.q[1], c.q[2], c.lo, c.hi];
@@ -273,14 +390,13 @@ fn rows_in<L: Lanes>(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u
     // starts from the tail of the pieces not yet spanning it, then adds each piece's term in
     // that order.
     s.by_min.clear();
+    s.by_min.reserve(s.rows.len());
     s.tail.clear();
     for row in 0..h as usize {
         let (a, b) = (s.starts[row] as usize, s.starts[row + 1] as usize);
         let rows = &s.rows[a..b];
-        for i in 0..rows.len() as u32 {
-            let at = s.by_min[a..].partition_point(|&j| rows[j as usize].x[0].total_cmp(&rows[i as usize].x[0]).is_le());
-            s.by_min.insert(a + at, i);
-        }
+        s.by_min.extend(0..rows.len() as u32);
+        rune_core::sort::sort_by_u64_key_stable(&mut s.by_min[a..b], |&i| u64::from(rune_core::sort::f32_sort_key(rows[i as usize].x[0])));
         let base = s.tail.len();
         s.tail.resize(base + rows.len() + 1, 0.0);
         for k in (0..rows.len()).rev() { s.tail[base + k] = s.tail[base + k + 1] + rows[s.by_min[a + k] as usize].right; }
@@ -400,8 +516,14 @@ fn texels_in<L: Lanes>(
     out: &mut Vec<u8>,
     census: Option<&mut Census>,
 ) {
-    if coverage == 3 {
+    if coverage == crate::atlas::fill::COVERAGE_LCD_RGB
+        || coverage == crate::atlas::fill::COVERAGE_LCD_BGR
+    {
+        let start = out.len();
         texels_in_mode::<L, true>(s, pen_x, at_x, w, h, out, census);
+        if coverage == crate::atlas::fill::COVERAGE_LCD_BGR {
+            crate::raster::subpixel::swap_lcd_bgr(&mut out[start..]);
+        }
     } else {
         texels_in_mode::<L, false>(s, pen_x, at_x, w, h, out, census);
     }
@@ -441,24 +563,42 @@ fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
         // Each group of `L::N` texels (a short last group repeats its last texel) and each piece
         // spanning any of them: per lane, the constant the piece adds there, then the integrals
         // where a lane's texel meets the piece's stretch, taken `L::N` at a time across the row.
-        let n = rows.len();
         let groups = (w as usize).div_ceil(L::N);
         s.slots.clear();
-        s.slots.resize(groups * n, [0.0; 4]);
+        s.group_slot_starts.clear();
+        s.group_slot_starts.push(0);
         s.started.clear();
         s.jobs.clear();
         for g in 0..groups {
             let c0 = (g * L::N) as u32;
             let lanes = (w - c0).min(L::N as u32) as usize;
-            let lxs: [f32; 4] = std::array::from_fn(|k| lx_of(c0 + k.min(lanes - 1) as u32));
+            let lxs: [f32; MAX_LANES] = std::array::from_fn(|k| lx_of(c0 + k.min(lanes - 1) as u32));
+            let min_lx = lxs[0];
+            let max_lx = lxs[lanes - 1];
+            let lane_mask = if lanes >= 32 { u32::MAX } else { (1u32 << lanes) - 1 };
             let lx = L::load(&lxs);
             // How many pieces, in left-edge order, have started to span each lane's texel.
             let mut started = zero;
-            for (k, &i) in by_min.iter().enumerate() {
+            for &i in by_min {
                 let rp = &rows[i as usize];
+                if rp.x[0] - max_lx >= hw {
+                    break;
+                }
+                if rp.x[1] - min_lx <= -hw {
+                    if rp.x[0] - min_lx < hw {
+                        started = started + one;
+                    } else {
+                        let begun = (L::splat(rp.x[0]) - lx).lt(half);
+                        started = started + L::select(begun, one, zero);
+                    }
+                    continue;
+                }
                 let begun = (L::splat(rp.x[0]) - lx).lt(half);
                 started = started + L::select(begun, one, zero);
                 let spans = L::and(begun, (L::splat(rp.x[1]) - lx).gt(-half));
+                if L::bits(spans) & lane_mask == 0 {
+                    continue;
+                }
                 let (constant, integral) = match rp.stretch {
                     Stretch::Empty => continue,
                     Stretch::Within { lo, hi, right } => {
@@ -468,9 +608,9 @@ fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
                     }
                     Stretch::Bent => (zero, spans),
                 };
-                let slot = g * n + k;
-                s.slots[slot] = constant.store();
-                let mut wanted = L::bits(integral) & ((1 << lanes) - 1);
+                let slot = s.slots.len();
+                s.slots.push(constant.store());
+                let mut wanted = L::bits(integral) & lane_mask;
                 while wanted != 0 {
                     let lane = wanted.trailing_zeros();
                     wanted &= wanted - 1;
@@ -478,9 +618,10 @@ fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
                 }
             }
             s.started.push(started.store());
+            s.group_slot_starts.push(s.slots.len() as u32);
         }
         for chunk in s.jobs.chunks(L::N) {
-            let mut v = [[0.0f32; 4]; 8];
+            let mut v = [[0.0f32; MAX_LANES]; 8];
             for k in 0..L::N {
                 let j = chunk[k.min(chunk.len() - 1)];
                 let r = &rows[j.row as usize];
@@ -501,8 +642,14 @@ fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
         for g in 0..groups {
             let c0 = g * L::N;
             let lanes = (w as usize - c0).min(L::N);
-            let tails: [f32; 4] = s.started[g].map(|k| tail[k as usize]);
-            let acc = s.slots[g * n..(g + 1) * n].iter().fold(L::load(&tails), |acc, v| acc + L::load(v)).store();
+            let g_start = s.group_slot_starts[g] as usize;
+            let g_end = s.group_slot_starts[g + 1] as usize;
+            let mut tails = [0.0f32; MAX_LANES];
+            for k in 0..L::N {
+                let t = tail[s.started[g][k] as usize];
+                tails[k] = if t == 0.0 { 0.0 } else { t };
+            }
+            let acc = s.slots[g_start..g_end].iter().fold(L::load(&tails), |acc, v| acc + L::load(v)).store();
             for (k, &v) in acc[..lanes].iter().enumerate() { out[base + c0 + k] = byte(v, hw); }
         }
         if let Some(c) = census.as_deref_mut() {
@@ -523,3 +670,72 @@ fn byte(acc: f32, hw: f32) -> u8 {
     const SHIFT: f32 = 8_388_608.0;
     (((acc.abs() / (4.0 * hw * hw)).min(1.0) * 255.0 + SHIFT) - SHIFT) as u8
 }
+
+fn shrink_clear<T>(v: &mut Vec<T>, floor: usize) {
+    v.clear();
+    if v.capacity() > floor {
+        v.shrink_to(floor);
+    }
+}
+
+/// Clears and shrinks this thread's outline-fill scratch vectors (`0` on `idle_rest`, small working
+/// floors on periodic soft trim) so a large display glyph or icon cannot pin TLS heap indefinitely.
+pub(super) fn trim_scratch(idle_rest: bool) {
+    SCRATCH.try_with(|cell| {
+        let Ok(mut s) = cell.try_borrow_mut() else { return };
+        let f = |soft: usize| if idle_rest { 0 } else { soft };
+        shrink_clear(&mut s.pieces, f(64));
+        shrink_clear(&mut s.bands, f(64));
+        shrink_clear(&mut s.cands, f(128));
+        shrink_clear(&mut s.rows, f(128));
+        shrink_clear(&mut s.starts, f(64));
+        shrink_clear(&mut s.by_min, f(128));
+        shrink_clear(&mut s.tail, f(128));
+        shrink_clear(&mut s.ly, f(64));
+        shrink_clear(&mut s.slots, f(128));
+        shrink_clear(&mut s.group_slot_starts, f(32));
+        shrink_clear(&mut s.started, f(32));
+        shrink_clear(&mut s.jobs, f(128));
+    }).ok();
+    crate::atlas::fill::trim_cpu_flush_scratch(idle_rest);
+}
+
+#[cfg(test)]
+pub(super) fn inflate_scratch_for_test(cap: usize) {
+    SCRATCH.with_borrow_mut(|s| {
+        s.pieces.reserve(cap);
+        s.bands.reserve(cap);
+        s.cands.reserve(cap);
+        s.rows.reserve(cap);
+        s.starts.reserve(cap);
+        s.by_min.reserve(cap);
+        s.tail.reserve(cap);
+        s.ly.reserve(cap);
+        s.slots.reserve(cap);
+        s.group_slot_starts.reserve(cap);
+        s.started.reserve(cap);
+        s.jobs.reserve(cap);
+    });
+}
+
+#[cfg(test)]
+pub(super) fn scratch_capacities_for_test() -> [usize; 12] {
+    SCRATCH.with_borrow(|s| [
+        s.pieces.capacity(),
+        s.bands.capacity(),
+        s.cands.capacity(),
+        s.rows.capacity(),
+        s.starts.capacity(),
+        s.by_min.capacity(),
+        s.tail.capacity(),
+        s.ly.capacity(),
+        s.slots.capacity(),
+        s.group_slot_starts.capacity(),
+        s.started.capacity(),
+        s.jobs.capacity(),
+    ])
+}
+
+#[cfg(test)]
+#[path = "fill_tests.rs"]
+mod fill_tests;

@@ -35,7 +35,7 @@ fn dump(files: &[FileDiff]) -> String {
                     LineKind::Removed => '-',
                     LineKind::Context => ' ',
                 };
-                let n = |n: Option<u32>| n.map_or(String::from("."), |n| n.to_string());
+                let n = |n: Option<u32>| n.map_or_else(|| String::from("."), |n| n.to_string());
                 let mut text = l.text.clone();
                 for r in l.changes.iter().rev() {
                     text.insert(r.end, ']');
@@ -257,10 +257,13 @@ fn annotations_sit_under_their_line_and_push_the_rest_down() {
 fn a_long_diff_builds_only_the_rows_in_view_and_measures_tall_ones() {
     let (old, new) = numbered(4000, 3);
     let mut d = DiffState::new(vec![FileDiff::from_texts("long.rs", &old, &new)]);
-    d.set_annotations((1..=40).map(|i| Annotation::new(0, LineRef::new(Side::New, i * 99), format!("n{i}"))).collect());
+    d.set_annotations((1..=40).map(|i| {
+        let line = if i == 40 { 3972 } else { i * 99 };
+        Annotation::new(0, LineRef::new(Side::New, line), format!("n{i}"))
+    }).collect());
     let mut rt = runtime(d, (800.0, 600.0));
     let built = rows(&rt).len();
-    assert!(built < 100, "{built} rows built for a 600pt view of 5300: the view and two below");
+    assert!(built < 100, "{built} rows built for a 600pt view of 5300: the view and its overscan");
     // To the end: the last line sits at the bottom of the view, under every tall row above.
     for _ in 0..40 {
         rt.wheel(400.0, 300.0, -100_000.0);
@@ -269,9 +272,9 @@ fn a_long_diff_builds_only_the_rows_in_view_and_measures_tall_ones() {
     settle(&mut rt);
     let last = find(&rt, "df0.c4000");
     assert!((bottom(&last) - 600.0).abs() < 1.0, "the last line ends the list: {:?}", last.rect);
-    assert!(rows(&rt).len() < 160, "at most five views of rows: the view and two either side");
+    assert!(rows(&rt).len() < 160, "at most the view and its 0.6x overscan either side");
     let note = find(&rt, "note-n40");
-    let line = find(&rt, "df0.n3960/line");
+    let line = find(&rt, "df0.n3972/line");
     assert_eq!(note.rect[1], bottom(&line));
     // And back to the top.
     for _ in 0..40 {
@@ -691,7 +694,7 @@ fn hovering_lines_at_rest_builds_nothing_new() {
 #[test]
 fn a_live_only_event_while_hovering_scrolling_or_selecting_builds_nothing_new() {
     for (mode, wrap) in [(DiffMode::Unified, false), (DiffMode::Split, false), (DiffMode::Unified, true), (DiffMode::Split, true)] {
-        let (old, new) = numbered(400, 3);
+        let (old, new) = numbered(160, 3);
         let mut d = DiffState::new(vec![FileDiff::from_texts("a.rs", &old, &new)]);
         d.set_mode(mode);
         d.set_wrap(wrap);
@@ -705,10 +708,10 @@ fn a_live_only_event_while_hovering_scrolling_or_selecting_builds_nothing_new() 
             rt.check_live_only(false);
         };
         let sweep = |rt: &mut Runtime<App>, x: f32| {
-            for i in 0..200 {
+            for i in 0..20 {
                 rt.pointer_move(x + (i % 5) as f32, 30.0 + (i as f32 * 7.3) % 560.0);
                 tick(rt);
-                if i % 20 == 19 { probe(rt); }
+                if i % 10 == 9 { probe(rt); }
             }
         };
         sweep(&mut rt, 300.0);

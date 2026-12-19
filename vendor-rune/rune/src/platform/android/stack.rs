@@ -7,21 +7,19 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::app::{Activation, CloseResponse, WindowRequest};
 #[cfg(target_os = "android")]
 use crate::platform::embed::EmbedFrame;
 use crate::runtime::Waker;
 #[cfg(test)]
 use crate::runtime::RuntimeCore;
 use crate::window::WakeEvent;
-use crate::windows::AnyWindowSpec;
 #[cfg(target_os = "android")]
 use super::editor::EditorSnapshot;
 #[cfg(target_os = "android")]
 use crate::Haptic;
 #[cfg(test)]
 use crate::KeyEvent;
-use crate::{ColorScheme, TouchPhase};
+use crate::TouchPhase;
 
 use super::page::{AndroidPage, PageShellAction, StackEnv};
 pub(crate) use super::page::PageEntry;
@@ -38,8 +36,11 @@ use super::presence::PresenceStep;
 #[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
 
-/// Maximum nested pump iterations per host turn (guards against re-entrant open/close loops).
-const MAX_PUMP_ROUNDS: usize = 16;
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
+pub(crate) mod inspect;
+mod lifecycle;
+mod saved_state;
+mod shutdown;
 
 /// Outcome of handling an Android system Back press on the top page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +64,11 @@ pub(crate) struct PageStack {
     handle_events: Arc<Mutex<Vec<WakeEvent>>>,
     waker: Waker,
     env: StackEnv,
+    #[cfg(any(target_os = "android", test))]
+    refresh_hz: Option<f64>,
     host_visible: bool,
     host_focused: bool,
+    pending_saved_states: std::collections::HashMap<String, Vec<u8>>,
     #[cfg(target_os = "android")]
     pending_pick_owner: Option<(u64, usize)>,
     #[cfg(target_os = "android")]
@@ -79,8 +83,11 @@ impl PageStack {
             handle_events: Arc::new(Mutex::new(Vec::new())),
             waker,
             env: StackEnv::default(),
+            #[cfg(any(target_os = "android", test))]
+            refresh_hz: None,
             host_visible: false,
             host_focused: false,
+            pending_saved_states: std::collections::HashMap::new(),
             #[cfg(target_os = "android")]
             pending_pick_owner: None,
             #[cfg(target_os = "android")]
@@ -110,17 +117,6 @@ impl PageStack {
     #[cfg(test)]
     pub(crate) fn has_live_key(&self, key: &str) -> bool {
         self.slots.iter().flatten().any(|p| p.key() == key)
-    }
-
-    /// Replaces the stack with the initial windows from `App::run` or `run_windows`.
-    /// The first window becomes the root page (slot `0`); any additional windows from
-    /// `App::window` or the factory are registered behind or above it according to visibility.
-    pub(crate) fn set_initial(&mut self, specs: Vec<AnyWindowSpec>) {
-        self.shutdown();
-        let flat = crate::windows::flatten(specs);
-        for (index, spec) in flat.into_iter().enumerate() {
-            self.add_spec(spec, index == 0);
-        }
     }
 
     fn sync_top_env(&mut self) {
@@ -166,8 +162,34 @@ impl PageStack {
         self.sync_top_env();
     }
 
+    pub(crate) fn set_reduced_motion(&mut self, reduced: bool) {
+        self.env.reduced_motion = reduced;
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_increased_contrast(&mut self, increased: bool) {
+        self.env.increased_contrast = increased;
+        self.sync_top_env();
+    }
+
     pub(crate) fn set_text_scale(&mut self, scale: f32) {
         self.env.text_scale = super::machine::sanitize_text_scale(scale);
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_languages(&mut self, languages: Vec<String>) {
+        self.env.languages = Some(std::rc::Rc::from(languages));
+        self.sync_top_env();
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn set_network_status(&mut self, status: crate::NetworkStatus) {
+        self.env.network_status = Some(status.sanitized());
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_hour_cycle(&mut self, cycle: crate::HourCycle) {
+        self.env.hour_cycle = Some(cycle);
         self.sync_top_env();
     }
 
@@ -215,8 +237,44 @@ impl PageStack {
         if let Some(top) = self.top_page_mut() { top.pointer_hover(x, y, telemetry, env, &wake); }
     }
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn pointer_move(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() { top.pointer_move(x, y, telemetry, env, &wake); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn mouse_button(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: crate::PointerButton,
+        pressed: bool,
+        telemetry: crate::el::PointerTelemetry,
+    ) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() {
+            top.mouse_button(x, y, button, pressed, telemetry, env, &wake);
+        }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn cancel_pointer(&mut self) {
+        if let Some(top) = self.top_page_mut() { top.cancel_pointer(); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn pointer_leave(&mut self) {
         if let Some(top) = self.top_page_mut() { top.pointer_leave(); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn wheel(&mut self, wheel: super::touch::AndroidWheel) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() { top.wheel(wheel, env, &wake); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn top_cursor(&self) -> crate::el::Cursor {
+        self.top_page().map_or(crate::el::Cursor::Default, AndroidPage::cursor)
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn top_touch_gesture_active(&self) -> bool {
+        self.top_page().is_some_and(AndroidPage::touch_gesture_active)
     }
 
     #[cfg(target_os = "android")]
@@ -244,6 +302,24 @@ impl PageStack {
     }
 
     #[cfg(target_os = "android")]
+    pub(crate) fn commit_content(
+        &mut self,
+        mime: &str,
+        bytes: Vec<u8>,
+        link_uri: Option<&str>,
+    ) -> bool {
+        let env = self.env.clone();
+        let wake = self.waker.clone();
+        let accepted = self
+            .top_page_mut()
+            .is_some_and(|p| p.commit_content(mime, bytes, link_uri, env, &wake));
+        if accepted {
+            self.pump();
+        }
+        accepted
+    }
+
+    #[cfg(target_os = "android")]
     pub(crate) fn ime_window(&self) -> Option<&ImeWindow> {
         self.top_page().map(AndroidPage::ime_window)
     }
@@ -255,7 +331,7 @@ impl PageStack {
         self.top_page_mut().is_some_and(|p| p.key_up(mapped, env, &wake))
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
     pub(crate) fn finish_composition(&mut self) {
         if let Some(top) = self.top_page_mut() {
             top.finish_composition();
@@ -299,8 +375,46 @@ impl PageStack {
     }
 
     #[cfg(any(target_os = "android", test))]
-    pub(crate) fn top_transparent(&self) -> bool {
-        self.top_page().is_some_and(AndroidPage::transparent)
+    pub(crate) fn top_transparent(&self) -> bool { self.top_page().is_some_and(AndroidPage::transparent) }
+    #[cfg(target_os = "android")]
+    pub(crate) fn top_present_mode(&self) -> Option<rune_gpu::PresentMode> { self.top_page().and_then(AndroidPage::present_mode) }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn set_refresh_hz(&mut self, hz: f32) {
+        if hz.is_finite() && hz > 0.0 {
+            self.refresh_hz = Some(f64::from(hz));
+        }
+    }
+
+    /// Whether the top visible page has an active gated observation consumer requesting GPU timing.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn top_wants_gpu_timing(&self) -> bool {
+        self.top_page().is_some_and(AndroidPage::wants_gpu_timing)
+    }
+
+    /// Whether Rune currently wants Android 13+ / 14+ to intercept system Back / predictive back
+    /// gestures instead of letting Android run its native predictive back-to-home animation.
+    ///
+    /// Returns `true` when there is a poppable stacked page (`visible_stack.len() > 1`) or when
+    /// the top visible page has an active `on_back_gesture` handler, poppable overlay (active
+    /// modal or live `El::on_escape` surface), or focused text input.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn has_back_gesture_handler(&self) -> bool {
+        self.visible_stack.len() > 1
+            || self.top_page().is_some_and(AndroidPage::has_back_gesture_handler)
+    }
+
+    /// Whether any currently visible page in the activity requests capture exclusion
+    /// (`App::exclude_from_capture`, `WindowSpec::exclude_from_capture`, or
+    /// `WindowHandle::set_exclude_from_capture`).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn exclude_from_capture(&self) -> bool {
+        self.visible_stack.iter().any(|&slot| {
+            self.slots
+                .get(slot)
+                .and_then(Option::as_deref)
+                .is_some_and(AndroidPage::exclude_from_capture)
+        })
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -314,322 +428,64 @@ impl PageStack {
         self.slots.get_mut(slot)?.as_mut()
     }
 
-    fn key_is_open(&self, key: &str) -> bool {
-        self.slots.iter().flatten().any(|p| p.key() == key)
-    }
-
-    fn add_spec(&mut self, spec: AnyWindowSpec, force_root: bool) -> bool {
-        if self.key_is_open(spec.key()) {
-            eprintln!("rune: a window keyed {:?} is already open", spec.key());
-            return false;
-        }
-        let PageEntry(mut page) = spec.into_android_page();
-        let slot = self.slots.len();
-        let start_visible = force_root || page.start_visible();
-        let queue = Arc::clone(&self.handle_events);
-        let wake = self.waker.clone();
-        page.handle().bind_callback(
-            Arc::new(move |ev| {
-                queue.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
-                wake();
-            }),
-            slot,
-        );
-        page.connect_shared(self.waker.clone());
-        self.slots.push(Some(page));
-        if start_visible {
-            self.push_visible(slot);
-            return true;
-        }
-        false
-    }
-
-    fn push_visible(&mut self, slot: usize) {
-        let prev_top = self.visible_stack.last().copied();
-        if prev_top == Some(slot) {
-            return;
-        }
-        if let Some(prev) = prev_top
-            && let Some(Some(page)) = self.slots.get_mut(prev)
-        {
-            page.set_active(false, self.host_visible, self.host_focused, self.env.clone(), &self.waker);
-        }
-        if let Some(pos) = self.visible_stack.iter().position(|&s| s == slot) {
-            self.visible_stack.remove(pos);
-        }
-        self.visible_stack.push(slot);
-        let env = self.env.clone();
-        let wake = self.waker.clone();
-        if let Some(Some(page)) = self.slots.get_mut(slot) {
-            page.set_active(true, self.host_visible, self.host_focused, env, &wake);
-            page.announce_created();
-        }
-    }
-
-    fn show_slot(&mut self, slot: usize) -> bool {
-        if slot == 0 || self.slots.get(slot).and_then(Option::as_ref).is_none() {
-            return false;
-        }
-        if self.visible_stack.last().copied() == Some(slot) {
-            return false;
-        }
-        self.push_visible(slot);
-        true
-    }
-
-    fn focus_slot(&mut self, slot: usize) -> bool {
-        if slot == 0 || !self.visible_stack.contains(&slot) {
-            return false;
-        }
-        if self.visible_stack.last().copied() == Some(slot) {
-            return false;
-        }
-        self.push_visible(slot);
-        true
-    }
-
-    fn hide_slot(&mut self, slot: usize) -> bool {
-        if slot == 0 {
-            return false;
-        }
-        let Some(pos) = self.visible_stack.iter().position(|&s| s == slot) else {
-            return false;
-        };
-        let was_top = pos + 1 == self.visible_stack.len();
-        self.visible_stack.remove(pos);
-        let env = self.env.clone();
-        let wake = self.waker.clone();
-        if let Some(Some(page)) = self.slots.get_mut(slot) {
-            page.set_active(false, self.host_visible, self.host_focused, env.clone(), &wake);
-        }
-        if was_top
-            && let Some(&next) = self.visible_stack.last()
-            && let Some(Some(page)) = self.slots.get_mut(next)
-        {
-            page.set_active(true, self.host_visible, self.host_focused, env, &wake);
-        }
-        true
-    }
-
-    fn close_slot(&mut self, slot: usize) -> bool {
-        if slot == 0 {
-            return false;
-        }
-        let Some(page_opt) = self.slots.get_mut(slot) else {
-            return false;
-        };
-        let Some(page) = page_opt.as_mut() else {
-            return false;
-        };
-        let visible_pos = self.visible_stack.iter().position(|&s| s == slot);
-        let keep = page.keep_running();
-        // Closing an already-hidden keep_running page is a no-op (does not double-run on_close).
-        if visible_pos.is_none() && keep {
-            return false;
-        }
-        let env = self.env.clone();
-        let wake = self.waker.clone();
-        let was_top = visible_pos.is_some_and(|pos| pos + 1 == self.visible_stack.len());
-        if let Some(pos) = visible_pos {
-            self.visible_stack.remove(pos);
-        }
-        if visible_pos.is_some() {
-            page.run_on_close(env.clone(), &wake);
-        }
-        page.cancel_file_dialogs();
-        page.cancel_user_presence();
-        page.mark_closed();
-        #[cfg(target_os = "android")]
-        if self.pending_pick_owner.is_some_and(|(_, owner)| owner == slot) { self.pending_pick_owner = None; }
-        #[cfg(target_os = "android")]
-        if self.pending_presence_owner.is_some_and(|(_, owner)| owner == slot) { self.pending_presence_owner = None; }
-        if !keep {
-            self.slots[slot] = None;
-        }
-        if was_top
-            && let Some(&next) = self.visible_stack.last()
-            && let Some(Some(next_page)) = self.slots.get_mut(next)
-        {
-            next_page.set_active(true, self.host_visible, self.host_focused, env, &wake);
-        }
-        true
-    }
-
-    fn request_close_slot(&mut self, slot: usize) -> bool {
-        if slot == 0 {
-            return false;
-        }
-        let env = self.env.clone();
-        let wake = self.waker.clone();
-        let response = match self.slots.get_mut(slot).and_then(Option::as_mut) {
-            Some(page) => page.run_on_close_request(env, &wake),
-            None => return false,
-        };
-        match response {
-            Some(CloseResponse::Defer) => {
-                if let Some(Some(page)) = self.slots.get_mut(slot)
-                    && page.take_shell_action() == PageShellAction::Close
-                {
-                    return self.close_slot(slot);
-                }
-                true
-            }
-            None | Some(CloseResponse::Close) => self.close_slot(slot),
-        }
-    }
-
-    fn set_slot_color_scheme(&mut self, slot: usize, scheme: ColorScheme) -> bool {
-        let Some(Some(page)) = self.slots.get_mut(slot) else {
-            return false;
-        };
-        page.set_color_scheme(scheme, self.env.dark);
-        self.visible_stack.last().copied() == Some(slot)
-    }
-
-    fn drain_opened(&mut self) -> bool {
-        let mut raw = crate::windows::take_opened();
-        for page in self.slots.iter_mut().flatten() {
-            if page.has_pending_shared_windows() {
-                raw.extend(page.take_pending_shared_windows());
-            }
-        }
-        let specs = crate::windows::flatten(raw);
-        if specs.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        for spec in specs {
-            if self.add_spec(spec, false) {
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    fn drain_handle_events(&mut self) -> bool {
-        let events = std::mem::take(
-            &mut *self.handle_events.lock().unwrap_or_else(|e| e.into_inner()),
-        );
-        if events.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        for event in events {
-            match event {
-                WakeEvent::Window(slot, WindowRequest::Open(_) | WindowRequest::Show) => {
-                    changed |= self.show_slot(slot);
-                }
-                WakeEvent::Window(slot, WindowRequest::Hide) => {
-                    changed |= self.hide_slot(slot);
-                }
-                WakeEvent::Window(slot, WindowRequest::Close) => {
-                    changed |= self.close_slot(slot);
-                }
-                WakeEvent::Focus(slot) => {
-                    changed |= self.focus_slot(slot);
-                }
-                WakeEvent::ColorScheme(slot, scheme) => {
-                    changed |= self.set_slot_color_scheme(slot, scheme);
-                }
-                _ => {}
-            }
-        }
-        changed
-    }
-
-    fn drain_shared_requests(&mut self) -> bool {
-        let mut changed = false;
-        let mut slot = 0;
-        while slot < self.slots.len() {
-            let env = self.env.clone();
-            let wake = self.waker.clone();
-            let batch = match self.slots[slot].as_mut() {
-                Some(page) => page.drain_shared(env, &wake),
-                None => {
-                    slot += 1;
-                    continue;
-                }
-            };
-            if batch.woken {
-                changed = true;
-            }
-            if let Some(scheme) = batch.color_scheme {
-                changed |= self.set_slot_color_scheme(slot, scheme);
-            }
-            match batch.window {
-                Some(WindowRequest::Open(_) | WindowRequest::Show) => {
-                    changed |= self.show_slot(slot);
-                }
-                Some(WindowRequest::Hide) => {
-                    changed |= self.hide_slot(slot);
-                }
-                Some(WindowRequest::Close) => {
-                    changed |= self.close_slot(slot);
-                }
-                None => {}
-            }
-            if batch.activation == Some(Activation::Focus) {
-                changed |= self.focus_slot(slot);
-            }
-            slot += 1;
-        }
-        changed
-    }
-
-    fn drain_shell_requests(&mut self) -> bool {
-        let mut changed = false;
-        let mut slot = 0;
-        while slot < self.slots.len() {
-            let action = match self.slots[slot].as_mut() {
-                Some(page) => page.take_shell_action(),
-                None => {
-                    slot += 1;
-                    continue;
-                }
-            };
-            match action {
-                PageShellAction::Close => changed |= self.close_slot(slot),
-                PageShellAction::UserCloseRequest => changed |= self.request_close_slot(slot),
-                PageShellAction::None => {}
-            }
-            slot += 1;
-        }
-        changed
-    }
-
-    /// Drains `open_window`, `WindowHandle` events, `AppHandle`/`Shared` requests, and
-    /// `Tx::close_window` / `Tx::request_user_close` requests until settled (bounded).
-    /// Returns whether the visible stack or top page changed and needs a redraw.
-    pub(crate) fn pump(&mut self) -> bool {
-        let mut any = false;
-        for _ in 0..MAX_PUMP_ROUNDS {
-            let mut round = false;
-            round |= self.drain_opened();
-            round |= self.drain_handle_events();
-            round |= self.drain_shared_requests();
-            round |= self.drain_shell_requests();
-            any |= round;
-            if !round {
-                break;
-            }
-        }
-        any
-    }
-
-    /// Handles Android system Back on the top page:
-    /// 1. Deliver `Key::Escape` to the top page and step its input.
-    /// 2. Stay if `Key::Escape` was consumed (or if its handler closed the page).
-    /// 3. Otherwise, on a stacked page (`depth > 1`), consult `on_close_request`: stay on
-    ///    `CloseResponse::Defer`, or pop and run `on_close` on `CloseResponse::Close` / none.
-    /// 4. On the root window (`depth == 1`), return [`BackOutcome::Unhandled`] so the activity
-    ///    goes back.
+    /// Handles Android system Back on the top page (API < 34 `onBackPressed` / API 33
+    /// `OnBackInvokedCallback`) by routing [`BackGestureEvent::Committed`](crate::BackGestureEvent::Committed)
+    /// first, then falling back to `Key::Escape`, stacked page pop, or [`BackOutcome::Unhandled`].
     pub(crate) fn handle_back(&mut self) -> BackOutcome {
-        let _ = self.pump();
+        self.handle_back_gesture(crate::BackGestureEvent::Committed)
+    }
+
+    /// Handles an Android predictive back gesture event (`Started`, `Progressed`, `Cancelled`, or
+    /// `Committed`) on the top page.
+    ///
+    /// Non-commit phases route to `El::on_back_gesture` / `App::on_back_gesture` and return
+    /// [`BackOutcome::Consumed`] if a handler handled the update (requesting a redraw).
+    /// On [`BackGestureEvent::Committed`](crate::BackGestureEvent::Committed):
+    /// 1. Deliver `Committed` to `El::on_back_gesture` / `App::on_back_gesture`; stay if consumed.
+    /// 2. Otherwise deliver `Key::Escape` to the top page and step its input.
+    /// 3. Stay if `Key::Escape` was consumed (or if its handler closed the page).
+    /// 4. Otherwise, on a stacked page (`depth > 1`), consult `on_close_request`: stay on
+    ///    `CloseResponse::Defer`, or pop and run `on_close` on `CloseResponse::Close` / none.
+    /// 5. On the root window (`depth == 1`), return [`BackOutcome::Unhandled`] so the activity
+    ///    goes back.
+    pub(crate) fn handle_back_gesture(&mut self, event: crate::BackGestureEvent) -> BackOutcome {
+        let Some(event) = event.sanitized() else {
+            return BackOutcome::Unhandled;
+        };
+        self.pump();
         let Some(&top_slot) = self.visible_stack.last() else {
             return BackOutcome::Unhandled;
         };
         let env = self.env.clone();
         let wake = self.waker.clone();
+        let gesture_consumed = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
+            Some(page) => page.dispatch_back_gesture(event, env.clone(), &wake),
+            None => return BackOutcome::Unhandled,
+        };
+        let gesture_shell = self
+            .slots
+            .get_mut(top_slot)
+            .and_then(Option::as_mut)
+            .map_or(PageShellAction::None, |p| p.take_shell_action());
+
+        if !event.is_commit() || gesture_consumed {
+            match gesture_shell {
+                PageShellAction::Close if top_slot != 0 => {
+                    self.close_slot(top_slot);
+                }
+                PageShellAction::UserCloseRequest if top_slot != 0 => {
+                    self.request_close_slot(top_slot);
+                }
+                _ => {}
+            }
+            self.pump();
+            return if gesture_consumed {
+                BackOutcome::Consumed
+            } else {
+                BackOutcome::Unhandled
+            };
+        }
+
         let escape_consumed = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
             Some(page) => page.dispatch_escape(env, &wake),
             None => return BackOutcome::Unhandled,
@@ -643,7 +499,7 @@ impl PageStack {
         let outcome = match shell_action {
             PageShellAction::Close => {
                 if top_slot != 0 {
-                    let _ = self.close_slot(top_slot);
+                    self.close_slot(top_slot);
                     BackOutcome::Consumed
                 } else if escape_consumed {
                     BackOutcome::Consumed
@@ -652,18 +508,18 @@ impl PageStack {
                 }
             }
             PageShellAction::UserCloseRequest if top_slot != 0 => {
-                let _ = self.request_close_slot(top_slot);
+                self.request_close_slot(top_slot);
                 BackOutcome::Consumed
             }
             _ if escape_consumed => BackOutcome::Consumed,
             _ if self.visible_stack.len() > 1 => {
-                let _ = self.request_close_slot(top_slot);
+                self.request_close_slot(top_slot);
                 BackOutcome::Consumed
             }
             _ => BackOutcome::Unhandled,
         };
 
-        let _ = self.pump();
+        self.pump();
         outcome
     }
 
@@ -707,18 +563,33 @@ impl PageStack {
         for page in self.slots.iter_mut().flatten() { page.drop_renderer(); }
     }
 
+    /// Delivers completed asynchronous GPU frame captures to their owning pages.
+    #[cfg(target_os = "android")]
+    pub(crate) fn receive_frame_captures(&mut self) -> bool {
+        let mut received = false;
+        for page in self.slots.iter_mut().flatten() {
+            received |= page.receive_frame_captures();
+        }
+        received
+    }
+
+    /// Draws the current top visible page onto the shared `AndroidSurface`, then pumps any
+    /// windows or close requests queued during the frame. Callers must pump pending opens and
+    /// sync `exclude_from_capture` before calling so a newly visible secure page is never drawn
+    /// onto an unprotected surface.
     #[cfg(target_os = "android")]
     pub(crate) fn draw_top(
         &mut self,
         surface: &mut AndroidSurface,
         target: Option<crate::time::Instant>,
     ) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync))> {
-        let _ = self.pump();
         let top_slot = *self.visible_stack.last()?;
+        surface.note_active_page(top_slot);
         let env = self.env.clone();
         let wake = self.waker.clone();
+        let refresh_hz = self.refresh_hz;
         let (result, haptics, pick_step, presence_step) = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
-            Some(page) => (page.draw(surface, env, &wake, target), page.take_haptics(), page.take_file_pick(), page.take_user_presence()),
+            Some(page) => (page.draw(surface, env, &wake, target, refresh_hz), page.take_haptics(), page.take_file_pick(), page.take_user_presence()),
             None => return None,
         };
         if let PickStep::Start(ref req) = pick_step {
@@ -730,7 +601,20 @@ impl PageStack {
         let mut frame = match result {
             Ok(frame) => frame,
             Err(err) => {
-                eprintln!("rune: android page draw failed: {err}");
+                let window_key = self
+                    .slots
+                    .get(top_slot)
+                    .and_then(Option::as_deref)
+                    .map(AndroidPage::key);
+                let msg = format!("android page draw failed: {err}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                    window_key,
+                    &msg,
+                );
                 return None;
             }
         };
@@ -749,7 +633,7 @@ impl PageStack {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn take_text_menu(&mut self, can_select_all: bool) -> Option<super::selection::ToolbarActions> {
+    pub(crate) fn take_text_menu(&mut self, can_select_all: bool) -> Option<super::selection::ToolbarMenu> {
         self.top_page_mut()?.take_text_menu(can_select_all)
     }
 
@@ -782,41 +666,80 @@ impl PageStack {
         }
     }
 
-    /// Runs `on_close` on all visible pages (top-to-bottom) and drops every page.
-    pub(crate) fn shutdown(&mut self) {
-        let visible = std::mem::take(&mut self.visible_stack);
-        let env = self.env.clone();
-        let wake = self.waker.clone();
-        for slot in visible.into_iter().rev() {
-            if let Some(Some(page)) = self.slots.get_mut(slot) {
-                page.cancel_file_dialogs();
-                page.cancel_user_presence();
-                page.run_on_close(env.clone(), &wake);
-                page.mark_closed();
+    /// Delivers a system wall-clock or time-zone change notification to every initialized page.
+    #[cfg(target_os = "android")]
+    pub(crate) fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
+        for page in self.slots.iter_mut().flatten() {
+            page.notify_clock_change(kind);
+        }
+        _ = self.pump();
+    }
+
+    /// Releases runtime and GPU caches across every initialized page in the stack according to
+    /// `action`, invokes `on_rest` / `on_memory_warning` hooks as appropriate, and returns
+    /// whether the top visible page became stale (needs a redraw when foregrounded).
+    #[cfg(target_os = "android")]
+    pub(crate) fn trim_memory_on_surface(
+        &mut self,
+        surface: Option<&AndroidSurface>,
+        action: super::memory::TrimMemoryAction,
+    ) -> bool {
+        self.trim_memory_inner(surface.map(AndroidSurface::gpu), action)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trim_memory(&mut self, action: super::memory::TrimMemoryAction) -> bool {
+        self.trim_memory_inner(
+            #[cfg(target_os = "android")]
+            None,
+            action,
+        )
+    }
+
+    fn trim_memory_inner(
+        &mut self,
+        #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
+        action: super::memory::TrimMemoryAction,
+    ) -> bool {
+        let top_slot = self.visible_stack.last().copied();
+        let mut stale = false;
+        for (slot, page_opt) in self.slots.iter_mut().enumerate() {
+            if let Some(page) = page_opt.as_mut() {
+                let page_stale = page.trim_memory(
+                    #[cfg(target_os = "android")]
+                    gpu,
+                    action,
+                );
+                if Some(slot) == top_slot {
+                    stale |= page_stale;
+                }
             }
         }
-        #[cfg(target_os = "android")]
-        {
-            self.pending_pick_owner = None;
-            self.pending_presence_owner = None;
+        if self.pump() {
+            stale = true;
         }
-        self.slots.clear();
-        self.handle_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        stale
     }
 
     #[cfg(test)]
     pub(crate) fn step_top_frame(&mut self, dt: f64) -> bool {
+        self.step_top_frame_at(dt, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn step_top_frame_at(&mut self, dt: f64, target: Option<crate::time::Instant>) -> bool {
         let _ = self.pump();
         let Some(&top_slot) = self.visible_stack.last() else {
             return false;
         };
         let env = self.env.clone();
         let wake = self.waker.clone();
+        let refresh_hz = self.refresh_hz;
         let mut animating = self
             .slots
             .get_mut(top_slot)
             .and_then(Option::as_mut)
-            .is_some_and(|p| p.step_headless_frame(dt, env, &wake));
+            .is_some_and(|p| p.step_headless_frame(dt, env, &wake, target, refresh_hz));
         if self.pump() {
             animating = true;
         }

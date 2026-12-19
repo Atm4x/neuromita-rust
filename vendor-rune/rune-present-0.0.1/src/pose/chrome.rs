@@ -35,6 +35,9 @@ pub struct PoseChromeQuad {
     pub slot: u32,
     /// Authoritative 128-byte device-pixel `Kind::Rect` instance for this frame.
     pub instance: Instance,
+    /// Original unscaled premultiplied RGBA base fill at `opacity == 1.0` (from `blend::flat_base`),
+    /// applied directly via `base_fill * opacity` so opacity updates stay bit-exact with normal paint.
+    pub base_fill: [f32; 4],
 }
 
 impl PartialEq for PoseChromeQuad {
@@ -42,6 +45,7 @@ impl PartialEq for PoseChromeQuad {
     fn eq(&self, other: &Self) -> bool {
         self.slot == other.slot
             && bytemuck::bytes_of(&self.instance) == bytemuck::bytes_of(&other.instance)
+            && bytemuck::bytes_of(&self.base_fill) == bytemuck::bytes_of(&other.base_fill)
     }
 }
 
@@ -51,8 +55,93 @@ impl Default for PoseChromeQuad {
         Self {
             slot: 0,
             instance: Instance::zeroed(),
+            base_fill: [0.0; 4],
         }
     }
+}
+
+impl PoseChromeQuad {
+    /// Constructs a [`PoseChromeQuad`] carrying its authoritative unscaled `base_fill`.
+    #[inline]
+    pub const fn from_base_fill(slot: u32, instance: Instance, base_fill: [f32; 4]) -> Self {
+        Self {
+            slot,
+            instance,
+            base_fill,
+        }
+    }
+
+    /// Returns a copy of this chrome quad with its premultiplied `fill` and `params[3]` computed
+    /// directly from `self.base_fill` at `opacity` (zero division ULP drift).
+    #[inline]
+    pub fn with_opacity(mut self, opacity: f32) -> Option<Self> {
+        self.instance = scale_thumb_instance_opacity(self.instance, self.base_fill, opacity)?;
+        Some(self)
+    }
+
+    /// Updates this chrome quad's premultiplied `fill` and `params[3]` in place from
+    /// `self.base_fill` at `opacity`, returning `true` when valid and updated.
+    #[inline]
+    pub fn set_opacity(&mut self, opacity: f32) -> bool {
+        let Some(updated) = scale_thumb_instance_opacity(self.instance, self.base_fill, opacity)
+        else {
+            return false;
+        };
+        self.instance = updated;
+        true
+    }
+
+    /// Sets `self.base_fill` and updates premultiplied `fill` and `params[3]` in place to
+    /// `opacity` using the exact normal-paint multiplication formula (zero division ULP drift).
+    #[inline]
+    pub fn set_opacity_with_base(&mut self, base_fill: [f32; 4], opacity: f32) -> bool {
+        let Some(updated) = scale_thumb_instance_opacity(self.instance, base_fill, opacity) else {
+            return false;
+        };
+        self.base_fill = base_fill;
+        self.instance = updated;
+        true
+    }
+}
+
+/// Applies `opacity` (`0.0..=1.0`) directly onto a plain `Kind::Rect` thumb instance from its
+/// unscaled premultiplied `base_fill` (matching normal paint + `Instance::scale_opacity` bit-for-bit,
+/// without ever dividing by arm-time opacity).
+#[inline]
+fn scale_thumb_instance_opacity(
+    template: Instance,
+    base_fill: [f32; 4],
+    opacity: f32,
+) -> Option<Instance> {
+    if template.kind() != Some(Kind::Rect)
+        || template.fade != [0; 4]
+        || !opacity.is_finite()
+        || !base_fill.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let target = opacity.clamp(0.0, 1.0);
+    let mut inst = template;
+    if target <= 0.001 {
+        inst.fill = [0.0; 4];
+        inst.border = [0.0; 4];
+        inst.params[3] = 0.0;
+    } else if target == 1.0 {
+        if base_fill[3] <= 0.0 {
+            return None;
+        }
+        inst.fill = base_fill;
+        inst.border = [0.0; 4];
+        inst.params[3] = 1.0;
+    } else {
+        if base_fill[3] <= 0.0 {
+            return None;
+        }
+        inst.fill = base_fill.map(|v| v * target);
+        inst.border = [0.0; 4];
+        inst.params[3] = target;
+    }
+    Some(inst)
 }
 
 /// GPU payload summary returned by one submitted `PoseOnly` draw, keeping the 16-byte content
@@ -217,11 +306,48 @@ impl ArmedScrollChrome {
     /// offset (`ScrollPos.offset[1]`), preserving exact sub-quantum arm offsets when unmoved.
     #[inline]
     pub fn logical_scroll_y_for_sample(&self, sample_scroll_y: f32) -> f32 {
-        if (sample_scroll_y - self.arm_base_scroll_y).abs() <= 1e-4 {
+        if self.arm_base_scroll_y.is_finite()
+            && self.arm_logical_scroll_y.is_finite()
+            && (sample_scroll_y - self.arm_base_scroll_y).abs() <= 1e-4
+        {
             self.arm_logical_scroll_y
         } else {
             sample_scroll_y
         }
+    }
+
+    #[inline]
+    fn spec_is_finite(&self) -> bool {
+        let sp = &self.spec;
+        sp.viewport_size[0].is_finite()
+            && sp.viewport_size[0] >= 0.0
+            && sp.viewport_size[1].is_finite()
+            && sp.viewport_size[1] >= 0.0
+            && sp.device_pixels.is_finite()
+            && sp.device_pixels >= 0.0
+            && [
+                sp.max_scroll[0],
+                sp.max_scroll[1],
+                sp.strip_width,
+                sp.thumb_width,
+                sp.widest_width,
+                sp.edge_gap,
+                sp.top_offset,
+                sp.end_offset,
+                sp.inset,
+                sp.min_thumb,
+                sp.clear_border,
+                self.pinh_dxy[0],
+                self.pinh_dxy[1],
+                self.pinh_rigid[0],
+                self.pinh_rigid[1],
+                self.hit_clip_pt[0],
+                self.hit_clip_pt[1],
+                self.hit_clip_pt[2],
+                self.hit_clip_pt[3],
+            ]
+            .into_iter()
+            .all(f32::is_finite)
     }
 
     /// Maps [`Self::base_thumb_slot`] (in `PresentBridge::base_instances`) into the concatenated
@@ -245,130 +371,74 @@ impl ArmedScrollChrome {
             || self.dpi_scale <= 0.0
             || !self.outer_origin[0].is_finite()
             || !self.outer_origin[1].is_finite()
+            || !self.spec_is_finite()
         {
             return None;
         }
         let s = sanitize_scale(self.dpi_scale);
-        let max_y = self.spec.max_scroll[1].max(0.0);
+        let sp = &self.spec;
+        let max_y = sp.max_scroll[1].max(0.0);
         if logical_scroll_y < -1e-2 || logical_scroll_y > max_y + 1e-2 {
             return None;
         }
         let clamped_y = logical_scroll_y.clamp(0.0, max_y);
-        let len = self.spec.viewport_size[1] - self.spec.top_offset - 2.0 * self.spec.inset;
-        let shows = max_y > 0.5 && len >= self.spec.min_thumb;
+        let len = sp.viewport_size[1] - sp.top_offset - 2.0 * sp.inset;
+        let shows = max_y > 0.5 && len >= sp.min_thumb;
         if shows != self.base_thumb_slot.is_some() || shows != self.thumb_template.is_some() {
             return None;
         }
 
-        let (raw_top, raw_len) = compute_vertical_thumb(
-            self.spec.viewport_size[1],
-            max_y,
-            clamped_y,
-            len.max(0.0),
-            self.spec.min_thumb,
-            self.spec.device_pixels,
-        );
-        let top = raw_top + self.spec.clear_border;
+        let (raw_top, raw_len) = compute_vertical_thumb(sp, max_y, clamped_y, len.max(0.0));
+        let top = raw_top + sp.clear_border;
         let h = if shows {
-            (raw_len - 2.0 * self.spec.clear_border).max(0.0)
+            (raw_len - 2.0 * sp.clear_border).max(0.0)
         } else {
             0.0
         };
 
-        let flowed = |[x, y, w, bh]: [f32; 4], within: f32| -> [f32; 4] {
-            if self.spec.rtl {
-                [within - x - w, y, w, bh]
-            } else {
-                [x, y, w, bh]
-            }
+        let flowed = |[x, y, w, bh]: [f32; 4], within: f32| {
+            [if sp.rtl { within - x - w } else { x }, y, w, bh]
         };
+        let (sw, ww, tw) = (sp.strip_width, sp.widest_width, sp.thumb_width);
         let strip_len = if shows { len } else { 0.0 };
-        let across = self.spec.viewport_size[0] - self.spec.end_offset;
-        let from = if self.spec.gutter {
-            across
-        } else {
-            across - self.spec.strip_width
-        };
+        let across = sp.viewport_size[0] - sp.end_offset;
+        let from = across - if sp.gutter { 0.0 } else { sw };
         let track_local_rect = flowed(
-            [
-                from,
-                self.spec.top_offset + self.spec.inset,
-                self.spec.strip_width,
-                strip_len,
-            ],
-            self.spec.viewport_size[0],
+            [from, sp.top_offset + sp.inset, sw, strip_len],
+            sp.viewport_size[0],
         );
 
-        let (slot_start, slot_w) = if self.spec.thumb_only {
-            (0.0, self.spec.strip_width)
-        } else if self.spec.centered {
-            (
-                (self.spec.strip_width - self.spec.widest_width) * 0.5,
-                self.spec.widest_width,
-            )
+        let (slot_start, slot_w) = if sp.thumb_only {
+            (0.0, sw)
+        } else if sp.centered {
+            ((sw - ww) * 0.5, ww)
         } else {
-            (
-                self.spec.strip_width - self.spec.edge_gap - self.spec.widest_width,
-                self.spec.widest_width,
-            )
+            (sw - sp.edge_gap - ww, ww)
         };
-        let slot_local_rect = flowed([slot_start, top, slot_w, h], self.spec.strip_width);
+        let slot_local_rect = flowed([slot_start, top, slot_w, h], sw);
 
-        let (thumb_within, thumb_across) = if self.spec.thumb_only {
-            (
-                self.spec.strip_width,
-                self.spec.strip_width - self.spec.edge_gap - self.spec.thumb_width,
-            )
-        } else if self.spec.centered {
-            (
-                self.spec.widest_width,
-                (self.spec.widest_width - self.spec.thumb_width) * 0.5,
-            )
+        let (thumb_within, thumb_across) = if sp.thumb_only {
+            (sw, sw - sp.edge_gap - tw)
+        } else if sp.centered {
+            (ww, (ww - tw) * 0.5)
         } else {
-            (
-                self.spec.widest_width,
-                self.spec.widest_width - self.spec.thumb_width,
-            )
+            (ww, ww - tw)
         };
-        let thumb_local_rect = flowed([thumb_across, 0.0, self.spec.thumb_width, h], thumb_within);
+        let thumb_local_rect = flowed([thumb_across, 0.0, tw, h], thumb_within);
 
-        let track_ox = self.outer_origin[0] + f64::from(track_local_rect[0]);
-        let track_oy = self.outer_origin[1] + f64::from(track_local_rect[1]);
-        let slot_ox = track_ox + f64::from(slot_local_rect[0]);
-        let slot_oy = track_oy + f64::from(slot_local_rect[1]);
-        let thumb_ox = slot_ox + f64::from(thumb_local_rect[0]);
-        let thumb_oy = slot_oy + f64::from(thumb_local_rect[1]);
-
-        let (_, slot_drawn_xywh_pt, slot_rect_pt) = snap_chrome_box(
-            slot_ox,
-            slot_oy,
-            slot_local_rect[2],
-            slot_local_rect[3],
-            self.pinh_dxy,
-            self.pinh_rigid,
-            s,
-        );
-        let (thumb_inst_rect_px, thumb_drawn_xywh_pt, _) = snap_chrome_box(
-            thumb_ox,
-            thumb_oy,
-            thumb_local_rect[2],
-            thumb_local_rect[3],
-            self.pinh_dxy,
-            self.pinh_rigid,
-            s,
-        );
-        let (press_drawn_xywh_pt, press_raw_pt) = if self.spec.thumb_only {
+        let at = |o: [f64; 2], r: [f32; 4]| [o[0] + f64::from(r[0]), o[1] + f64::from(r[1])];
+        let track_o = at(self.outer_origin, track_local_rect);
+        let slot_o = at(track_o, slot_local_rect);
+        let thumb_o = at(slot_o, thumb_local_rect);
+        let snap = |o: [f64; 2], r: [f32; 4]| {
+            snap_chrome_box(o[0], o[1], r[2], r[3], self.pinh_dxy, self.pinh_rigid, s)
+        };
+        let (_, slot_drawn_xywh_pt, slot_rect_pt) = snap(slot_o, slot_local_rect);
+        let (thumb_inst_rect_px, thumb_drawn_xywh_pt, _) = snap(thumb_o, thumb_local_rect);
+        let (press_drawn_xywh_pt, press_raw_pt) = if sp.thumb_only {
             (slot_drawn_xywh_pt, slot_rect_pt)
         } else {
-            let (_, track_drawn, track_pt) = snap_chrome_box(
-                track_ox,
-                track_oy,
-                track_local_rect[2],
-                track_local_rect[3],
-                self.pinh_dxy,
-                self.pinh_rigid,
-                s,
-            );
+            let (_, track_drawn, track_pt) = snap(track_o, track_local_rect);
             (track_drawn, track_pt)
         };
         let press_hit_rect_pt = [
@@ -381,6 +451,7 @@ impl ArmedScrollChrome {
         let thumb_instance = if let Some(mut inst) = self.thumb_template {
             if inst.kind() != Some(Kind::Rect)
                 || inst.fade != [0; 4]
+                || !thumb_inst_rect_px.into_iter().all(f32::is_finite)
                 || !(thumb_inst_rect_px[2] > 0.0 && thumb_inst_rect_px[3] > 0.0)
             {
                 return None;
@@ -390,6 +461,22 @@ impl ArmedScrollChrome {
         } else {
             None
         };
+
+        if [
+            track_local_rect,
+            slot_local_rect,
+            thumb_local_rect,
+            slot_drawn_xywh_pt,
+            thumb_drawn_xywh_pt,
+            press_drawn_xywh_pt,
+            press_hit_rect_pt,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| !v.is_finite())
+        {
+            return None;
+        }
 
         Some(EvaluatedScrollChrome {
             logical_scroll_y: clamped_y,
@@ -403,6 +490,50 @@ impl ArmedScrollChrome {
             press_hit_rect_pt,
             thumb_instance,
         })
+    }
+
+    /// Evaluates canonical native vertical scrollbar geometry and applies `opacity` directly from
+    /// unscaled premultiplied `base_fill` (zero division ULP drift).
+    pub fn evaluate_with_opacity(
+        &self,
+        logical_scroll_y: f32,
+        base_fill: [f32; 4],
+        opacity: f32,
+    ) -> Option<EvaluatedScrollChrome> {
+        let mut eval = self.evaluate(logical_scroll_y)?;
+        if let Some(inst) = eval.thumb_instance {
+            eval.thumb_instance = Some(scale_thumb_instance_opacity(inst, base_fill, opacity)?);
+        }
+        Some(eval)
+    }
+
+    /// Like [`Self::build_pose_quads`], applying `opacity` directly from unscaled premultiplied
+    /// `base_fill` onto the emitted thumb quad.
+    pub fn build_pose_quads_with_opacity(
+        &self,
+        prefix_end: u32,
+        retained_len: u32,
+        total_instances: u32,
+        sample_scroll_y: f32,
+        base_fill: [f32; 4],
+        opacity: f32,
+    ) -> Result<
+        (
+            [PoseChromeQuad; POSE_MAX_CHROME_QUADS],
+            u8,
+            EvaluatedScrollChrome,
+        ),
+        PoseRejectReason,
+    > {
+        let (mut quads, count, mut eval) =
+            self.build_pose_quads(prefix_end, retained_len, total_instances, sample_scroll_y)?;
+        if count > 0 {
+            if !quads[0].set_opacity_with_base(base_fill, opacity) {
+                return Err(PoseRejectReason::UnsupportedSubtree);
+            }
+            eval.thumb_instance = Some(quads[0].instance);
+        }
+        Ok((quads, count, eval))
     }
 
     /// Evaluates and validates the bounded GPU [`PoseChromeQuad`] array for `sample_scroll_y`
@@ -434,9 +565,15 @@ impl ArmedScrollChrome {
             if gpu_slot >= total_instances || (gpu_slot >= prefix_end && gpu_slot < retained_end) {
                 return Err(PoseRejectReason::UnsupportedSubtree);
             }
+            let base_fill = if instance.params[3] == 1.0 {
+                instance.fill
+            } else {
+                [0.0; 4]
+            };
             quads[0] = PoseChromeQuad {
                 slot: gpu_slot,
                 instance,
+                base_fill,
             };
             1u8
         } else {
@@ -457,18 +594,17 @@ impl ArmedScrollChrome {
 /// (including Chromium `device_pixels` rounding/truncation and sub-pixel non-zero nudge).
 #[inline]
 fn compute_vertical_thumb(
-    shown: f32,
+    spec: &VerticalNativeChromeSpec,
     max: f32,
     offset: f32,
     track_len: f32,
-    min_thumb: f32,
-    device_pixels: f32,
 ) -> (f32, f32) {
-    if device_pixels > 0.0 {
-        let track = (track_len * device_pixels).round();
+    let (shown, min_thumb, dp) = (spec.viewport_size[1], spec.min_thumb, spec.device_pixels);
+    if dp > 0.0 {
+        let track = (track_len * dp).round();
         let len = (track * shown / (shown + max).max(1.0))
             .round()
-            .max((min_thumb * device_pixels).round())
+            .max((min_thumb * dp).round())
             .min(track);
         let pos = if max > 0.0 {
             (track - len) * (offset / max).clamp(0.0, 1.0)
@@ -480,7 +616,7 @@ fn compute_vertical_thumb(
         } else {
             pos.trunc()
         };
-        return (pos / device_pixels, len / device_pixels);
+        return (pos / dp, len / dp);
     }
     let len = (track_len * shown / (shown + max).max(1.0))
         .max(min_thumb)
@@ -508,12 +644,7 @@ fn snap_chrome_box(
     let shown = Rect::new(ox as f32, oy as f32, w.max(0.0), h.max(0.0));
     let p_rect = rune_motion::snap::snap_rect(shown, s);
     let raw = p_rect.edges();
-    let rect_pt = [
-        raw[0] + pinh_dxy[0],
-        raw[1] + pinh_dxy[1],
-        raw[2] + pinh_dxy[0],
-        raw[3] + pinh_dxy[1],
-    ];
+    let rect_pt: [f32; 4] = std::array::from_fn(|i| raw[i] + pinh_dxy[i % 2]);
     let r_exact = rect_pt.map(|v| rune_motion::snap::grid(v, s) * s);
     let quantize_px = |v: f32| {
         if v.abs() < 131_072.0 {
@@ -522,10 +653,7 @@ fn snap_chrome_box(
             v
         }
     };
-    let rigid = [
-        quantize_px(pinh_rigid[0] * s),
-        quantize_px(pinh_rigid[1] * s),
-    ];
+    let rigid = pinh_rigid.map(|v| quantize_px(v * s));
     let grid64 = |v: f32| (v * 64.0).round() / 64.0;
     let round_half_up = |v: f32| (v + 0.5).floor();
     let mut r_px = r_exact;
@@ -560,4 +688,60 @@ fn snap_chrome_box(
         (r_px[3] - r_px[1]).max(0.0),
     ];
     (inst_rect_px, drawn_xywh_pt, rect_pt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_rect_inst(fill: [f32; 4], opacity: f32) -> Instance {
+        let mut inst = Instance::zeroed();
+        inst.rect = [194.0, 12.0, 4.0, 40.0];
+        inst.fill = fill.map(|v| v * opacity);
+        inst.params = [0.0, rune_paint::KIND_RECT, 0.0, opacity];
+        inst
+    }
+
+    #[test]
+    fn pose_chrome_quad_scales_premultiplied_fill_bit_exact_without_division_ulp_drift() {
+        // Alpha 0.9 armed at 0.3 and restored to 1.0: dividing rounded `0.9 * 0.3` by `0.3` drifts
+        // by 1 ULP (`0.900000036` vs `0.900000000`), whereas multiplying stored `base_fill` is
+        // bit-exact with normal paint + `Instance::scale_opacity`.
+        let base_fill = [0.62 * 0.9, 0.72 * 0.9, 0.86 * 0.9, 0.9];
+        let armed_at_03 = sample_rect_inst(base_fill, 0.3);
+        let quad = PoseChromeQuad::from_base_fill(12, armed_at_03, base_fill);
+
+        // Arm opacity 0.3 matches direct `Instance::scale_opacity(0.3)` bit-for-bit.
+        let mut expected_03 = sample_rect_inst(base_fill, 1.0);
+        expected_03.scale_opacity(0.3);
+        let at_03 = quad.with_opacity(0.3).expect("at 0.3");
+        assert_eq!(bytemuck::bytes_of(&at_03.instance), bytemuck::bytes_of(&expected_03));
+
+        // Mid-fade 0.65 matches direct `Instance::scale_opacity(0.65)` bit-for-bit.
+        let mut expected_65 = sample_rect_inst(base_fill, 1.0);
+        expected_65.scale_opacity(0.65);
+        let at_65 = quad.with_opacity(0.65).expect("at 0.65");
+        assert_eq!(bytemuck::bytes_of(&at_65.instance), bytemuck::bytes_of(&expected_65));
+
+        // Restoring from 0.3 to 1.0 recovers `base_fill` BIT-EXACT (zero ULP drift on alpha 0.9!).
+        let restored = quad.with_opacity(1.0).expect("restored to 1.0");
+        assert_eq!(restored.instance.params[3].to_bits(), 1.0f32.to_bits());
+        for k in 0..4 {
+            assert_eq!(
+                restored.instance.fill[k].to_bits(),
+                base_fill[k].to_bits(),
+                "channel {k} must match base_fill bit-for-bit without division drift"
+            );
+        }
+
+        // Opacity at or below paint cutoff zeroes premul fill and params[3].
+        let hidden = quad.with_opacity(0.0).expect("scale to 0.0");
+        assert_eq!(hidden.instance.fill, [0.0; 4]);
+        assert_eq!(hidden.instance.params[3], 0.0);
+
+        // Non-finite opacity or missing `base_fill` fails closed.
+        assert!(quad.with_opacity(f32::NAN).is_none());
+        let no_base = PoseChromeQuad::from_base_fill(12, armed_at_03, [0.0; 4]);
+        assert!(no_base.with_opacity(0.5).is_none());
+    }
 }

@@ -11,7 +11,8 @@ use crate::app::Shared;
 use crate::frame::encoded::FrameReports;
 use crate::frame::presented::FramePresentReports;
 use crate::frame::stage::StageGuard;
-use crate::runtime::{Env, HostRuntime, Runtime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::runtime::{Env, Runtime, SharedState};
 use crate::window::host::app::{TypedWindowApp, WindowApp};
 use crate::{App, AppSpec, Cx, El, FrameOutcome, FrameStage, SharedWindowSpec, StageBoundary, el};
 
@@ -28,6 +29,7 @@ fn shared_window_spec_with_vsync_and_frame_hooks_is_send_even_for_non_send_state
     }
 
     let spec = SharedWindowSpec::new("inspector", "Inspector", (200.0, 120.0), non_send_view)
+        .present_mode(rune_gpu::PresentMode::Mailbox)
         .vsync(false)
         .ambient_fps(30.0)
         .unfocused_fps(15.0)
@@ -172,7 +174,7 @@ fn shared_window_ambient_and_unfocused_fps_inherit_primary_and_allow_override() 
     let pending = dyn_primary.take_pending_shared_windows();
     assert_eq!(pending.len(), 1);
     let promoted_defaults = match &dyn_primary.rt {
-        HostRuntime::Shared(s) => s.shared.defaults(),
+        HostRuntime::Shared(s) => s.shared.defaults_clone::<SharedWindowDefaults>(),
         _ => panic!("expected primary to promote to HostRuntime::Shared"),
     };
     assert_eq!(promoted_defaults.ambient_period, p30);
@@ -238,6 +240,7 @@ fn shared_window_on_frame_drawn_runs_via_typed_window_app_with_window_key_and_sh
         on_open_failed: None,
         on_close: None,
         on_rest: None,
+        on_memory_warning: None,
         on_active_trim: None,
         on_quit: None,
         on_quit_cleanup: None,
@@ -246,7 +249,7 @@ fn shared_window_on_frame_drawn_runs_via_typed_window_app_with_window_key_and_sh
         on_power: None,
         on_clipboard_change: None,
         on_open_args: None,
-        on_spotlight_open: None, on_services: Default::default(),
+        on_spotlight_open: None, on_share: None, on_services: Default::default(),
         on_window_event: None,
         on_geometry: None,
         on_placement: None,
@@ -369,7 +372,7 @@ fn shared_window_headless_and_desktop_report_on_frame_encoded_and_on_frame_stage
     if !crate::render::Gpu::test_adapter_available() {
         return;
     }
-    let _turn = crate::tooling::headless_run::test_turn();
+    let _turn = crate::app::headless_run::test_turn();
     let dir = std::env::temp_dir().join(format!("rune-shared-frame-hooks-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
@@ -418,7 +421,7 @@ fn shared_window_headless_and_desktop_report_on_frame_encoded_and_on_frame_stage
     // 2. Virtual desktop (`--desktop`) reports `on_frame_encoded` independently for both primary
     //    and shared secondary windows, each tagged with its own window key.
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(160, 120, ::image::Rgba([48, 48, 48, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(160, 120, [48, 48, 48, 255]).save(&backdrop).unwrap();
     let desktop_snap = dir.join("desktop.png");
 
     let main_enc = Arc::new(Mutex::new(Vec::new()));
@@ -550,4 +553,95 @@ fn shared_window_typed_window_app_inherits_turn_scope_with_key_on_startup_and_dy
             ('L', Some("popup".to_owned())),
         ]
     );
+}
+
+#[test]
+fn shared_window_present_mode_inherits_primary_app_and_respects_vsync_last_call_wins() {
+    use rune_gpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
+
+    let app_mailbox = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view))
+        .present_mode(Mailbox);
+    let app_immediate = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view))
+        .present_mode(Immediate);
+    let app_cleared = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view))
+        .present_mode(Mailbox)
+        .vsync(false);
+
+    let defaults_mailbox = SharedWindowDefaults::from_app(&app_mailbox);
+    assert_eq!(defaults_mailbox.present_mode, Some(Mailbox));
+    assert!(defaults_mailbox.vsync);
+
+    let defaults_immediate = SharedWindowDefaults::from_app(&app_immediate);
+    assert_eq!(defaults_immediate.present_mode, Some(Immediate));
+    assert!(!defaults_immediate.vsync);
+
+    let defaults_cleared = SharedWindowDefaults::from_app(&app_cleared);
+    assert_eq!(defaults_cleared.present_mode, None);
+    assert!(!defaults_cleared.vsync);
+
+    // Unset child inherits primary present_mode and vsync.
+    let mut s1 = SharedWindowSpec::new("s1", "S1", (100.0, 80.0), unit_view);
+    let c1 = take_shared_frame_config(&mut s1, &defaults_mailbox, "s1");
+    assert_eq!((c1.vsync, c1.present_mode), (true, Some(Mailbox)));
+
+    let mut s2 = SharedWindowSpec::new("s2", "S2", (100.0, 80.0), unit_view);
+    let c2 = take_shared_frame_config(&mut s2, &defaults_immediate, "s2");
+    assert_eq!((c2.vsync, c2.present_mode), (false, Some(Immediate)));
+
+    // Calling `.vsync(bool)` on the child clears inherited primary `present_mode`.
+    let mut s3 = SharedWindowSpec::new("s3", "S3", (100.0, 80.0), unit_view).vsync(true);
+    let c3 = take_shared_frame_config(&mut s3, &defaults_mailbox, "s3");
+    assert_eq!((c3.vsync, c3.present_mode), (true, None));
+
+    let mut s4 = SharedWindowSpec::new("s4", "S4", (100.0, 80.0), unit_view).vsync(false);
+    let c4 = take_shared_frame_config(&mut s4, &defaults_mailbox, "s4");
+    assert_eq!((c4.vsync, c4.present_mode), (false, None));
+
+    // Explicit child `.present_mode(...)` overrides primary and updates `vsync` (last call wins).
+    let mut s5 = SharedWindowSpec::new("s5", "S5", (100.0, 80.0), unit_view)
+        .vsync(false)
+        .present_mode(FifoRelaxed);
+    let c5 = take_shared_frame_config(&mut s5, &defaults_cleared, "s5");
+    assert_eq!((c5.vsync, c5.present_mode), (true, Some(FifoRelaxed)));
+
+    let mut s6 = SharedWindowSpec::new("s6", "S6", (100.0, 80.0), unit_view)
+        .present_mode(AutoNoVsync);
+    let c6 = take_shared_frame_config(&mut s6, &defaults_mailbox, "s6");
+    assert_eq!((c6.vsync, c6.present_mode), (false, Some(AutoNoVsync)));
+
+    let mut s7 = SharedWindowSpec::new("s7", "S7", (100.0, 80.0), unit_view)
+        .present_mode(Mailbox)
+        .vsync(false);
+    let c7 = take_shared_frame_config(&mut s7, &defaults_mailbox, "s7");
+    assert_eq!((c7.vsync, c7.present_mode), (false, None));
+}
+
+#[test]
+fn shared_window_rest_after_inherits_primary_and_allows_override() {
+    use std::time::Duration;
+    use crate::WindowOptions;
+    use crate::window::rest::REST_AFTER;
+
+    let ten_s = Duration::from_secs(10);
+    let five_s = Duration::from_secs(5);
+    let default_app = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view));
+    let long_app = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view)).rest_after(ten_s);
+
+    let defaults_default = SharedWindowDefaults::from_app(&default_app);
+    let defaults_long = SharedWindowDefaults::from_app(&long_app);
+    assert_eq!(defaults_default.rest_after, REST_AFTER);
+    assert_eq!(defaults_long.rest_after, ten_s);
+
+    let mut plain = SharedWindowSpec::new("s1", "S1", (100.0, 80.0), unit_view);
+    assert_eq!(take_shared_frame_config(&mut plain, &defaults_default, "s1").rest_after, REST_AFTER);
+
+    let mut inherited = SharedWindowSpec::new("s2", "S2", (100.0, 80.0), unit_view);
+    assert_eq!(take_shared_frame_config(&mut inherited, &defaults_long, "s2").rest_after, ten_s);
+
+    let mut overridden = SharedWindowSpec::new("s3", "S3", (100.0, 80.0), unit_view).rest_after(five_s);
+    assert_eq!(take_shared_frame_config(&mut overridden, &defaults_long, "s3").rest_after, five_s);
+
+    let mut via_opts = SharedWindowSpec::new("s4", "S4", (100.0, 80.0), unit_view)
+        .options(WindowOptions::default().rest_after(ten_s));
+    assert_eq!(take_shared_frame_config(&mut via_opts, &defaults_default, "s4").rest_after, ten_s);
 }

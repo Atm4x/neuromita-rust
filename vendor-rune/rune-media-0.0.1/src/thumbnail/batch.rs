@@ -12,7 +12,8 @@ use super::sizing::ThumbnailSizeSpec;
 use crate::clock::RationalTime;
 use crate::lock::lock;
 use crate::video::WakerSlot;
-use std::collections::HashMap;
+// Target timestamps are internal, trusted keys: Fx hashing.
+use rune_core::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,9 +44,7 @@ pub(super) struct BatchState {
     pub(super) waker: WakerSlot,
     pub(super) pool_cancelled_counter: Arc<AtomicU64>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) done_lock: Mutex<bool>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) done_cv: Condvar,
+    pub(super) done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl BatchState {
@@ -80,7 +79,7 @@ impl BatchState {
             .is_ok()
         {
             self.pool_cancelled_counter.fetch_add(1, Ordering::AcqRel);
-            self.settle_cancelled_remaining();
+            self.settle_cancelled_remaining(true);
         }
     }
 
@@ -141,14 +140,20 @@ impl BatchState {
         applied
     }
 
-    fn fail_slots(&self, slot_indices: &[usize], error: &ThumbnailStripError) {
+    fn fail_slots_with(
+        &self,
+        slot_indices: impl IntoIterator<Item = usize>,
+        mut make_error: impl FnMut() -> ThumbnailStripError,
+    ) {
         let mut events = Vec::new();
+        let mut cached_error: Option<ThumbnailStripError> = None;
         {
             let mut slots = lock(&self.slots);
-            for &idx in slot_indices {
+            for idx in slot_indices {
                 if let Some(slot) = slots.get_mut(idx)
                     && !slot.is_settled()
                 {
+                    let error = cached_error.get_or_insert_with(&mut make_error);
                     let was_preview = slot.is_preview();
                     *slot = ThumbnailSlotState::Failed(error.clone());
                     if was_preview {
@@ -173,20 +178,19 @@ impl BatchState {
             .compare_exchange(PHASE_QUEUED, PHASE_RUNNING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            self.fail_all_unsettled(error);
+            self.fail_all_unsettled(error, true);
             true
         } else {
             false
         }
     }
 
-    fn fail_all_unsettled(&self, error: &ThumbnailStripError) {
-        let indices: Vec<usize> = (0..self.timestamps.len()).collect();
-        self.fail_slots(&indices, error);
-        self.finish_done();
+    fn fail_all_unsettled(&self, error: &ThumbnailStripError, signal_now: bool) {
+        self.fail_slots_with(0..self.timestamps.len(), || error.clone());
+        self.finish_done_with(signal_now);
     }
 
-    fn settle_cancelled_remaining(&self) {
+    fn settle_cancelled_remaining(&self, signal_now: bool) {
         let mut events = Vec::new();
         {
             let mut slots = lock(&self.slots);
@@ -209,10 +213,14 @@ impl BatchState {
         for event in events {
             self.emit_event(event);
         }
-        self.finish_done();
+        self.finish_done_with(signal_now);
     }
 
     pub(super) fn finish_done(&self) {
+        self.finish_done_with(true);
+    }
+
+    fn finish_done_with(&self, signal_now: bool) {
         self.phase.store(PHASE_DONE, Ordering::Release);
         let (ready, failed, cancelled) = {
             let slots = lock(&self.slots);
@@ -229,12 +237,6 @@ impl BatchState {
             }
             (r, f, c)
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let mut done = lock(&self.done_lock);
-            *done = true;
-            self.done_cv.notify_all();
-        }
         self.emit_event(StripSampleEvent::BatchFinished {
             generation: self.generation,
             ready,
@@ -242,38 +244,79 @@ impl BatchState {
             cancelled,
         });
         self.bump_wake();
+        #[cfg(not(target_arch = "wasm32"))]
+        if signal_now {
+            signal_done(&self.done);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = signal_now;
+    }
+
+    pub(super) fn run_on_worker(batch: Arc<Self>, pool: &PoolInner) {
+        #[cfg(not(target_arch = "wasm32"))]
+        struct WorkerDoneGuard(Option<Arc<(Mutex<bool>, Condvar)>>);
+        #[cfg(not(target_arch = "wasm32"))]
+        impl Drop for WorkerDoneGuard {
+            fn drop(&mut self) {
+                if let Some(ref done) = self.0 {
+                    signal_done(done);
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut done_guard = WorkerDoneGuard(Some(Arc::clone(&batch.done)));
+        // Rebind after `done_guard` so `Arc<BatchState>` drops strictly before `done` is signaled,
+        // both normally and during unwind.
+        let owned_batch = batch;
+        let ran = owned_batch.run_inner(pool, false);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !ran {
+            done_guard.0 = None;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ran;
     }
 
     pub(super) fn run(&self, pool: &PoolInner) {
+        let _ = self.run_inner(pool, true);
+    }
+
+    fn run_inner(&self, pool: &PoolInner, signal_now: bool) -> bool {
         if self
             .phase
             .compare_exchange(PHASE_QUEUED, PHASE_RUNNING, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return;
+            return false;
         }
 
-        struct BatchRunGuard<'a>(&'a BatchState);
+        struct BatchRunGuard<'a> {
+            batch: &'a BatchState,
+            signal_now: bool,
+        }
         impl Drop for BatchRunGuard<'_> {
             fn drop(&mut self) {
-                if self.0.phase.load(Ordering::Acquire) != PHASE_DONE {
-                    if self.0.cancel.is_cancelled() {
-                        self.0.pool_cancelled_counter.fetch_add(1, Ordering::AcqRel);
-                        self.0.settle_cancelled_remaining();
+                if self.batch.phase.load(Ordering::Acquire) != PHASE_DONE {
+                    if self.batch.cancel.is_cancelled() {
+                        self.batch.pool_cancelled_counter.fetch_add(1, Ordering::AcqRel);
+                        self.batch.settle_cancelled_remaining(self.signal_now);
                     } else {
-                        self.0.fail_all_unsettled(&ThumbnailStripError::DecodeFailed(
-                            "thumbnail strip worker panicked".to_string(),
-                        ));
+                        self.batch.fail_all_unsettled(
+                            &ThumbnailStripError::DecodeFailed(
+                                "thumbnail strip worker panicked".to_string(),
+                            ),
+                            self.signal_now,
+                        );
                     }
                 }
             }
         }
-        let _guard = BatchRunGuard(self);
+        let _guard = BatchRunGuard { batch: self, signal_now };
 
         if self.cancel.is_cancelled() {
             pool.total_batches_cancelled.fetch_add(1, Ordering::AcqRel);
-            self.settle_cancelled_remaining();
-            return;
+            self.settle_cancelled_remaining(signal_now);
+            return true;
         }
 
         let mut session = match pool.checkout_decoder(self.asset_id) {
@@ -282,8 +325,8 @@ impl BatchState {
                 Ok(opened) => opened,
                 Err(ThumbnailStripError::Cancelled) => {
                     pool.total_batches_cancelled.fetch_add(1, Ordering::AcqRel);
-                    self.settle_cancelled_remaining();
-                    return;
+                    self.settle_cancelled_remaining(signal_now);
+                    return true;
                 }
                 Err(err) => {
                     let mapped = match err {
@@ -291,8 +334,8 @@ impl BatchState {
                         other => ThumbnailStripError::DecoderOpenFailed(other.to_string()),
                     };
                     pool.total_batches_completed.fetch_add(1, Ordering::AcqRel);
-                    self.fail_all_unsettled(&mapped);
-                    return;
+                    self.fail_all_unsettled(&mapped, signal_now);
+                    return true;
                 }
             },
         };
@@ -300,8 +343,8 @@ impl BatchState {
         if self.cancel.is_cancelled() {
             pool.checkin_decoder(self.asset_id, session);
             pool.total_batches_cancelled.fetch_add(1, Ordering::AcqRel);
-            self.settle_cancelled_remaining();
-            return;
+            self.settle_cancelled_remaining(signal_now);
+            return true;
         }
 
         let gop_index = session.gop_index();
@@ -323,15 +366,18 @@ impl BatchState {
         };
 
         let mut was_cancelled = false;
+        let mut target_slots: HashMap<RationalTime, Vec<usize>> = HashMap::default();
+        let mut all_gop_slots: Vec<usize> = Vec::new();
         for batch_idx in batch_order {
             if self.cancel.is_cancelled() {
                 was_cancelled = true;
                 break;
             }
             let gop_batch = &plan.batches[batch_idx];
-            let mut target_slots: HashMap<RationalTime, Vec<usize>> =
-                HashMap::with_capacity(gop_batch.targets.len());
-            let mut all_gop_slots = Vec::with_capacity(gop_batch.slot_count());
+            target_slots.clear();
+            target_slots.reserve(gop_batch.targets.len());
+            all_gop_slots.clear();
+            all_gop_slots.reserve(gop_batch.slot_count());
 
             for target in &gop_batch.targets {
                 let mut orig_slots = Vec::with_capacity(target.slots.len());
@@ -375,12 +421,11 @@ impl BatchState {
                         was_cancelled = true;
                         break;
                     }
-                    self.fail_slots(
-                        &all_gop_slots,
-                        &ThumbnailStripError::DecodeFailed(
+                    self.fail_slots_with(all_gop_slots.iter().copied(), || {
+                        ThumbnailStripError::DecodeFailed(
                             "decoder did not produce frame for requested timestamp".to_string(),
-                        ),
-                    );
+                        )
+                    });
                 }
                 Err(ThumbnailStripError::Cancelled) => {
                     was_cancelled = true;
@@ -391,7 +436,7 @@ impl BatchState {
                         was_cancelled = true;
                         break;
                     }
-                    self.fail_slots(&all_gop_slots, &err);
+                    self.fail_slots_with(all_gop_slots.iter().copied(), || err.clone());
                 }
             }
         }
@@ -400,11 +445,12 @@ impl BatchState {
 
         if was_cancelled || self.cancel.is_cancelled() {
             pool.total_batches_cancelled.fetch_add(1, Ordering::AcqRel);
-            self.settle_cancelled_remaining();
+            self.settle_cancelled_remaining(signal_now);
         } else {
             pool.total_batches_completed.fetch_add(1, Ordering::AcqRel);
-            self.finish_done();
+            self.finish_done_with(signal_now);
         }
+        true
     }
 
     fn handle_decoded_frame(
@@ -592,15 +638,18 @@ impl ThumbnailStripHandle {
     pub fn wait(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut done = lock(&self.inner.state.done_lock);
+            let (done_lock, done_cv) = &*self.inner.state.done;
+            let mut done = lock(done_lock);
             while !*done {
-                done = self
-                    .inner
-                    .state
-                    .done_cv
-                    .wait(done)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                done = done_cv.wait(done).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn signal_done(done: &(Mutex<bool>, Condvar)) {
+    let mut flag = lock(&done.0);
+    *flag = true;
+    done.1.notify_all();
 }

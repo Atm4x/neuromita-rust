@@ -19,33 +19,37 @@ const FRAGMENT: &[u8] = include_bytes!("../../shaders/dxbc/video.fs.dxbc");
 
 /// `make`'s pipeline from the precompiled stages, or `None` (the caller compiles the WGSL) when this
 /// isn't a DX12 device that takes bytecode, the bytecode isn't this WGSL's, or the driver refuses it.
-#[allow(unsafe_code)]
-pub(super) fn pipeline(device: &wgpu::Device, make: impl FnOnce(&wgpu::ShaderModule, &wgpu::ShaderModule) -> wgpu::RenderPipeline) -> Option<wgpu::RenderPipeline> {
-    if device.adapter_info().backend != wgpu::Backend::Dx12 || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+pub(super) fn pipeline(device: &rune_gpu::Device, make: impl FnOnce(&rune_gpu::ShaderModule, &rune_gpu::ShaderModule) -> rune_gpu::RenderPipeline) -> Option<rune_gpu::RenderPipeline> {
+    if device.adapter_info().backend != rune_gpu::Backend::Dx12 {
         return None;
     }
     if rune_core::env::flag("RUNE_DISABLE_DXBC") || !fresh() {
         return None;
     }
-    let module = |blob: &'static [u8], entry: &'static str| {
-        // SAFETY: the bytecode is FXC's compile of the HLSL wgpu generates for `video.wgsl` with the
-        // pass's one layout (regen_dxbc; `fresh` checked it's this WGSL), so it binds what the layout declares.
-        unsafe {
-            device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
-                label: Some("video"),
-                entry_points: std::borrow::Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint { name: entry.into(), workgroup_size: (0, 0, 0) }]),
-                dxil: Some(std::borrow::Cow::Borrowed(blob)),
-                ..Default::default()
-            })
-        }
-    };
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let made = make(&module(VERTEX, "vs"), &module(FRAGMENT, "fs"));
-    let refused = pollster::block_on(internal.pop()).or(pollster::block_on(validation.pop()));
+    let validation = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(rune_gpu::ErrorFilter::Internal);
+    let made = make(
+        &device.create_shader_dxbc(Some("video"), VERTEX),
+        &device.create_shader_dxbc(Some("video"), FRAGMENT),
+    );
+    let refused = rune_core::task::block_on(internal.pop()).or(rune_core::task::block_on(validation.pop()));
     let Some(error) = refused else { return Some(made) };
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| eprintln!("rune: the precompiled video shader was refused ({error}); compiling WGSL"));
+    let mut diag = None;
+    SAID.call_once(|| {
+        let msg = format!("the precompiled video shader was refused ({error}); compiling WGSL");
+        eprintln!("rune: {msg}");
+        diag = Some(msg);
+    });
+    if let Some(msg) = diag {
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Shader,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+            None,
+            &msg,
+        );
+    }
     None
 }
 
@@ -53,12 +57,32 @@ pub(super) fn pipeline(device: &wgpu::Device, make: impl FnOnce(&wgpu::ShaderMod
 /// once when it wasn't.
 fn fresh() -> bool {
     static FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FRESH.get_or_init(|| {
-        let now = blake3::hash(super::pipeline::WGSL.replace("\r\n", "\n").as_bytes()).to_hex();
+    let mut diag = None;
+    let is_fresh = *FRESH.get_or_init(|| {
+        let mut hasher = rune_core::blake3::Hasher::new();
+        for (i, part) in super::pipeline::WGSL.split("\r\n").enumerate() {
+            if i > 0 {
+                hasher.update(b"\n");
+            }
+            hasher.update(part.as_bytes());
+        }
+        let now = hasher.finalize().to_hex();
         let fresh = !VERTEX.is_empty() && !FRAGMENT.is_empty() && now.as_str() == VIDEO_DXBC_WGSL_BLAKE3;
         if !fresh {
-            eprintln!("rune: the precompiled DX12 video shader was built from other WGSL (blake3 {VIDEO_DXBC_WGSL_BLAKE3}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+            let msg = format!("the precompiled DX12 video shader was built from other WGSL (blake3 {VIDEO_DXBC_WGSL_BLAKE3}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+            eprintln!("rune: {msg}");
+            diag = Some(msg);
         }
         fresh
-    })
+    });
+    if let Some(msg) = diag {
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Shader,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+            None,
+            &msg,
+        );
+    }
+    is_fresh
 }

@@ -3,26 +3,18 @@ use std::sync::Arc;
 use crate::{Cx, El, Env, ImageCache, ImageLimits, Runtime, el};
 
 fn encode_wide_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    enc.set_filter(png::Filter::NoFilter);
-    let mut writer = enc.write_header().expect("png header");
-    let mut stream = writer.stream_writer().expect("png stream");
-    let row = rgb.repeat(w as usize);
-    use std::io::Write;
-    for _ in 0..h {
-        stream.write_all(&row).expect("png row");
-    }
-    stream.finish().expect("png finish");
-    drop(writer);
-    out
+    let opts = rune_codecs::png::EncodeOptions {
+        compression: 1,
+        filter: rune_codecs::png::FilterStrategy::None,
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+    rune_codecs::png::encode_rgb8_with_options(w, h, &rgb.repeat((w * h) as usize), &opts)
+        .expect("png encode")
 }
 
 #[test]
 fn scaled_image_over_8192_source_side_renders_in_runtime_when_opted_in() {
+    let _image_lock = super::image_upload_offthread_tests::lock_gpu_image_test_shared();
     let dir = std::env::temp_dir().join(format!(
         "rune-scaled-image-{}",
         crate::time::system_now()
@@ -63,6 +55,7 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
         blend_state, cpu_boot, dxbc, variant,
     };
     use crate::{Color, Pixels};
+    let _image_lock = super::image_upload_offthread_tests::lock_gpu_image_test_shared();
 
     const W: u32 = 32;
     const H: u32 = 16;
@@ -77,6 +70,7 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
         ("translucent white/black", [255, 255, 255, 128, 0, 0, 0, 255], 64, None),
     ];
 
+    crate::gpu::register_wgsl_compiler();
     let gpu = Gpu::test_headless();
     let cache = ImageCache::new(Arc::new(|| {}));
 
@@ -124,6 +118,7 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
 
             // 2. GPU sRGB-blend frame (`OFFSCREEN_FORMAT`): uber shader + `image_fast.wgsl`.
             let mut ren_srgb = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("srgb renderer");
+            ren_srgb.attach_gpu(gpu);
             assert!(ren_srgb.srgb_blend());
             ren_srgb.pinned_building.cancel_and_join();
             ren_srgb.pinned = Some(Vec::new());
@@ -154,9 +149,9 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
                     ren_srgb.kinds.iter().any(|k| matches!(k, RunKind::FastImage | RunKind::FastImageLarge)),
                     "{label}: premultiplied 2x1 step must route to image_fast",
                 );
-                let fast_shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                let fast_shader = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                     label: Some("test srgb image_fast"),
-                    source: wgpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
+                    source: rune_gpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
                 }));
                 let fast_pipe = Renderer::pipeline_with(
                     device,
@@ -199,6 +194,7 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
 
                 let mut ren_lin = Renderer::try_create(device, OFFSCREEN_FORMAT_LINEAR, false)
                     .expect("linear renderer");
+                ren_lin.attach_gpu(gpu);
                 assert!(!ren_lin.srgb_blend());
                 ren_lin.pinned_building.cancel_and_join();
                 ren_lin.pinned = Some(Vec::new());
@@ -219,9 +215,9 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
                 }
 
                 if is_premul {
-                    let fast_shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    let fast_shader = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                         label: Some("test linear image_fast"),
-                        source: wgpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
+                        source: rune_gpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
                     }));
                     let fast_pipe = Renderer::pipeline_with(
                         device,
@@ -258,6 +254,7 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
         variant,
     };
     use crate::{Color, LineCap, Pixels, Shape};
+    let _image_lock = super::image_upload_offthread_tests::lock_gpu_image_test_shared();
 
     const DW: u32 = 256;
     const DH: u32 = 128;
@@ -330,9 +327,11 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
     let premul = cache.rgba(SW, SH, src_rgba);
     premul.wait().expect("decodes premultiplied rasterized line");
 
+    crate::gpu::register_wgsl_compiler();
     let gpu = Gpu::test_headless();
     let vec_gpu_mean = gpu.as_ref().map(|gpu| {
-        let mut ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut ren = Renderer::try_create(&gpu.device, OFFSCREEN_FORMAT, false).expect("srgb renderer");
+        ren.attach_gpu(gpu);
         assert!(ren.srgb_blend());
         let target = Offscreen::new(&gpu.device, DW, DH);
         ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt_vec);
@@ -367,6 +366,7 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
         let (Some(gpu), Some(vec_gpu_mean)) = (&gpu, vec_gpu_mean) else { continue };
         let (device, queue) = (&gpu.device, &gpu.queue);
         let mut ren = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("srgb renderer");
+        ren.attach_gpu(gpu);
         ren.pinned_building.cancel_and_join();
         ren.pinned = Some(Vec::new());
         ren.upload_images(device, queue, &mut rt_img.images);
@@ -394,9 +394,9 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
                 ren.kinds.iter().any(|k| matches!(k, RunKind::FastImage | RunKind::FastImageLarge)),
                 "premultiplied scaled line must route to image_fast",
             );
-            let fast_shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let fast_shader = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                 label: Some("test scaled line image_fast"),
-                source: wgpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
+                source: rune_gpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
             }));
             let fast_pipe = Renderer::pipeline_with(
                 device,

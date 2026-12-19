@@ -1,4 +1,4 @@
-# NeuroMita User Wiki
+# NeuroMita User Wiki <!-- section:wiki -->
 
 Добро пожаловать в базу знаний NeuroMita. Выберите интересующий раздел в боковой панели или на главной странице.
 Welcome to the NeuroMita knowledge base. Choose a section from the sidebar or the home page.

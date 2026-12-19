@@ -1,6 +1,6 @@
 //! Display change events (`DisplayEvent`) and cross-platform watcher backing `App::on_displays`.
 
-use std::collections::HashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::windows::Display;
 
@@ -34,7 +34,8 @@ enum DisplayKey<'a> {
 }
 
 fn build_keys(displays: &[Display]) -> Vec<DisplayKey<'_>> {
-    let mut seen_fallback: HashMap<Option<&str>, usize> = HashMap::new();
+    // Lazily allocated: only displays with neither a native nor a synthetic id insert.
+    let mut seen_fallback: FxHashMap<Option<&str>, usize> = FxHashMap::default();
     displays
         .iter()
         .map(|d| {
@@ -51,6 +52,38 @@ fn build_keys(displays: &[Display]) -> Vec<DisplayKey<'_>> {
         .collect()
 }
 
+/// Display counts at or below this look keys up by a linear scan: no hashing and no map
+/// allocation on every Wayland/X11 `poll` for the usual one to four displays.
+const LINEAR_KEYS_MAX: usize = 16;
+
+/// Key → index lookup over one snapshot's keys, last index winning for a repeated key (as
+/// collecting into a map would).
+enum KeyIndex<'k, 'a> {
+    Linear(&'k [DisplayKey<'a>]),
+    Hashed(FxHashMap<&'k DisplayKey<'a>, usize>),
+}
+
+impl<'k, 'a> KeyIndex<'k, 'a> {
+    fn new(keys: &'k [DisplayKey<'a>]) -> Self {
+        if keys.len() <= LINEAR_KEYS_MAX {
+            return Self::Linear(keys);
+        }
+        // Keys come from the OS's display list (trusted), so Fx hashing is HashDoS-safe here.
+        let mut map = FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+        for (i, k) in keys.iter().enumerate() {
+            map.insert(k, i);
+        }
+        Self::Hashed(map)
+    }
+
+    fn get(&self, key: &DisplayKey<'a>) -> Option<usize> {
+        match self {
+            Self::Linear(keys) => keys.iter().rposition(|k| k == key),
+            Self::Hashed(map) => map.get(key).copied(),
+        }
+    }
+}
+
 fn display_changed(a: &Display, b: &Display) -> bool {
     a.name != b.name
         || a.position != b.position
@@ -62,32 +95,24 @@ fn display_changed(a: &Display, b: &Display) -> bool {
 /// Computes the ordered display change events transitioning from `previous` to `current`:
 /// removals first (in `previous` order), then changes (in `current` order), then additions
 /// (in `current` order).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn diff_displays(previous: &[Display], current: &[Display]) -> Vec<DisplayEvent> {
     let prev_keys = build_keys(previous);
     let curr_keys = build_keys(current);
 
-    let prev_index: HashMap<&DisplayKey<'_>, usize> = prev_keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (k, i))
-        .collect();
-    let curr_index: HashMap<&DisplayKey<'_>, usize> = curr_keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (k, i))
-        .collect();
+    let prev_index = KeyIndex::new(&prev_keys);
+    let curr_index = KeyIndex::new(&curr_keys);
 
     let mut events = Vec::new();
     // 1. Removals first, so shells can tear down overlays for gone displays first.
     for (i, prev) in previous.iter().enumerate() {
-        if !curr_index.contains_key(&prev_keys[i]) {
+        if curr_index.get(&prev_keys[i]).is_none() {
             events.push(DisplayEvent::Removed(prev.clone()));
         }
     }
     // 2. Changes for displays that stayed connected with updated properties.
     for (i, curr) in current.iter().enumerate() {
-        if let Some(&pi) = prev_index.get(&curr_keys[i])
+        if let Some(pi) = prev_index.get(&curr_keys[i])
             && display_changed(&previous[pi], curr)
         {
             events.push(DisplayEvent::Changed(curr.clone()));
@@ -95,14 +120,14 @@ pub(crate) fn diff_displays(previous: &[Display], current: &[Display]) -> Vec<Di
     }
     // 3. Additions last.
     for (i, curr) in current.iter().enumerate() {
-        if !prev_index.contains_key(&curr_keys[i]) {
+        if prev_index.get(&curr_keys[i]).is_none() {
             events.push(DisplayEvent::Added(curr.clone()));
         }
     }
     events
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(clippy::large_enum_variant)]
 #[derive(Default)]
 enum PlatformWatch {
@@ -120,7 +145,7 @@ enum PlatformWatch {
 
 /// Event-loop subsystem owning `App::on_displays` hooks, the last reported display snapshot,
 /// and the platform-native watcher.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(crate) struct DisplayWatch {
     hooks: Vec<crate::app::OnDisplays>,
@@ -129,9 +154,18 @@ pub(crate) struct DisplayWatch {
     platform: PlatformWatch,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl DisplayWatch {
-    /// Registers `hooks` and starts the platform display watch on the first registration.
+    /// Whether `add_hooks` must start the platform display watcher given `hooks_empty` and
+    /// `is_windows`. On Windows, `WM_DISPLAYCHANGE` also drives lightweight DirectComposition
+    /// surface revalidation after RDP/display topology transitions, so the hidden Win32 listener
+    /// stays wired even when the app registered no user `App::on_displays` callbacks.
+    pub(crate) const fn should_start_platform(hooks_empty: bool, is_windows: bool) -> bool {
+        is_windows || !hooks_empty
+    }
+
+    /// Registers `hooks` and starts the platform display watch on the first registration
+    /// (and unconditionally on Windows so `WM_DISPLAYCHANGE` always revalidates surfaces).
     pub(crate) fn add_hooks(
         &mut self,
         hooks: Vec<crate::app::OnDisplays>,
@@ -139,15 +173,18 @@ impl DisplayWatch {
         initial: Option<&[Display]>,
         proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
     ) {
-        if hooks.is_empty() {
-            return;
-        }
+        let had_hooks = !self.hooks.is_empty();
         self.hooks.extend(hooks);
-        if self.started {
+        if !Self::should_start_platform(self.hooks.is_empty(), cfg!(target_os = "windows")) {
             return;
         }
-        self.started = true;
-        self.start_platform(event_loop, initial, proxy);
+        if !self.started {
+            self.started = true;
+            self.start_platform(event_loop, initial, proxy);
+        } else if !had_hooks && !self.hooks.is_empty() {
+            let first_read = super::read(event_loop);
+            self.seed_from_first_read(initial, first_read);
+        }
     }
 
     fn start_platform(
@@ -160,8 +197,9 @@ impl DisplayWatch {
         {
             let _ = proxy;
             if crate::window::is_wayland(event_loop) {
-                if let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
-                    && let Some(watch) = crate::platform::wayland::output::OutputWatch::new(display.as_raw())
+                use winit::platform::wayland::ActiveEventLoopExtWayland;
+                if let Some(display_ptr) = event_loop.wayland_display_ptr().map(|p| p.as_ptr() as usize)
+                    && let Some(watch) = crate::platform::wayland::output::OutputWatch::new(display_ptr)
                 {
                     let first_read = super::read_from_wayland_watch(event_loop, &watch);
                     self.platform = PlatformWatch::Wayland(watch);
@@ -184,8 +222,10 @@ impl DisplayWatch {
             if let Some(watch) = win32::Win32DisplayWatch::new(wake) {
                 self.platform = PlatformWatch::Win32(watch);
             }
-            let first_read = super::read(event_loop);
-            self.seed_from_first_read(initial, first_read);
+            if !self.hooks.is_empty() {
+                let first_read = super::read(event_loop);
+                self.seed_from_first_read(initial, first_read);
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -252,20 +292,14 @@ impl DisplayWatch {
         self.seed_from_first_read(initial, first_read);
     }
 
-    /// Whether a Wayland output watch is live and needs winit's `wake_on_wayland_read` enabled.
+    /// Output topology updates arrive directly on `rune-window`'s primary Wayland queue, so
+    /// `OutputWatch` never needs to arm `wake_on_wayland_read` at rest.
     pub(crate) fn needs_wayland_wake(&self) -> bool {
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        return matches!(self.platform, PlatformWatch::Wayland(_));
-        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         false
     }
 
-    /// Syscall-free check whether the Wayland output watch already has unread events queued.
+    /// Output topology updates arrive directly on `rune-window`'s primary Wayland queue.
     pub(crate) fn has_pending_wayland_events(&self) -> bool {
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let PlatformWatch::Wayland(watch) = &self.platform {
-            return watch.has_pending_events();
-        }
         false
     }
 
@@ -273,14 +307,24 @@ impl DisplayWatch {
     /// X11's winit-cached monitor list without extra threads or roundtrips.
     pub(crate) fn poll(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
         if self.hooks.is_empty() {
+            #[cfg(all(target_os = "linux", feature = "x11"))]
+            if !crate::window::is_wayland(event_loop)
+                && crate::window::shell_hooks::desktop_pointer_has_active_subscribers()
+            {
+                let current = super::read(event_loop);
+                super::remember(&current);
+            }
+            #[cfg(not(all(target_os = "linux", feature = "x11")))]
+            let _ = event_loop;
             return;
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         match &mut self.platform {
             PlatformWatch::Wayland(watch) => {
-                watch.dispatch_pending();
-                let current = super::read_from_wayland_watch(event_loop, watch);
-                self.apply_snapshot(current);
+                if watch.take_changed() {
+                    let current = super::read_from_wayland_watch(event_loop, watch);
+                    self.apply_snapshot(current);
+                }
             }
             PlatformWatch::X11 => {
                 let current = super::read(event_loop);
@@ -292,8 +336,9 @@ impl DisplayWatch {
         let _ = event_loop;
     }
 
-    /// Driven from `WakeEvent::DisplaysChanged` (Windows / macOS) to re-query displays and notify
-    /// hooks of any removals, changes, or additions.
+    /// Driven from `WakeEvent::DisplaysChanged` (Windows / macOS) to re-query displays, refresh
+    /// the synchronized primary-display metrics snapshot (even with zero `on_displays` hooks),
+    /// and notify hooks of any removals, changes, or additions.
     pub(crate) fn refresh(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
         #[cfg(target_os = "windows")]
         if let PlatformWatch::Win32(watch) = &self.platform {
@@ -303,10 +348,12 @@ impl DisplayWatch {
         if let PlatformWatch::MacOS(watch) = &self.platform {
             watch.clear_queued();
         }
+        let current = super::read(event_loop);
         if self.hooks.is_empty() {
+            super::remember(&current);
+            self.last = current;
             return;
         }
-        let current = super::read(event_loop);
         self.apply_snapshot(current);
     }
 
@@ -344,6 +391,32 @@ impl DisplayWatch {
             last: initial,
             started: true,
             platform: PlatformWatch::None,
+        }
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn test_start_win32_without_hooks(wake: crate::runtime::Waker) -> Option<Self> {
+        let watch = win32::Win32DisplayWatch::new(wake)?;
+        Some(Self {
+            hooks: Vec::new(),
+            last: Vec::new(),
+            started: true,
+            platform: PlatformWatch::Win32(watch),
+        })
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn test_win32_hwnd(&self) -> Option<rune_win32::Win32::Foundation::HWND> {
+        match &self.platform {
+            PlatformWatch::Win32(watch) => Some(watch.hwnd()),
+            PlatformWatch::None => None,
+        }
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn test_clear_win32_queued(&self) {
+        if let PlatformWatch::Win32(watch) = &self.platform {
+            watch.clear_queued();
         }
     }
 }

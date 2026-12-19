@@ -179,6 +179,18 @@ impl PopupBackend for UnixDesktopBackend {
         self.active.as_mut().set_buffer_scale(id, scale_factor)
     }
 
+    fn is_frame_pending(&self, id: PopupId) -> bool {
+        self.active.as_ref().is_frame_pending(id)
+    }
+
+    fn supports_transparency(&self, id: PopupId) -> bool {
+        self.active.as_ref().supports_transparency(id)
+    }
+
+    fn effective_shadow_insets(&self, id: PopupId) -> f32 {
+        self.active.as_ref().effective_shadow_insets(id)
+    }
+
     fn destroy(&mut self, id: PopupId) {
         self.active.as_mut().destroy(id);
     }

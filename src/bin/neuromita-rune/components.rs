@@ -1,3 +1,11 @@
+pub(in crate::desktop) mod control_visuals;
+pub(in crate::desktop) mod worker_diagnostics;
+pub(in crate::desktop) mod speech_surface;
+pub(in crate::desktop) mod ptt_control;
+pub(in crate::desktop) mod scoped_combobox;
+pub(in crate::desktop) mod scoped_slot;
+pub(in crate::desktop) mod scoped_scroll;
+pub(in crate::desktop) mod speech_model_picker;
 use super::strings;
 use super::{
     state::{Connection, Page, State},
@@ -5,12 +13,12 @@ use super::{
 };
 use rune::{Align, Current, El, ScrollSpec, Spring, col, el, row};
 
-pub fn action(key: &str, caption: &str) -> El {
+pub fn action(key: &str, caption: &str, decorate: impl FnOnce(El) -> El) -> rune_kit::headless::Button {
+    rune_kit::headless::Button::new(decorate(action_visual(key).label(caption)))
+}
+pub fn action_visual(key: &str) -> El {
     row()
         .key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
         .focus_ring(2.0, 2.0, c(ACCENT_HOVER))
         .radius(10.0)
         .center()
@@ -23,14 +31,15 @@ pub fn action(key: &str, caption: &str) -> El {
         .press_scale(0.98)
         .motion(Spring::new(0.24, 0.1))
 }
-pub fn button(key: &str, caption: String) -> El {
-    action(key, &caption).child(label(caption, 14.0, 600.0, TEXT).align(Align::Center).align_y(Align::Center))
+pub fn button_visual(key: &str, caption: String) -> El {
+    action_visual(key).label(&caption).child(label(caption, 14.0, 600.0, TEXT).align(Align::Center).align_y(Align::Center))
 }
-pub fn primary(key: &str, caption: String) -> El {
-    button(key, caption)
-        .fill(c(ACCENT))
-        .border(1.0, c(ACCENT))
-        .hover_fill(c(ACCENT_HOVER))
+pub fn button(key: &str, caption: String, decorate: impl FnOnce(El) -> El) -> rune_kit::headless::Button {
+    rune_kit::headless::Button::new(decorate(button_visual(key, caption)))
+}
+pub fn primary(key: &str, caption: String, decorate: impl FnOnce(El) -> El) -> rune_kit::headless::Button {
+    button(key, caption, |visual| decorate(visual.fill(c(ACCENT))
+        .border(1.0, c(ACCENT)).hover_fill(c(ACCENT_HOVER))))
 }
 pub fn header(s: &State, page: Page, subtitle: String) -> El {
     col()
@@ -42,11 +51,8 @@ pub fn header(s: &State, page: Page, subtitle: String) -> El {
 fn nav_item(s: &State, page: Page) -> El {
     let selected = s.page == page;
     let title = s.t(page.nav_title());
-    let item = row()
+    let visual = row()
         .key(format!("nav-{}", page.key()))
-        .role("button")
-        .label(&title)
-        .focusable(true)
         .focus_ring(2.0, 1.0, c(ACCENT_HOVER))
         .h(34.0)
         .w_full()
@@ -71,33 +77,32 @@ fn nav_item(s: &State, page: Page) -> El {
         )
         .child(
             label(
-                title,
+                title.clone(),
                 14.0,
                 if selected { 650.0 } else { 500.0 },
                 if selected { TEXT } else { MUTED },
             )
             .truncate(),
-        )
-        .on_press(move |s: &mut State| s.navigate(page));
+        );
+    let item = rune_kit::headless::Button::new(visual).label(title)
+        .on_press(move |s: &mut State| s.navigate(page)).build();
     if selected {
         item.current(Current::Page)
     } else {
         item
     }
 }
-pub fn sidebar(s: &State) -> El {
+pub(super) fn sidebar(s: &State, navigation: impl IntoIterator<Item = (Page, super::shell_route::NavigationGroup)>) -> El {
+    use super::shell_route::NavigationGroup;
     let mut nav = col().key("nav").w_full().gap(2.0);
-    for (i, page) in Page::ALL.into_iter().enumerate() {
-        if i == 0 {
-            nav = nav.child(eyebrow(s.t(strings::sidebar_app())).pl(12.0).pb(4.0));
-        }
-        if i == 4 {
-            nav = nav.child(
-                eyebrow(s.t(strings::sidebar_resources()))
-                    .pl(12.0)
-                    .pt(10.0)
-                    .pb(4.0),
-            );
+    let mut previous = None;
+    for (page, group) in navigation {
+        if previous != Some(group) {
+            nav = nav.child(match group {
+                NavigationGroup::Application => eyebrow(s.t(strings::sidebar_app())).pl(12.0).pb(4.0),
+                NavigationGroup::Resources => eyebrow(s.t(strings::sidebar_resources())).pl(12.0).pt(10.0).pb(4.0),
+            });
+            previous = Some(group);
         }
         nav = nav.child(nav_item(s, page));
     }
@@ -154,13 +159,13 @@ pub fn sidebar(s: &State) -> El {
                                 ]
                                 .into_iter()
                                 .map(|(key, title, url)| {
-                                    action(&format!("community-{key}"), title)
+                                    rune_kit::headless::Button::new(action_visual(&format!("community-{key}"))
                                         .size(40.0, 38.0)
                                         .px(0.0)
-                                        .child(s.assets.icon(key, 17.0, ICON))
-                                        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                                        .child(s.assets.icon(key, 17.0, ICON)))
+                                        .label(title).on_press(move |_: &mut State, tx: &mut rune::Tx| {
                                             let _ = tx.open_url(url);
-                                        })
+                                        }).build()
                                 }),
                             ),
                         ),
@@ -174,24 +179,21 @@ pub fn sidebar(s: &State) -> El {
                         .items_center()
                         .gap(8.0)
                         .child(
-                            row()
+                            rune_kit::headless::Button::new(row()
                                 .key("language-shortcut")
-                                .role("button")
-                                .label(format!("{}: {}", s.t(strings::settings_language()), s.locale.as_str().to_uppercase()))
-                                .focusable(true)
                                 .focus_ring(2.0, 2.0, c(ACCENT_HOVER))
                                 .cursor(rune::Cursor::Pointer)
                                 .items_center()
                                 .h(26.0)
                                 .gap(7.0)
                                 .child(s.assets.icon("globe", 14.0, SUBTLE))
-                                .child(label(s.locale.as_str().to_uppercase(), 11.0, 650.0, MUTED))
+                                .child(label(s.locale.as_str().to_uppercase(), 11.0, 650.0, MUTED)))
+                                .label(format!("{}: {}", s.t(strings::settings_language()), s.locale.as_str().to_uppercase()))
                                 .on_press(|s: &mut State| {
-                                    s.navigate(Page::Settings);
-                                    s.select_settings_tab(super::settings_state::Tab::Section(
+                                    s.navigate_settings(super::settings_state::Tab::Section(
                                         neuromita::settings::SettingsArea::Language,
                                     ));
-                                }),
+                                }).build(),
                         )
                         .child(spacer())
                         .child(label(format!("v{}", neuromita::version::VERSION), 11.0, 500.0, SUBTLE)
@@ -200,6 +202,7 @@ pub fn sidebar(s: &State) -> El {
         )
 }
 pub fn language_options(s: &State) -> El {
+    let lease = s.mount_lease(super::shell_route::Mount::Consent);
     col().key("language-options").gap(7.0).w_full().children(
         s.catalog
             .languages()
@@ -208,10 +211,11 @@ pub fn language_options(s: &State) -> El {
             .map(|l| {
                 let selected = l.locale == s.locale;
                 let key = format!("locale-{}", l.locale.as_str());
-                action(&key, &l.name)
+                let enabled=s.pending_language.is_none() && s.settings_ui.pending.is_none();
+                let title=l.name.clone();
+                rune_kit::headless::Button::new(action_visual(&key)
                     .justify_start()
                     .w_full()
-                    .disabled(s.pending_language.is_some() || s.settings_ui.pending.is_some())
                     .fill(c(if selected { ACCENT_SOFT } else { CONTROL }))
                     .border(1.0, c(if selected { ACCENT_BORDER } else { BORDER }))
                     .child(label(l.name, 14.0, 600.0, TEXT))
@@ -222,7 +226,8 @@ pub fn language_options(s: &State) -> El {
                     } else {
                         el().size(14.0, 14.0)
                     })
-                    .on_press(move |s: &mut State| s.change_language(l.locale.clone()))
+                    ).label(title).disabled(!enabled)
+                    .on_press(move |s: &mut State| if lease.is_some_and(|lease| s.admits_mount(lease)) && s.pending_language.is_none() && s.settings_ui.pending.is_none(){s.change_language(l.locale.clone())}).build()
             }),
     )
 }

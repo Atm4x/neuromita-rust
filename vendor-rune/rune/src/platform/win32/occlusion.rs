@@ -14,16 +14,16 @@
 
 #![allow(unsafe_code)]
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
-use windows_sys::core::BOOL;
-use windows_sys::Win32::Graphics::Dwm::{DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
+use rune_win32::core::BOOL;
+use rune_win32::Win32::Graphics::Dwm::{DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use rune_win32::Win32::Graphics::Gdi::{
     COMPLEXREGION, CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, GetWindowRgn, HDC, HMONITOR, HRGN,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_DIFF, RGN_OR, RectInRegion,
 };
-use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_READOBJECTS, GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_NAME};
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_READOBJECTS, GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_NAME};
+use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongW, GetWindowPlacement, IsIconic, IsWindowVisible,
     LWA_ALPHA, LWA_COLORKEY, SW_MAXIMIZE, WINDOWPLACEMENT, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -61,31 +61,50 @@ enum Desktop {
     Other,
 }
 
+struct DesktopName {
+    buf: [u16; 256],
+    len: usize,
+}
+
+impl DesktopName {
+    fn as_slice(&self) -> &[u16] {
+        &self.buf[..self.len]
+    }
+}
+
 fn desktop() -> Desktop {
     // SAFETY: desktop handles this function opens it closes; the thread's own isn't closed.
     unsafe {
         let ours = desktop_name(GetThreadDesktop(GetCurrentThreadId()));
+        let ours_slice = ours.as_ref().map(DesktopName::as_slice);
         let input = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
         if input.is_null() {
-            return if ours.as_deref() == Some(DEFAULT) { Desktop::Locked } else { Desktop::Other };
+            return if ours_slice == Some(DEFAULT) { Desktop::Locked } else { Desktop::Other };
         }
-        let same = desktop_name(input).is_some_and(|name| ours == Some(name));
+        let same = desktop_name(input).is_some_and(|name| ours_slice == Some(name.as_slice()));
         CloseDesktop(input);
-        if same { Desktop::Shown } else if ours.as_deref() == Some(DEFAULT) { Desktop::Locked } else { Desktop::Other }
+        if same { Desktop::Shown } else if ours_slice == Some(DEFAULT) { Desktop::Locked } else { Desktop::Other }
     }
 }
 
 /// The interactive desktop's name ("Default").
 const DEFAULT: &[u16] = &[0x44, 0x65, 0x66, 0x61, 0x75, 0x6C, 0x74];
 
-fn desktop_name(desktop: HDESK) -> Option<Vec<u16>> {
+/// The Windows taskbar window class ("Shell_TrayWnd").
+const SHELL_TRAY_WND: &[u16] = &[
+    b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'_' as u16,
+    b'T' as u16, b'r' as u16, b'a' as u16, b'y' as u16, b'W' as u16, b'n' as u16, b'd' as u16,
+];
+
+fn desktop_name(desktop: HDESK) -> Option<DesktopName> {
     if desktop.is_null() { return None; }
     let mut name = [0u16; 256];
     let mut needed = 0u32;
     // SAFETY: `name` holds 512 bytes, as passed.
     let ok = unsafe { GetUserObjectInformationW(desktop, UOI_NAME, name.as_mut_ptr().cast(), std::mem::size_of_val(&name) as u32, &mut needed) };
     if ok == 0 { return None; }
-    Some(name.iter().copied().take_while(|&c| c != 0).collect())
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    Some(DesktopName { buf: name, len })
 }
 
 /// One walk down the z-order to `target`.
@@ -197,5 +216,5 @@ fn taskbar(hwnd: HWND) -> bool {
     let mut class = [0u16; 32];
     // SAFETY: `class` holds 32 characters, as passed.
     let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
-    n > 0 && String::from_utf16_lossy(&class[..n as usize]) == "Shell_TrayWnd"
+    n > 0 && &class[..n as usize] == SHELL_TRAY_WND
 }

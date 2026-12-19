@@ -81,26 +81,26 @@ fn image_inst(rect: [f32; 4], page: usize, uv: [f32; 4]) -> Instance {
     }
 }
 
-fn read_page(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
+fn read_page(device: &rune_gpu::Device, queue: &rune_gpu::Queue, texture: &rune_gpu::Texture) -> Vec<u8> {
     let rows = texture.height();
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("atlas readback"),
         size: u64::from(ATLAS_SIZE) * u64::from(rows),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.copy_texture_to_buffer(
         texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
+            layout: rune_gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(ATLAS_SIZE),
                 rows_per_image: Some(rows),
             },
         },
-        wgpu::Extent3d {
+        rune_gpu::Extent3d {
             width: ATLAS_SIZE,
             height: rows,
             depth_or_array_layers: 1,
@@ -108,9 +108,9 @@ fn read_page(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture
     );
     queue.submit([encoder.finish()]);
     let slice = buffer.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
     device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .expect("poll");
     let out = slice.get_mapped_range().expect("mapped").to_vec();
     buffer.unmap();
@@ -118,9 +118,9 @@ fn read_page(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture
 }
 
 fn assert_page_matches(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    texture: &rune_gpu::Texture,
     atlas: &Atlas,
     page: usize,
     what: &str,
@@ -142,7 +142,7 @@ fn render_offscreen(
 ) -> Option<Vec<u8>> {
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &target.view, clear);
-    let readback = gpu.backend() != wgpu::Backend::Noop;
+    let readback = gpu.backend() != rune_gpu::Backend::Noop;
     if readback {
         target.copy(&mut enc);
     }
@@ -220,7 +220,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
         !renderer
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
     );
     let gen_before = renderer.layers.binding_generation();
     let binds_before = renderer.layers.binds;
@@ -229,11 +229,12 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
     atlas.outlines = outlines(1);
     renderer.prepare(device, queue, &mut atlas, &layer, SIZE);
     assert!(renderer.uber.outlines().is_some());
-    assert!(
+    assert_eq!(
         renderer
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     assert_eq!(atlas.outlines.support(), Support::Drawn);
     assert_eq!(
@@ -316,7 +317,7 @@ fn windfoil_refused_adoption_skips_rebind_and_keeps_classic_output() {
         !renderer
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
     );
     assert_eq!(
         renderer.layers.binding_generation(),
@@ -403,13 +404,13 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
         !renderer
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
     );
     assert!(
         !renderer.atlas_pages[0]
             .0
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
     );
     let gen_before = renderer.layers.binding_generation();
     let binds_before = renderer.layers.binds;
@@ -427,17 +428,19 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
         "multi-page adoption must run one binding sweep",
     );
     assert_eq!(renderer.layers.binds, binds_before + 1);
-    assert!(
+    assert_eq!(
         renderer
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
-    assert!(
+    assert_eq!(
         renderer.atlas_pages[0]
             .0
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     let ver1_after = renderer
         .layers
@@ -479,7 +482,7 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
     let mut shrink_r = Renderer::new_classic(device, OFFSCREEN_FORMAT);
     let mut shrink_text = TextSystem::default();
     shrink_text.begin_frame();
-    let sq0 = shrink_text.icon_quad(&ICON, 1000, [0.0, 0.0]).expect("p0");
+    let sq0 = shrink_text.icon_quad(&ICON, 1030, [0.0, 0.0]).expect("p0");
     let sq1 = shrink_text.icon_quad(&ICON, 1042, [0.0, 0.0]).expect("p1");
     let shrink_layer = isolated_group(
         [0.0, 0.0, 64.0, 64.0],
@@ -501,8 +504,8 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
     shrink_r.prepare(device, queue, &mut shrink_text.atlas, &[], SIZE);
     assert_eq!(
         shrink_r.atlas.height(),
-        ATLAS_START_ROWS,
-        "emptied page 0 shrinks directly to ATLAS_START_ROWS during adoption",
+        ATLAS_PAGE0_START_ROWS,
+        "emptied page 0 shrinks directly to ATLAS_PAGE0_START_ROWS during adoption",
     );
     assert!(
         shrink_r.atlas_pages.is_empty(),
@@ -529,26 +532,27 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
     };
     let (device, queue) = (&gpu.device, &gpu.queue);
 
-    // 1. Classic growth-only (256 -> 512 rows, no outlines).
+    // 1. Classic growth-only (ATLAS_PAGE0_START_ROWS -> *2, no outlines).
+    let grow_icon = if ATLAS_PAGE0_START_ROWS >= 1024 { 1030 } else { 300 };
     let mut classic = Renderer::new_classic(device, OFFSCREEN_FORMAT);
     let mut text = TextSystem::default();
     text.begin_frame();
     assert!(text.icon_quad(&ICON, 100, [0.0, 0.0]).is_some());
     classic.prepare(device, queue, &mut text.atlas, &[], SIZE);
-    assert_eq!(classic.atlas.height(), ATLAS_START_ROWS);
+    assert_eq!(classic.atlas.height(), ATLAS_PAGE0_START_ROWS);
     let gen_before = classic.layers.binding_generation();
 
     text.begin_frame();
-    assert!(text.icon_quad(&ICON, 300, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, grow_icon, [0.0, 0.0]).is_some());
     classic.prepare(device, queue, &mut text.atlas, &[], SIZE);
     assert!(classic.uber.outlines().is_none());
     assert!(
         !classic
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
     );
-    assert_eq!(classic.atlas.height(), ATLAS_START_ROWS * 2);
+    assert_eq!(classic.atlas.height(), ATLAS_PAGE0_START_ROWS * 2);
     assert_eq!(
         classic.layers.binding_generation(),
         gen_before + 1,
@@ -577,7 +581,7 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
         "Windfoil page-0 growth must rebind once",
     );
     wf.submit_uploads();
-    if gpu.backend() != wgpu::Backend::Noop {
+    if gpu.backend() != rune_gpu::Backend::Noop {
         assert_page_matches(
             device,
             queue,
@@ -611,13 +615,13 @@ fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once()
     let q_small = text
         .icon_quad(&ICON, 24, [4.0, 4.0])
         .expect("small page 0 icon");
-    assert!(text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, 1030, [0.0, 0.0]).is_some());
     let q_overflow = text
         .icon_quad(&ICON, 1042, [0.0, 0.0])
         .expect("overflow page 1 icon");
     assert_eq!(q_small.atlas_page(), 0);
     assert_eq!(q_overflow.atlas_page(), 1);
-    assert!(text.atlas.page_rows(0) > ATLAS_START_ROWS);
+    assert!(text.atlas.page_rows(0) > ATLAS_PAGE0_START_ROWS);
     assert_eq!(text.atlas.page_count(), 2);
 
     let mut renderer = Renderer::new_classic(device, OFFSCREEN_FORMAT);
@@ -629,18 +633,20 @@ fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once()
         "first draw Windfoil adoption with grown page 0 + overflow must transition 0 -> 1",
     );
     assert!(renderer.atlas.height() >= text.atlas.page_rows(0));
-    assert!(
+    assert_eq!(
         renderer
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     assert_eq!(renderer.atlas_pages.len(), 1);
-    assert!(
+    assert_eq!(
         renderer.atlas_pages[0]
             .0
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
 
     let target = Offscreen::new(device, SIZE.0, SIZE.1);
@@ -717,7 +723,7 @@ fn already_armed_pose_disarms_forgets_shadow_and_rearms_cleanly_on_windfoil_adop
         [0.0, 0.0, 0.0, 1.0],
         plan
     ));
-    let readback = gpu.backend() != wgpu::Backend::Noop;
+    let readback = gpu.backend() != rune_gpu::Backend::Noop;
     if readback {
         target.copy(&mut enc);
     }
@@ -830,7 +836,7 @@ fn device_loss_and_staging_loss_recovery_preserve_single_windfoil_rebind() {
         "resend_uploads + Windfoil adoption must run one binding sweep",
     );
     renderer1.submit_uploads();
-    if gpu1.backend() != wgpu::Backend::Noop {
+    if gpu1.backend() != rune_gpu::Backend::Noop {
         assert_page_matches(
             &gpu1.device,
             &gpu1.queue,

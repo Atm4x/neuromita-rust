@@ -33,8 +33,8 @@ impl Client {
         let forms = purpose.forms();
         let promise = crate::platform::web::platform::read_clipboard(forms != Forms::Text, forms == Forms::All, MAX_IMAGE_BYTES as u32);
         let (sender, wake) = (self.sender.clone(), self.wake.clone());
-        wasm_bindgen_futures::spawn_local(async move {
-            let content = match wasm_bindgen_futures::JsFuture::from(promise).await {
+        rune_core::web_promise::spawn_local(async move {
+            let content = match rune_core::web_promise::JsFuture::from(promise).await {
                 Ok(value) => {
                     let field = |name: &str| js_sys::Reflect::get(&value, &name.into()).ok().and_then(|v| v.as_string());
                     let html = field("html").filter(|h| !h.is_empty());
@@ -78,8 +78,8 @@ impl Client {
         let Some(png) = png.filter(|_| purpose.forms() == Forms::All) else { return rt.paste_content(content) };
         let promise = png();
         let (sender, wake) = (self.sender.clone(), self.wake.clone());
-        wasm_bindgen_futures::spawn_local(async move {
-            let image = web_png(wasm_bindgen_futures::JsFuture::from(promise).await.ok());
+        rune_core::web_promise::spawn_local(async move {
+            let image = web_png(rune_core::web_promise::JsFuture::from(promise).await.ok());
             let content = match image { Some(image) => content.with_image(image), None => content };
             if let Some(reply) = purpose.reply(Some(content)) && sender.send(reply).is_ok() { wake(); }
         });
@@ -191,8 +191,8 @@ impl Client {
                         check_outcome.as_ref().unchecked_ref(),
                         MAX_IMAGE_BYTES as u32,
                     );
-                    wasm_bindgen_futures::spawn_local(async move {
-                        let outcome = wasm_bindgen_futures::JsFuture::from(promise).await;
+                    rune_core::web_promise::spawn_local(async move {
+                        let outcome = rune_core::web_promise::JsFuture::from(promise).await;
                         drop(extract);
                         drop(check_outcome);
                         match outcome {
@@ -216,9 +216,14 @@ impl Client {
                     });
                     let content = copy.content();
                     let png = content.image().map_or(&[][..], ClipboardImage::png);
-                    let promise = crate::platform::web::platform::write_clipboard(content.text(), content.html().unwrap_or(""), png);
-                    wasm_bindgen_futures::spawn_local(async move {
-                        match wasm_bindgen_futures::JsFuture::from(promise).await {
+                    let text = if !content.text().is_empty() {
+                        content.text()
+                    } else {
+                        content.url().unwrap_or("")
+                    };
+                    let promise = crate::platform::web::platform::write_clipboard(text, content.html().unwrap_or(""), png);
+                    rune_core::web_promise::spawn_local(async move {
+                        match rune_core::web_promise::JsFuture::from(promise).await {
                             Ok(_) => if let Some(r) = copy_reply { r.send(Ok(())); },
                             Err(err) => {
                                 copy.fire_lost();
@@ -234,18 +239,26 @@ impl Client {
             }
         }
         for paste in pending.pastes { self.read_for(paste_queued_purpose(rt, paste)); }
-        for id in pending.reads { self.read_for(Purpose::Read(id)); }
-        for id in pending.format_lists {
-            if self.sender.send(Reply::Formats { id, formats: Vec::new() }).is_ok() { (self.wake)(); }
-        }
-        for (id, _mime) in pending.format_reads {
-            if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
-        }
-        for id in pending.primary_reads {
-            if self.sender.send(Reply::PrimaryText { id, text: None }).is_ok() { (self.wake)(); }
-        }
-        for (id, _mime) in pending.primary_format_reads {
-            if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
+        for req in pending.reads {
+            match req.kind {
+                ClipboardReadKind::Content => self.read_for(Purpose::Read(req.id)),
+                ClipboardReadKind::Formats => {
+                    if self.sender.send(Reply::Formats { id: req.id, formats: Vec::new() }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+                ClipboardReadKind::PrimarySelection => {
+                    if self.sender.send(Reply::PrimaryText { id: req.id, text: None }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+                ClipboardReadKind::Format { .. } | ClipboardReadKind::PrimarySelectionFormat { .. } => {
+                    if self.sender.send(Reply::FormatData { id: req.id, data: None }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -281,6 +294,8 @@ fn web_png(value: Option<wasm_bindgen::JsValue>) -> Option<ClipboardImage> {
     ClipboardImage::from_png(bytes.to_vec())
 }
 
+#[cold]
+#[inline(never)]
 fn js_error_message(err: &wasm_bindgen::JsValue) -> String {
     js_sys::Reflect::get(err, &"message".into())
         .ok()
@@ -288,4 +303,3 @@ fn js_error_message(err: &wasm_bindgen::JsValue) -> String {
         .or_else(|| err.as_string())
         .unwrap_or_else(|| "Clipboard write denied by the browser.".into())
 }
-

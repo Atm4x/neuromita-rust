@@ -250,3 +250,159 @@ fn solo_overrides_mute_soft_clip_gain_ramp_and_track_removal() {
     ));
     assert!(mixer.track_handle(t2.id()).is_some());
 }
+
+#[test]
+fn unity_gain_no_limiter_sanitizes_overflowed_track_sums_and_caps_initial_event_alloc() {
+    let cfg = MixerConfig::new(48_000, 1)
+        .unwrap()
+        .limiter(OutputLimiter::None)
+        .master_gain(1.0)
+        .max_events(usize::MAX);
+    let mut mixer = MultiTrackMixer::new(cfg).unwrap();
+    assert_eq!(mixer.events.capacity(), DEFAULT_MAX_EVENTS);
+
+    // Runtime `max_events` enforcement remains unchanged for smaller and larger limits.
+    let small_cfg = MixerConfig::new(48_000, 1).unwrap().max_events(2);
+    let mut small = MultiTrackMixer::new(small_cfg).unwrap();
+    let small_t = small
+        .add_track(
+            const_clip(48_000, 1, 4, 0.25),
+            TrackConfig::new(TrackRole::Dialogue),
+        )
+        .unwrap();
+    small
+        .schedule_event(MixerEvent::new(0, small_t.id(), MixerEventKind::SetMute(false)))
+        .unwrap();
+    small
+        .schedule_event(MixerEvent::new(1, small_t.id(), MixerEventKind::SetMute(true)))
+        .unwrap();
+    assert!(matches!(
+        small.schedule_event(MixerEvent::new(2, small_t.id(), MixerEventKind::SetMute(false))),
+        Err(MixerError::EventQueueFull { capacity: 2 })
+    ));
+
+    let t_pos = mixer
+        .add_track(
+            const_clip(48_000, 1, 4, f32::MAX),
+            TrackConfig::new(TrackRole::Dialogue),
+        )
+        .unwrap();
+    for frame in 0..=DEFAULT_MAX_EVENTS as u64 {
+        mixer
+            .schedule_event(MixerEvent::new(
+                frame + 100,
+                t_pos.id(),
+                MixerEventKind::SetGain(1.0),
+            ))
+            .unwrap();
+    }
+    assert_eq!(mixer.pending_event_count(), DEFAULT_MAX_EVENTS + 1);
+    mixer.clear_scheduled_events();
+
+    // Two +f32::MAX tracks sum to +inf; unity gain with OutputLimiter::None sanitizes to 0.0.
+    let t_pos2 = mixer
+        .add_track(
+            const_clip(48_000, 1, 4, f32::MAX),
+            TrackConfig::new(TrackRole::Music),
+        )
+        .unwrap();
+    let mut out = vec![1.0f32; 4];
+    mixer.mix_block(0, &mut out).unwrap();
+    assert_eq!(out, vec![0.0; 4]);
+
+    // +inf + -inf = NaN at unity gain sanitizes to 0.0, while finite sums stay exact.
+    t_pos.set_gain(2.0);
+    t_pos2.set_muted(true);
+    let t_neg = mixer
+        .add_track(
+            const_clip(48_000, 1, 4, -f32::MAX),
+            TrackConfig::new(TrackRole::Reference).gain(2.0),
+        )
+        .unwrap();
+    mixer.mix_block(0, &mut out).unwrap();
+    assert_eq!(out, vec![0.0; 4]);
+
+    t_pos.set_muted(true);
+    t_neg.set_muted(true);
+    mixer
+        .add_track(
+            const_clip(48_000, 1, 4, 0.75),
+            TrackConfig::new(TrackRole::Dialogue),
+        )
+        .unwrap();
+    mixer.mix_block(0, &mut out).unwrap();
+    assert_eq!(out, vec![0.75; 4]);
+}
+
+#[test]
+fn mix_block_crosses_u64_max_without_dropping_frames_events_or_gain_ramps() {
+    for max_block in [1usize, 2, 16] {
+        let cfg = MixerConfig::new(48_000, 1).unwrap().max_block_frames(max_block);
+        let mut mixer = MultiTrackMixer::new(cfg).unwrap();
+        let track = mixer
+            .add_track(
+                const_clip(48_000, 1, 4, 0.5),
+                TrackConfig::new(TrackRole::Dialogue).start_frame(u64::MAX - 1),
+            )
+            .unwrap();
+        mixer
+            .schedule_event(MixerEvent::new(u64::MAX, track.id(), MixerEventKind::SetGain(2.0)))
+            .unwrap();
+
+        let mut out = vec![99.0f32; 6];
+        assert_eq!(mixer.mix_block(u64::MAX - 2, &mut out).unwrap(), 6);
+        assert_eq!(mixer.pending_event_count(), 0, "max_block={max_block}");
+        assert_eq!(track.gain(), 2.0, "max_block={max_block}");
+        assert_eq!(out, vec![0.0, 0.5, 1.0, 0.0, 0.0, 0.0], "max_block={max_block}");
+    }
+
+    let run_tail_ramp = |max_block: usize, ramp_frames: usize, tail_len: usize| -> f32 {
+        let cfg = MixerConfig::new(48_000, 1)
+            .unwrap()
+            .max_block_frames(max_block)
+            .ramp_frames(ramp_frames);
+        let mut mixer = MultiTrackMixer::new(cfg).unwrap();
+        let track = mixer
+            .add_track(const_clip(48_000, 1, 4, 0.5), TrackConfig::new(TrackRole::Dialogue))
+            .unwrap();
+        let mut prime = [0.0f32; 1];
+        mixer.mix_block(0, &mut prime).unwrap();
+        assert_eq!(mixer.tracks[0].smoothed_gain, 1.0);
+        mixer
+            .schedule_event(MixerEvent::new(u64::MAX, track.id(), MixerEventKind::SetGain(0.0)))
+            .unwrap();
+        let mut tail = vec![9.0f32; tail_len];
+        assert_eq!(mixer.mix_block(u64::MAX, &mut tail).unwrap(), tail_len);
+        assert_eq!(mixer.pending_event_count(), 0);
+        assert_eq!(track.gain(), 0.0);
+        assert_eq!(tail, vec![0.0; tail_len]);
+        mixer.tracks[0].smoothed_gain
+    };
+
+    for (ramp_frames, tail_len, expected) in [(4usize, 4usize, Some(0.0f32)), (4, 2, Some(0.5)), (5, 3, None)] {
+        let reference = run_tail_ramp(16, ramp_frames, tail_len);
+        if let Some(exp) = expected {
+            assert_eq!(reference, exp, "ramp_frames={ramp_frames} tail_len={tail_len}");
+        }
+        for max_block in [1usize, 2, 4] {
+            let got = run_tail_ramp(max_block, ramp_frames, tail_len);
+            assert_eq!(
+                got.to_bits(),
+                reference.to_bits(),
+                "ramp parity mismatch: ramp_frames={ramp_frames} tail_len={tail_len} max_block={max_block} got={got} ref={reference}"
+            );
+        }
+    }
+
+    let mut sep = MultiTrackMixer::new(MixerConfig::new(48_000, 1).unwrap().ramp_frames(5)).unwrap();
+    let sep_track = sep
+        .add_track(const_clip(48_000, 1, 4, 0.5), TrackConfig::new(TrackRole::Dialogue))
+        .unwrap();
+    let mut one = [0.0f32; 1];
+    sep.mix_block(0, &mut one).unwrap();
+    sep_track.set_gain(0.0);
+    for frame in 100..103 {
+        sep.mix_block(frame, &mut one).unwrap();
+    }
+    assert_eq!(sep.tracks[0].smoothed_gain.to_bits(), run_tail_ramp(16, 5, 3).to_bits());
+}

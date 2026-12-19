@@ -1,0 +1,165 @@
+//! Exercise the actual desktop catalog without linking a renderer.
+#[allow(dead_code, unused_imports)]
+#[path = "../src/bin/neuromita-rune/model_catalog/mod.rs"]
+mod model_catalog;
+
+use model_catalog::{Backend, Key, Model, ModelCatalog, Package, Receipt};
+use neuromita::{
+    ai_runtime::{AiService, native_model::NativeBackend,
+        native_worker_package::{IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency},
+        voice_set::{VoiceSetInventory, VoiceSetReference, VoiceSetSummary}},
+    settings::{InstalledWorkerReference, SpeechModelReference},
+};
+
+fn package(id: &str, model: &str, service: AiService) -> Package {
+    Package {
+        key: Key { package_id: id.into(), archive_sha256: "a".repeat(64) },
+        title: id.into(), version: "1".into(), verified: true, supported: true,
+        bytes: 42, rvc_available: false, allows_recipe_model_selection: false,
+        preferred_model: Some(model.into()), preferred_backend: Some(NativeBackend::Cpu),
+        models: vec![Model {
+            id: model.into(), title: model.into(), language: "ru".into(),
+            readiness: IndexedModelReadiness {
+                available: true, package_installed: true, weights_ready: true,
+                execution_configured: true, execution_suggested: false, dependencies_ready: true,
+                selectable: true, selected: false, worker_ready: true, diagnostics: vec![],
+            },
+            receipts: vec![Receipt {
+                reference: InstalledWorkerReference { model_id: model.into(), package_id: id.into() },
+                service, selectable: true, selected: false, ready: true,
+                rvc_available: false, rvc_required: false, rvc_enabled: false,
+            }], execution: Some((NativeBackend::Cpu, None, true)),
+            inference: Default::default(), artifacts: vec![], automatic_download: true,
+        }],
+        backends: vec![Backend {
+            id: NativeBackend::Cpu, gpu: false, available: true, adapters: vec![], missing: None, errors: vec![],
+        }],
+    }
+}
+
+#[test]
+fn one_catalog_drives_readiness_choices_and_execution_badges() {
+    let mut asr = package("gigaam-v3", "shared-model", AiService::Asr);
+    let duplicate = asr.models[0].receipts[0].clone();
+    asr.models[0].receipts.push(duplicate);
+    let tts = package("silero-tts", "shared-model", AiService::Tts);
+    let knowledge = package("semantic", "embedding", AiService::Embedding);
+    let key = asr.key.clone();
+    let selected = SpeechModelReference::rust("shared-model", "gigaam-v3");
+    let mut catalog = ModelCatalog::fixture(vec![], vec![asr, tts, knowledge]);
+    assert!(catalog.speech_available(AiService::Asr, &selected));
+    assert!(!catalog.speech_available(AiService::Tts, &selected));
+    assert_eq!(catalog.speech_choices(AiService::Asr).len(), 1);
+    assert!(catalog.has_selectable_models(AiService::Asr));
+    assert!(catalog.has_selectable_models(AiService::Tts));
+    assert!(!catalog.has_selectable_models(AiService::Reranker));
+    assert_eq!(catalog.speech_choices(AiService::Asr)[0].badge.as_deref(), Some("CPU"));
+    assert_eq!(catalog.knowledge_choices(AiService::Embedding).len(), 1);
+    assert!(catalog.knowledge_choices(AiService::Reranker).is_empty());
+    let stale = Key { archive_sha256: "b".repeat(64), ..key.clone() };
+    catalog.save_execution(&stale, "shared-model", (NativeBackend::Cuda, None, true));
+    assert_eq!(catalog.speech_choices(AiService::Asr)[0].badge.as_deref(), Some("CPU"));
+    catalog.save_execution(&key, "shared-model", (NativeBackend::Cuda, None, true));
+    assert_eq!(catalog.speech_choices(AiService::Asr)[0].badge.as_deref(), Some("CUDA"));
+    assert_eq!(catalog.speech_choices(AiService::Tts)[0].badge.as_deref(), Some("CPU"));
+    assert!(catalog.replace_catalog(&IndexedCatalog::default()));
+    assert!(!catalog.speech_available(AiService::Asr, &selected));
+    assert!(catalog.speech_choices(AiService::Asr).is_empty());
+    assert!(!catalog.has_selectable_models(AiService::Asr));
+    assert!(catalog.knowledge_choices(AiService::Embedding).is_empty());
+}
+
+#[test]
+fn errors_keep_last_observation_and_identical_recovery_is_published_once() {
+    let mut catalog = ModelCatalog::default();
+    assert!(!catalog.loaded());
+    assert!(catalog.catalog_observation().awaiting());
+    assert!(catalog.replace_catalog(&IndexedCatalog::default()));
+    assert!(catalog.loaded());
+    assert!(!catalog.replace_catalog(&IndexedCatalog::default()));
+    assert!(catalog.observe_error("offline".into()));
+    assert!(!catalog.observe_error("offline".into()));
+    assert!(catalog.loaded());
+    assert_eq!(catalog.catalog_observation().error(), Some("offline"));
+    assert!(catalog.replace_catalog(&IndexedCatalog::default()));
+    assert!(catalog.catalog_observation().error().is_none());
+    assert!(!catalog.replace_catalog(&IndexedCatalog::default()));
+}
+
+#[test]
+fn backend_projection_combines_available_receipts_without_a_second_snapshot() {
+    let mut first = package("first", "model", AiService::Asr);
+    let mut second = package("second", "model", AiService::Tts);
+    first.backends[0].id = NativeBackend::Cuda;
+    first.backends[0].missing = Some(WorkerBackendDependency::CudaRuntime);
+    second.backends[0].id = NativeBackend::Cuda;
+    let catalog = ModelCatalog::fixture(vec![], vec![first, second]);
+    assert_eq!(catalog.available_backends().get("CUDA"), Some(&true));
+}
+
+#[test]
+fn voice_inventory_changes_are_independent_of_worker_catalog_and_deduplicated() {
+    let inventory = |name: &str| Box::new(VoiceSetInventory {
+        installed: vec![VoiceSetSummary {
+            identity: VoiceSetReference { id: "voice".into(), revision: "a".repeat(64) },
+            name: name.into(), locale: "ru".into(), version: "1".into(), catalog_verified: true,
+        }], ..Default::default()
+    });
+    let mut catalog = ModelCatalog::fixture(vec![], vec![package("gigaam-v3", "asr", AiService::Asr)]);
+    assert!(catalog.observe_voice_inventory(Ok(inventory("first"))));
+    assert!(!catalog.observe_voice_inventory(Ok(inventory("first"))));
+    assert!(catalog.observe_voice_inventory(Ok(inventory("second"))));
+    assert_eq!(catalog.voice_choices()[0].title, "second, ru, 1");
+    assert!(catalog.observe_voice_inventory(Err("offline".into())));
+    assert!(!catalog.observe_voice_inventory(Err("offline".into())));
+    assert!(catalog.voice_choices().is_empty());
+    assert_eq!(catalog.speech_choices(AiService::Asr).len(), 1);
+    assert!(catalog.observe_voice_inventory(Ok(inventory("second"))));
+    assert_eq!(catalog.voice_choices().len(), 1);
+}
+
+#[test]
+fn selection_projection_rejects_retired_options_loading_and_pending() {
+    let selected = SpeechModelReference::rust("asr", "gigaam-v3");
+    let key = selected.variant_key();
+    let mut catalog = ModelCatalog::fixture(vec![], vec![package("gigaam-v3", "asr", AiService::Asr)]);
+    let projection = catalog.speech_picker(AiService::Asr, Some(selected.clone()), None, false);
+    assert!(projection.selected_available);
+    assert_eq!(projection.current(), Some(&selected));
+    assert_eq!(projection.admitted_reference(&key), Some(&selected));
+    assert!(catalog.speech_picker(AiService::Asr, None, None, true).admitted_reference(&key).is_none());
+    let pending = catalog.speech_picker(AiService::Asr, None, Some(selected.clone()), false);
+    assert_eq!(pending.current(), Some(&selected));
+    assert!(pending.admitted_reference(&key).is_none());
+    catalog.replace_catalog(&IndexedCatalog::default());
+    catalog.observe_error("offline".into());
+    let unavailable = catalog.speech_picker(AiService::Asr, Some(selected.clone()), None, false);
+    assert!(unavailable.unavailable);
+    assert!(!unavailable.selected_available);
+    assert!(unavailable.admitted_reference(&key).is_none());
+}
+
+#[allow(dead_code)]
+#[path = "../src/bin/neuromita-rune/features/model_operations/mod.rs"]
+mod model_operations;
+
+#[test]
+fn admitted_execution_origin_updates_only_the_exact_package_projection() {
+    use model_operations::{HubOperations, ModelOrigin, Pending, PendingOperation, WorkerCompletion};
+    use neuromita::ai_runtime::native_worker_weights::WorkerModelRequest;
+    let first = package("gigaam-v3", "shared-model", AiService::Asr);
+    let second = package("silero-tts", "shared-model", AiService::Tts);
+    let request = WorkerModelRequest { package_id: first.key.package_id.clone(), archive_sha256: first.key.archive_sha256.clone(), model_id: "shared-model".into(), local_artifacts: Default::default(), tensorrt: None };
+    let ticket = uuid::Uuid::new_v4();
+    let mut operations = HubOperations::default();
+    assert!(operations.begin(PendingOperation::new(Pending::Execution, ticket, Some(ModelOrigin::from_request(&request))).unwrap()));
+    let current = second.key.clone();
+    let mut catalog = ModelCatalog::fixture(vec![], vec![first, second]);
+    let receipt = operations.take_worker(ticket, WorkerCompletion::Execution("shared-model")).unwrap();
+    let origin = receipt.origin().unwrap();
+    assert!(!origin.matches_selection(Some(&current), Some("shared-model")));
+    catalog.save_execution(origin.key(), origin.model_id(), (NativeBackend::Cuda, None, true));
+    assert_eq!(catalog.speech_choices(AiService::Asr)[0].badge.as_deref(), Some("CUDA"));
+    assert_eq!(catalog.speech_choices(AiService::Tts)[0].badge.as_deref(), Some("CPU"));
+    assert!(operations.take_worker(ticket, WorkerCompletion::Execution("shared-model")).is_none());
+}

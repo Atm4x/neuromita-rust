@@ -6,8 +6,15 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::OnceLock;
 
+use rune_core::wipe::wipe_bytes;
+
 use super::*;
-use crate::display_map::{TransformShift, join_transform_shifts, normalize_transform_shifts, push_transform_shift};
+use crate::display_map::{TransformShift, normalize_transform_shifts};
+
+mod edit;
+mod hunks;
+
+pub(super) use hunks::{shift_offset, update_delta};
 
 pub(super) const HISTORY_STEPS: usize = 128;
 pub(super) const HISTORY_BYTES: usize = 1024 * 1024;
@@ -23,6 +30,7 @@ pub(super) struct Snapshot {
     pub(super) soft_breaks: SharedSlice<u32>,
 }
 
+#[cfg(feature = "json")]
 impl Snapshot {
     pub(super) fn from_text_and_meta(text: Arc<Wiped>, meta: Meta) -> Self {
         Self {
@@ -67,13 +75,63 @@ impl PartialEq for EditedTag {
     fn eq(&self, _: &Self) -> bool { true }
 }
 
+const RANGED_INLINE_CAP: usize = 16;
+
+/// Removed byte slice captured by [`TextEdit::ranged`]: stores up to 16 UTF-8 bytes inline
+/// (zero heap allocations for single-char edits and backspaces) and volatile-zeroizes on drop.
+pub(super) enum RangedBytes {
+    Inline { len: u8, buf: [u8; RANGED_INLINE_CAP] },
+    Heap(Wiped),
+}
+
+impl RangedBytes {
+    #[inline]
+    pub(super) fn from_str(s: &str) -> Self {
+        if s.len() <= RANGED_INLINE_CAP {
+            let mut buf = [0u8; RANGED_INLINE_CAP];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Self::Inline { len: s.len() as u8, buf }
+        } else {
+            Self::Heap(Wiped(s.to_owned()))
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, buf } => {
+                std::str::from_utf8(&buf[..usize::from(*len)]).expect("RangedBytes holds valid UTF-8")
+            }
+            Self::Heap(w) => w.as_str(),
+        }
+    }
+}
+
+impl std::ops::Deref for RangedBytes {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Drop for RangedBytes {
+    fn drop(&mut self) {
+        if let Self::Inline { len, buf } = self {
+            wipe_bytes(buf);
+            *len = 0;
+        }
+    }
+}
+
 /// What an edit that replaces some bytes starts from (`TextEdit::ranged`): those bytes, where
 /// they were, the text's length and metadata (`None` when joining `history.undo.back()` in place),
 /// and what the history said of it.
 pub(super) struct Ranged {
     meta: Option<Meta>,
     at: usize,
-    removed: Wiped,
+    removed: RangedBytes,
     len: usize,
     prior: Prior,
 }
@@ -174,14 +232,28 @@ impl Meta {
     }
 }
 
+/// One sorted, UTF-8-trimmed text replacement inside a [`Change`], positioned in the step's
+/// before-document byte coordinates. Consecutive hunks are strictly disjoint
+/// (`prev.at + prev.removed.len() < next.at`) and satisfy `removed != inserted`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Hunk {
+    pub(super) at: usize,
+    pub(super) removed: Arc<Wiped>,
+    pub(super) inserted: Arc<Wiped>,
+}
+
 /// One undo step: text bytes `at..at + removed.len()` of the document before it became
-/// `inserted`, and what the document held besides its text before and after. Its texts and
-/// attribute slices are shared: a field cloned for a view and edited after copies none of them.
+/// `inserted` (plus any strictly disjoint `extra` hunks in before-document coordinates), and what
+/// the document held besides its text before and after. Its texts and attribute slices are shared:
+/// a field cloned for a view and edited after copies none of them.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Change {
     pub(super) at: usize,
     pub(super) removed: Arc<Wiped>,
     pub(super) inserted: Arc<Wiped>,
+    /// Additional strictly disjoint hunks after the first, in ascending before-document order.
+    /// Empty for the common single-hunk step so it allocates nothing.
+    pub(super) extra: Vec<Hunk>,
     /// The text's length before and after, to tell a document the app replaced from this one.
     pub(super) lens: [usize; 2],
     pub(super) before: Meta,
@@ -192,8 +264,11 @@ pub(super) struct Change {
 
 impl Change {
     fn text_bytes(&self) -> usize {
+        let extra: usize = self.extra.iter().map(|h| h.removed.len() + h.inserted.len()).sum();
         self.removed.len()
             + self.inserted.len()
+            + extra
+            + self.extra.len() * std::mem::size_of::<Hunk>()
             + self.shifts.len() * std::mem::size_of::<TransformShift>()
     }
 
@@ -202,6 +277,7 @@ impl Change {
     }
 
     /// The step from `before` to `after`.
+    #[cfg(feature = "json")]
     pub(super) fn between(before: &Snapshot, after: &Snapshot) -> Change {
         Change::to_text(before, &after.text, Meta::of(after), &[])
     }
@@ -215,6 +291,7 @@ impl Change {
             at,
             removed: shared(&a[at..at + removed]),
             inserted: shared(&b[at..at + inserted]),
+            extra: Vec::new(),
             lens: [a.len(), b.len()],
             before: Meta::of(before),
             after,
@@ -223,63 +300,50 @@ impl Change {
     }
 
     /// Whether `text` is this step's document after it (`after`) or before it: its length, and
-    /// the bytes the step wrote there.
+    /// the bytes the step wrote across every hunk.
     pub(super) fn leads_to(&self, text: &str, after: bool) -> bool {
-        let (len, there) = if after { (self.lens[1], &self.inserted) } else { (self.lens[0], &self.removed) };
-        text.len() == len
-            && self.at.checked_add(there.len()).is_some_and(|end| text.get(self.at..end) == Some(there.as_str()))
+        if text.len() != self.lens[usize::from(after)] {
+            return false;
+        }
+        if self.extra.is_empty() {
+            let there = if after { self.inserted.as_str() } else { self.removed.as_str() };
+            return self
+                .at
+                .checked_add(there.len())
+                .is_some_and(|end| text.get(self.at..end) == Some(there));
+        }
+        let mut delta = 0isize;
+        let mut prev_a_end: Option<usize> = None;
+        for h in self.hunks() {
+            if let Some(prev) = prev_a_end && h.at <= prev {
+                return false;
+            }
+            let Some(a_end) = h.at.checked_add(h.removed.len()) else {
+                return false;
+            };
+            if a_end > self.lens[0] {
+                return false;
+            }
+            let Some(at) = (if after { shift_offset(h.at, delta) } else { Some(h.at) }) else {
+                return false;
+            };
+            let there = if after { h.inserted } else { h.removed };
+            if at.checked_add(there.len()).is_none_or(|end| text.get(at..end) != Some(there)) {
+                return false;
+            }
+            let Some(next_delta) = update_delta(delta, h.inserted.len(), h.removed.len()) else {
+                return false;
+            };
+            delta = next_delta;
+            prev_a_end = Some(a_end);
+        }
+        shift_offset(self.lens[0], delta) == Some(self.lens[1])
     }
+}
 
-    fn window_span(&self, next_at: usize, next_removed_len: usize) -> (usize, usize) {
-        let end = |at: usize, len: usize| at.saturating_add(len);
-        (self.at.min(next_at), end(self.at, self.inserted.len()).max(end(next_at, next_removed_len)))
-    }
-
-    /// The bytes of the document between this step and `next` that joining them reads: those
-    /// either step touched, and any between.
-    pub(super) fn window(&self, next: &Change) -> (usize, usize) {
-        self.window_span(next.at, next.removed.len())
-    }
-
-    fn join_parts(
-        &mut self,
-        mid: &str,
-        next_at: usize,
-        next_rem: &str,
-        next_ins: &str,
-        next_len: usize,
-        next_shifts: &[TransformShift],
-    ) {
-        join_transform_shifts(
-            &mut self.shifts,
-            TransformShift { at: self.at, del: self.removed.len(), ins: self.inserted.len() },
-            next_shifts,
-            TransformShift { at: next_at, del: next_rem.len(), ins: next_ins.len() },
-        );
-        let (s, e) = self.window_span(next_at, next_rem.len());
-        let at = |i: usize| i - s;
-        let tail_ins = at(self.at + self.inserted.len());
-        let mut removed = String::with_capacity(at(self.at) + self.removed.len() + (mid.len() - tail_ins));
-        removed.push_str(&mid[..at(self.at)]);
-        removed.push_str(&self.removed);
-        removed.push_str(&mid[tail_ins..]);
-        let tail_rem = at((next_at + next_rem.len()).min(e));
-        let mut inserted = String::with_capacity(at(next_at) + next_ins.len() + (mid.len() - tail_rem));
-        inserted.push_str(&mid[..at(next_at)]);
-        inserted.push_str(next_ins);
-        inserted.push_str(&mid[tail_rem..]);
-        self.at = s;
-        self.removed = if removed.is_empty() { empty_wiped() } else { Arc::new(Wiped(removed)) };
-        self.inserted = if inserted.is_empty() { empty_wiped() } else { Arc::new(Wiped(inserted)) };
-        self.lens[1] = next_len;
-    }
-
-    /// `next`, from this step's document after, folded into this step: one step from this one's
-    /// before to `next`'s after. `mid` is that document's bytes in `self.window(&next)`.
-    pub(super) fn join(&mut self, mid: &str, next: Change) {
-        self.join_parts(mid, next.at, &next.removed, &next.inserted, next.lens[1], &next.shifts);
-        self.after = next.after;
-    }
+pub(super) fn empty_history() -> Arc<History> {
+    static EMPTY: OnceLock<Arc<History>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(History::default())))
 }
 
 fn empty_wiped() -> Arc<Wiped> {
@@ -307,7 +371,7 @@ fn append_wiped(dst: &mut Arc<Wiped>, suffix: &str) {
 
 /// An edit's undo step into history: joined to the open step when typing may join it, else a
 /// step of its own; the oldest steps go to keep the history in its bounds, never the newest.
-pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change, prior: Prior, kind: EditKind, mid: impl FnOnce(usize, usize) -> String) {
+pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change, prior: Prior, kind: EditKind, mid: impl FnMut(usize, usize) -> String) {
     // A rich contenteditable creates its first text node here; a plain field just types.
     let into_empty = rich && prior.empty;
     let h = Arc::make_mut(history);
@@ -323,9 +387,8 @@ pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change
         && prior.joins
         && let Some(last) = h.undo.back_mut().filter(|c| c.after == change.before)
     {
-        let (s, e) = last.window(&change);
         let old = last.bytes();
-        last.join(&mid(s, e), change);
+        last.join_with(change, mid);
         let new = last.bytes();
         h.sub_bytes(old);
         h.add_bytes(new);
@@ -340,11 +403,11 @@ pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change
 /// bytes of each follow before what they share at the end.
 pub(super) fn diff(a: &str, b: &str) -> (usize, usize, usize) {
     let (x, y) = (a.as_bytes(), b.as_bytes());
-    let mut pre = rune_text::common_start(x, y);
+    let mut pre = rune_text_types::common_start(x, y);
     while !a.is_char_boundary(pre) || !b.is_char_boundary(pre) {
         pre -= 1;
     }
-    let mut suf = rune_text::common_end(&x[pre..], &y[pre..]);
+    let mut suf = rune_text_types::common_end(&x[pre..], &y[pre..]);
     while !a.is_char_boundary(x.len() - suf) || !b.is_char_boundary(y.len() - suf) {
         suf -= 1;
     }
@@ -495,305 +558,30 @@ pub(super) fn step(run: &mut Run, kind: EditKind, into_empty: bool) -> Record {
     record
 }
 
-impl TextEdit {
-    /// Drop the undo and redo stacks, keeping text, marks, blocks, soft breaks and the selection
-    /// (after loading a sent message back into a composer to edit it, say).
-    pub fn clear_history(&mut self) {
-        self.history = Arc::default();
-        if self.group.is_open() {
-            self.sync_invariants();
-            self.group = self.group_from_here();
-        }
-    }
-
-    /// An undo group opened on the document as it is now.
-    pub(super) fn group_from_here(&self) -> Group {
-        if self.secure { Group::Unrecorded } else { Group::Open(self.snapshot_now(), Vec::new()) }
-    }
-
-    pub(super) fn record_group_shift(&mut self, at: usize, del: usize, ins: usize) {
-        if let Group::Open(_, ops) = &mut self.group {
-            push_transform_shift(ops, TransformShift { at, del, ins });
-        }
-    }
-
-    /// Edits record undo steps: not on a secure field, and not inside an undo group, whose
-    /// edits become one step when it closes.
-    pub(super) fn recording(&self) -> bool {
-        !self.secure && !self.group.is_open()
-    }
-
-    /// End a typing group on a pointer selection or focus change.
-    pub fn break_history_group(&mut self) {
-        if self.history.run != Run::Closed { Arc::make_mut(&mut self.history).run = Run::Closed; }
-    }
-
-    pub(super) fn snapshot_now(&self) -> Snapshot {
-        Snapshot {
-            text: Arc::new(Wiped(self.text.clone())),
-            anchor: self.anchor,
-            focus: self.focus,
-            secondary: SharedSlice::from_vec(self.secondary_pairs()),
-            marks: self.marks.clone(),
-            blocks: self.blocks.snapshot_sparse(),
-            soft_breaks: self.soft_breaks.clone(),
-        }
-    }
-
-    pub(super) fn snapshot(&self) -> Option<Snapshot> {
-        self.recording().then(|| self.snapshot_now())
-    }
-
-    /// Text bytes `at..at + len` become `with`, and the rest of the document `meta`.
-    fn restore(&mut self, (at, len, with): (usize, usize, &str), meta: &Meta, shifts: &[TransformShift], reverse: bool) {
-        self.text.replace_range(at..at + len, with);
-        self.content_rev.bump();
-        self.shift_display_transforms_for_restore((at, len, with.len()), shifts, reverse);
-        self.anchor = meta.anchor;
-        self.focus = meta.focus;
-        self.secondary = meta.secondary.iter().map(|&(a, f)| SecondaryCaret::new(a, f)).collect();
-        self.marks = meta.marks.clone();
-        self.blocks.restore_sparse(meta.blocks.clone());
-        self.soft_breaks = meta.soft_breaks.clone();
-        self.typing = Typing::Inherited;
-        self.cancel_composition();
-        self.sync_invariants();
-    }
-
-    pub(super) fn record_change(&mut self, before: Option<Snapshot>, kind: EditKind) {
-        self.record_change_with_shifts(before, kind, &[]);
-    }
-
-    pub(super) fn record_change_with_shifts(&mut self, before: Option<Snapshot>, kind: EditKind, shifts: &[TransformShift]) {
-        let Some(before) = before.filter(|_| self.recording()) else {
-            return;
-        };
-        if before.text.as_str() == self.text
-            && before.marks == self.marks
-            && before.blocks == *self.blocks
-            && before.soft_breaks == self.soft_breaks
-        {
-            return;
-        }
-        let after = self.meta_now();
-        let change = Change::to_text(&before, &self.text, after, shifts);
-        let all_collapsed = before.anchor == before.focus && before.secondary.iter().all(|&(a, f)| a == f);
-        let prior = self.prior(&before.text, all_collapsed);
-        push_change(&mut self.history, self.rich, change, prior, kind, |s, e| before.text[s..e].to_owned());
-    }
-
-    /// What an edit replacing text bytes `a..b` starts from, for its undo step: those bytes and
-    /// what the document holds besides, not the whole text. Skips capturing `before` metadata
-    /// when `kind` will coalesce into the open undo step.
-    pub(super) fn ranged(&self, a: usize, b: usize, kind: EditKind) -> Option<Ranged> {
-        if !self.recording() {
-            return None;
-        }
-        let collapsed = self.anchor == self.focus;
-        let prior = self.prior(&self.text, collapsed);
-        let join_in_place = will_join(self.history.run, kind)
-            && collapsed
-            && prior.joins
-            && self.history.redo.is_empty()
-            && self.history.undo.back().is_some_and(|c| c.after.matches_edit(self));
-        Some(Ranged {
-            meta: (!join_in_place).then(|| self.meta_now()),
-            at: a,
-            removed: Wiped(self.text[a..b].to_owned()),
-            len: self.text.len(),
-            prior,
-        })
-    }
-
-    /// The undo step of an edit that replaced `before`'s bytes with `inserted`.
-    pub(super) fn record_ranged(&mut self, before: Option<Ranged>, inserted: &str, kind: EditKind) {
-        self.record_ranged_with_shifts(before, inserted, kind, &[]);
-    }
-
-    /// Like [`record_ranged`](Self::record_ranged), carrying raw forward display-transform shifts.
-    pub(super) fn record_ranged_with_shifts(
-        &mut self,
-        before: Option<Ranged>,
-        inserted: &str,
-        kind: EditKind,
-        raw_shifts: &[TransformShift],
-    ) {
-        let Some(r) = before.filter(|_| self.recording()) else {
-            return;
-        };
-        let (p, removed_len, inserted_len) = diff(r.removed.as_str(), inserted);
-        let (next_at, rem, ins) = (r.at + p, &r.removed[p..p + removed_len], &inserted[p..p + inserted_len]);
-        let shifts = normalize_transform_shifts(raw_shifts, next_at, removed_len, inserted_len);
-        let text = &self.text;
-        let (at, removed, gone) = (r.at, r.removed.as_str(), inserted.len());
-        let mid = |s: usize, e: usize| {
-            let mut out = String::with_capacity(e - s);
-            out.push_str(&text[s.min(at)..e.min(at)]);
-            out.push_str(&removed[s.clamp(at, at + removed.len()) - at..e.clamp(at, at + removed.len()) - at]);
-            let (s, e) = (s.max(at + removed.len()), e.max(at + removed.len()));
-            out.push_str(&text[s - removed.len() + gone..e - removed.len() + gone]);
-            out
-        };
-        let Some(before_meta) = r.meta else {
-            // Fast coalescing path: `history.undo.back()` already holds `before` as its `after`.
-            if r.removed.as_str() == inserted
-                && self.history.undo.back().is_some_and(|c| c.after.same_attrs(self))
-            {
-                return;
-            }
-            let h = Arc::make_mut(&mut self.history);
-            let record = step(&mut h.run, kind, self.rich && r.prior.empty);
-            debug_assert_eq!(record, Record::Join);
-            let Some(last) = h.undo.back_mut() else {
-                return;
-            };
-            let old = last.bytes();
-            let pure_delta = if shifts.is_empty() && last.shifts.is_empty() && rem.is_empty()
-                && next_at == last.at + last.inserted.len()
-            {
-                append_wiped(&mut last.inserted, ins);
-                last.lens[1] = self.text.len();
-                Some(ins.len())
-            } else if shifts.is_empty() && last.shifts.is_empty() && ins.is_empty()
-                && last.inserted.is_empty() && next_at == last.at
-            {
-                append_wiped(&mut last.removed, rem);
-                last.lens[1] = self.text.len();
-                Some(rem.len())
-            } else {
-                let (s, e) = last.window_span(next_at, rem.len());
-                last.join_parts(&mid(s, e), next_at, rem, ins, self.text.len(), &shifts);
-                None
-            };
-            let attrs_changed = last.after.update_from(
-                self.anchor, self.focus, &self.secondary, &self.marks, &self.blocks, &self.soft_breaks,
-            );
-            match (pure_delta, attrs_changed) {
-                (Some(delta), false) => h.add_bytes(delta),
-                _ => { let new = last.bytes(); h.sub_bytes(old); h.add_bytes(new); }
-            }
-            h.trim();
-            return;
-        };
-        if r.removed.as_str() == inserted && before_meta.same_attrs(self) {
-            return;
-        }
-        let change = Change {
-            at: next_at,
-            removed: shared(rem),
-            inserted: shared(ins),
-            lens: [r.len, self.text.len()],
-            before: before_meta,
-            after: self.meta_now(),
-            shifts,
-        };
-        push_change(&mut self.history, self.rich, change, r.prior, kind, mid);
-    }
-
-    pub(super) fn meta_now(&self) -> Meta {
-        Meta {
-            anchor: self.anchor,
-            focus: self.focus,
-            secondary: SharedSlice::from_vec(self.secondary_pairs()),
-            marks: self.marks.clone(),
-            blocks: self.blocks.snapshot_sparse(),
-            soft_breaks: self.soft_breaks.clone(),
-        }
-    }
-
-    /// What the history says of the document `text` an edit starts from, before it records.
-    pub(super) fn prior(&self, text: &str, collapsed: bool) -> Prior {
-        let h = &self.history;
-        Prior {
-            // Public model text may have been replaced by the app: a history that doesn't lead
-            // to the document this edit started from is dropped.
-            leads: match (h.redo.last(), h.undo.back()) {
-                (Some(c), _) => c.leads_to(text, false),
-                (None, Some(c)) => c.leads_to(text, true),
-                (None, None) => true,
-            },
-            joins: h.undo.back().is_some_and(|c| c.leads_to(text, true)),
-            empty: text.is_empty(),
-            collapsed,
-        }
-    }
-
-    /// Run `f`, whose edits become one undo step: one undo reverts all of them and one redo
-    /// restores them, with the selection from before the first and after the last. Groups
-    /// nest and flatten into the outermost. A group that changes nothing records no step, and
-    /// `undo` and `redo` do nothing inside one. Typing after the group starts a new step.
-    ///
-    /// Picking a mention is one step, trailing space included:
-    ///
-    /// ```
-    /// # use rune_edit::TextEdit;
-    /// let mut e = TextEdit::default();
-    /// e.insert("hi @ag");
-    /// e.undo_group(|e| {
-    ///     e.replace_with_pill(3..6, "agent:1", "@agent");
-    ///     e.insert(" ");
-    /// });
-    /// assert_eq!(e.text, "hi @agent ");
-    /// e.undo();
-    /// assert_eq!(e.text, "hi @ag");
-    /// ```
-    pub fn undo_group<R>(&mut self, f: impl FnOnce(&mut TextEdit) -> R) -> R {
-        if self.group.is_open() {
-            return f(self);
-        }
-        self.sync_invariants();
-        self.break_history_group();
-        self.group = self.group_from_here();
-        struct Reset<'a>(&'a mut TextEdit);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0.group = Group::Closed;
-            }
-        }
-        let g = Reset(self);
-        let r = f(g.0);
-        let (before, shifts) = match std::mem::take(&mut g.0.group) {
-            Group::Open(baseline, ops) => (Some(baseline), ops),
-            Group::Closed | Group::Unrecorded => (None, Vec::new()),
-        };
-        drop(g);
-        self.sync_invariants();
-        self.break_history_group();
-        self.record_change_with_shifts(before, EditKind::Other, &shifts);
-        r
-    }
-
-    /// Undo one typing group or discrete edit. Active IME composition is cancelled first.
-    pub fn undo(&mut self) {
-        if !self.recording() { return; }
-        self.break_history_group();
-        if self.preedit().is_some() { self.cancel_composition(); return; }
-        let h = Arc::make_mut(&mut self.history);
-        let Some(change) = h.undo.pop_back() else { return };
-        // Public model text may have been replaced by the app. Never restore stale history.
-        if !change.leads_to(&self.text, true) { *h = History::default(); return; }
-        self.restore((change.at, change.inserted.len(), &change.removed), &change.before, &change.shifts, true);
-        Arc::make_mut(&mut self.history).redo.push(change);
-    }
-
-    pub fn redo(&mut self) {
-        if !self.recording() { return; }
-        self.break_history_group();
-        if self.preedit().is_some() { self.cancel_composition(); return; }
-        let h = Arc::make_mut(&mut self.history);
-        let Some(change) = h.redo.pop() else { return };
-        if !change.leads_to(&self.text, false) { *h = History::default(); return; }
-        self.restore((change.at, change.removed.len(), &change.inserted), &change.after, &change.shifts, false);
-        Arc::make_mut(&mut self.history).undo.push_back(change);
-    }
-
-    /// How many steps undo and redo hold. A change says the history moved, for an app that
-    /// stores it ([`TextEdit::history_json`]) only when it has.
-    pub fn history_len(&self) -> (usize, usize) {
-        (self.history.undo.len(), self.history.redo.len())
-    }
-}
-
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ranged_bytes_tests {
+    use super::*;
+
+    #[test]
+    fn ranged_bytes_inline_up_to_16_and_heap_above_16() {
+        assert!(
+            std::mem::size_of::<RangedBytes>() <= 32,
+            "RangedBytes stays compact on the stack"
+        );
+        for s in ["", "a", "é", "漢", "👍", "0123456789abcdef"] {
+            let rb = RangedBytes::from_str(s);
+            assert!(matches!(rb, RangedBytes::Inline { .. }), "len {} must stay inline", s.len());
+            assert_eq!(rb.as_str(), s);
+            assert_eq!(&*rb, s);
+        }
+        let long = "0123456789abcdefg";
+        let rb = RangedBytes::from_str(long);
+        assert!(matches!(rb, RangedBytes::Heap(_)));
+        assert_eq!(rb.as_str(), long);
+        assert_eq!(&*rb, long);
+    }
+}

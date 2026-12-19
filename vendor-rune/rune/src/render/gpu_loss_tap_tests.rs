@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 #[test]
 fn print_once_delivers_to_taps_installed_after_prior_errors_and_stderr_mute() {
+    let _diag_lock = super::DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tid = std::thread::current().id();
     let printed = std::sync::Mutex::new(super::Printed::default());
 
@@ -49,6 +50,7 @@ fn print_once_delivers_to_taps_installed_after_prior_errors_and_stderr_mute() {
 
 #[test]
 fn report_device_lost_delivers_identical_repeats_and_resets_after_recovery() {
+    let _diag_lock = super::DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tid = std::thread::current().id();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
@@ -58,8 +60,8 @@ fn report_device_lost_delivers_identical_repeats_and_resets_after_recovery() {
         }
     });
 
-    super::report_device_lost(false, wgpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
-    super::report_device_lost(false, wgpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
+    super::report_device_lost(false, rune_gpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
+    super::report_device_lost(false, rune_gpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
     {
         let list = seen.lock().unwrap();
         assert_eq!(list.len(), 2, "two device losses with identical driver text must reach the hook twice");
@@ -69,7 +71,7 @@ fn report_device_lost_delivers_identical_repeats_and_resets_after_recovery() {
     }
 
     for _ in 2..=rune_core::diagnostic::MAX_DISTINCT_PER_CODE {
-        super::report_device_lost(false, wgpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
+        super::report_device_lost(false, rune_gpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
     }
     assert_eq!(
         seen.lock().unwrap().last().expect("mute notice").code(),
@@ -77,7 +79,7 @@ fn report_device_lost_delivers_identical_repeats_and_resets_after_recovery() {
     );
 
     rune_core::diagnostic::reset_code(crate::DiagnosticCode::GpuDeviceLost);
-    super::report_device_lost(false, wgpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
+    super::report_device_lost(false, rune_gpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
     let list = seen.lock().unwrap();
     assert_eq!(list.len(), rune_core::diagnostic::MAX_DISTINCT_PER_CODE + 2);
     assert_eq!(list.last().expect("post-recovery loss").code(), crate::DiagnosticCode::GpuDeviceLost);

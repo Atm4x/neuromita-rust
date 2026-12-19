@@ -311,6 +311,7 @@ fn direct_leaf_band_omission_inside_small_populated_range_shrinks_proven_interva
             shown: [10.0, 150.0],
             shown_x: [10.0, 210.0],
             text_fades: false,
+            loop_vis: true,
             input_caret: None,
             caret: None,
             selected_ink: None,
@@ -341,7 +342,7 @@ fn direct_leaf_band_omission_inside_small_populated_range_shrinks_proven_interva
 #[test]
 fn unshaped_waiting_paragraphs_in_text_input_shrink_coverage_until_shaped() {
     // Unfocused multi-line `text_input` with hundreds of paragraphs leaves off-screen `Lazy`
-    // paragraphs unshaped (`!q.shaped`) on frame 0 (`fill_visible_by_line` skips `input.is_some()`).
+    // paragraphs unshaped (`!q.is_shaped()`) on frame 0 (`fill_visible_by_line` skips `input.is_some()`).
     // Verify `record_captured_text_coverage` shrinks `painted_interval` strictly before the first
     // unshaped waiting paragraph instead of claiming full `PopulatedRange`!
     struct DraftState {
@@ -795,8 +796,8 @@ mod gpu_parity {
         let core = rt.core_mut();
         renderer.set_fade_stops(core.fade_stops());
         renderer.set_element_shaders(core.element_shaders());
-        renderer.set_layer_masks(core.layer_masks());
-        renderer.set_layer_motion_blurs(core.layer_motion_blurs());
+        renderer.set_layer_masks(core.layer_masks()); renderer.set_layer_motion_blurs(core.layer_motion_blurs());
+        renderer.set_layer_drop_shadows(core.layer_drop_shadows());
         assert!(renderer.arm_pose_ui(
             &gpu.device,
             &gpu.queue,
@@ -844,11 +845,11 @@ mod gpu_parity {
         let _ = ref_rt.frame(0.0);
         if offset_y != 0.0 {
             ref_rt.wheel_event(
-                WheelEvent::new(0.0, -offset_y)
-                    .at(100.0, 90.0)
-                    .precise(true),
+                WheelEvent::new(0.0, -offset_y).at(100.0, 90.0).phase(GesturePhase::Ended).precise(true),
             );
-            let _ = ref_rt.frame(0.0);
+            for _ in 0..8 {
+                if !ref_rt.frame(1.0 / 120.0) { break; }
+            }
         }
         let mut ref_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         let ref_target = Offscreen::new(&gpu.device, px_w, px_h);

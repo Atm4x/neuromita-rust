@@ -51,7 +51,7 @@ fn doc_view(s: &RevealDoc, cx: &mut Cx<RevealDoc>) -> El {
 
 fn reveal_words(rt: &Runtime<RevealDoc>, key: &str) -> Vec<(u32, f64)> {
     let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
-    rt.motion.reveals_map().get(&id).map_or_else(Vec::new, |p| p.words().to_vec())
+    rt.motion.reveals_map().get(&id).map_or_else(Vec::new, |p| p.words().iter().map(|w| (w.byte, w.start)).collect())
 }
 
 fn reveal_fading(rt: &Runtime<RevealDoc>, key: &str) -> bool {
@@ -61,7 +61,7 @@ fn reveal_fading(rt: &Runtime<RevealDoc>, key: &str) -> bool {
 
 #[test]
 fn size_invariants_hold_for_reveal_unit_and_caret() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<TextSpec>(), 112);
     assert!(std::mem::size_of::<TextCold>() <= 96);
@@ -257,6 +257,28 @@ fn word_mode_default_unchanged_and_builder_order_independent() {
         let spec = el.text.as_deref().unwrap();
         assert_eq!(spec.reveal, 0.2);
         assert_eq!(spec.reveal_unit, RevealUnit::Grapheme);
+    }
+}
+
+#[test]
+fn reveal_caret_only_requests_a_follow_up_for_a_bound_follower() {
+    fn with_follower(s: &RevealDoc, cx: &mut Cx<RevealDoc>) -> El {
+        doc_view(s, cx).child(crate::el().absolute(0.0, 0.0).live_rect(&s.cursor))
+    }
+    for bound in [false, true] {
+        let mut rt = Runtime::new(
+            RevealDoc::new("hello", 0.16, RevealUnit::Word),
+            if bound { with_follower } else { doc_view },
+            (300.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let caret = rt.reveal_caret("t").unwrap();
+        rt.state.cursor.set([0.0; 4]);
+        rt.core().live_notifier()(); // An unrelated pending live publication.
+        assert!(rt.live_pending());
+        assert_eq!(rt.core_mut().write_drawn_rects(), bound);
+        assert_eq!(rt.state.cursor.get(), caret);
     }
 }
 

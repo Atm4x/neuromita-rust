@@ -6,17 +6,23 @@
 //! `duration` on the `CACurrentMediaTime` clock) AND ProMotion `preferredFrameRateRange` votes,
 //! eliminating the background `CVDisplayLink` thread and duplicate second link on 120 Hz panels.
 //!
-//! When an active unified link's effective rate drops to `<= 60.5 Hz` (60 Hz panels, Low Power
-//! Mode, thermal pressure, or ambient/unfocused caps), `preferredFrameRateRange` resets to
-//! `CAFrameRateRangeDefault` (`{0, 0, 0}`) while the link stays unpaused to pace frames; pausing
-//! (`paused = true`) stops ticks and votes at rest, and `invalidate()` detaches from the run loop
-//! and releases `CADisplayLink`'s strong retain on its target so no retain cycle can form.
+//! When an active unified link is uncapped at `<= 60.5 Hz` (60 Hz panels) or capped in the 60 Hz
+//! band (Low Power Mode, `ThermalState::Fair` unsteered, or `ThermalState::Serious` steered),
+//! `preferredFrameRateRange` resets to `CAFrameRateRangeDefault` (`{0, 0, 0}`) while the link stays
+//! unpaused to pace frames. When an explicit sub-60 Hz cap is active (`ambient_fps`,
+//! `unfocused_fps`, `ThermalState::Serious` 30 Hz ambient, or `ThermalState::Critical` 30 Hz
+//! steered / 20 Hz ambient) — even on 60 Hz panels — `preferredFrameRateRange` votes a bounded
+//! sub-60 Hz range so QuartzCore delivers ticks at the capped cadence in hardware instead of waking
+//! `NSRunLoop.mainRunLoop` at 60/120 Hz. Pausing (`paused = true`) stops ticks and votes immediately
+//! on settle, and `invalidate()` detaches from the run loop and releases `CADisplayLink`'s strong
+//! retain on its target so no retain cycle forms.
 //!
 //! On macOS 12–13 (or headless views without `NSView`), `DisplayLink` falls back to
 //! `CVDisplayLink` paired with [`PromotionHint`].
 
 use std::time::Duration;
 
+use super::display_link_machine::{min_tick_lead, tick_is_fresh_for_scroll};
 use crate::machine::Effects;
 use crate::time::Instant;
 
@@ -26,6 +32,19 @@ use crate::time::Instant;
 /// clock drift, and nanosecond integer truncation from `LOW_POWER_FRAME`
 /// (`1_000_000_000 / 60 = 16_666_666 ns`, ~`60.0000024 Hz`) all evaluate to `None`.
 pub(crate) const HIGH_REFRESH_THRESHOLD_HZ: f64 = 60.5;
+
+/// Refresh-rate threshold below which an explicit rate cap votes a hardware sub-60 Hz
+/// `CAFrameRateRange` on `CaDisplayLink`.
+///
+/// Sits half a hertz below 60 Hz so 59.94 Hz NTSC outputs, 60 Hz panels, and 60 Hz Low Power Mode
+/// caps stay in the `CAFrameRateRangeDefault` band while explicit sub-60 Hz caps (`ambient_fps`,
+/// `unfocused_fps`, `ThermalState::Serious` 30 Hz ambient, and `ThermalState::Critical` 30 Hz
+/// steered / 20 Hz ambient) pace in hardware.
+pub(crate) const SUB_60_THRESHOLD_HZ: f64 = 59.5;
+
+/// Lower floor in Hz for bounded sub-60 Hz `CAFrameRateRange` votes so
+/// `1.0 <= minimum <= preferred <= maximum` always holds under QuartzCore's contract.
+pub(crate) const MIN_CAPPED_HZ: f32 = 1.0;
 
 /// Default minimum rate in `CAFrameRateRange` for active high-refresh motion on ProMotion panels.
 /// Clamped down to `maximum` for displays between 60.5 Hz and 80 Hz (e.g. 72 Hz / 75 Hz) so
@@ -50,10 +69,10 @@ impl FrameRateRange {
     pub(crate) const DEFAULT: Self = Self { minimum: 0.0, maximum: 0.0, preferred: 0.0 };
 }
 
-/// Resolves an optional high-refresh ProMotion vote into the concrete `CAFrameRateRange` applied
-/// to a unified `CADisplayLink`: `Some(range)` votes that ProMotion range, while `None` resets to
-/// [`FrameRateRange::DEFAULT`] so 60 Hz panels, Low Power Mode, thermal pressure, and ambient or
-/// unfocused caps release any prior high-refresh vote without pausing frame pacing.
+/// Resolves an optional `CAFrameRateRange` vote into the concrete range applied to a unified
+/// `CADisplayLink`: `Some(range)` applies either a high-refresh ProMotion vote (`> 60.5 Hz`) or a
+/// bounded hardware sub-60 Hz cap (`< 59.5 Hz`), while `None` resets to [`FrameRateRange::DEFAULT`]
+/// for uncapped 60 Hz panels and 60 Hz caps without pausing frame pacing.
 pub(crate) fn resolved_frame_rate_range(desired: Option<FrameRateRange>) -> FrameRateRange {
     desired.unwrap_or(FrameRateRange::DEFAULT)
 }
@@ -65,6 +84,28 @@ pub(crate) fn hz_period_ns(hz: f64) -> Option<u64> {
     u64::try_from(period.as_nanos()).ok().filter(|&ns| ns > 0)
 }
 
+/// Computes the actual delivered cadence interval (`target_timestamp - timestamp`) in nanoseconds
+/// from a `CADisplayLink` callback, rejecting non-finite, zero, negative, or `> 1.0 s` readings.
+///
+/// Unlike [`ca_period_ns`] (which stays anchored to `CADisplayLink.duration` so `DisplayLinkCore`'s
+/// nominal `hw_period` and 120 Hz budget remain intact), this exposes the real spacing QuartzCore
+/// scheduled for the upcoming presentation so [`ProMotionWatchdog`] can detect a wedged link.
+pub(crate) fn ca_actual_interval_ns(timestamp: f64, target_timestamp: f64) -> Option<u64> {
+    if !timestamp.is_finite()
+        || timestamp <= 0.0
+        || !target_timestamp.is_finite()
+        || target_timestamp <= timestamp
+    {
+        return None;
+    }
+    let delta = target_timestamp - timestamp;
+    if !delta.is_finite() || delta <= 0.0 || delta > 1.0 {
+        return None;
+    }
+    let period = Duration::try_from_secs_f64(delta).ok()?;
+    u64::try_from(period.as_nanos()).ok().filter(|&ns| ns > 0)
+}
+
 /// Computes a display refresh period in nanoseconds from `CADisplayLink` `CFTimeInterval`
 /// properties (`duration`, falling back to `target_timestamp - timestamp`).
 ///
@@ -72,19 +113,40 @@ pub(crate) fn hz_period_ns(hz: f64) -> Option<u64> {
 /// does not corrupt `DisplayLinkCore`'s hardware refresh period, and rejects non-finite, zero,
 /// negative, or `> 1.0 s` readings.
 pub(crate) fn ca_period_ns(timestamp: f64, target_timestamp: f64, duration: f64) -> Option<u64> {
-    let secs = if duration.is_finite() && duration > 0.0 && duration <= 1.0 {
-        duration
-    } else if timestamp.is_finite()
-        && timestamp > 0.0
-        && target_timestamp.is_finite()
-        && target_timestamp > timestamp
-    {
-        let delta = target_timestamp - timestamp;
-        if delta.is_finite() && delta > 0.0 && delta <= 1.0 { delta } else { return None }
+    if duration.is_finite() && duration > 0.0 && duration <= 1.0 {
+        let period = Duration::try_from_secs_f64(duration).ok()?;
+        u64::try_from(period.as_nanos()).ok().filter(|&ns| ns > 0)
     } else {
+        ca_actual_interval_ns(timestamp, target_timestamp)
+    }
+}
+
+/// Measures the average inter-callback period in nanoseconds between two `CACurrentMediaTime`
+/// timestamps (`targetTimestamp` or callback fire time) across `callbacks` `CADisplayLink`
+/// invocations (`>= 1`).
+///
+/// Dividing by `callbacks` prevents main-thread coalescing (for example, 2 healthy 120 Hz ticks
+/// coalesced during a 16 ms render) from masquerading as a 60 Hz wedge, while catching
+/// `NSDisplayLink1` wedging at 60 Hz even when nominal `CADisplayLink.duration` still reports
+/// `8.33 ms` (`120 Hz`).
+pub(crate) fn ca_actual_period_ns(
+    prev_secs: f64,
+    curr_secs: f64,
+    callbacks: u64,
+) -> Option<u64> {
+    if callbacks == 0
+        || !prev_secs.is_finite()
+        || !curr_secs.is_finite()
+        || prev_secs <= 0.0
+        || curr_secs <= prev_secs
+    {
         return None;
-    };
-    let period = Duration::try_from_secs_f64(secs).ok()?;
+    }
+    let delta = (curr_secs - prev_secs) / callbacks as f64;
+    if !delta.is_finite() || delta <= 0.0 || delta > 1.0 {
+        return None;
+    }
+    let period = Duration::try_from_secs_f64(delta).ok()?;
     u64::try_from(period.as_nanos()).ok().filter(|&ns| ns > 0)
 }
 
@@ -146,16 +208,167 @@ pub(crate) fn media_tick_age(media_now: f64, media_fired: f64) -> Duration {
     }
 }
 
+#[inline]
+const fn duration_us_u32(d: Duration) -> u32 {
+    let us = d.as_micros();
+    if us > u32::MAX as u128 { u32::MAX } else { us as u32 }
+}
+
+#[inline]
+fn secs_to_i32_us(secs: f64) -> i32 {
+    if !secs.is_finite() {
+        return 0;
+    }
+    (secs * 1_000_000.0)
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+/// Resolved `CADisplayLink` tick snapshot on the `CACurrentMediaTime` clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CaTickResolution {
+    pub(crate) target: Option<Instant>,
+    pub(crate) stale: bool,
+    pub(crate) phase_shifted: bool,
+    pub(crate) tick_age_us: u32,
+    pub(crate) raw_lead_us: i32,
+}
+
+/// Resolves one `CADisplayLink` `(raw_target, raw_fired)` snapshot on the `CACurrentMediaTime`
+/// clock with phase-invariant callback-age freshness and hysteretic VSync-grid target projection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_ca_tick(
+    now: Instant,
+    media_now: f64,
+    raw_target: u64,
+    raw_fired: u64,
+    hw_period: Duration,
+    was_coasting: bool,
+    precise_scroll: bool,
+    phase_shift: &mut bool,
+) -> CaTickResolution {
+    if raw_target == 0 {
+        return CaTickResolution {
+            target: None,
+            stale: false,
+            phase_shifted: false,
+            tick_age_us: 0,
+            raw_lead_us: 0,
+        };
+    }
+    let raw_target_secs = f64::from_bits(raw_target);
+    let media_fired = f64::from_bits(raw_fired);
+    if hw_period.is_zero()
+        || !raw_target_secs.is_finite()
+        || raw_target_secs <= 0.0
+        || !media_now.is_finite()
+    {
+        return CaTickResolution {
+            target: None,
+            stale: true,
+            phase_shifted: false,
+            tick_age_us: 0,
+            raw_lead_us: 0,
+        };
+    }
+    let raw_lead_secs = raw_target_secs - media_now;
+    let raw_lead_us = secs_to_i32_us(raw_lead_secs);
+    let min_lead = min_tick_lead(hw_period);
+
+    if raw_fired == 0 || !media_fired.is_finite() || media_fired <= 0.0 {
+        let target = media_target_time(now, media_now, raw_target_secs);
+        let lead = target.saturating_duration_since(now);
+        let fresh = tick_is_fresh_for_scroll(
+            Duration::ZERO,
+            lead,
+            hw_period,
+            was_coasting,
+            precise_scroll,
+        );
+        return CaTickResolution {
+            target: fresh.then_some(target),
+            stale: !fresh,
+            phase_shifted: false,
+            tick_age_us: 0,
+            raw_lead_us,
+        };
+    }
+
+    let age = media_tick_age(media_now, media_fired);
+    let tick_age_us = duration_us_u32(age);
+    if age > hw_period.saturating_sub(min_lead) {
+        return CaTickResolution {
+            target: None,
+            stale: true,
+            phase_shifted: false,
+            tick_age_us,
+            raw_lead_us,
+        };
+    }
+
+    let hw_secs = hw_period.as_secs_f64();
+    let min_lead_secs = min_lead.as_secs_f64();
+    let exit_lead_secs = (hw_period / 2).as_secs_f64();
+    if raw_lead_secs <= min_lead_secs {
+        *phase_shift = true;
+    } else if raw_lead_secs >= exit_lead_secs {
+        *phase_shift = false;
+    }
+
+    if !*phase_shift {
+        return CaTickResolution {
+            target: Some(media_target_time(now, media_now, raw_target_secs)),
+            stale: false,
+            phase_shifted: false,
+            tick_age_us,
+            raw_lead_us,
+        };
+    }
+
+    let period_eps = ((media_now.abs().max(raw_target_secs.abs()).max(1.0)
+        * (16.0 * f64::EPSILON))
+        / hw_secs)
+        .max(1e-9);
+    let deficit = (media_now + min_lead_secs) - raw_target_secs;
+    let projected_secs = if deficit < 0.0 {
+        raw_target_secs + hw_secs
+    } else if deficit <= hw_secs * (16.0 + period_eps) {
+        let steps = ((deficit / hw_secs) - period_eps).ceil().max(1.0);
+        raw_target_secs + steps * hw_secs
+    } else {
+        let rem = deficit.rem_euclid(hw_secs);
+        let aligned = if rem.is_finite() {
+            let advance = if rem <= hw_secs * period_eps { 0.0 } else { hw_secs - rem };
+            media_now + min_lead_secs + advance
+        } else {
+            f64::NAN
+        };
+        if aligned.is_finite() && aligned > media_now {
+            aligned
+        } else {
+            media_now + hw_secs
+        }
+    };
+    CaTickResolution {
+        target: Some(media_target_time(now, media_now, projected_secs)),
+        stale: false,
+        phase_shifted: true,
+        tick_age_us,
+        raw_lead_us,
+    }
+}
+
 /// Pure deduplication and lifecycle tracker for a unified macOS 14+ `CADisplayLink`.
 ///
 /// Starts paused with [`FrameRateRange::DEFAULT`] so 60 Hz panels emit zero
 /// `setPreferredFrameRateRange:` writes, active 120 Hz ProMotion streams emit only on real range
-/// changes, and post-invalidation calls are strict no-ops.
+/// changes, pausing invalidates cached non-default votes so the next unpause always re-asserts
+/// `preferredFrameRateRange`, and post-invalidation calls are strict no-ops.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CaLinkState {
     paused: bool,
     supports_range: bool,
-    applied_range: FrameRateRange,
+    applied_range: Option<FrameRateRange>,
     invalidated: bool,
 }
 
@@ -164,7 +377,7 @@ impl CaLinkState {
         Self {
             paused: true,
             supports_range,
-            applied_range: FrameRateRange::DEFAULT,
+            applied_range: Some(FrameRateRange::DEFAULT),
             invalidated: false,
         }
     }
@@ -178,54 +391,131 @@ impl CaLinkState {
             return None;
         }
         let next = resolved_frame_rate_range(desired);
-        if next != self.applied_range {
-            self.applied_range = next;
+        if self.applied_range != Some(next) {
+            self.applied_range = Some(next);
             Some(next)
         } else {
             None
         }
     }
 
+    /// Like [`Self::set_desired_range`], also returning `pause_bracket = !self.paused` so live
+    /// `preferredFrameRateRange` mutations on a running `CADisplayLink` are bracketed with
+    /// `setPaused: true` / `setPaused: false`.
+    pub(crate) fn plan_range_update(
+        &mut self,
+        desired: Option<FrameRateRange>,
+    ) -> Option<(FrameRateRange, bool)> {
+        let range = self.set_desired_range(desired)?;
+        Some((range, !self.paused))
+    }
+
     /// Returns `true` iff `setPaused:` should be sent to `CADisplayLink`.
+    ///
+    /// Transitioning to `paused == true` invalidates any cached non-default `applied_range` so the
+    /// next unpause always re-emits `setPreferredFrameRateRange:` (or writes
+    /// `CAFrameRateRangeDefault` if a cap or 60 Hz panel took effect while paused) while keeping
+    /// steady 60 Hz panels at zero range writes.
     pub(crate) fn set_paused(&mut self, paused: bool) -> bool {
-        if self.invalidated || self.paused == paused { return false; }
+        if self.invalidated || self.paused == paused {
+            return false;
+        }
         self.paused = paused;
+        if paused && self.applied_range != Some(FrameRateRange::DEFAULT) {
+            self.applied_range = None;
+        }
         true
     }
 
     /// Marks the link invalidated; returns `true` once on the live -> invalidated transition.
     pub(crate) fn invalidate(&mut self) -> bool {
-        if self.invalidated { return false; }
+        if self.invalidated {
+            return false;
+        }
         self.invalidated = true;
         self.paused = true;
+        self.applied_range = None;
         true
     }
 
     #[cfg(test)]
-    pub(crate) const fn is_paused(&self) -> bool { self.paused }
+    pub(crate) const fn is_paused(&self) -> bool {
+        self.paused
+    }
 
     #[cfg(test)]
-    pub(crate) const fn is_invalidated(&self) -> bool { self.invalidated }
+    pub(crate) const fn is_invalidated(&self) -> bool {
+        self.invalidated
+    }
 
     #[cfg(test)]
-    pub(crate) const fn applied_range(&self) -> FrameRateRange { self.applied_range }
+    pub(crate) const fn applied_range(&self) -> Option<FrameRateRange> {
+        self.applied_range
+    }
 }
 
-/// Computes the desired ProMotion `CAFrameRateRange` for an effective display refresh rate.
+/// Whether an active pacing cap itself targets a sub-60 Hz cadence (`< SUB_60_THRESHOLD_HZ`).
 ///
-/// Returns `None` when idle (`!active`), when `refresh_hz` is non-finite/zero/negative, or when
-/// the effective rate is at or below 60 Hz (including 60 Hz displays and Low Power Mode fallback).
-pub(crate) fn compute_promotion_range(refresh_hz: f64, active: bool) -> Option<FrameRateRange> {
-    if !active || !refresh_hz.is_finite() || refresh_hz <= HIGH_REFRESH_THRESHOLD_HZ {
+/// Checking `cap_period` directly (rather than only `cap_period.is_some()` alongside
+/// `effective_refresh_hz`) prevents lifting a 30 Hz cap to a 60 Hz cap from staying pinned at
+/// 30 Hz when `screen_max_hz` is `None` and `hw_period` briefly reflects the prior 33.3 ms tick,
+/// and avoids spurious sub-60 Hz votes on 48/50 Hz panels under a 60 Hz cap.
+pub(crate) fn is_sub_60_cap(cap_period: Option<Duration>) -> bool {
+    cap_period
+        .filter(|p| !p.is_zero())
+        .is_some_and(|p| (1.0 / p.as_secs_f64()) < SUB_60_THRESHOLD_HZ)
+}
+
+/// Filters a resolved `CAFrameRateRange` to high-refresh ProMotion votes (`> 60.5 Hz`) for the
+/// `CVDisplayLink` sidecar [`PromotionHint`], so sub-60 Hz hardware pacing ranges apply only to
+/// `CaDisplayLink` and never allocate a sidecar `CADisplayLink` on 60 Hz displays.
+pub(crate) fn promotion_hint_range(desired: Option<FrameRateRange>) -> Option<FrameRateRange> {
+    desired.filter(|r| f64::from(r.maximum) > HIGH_REFRESH_THRESHOLD_HZ)
+}
+
+/// Computes the desired QuartzCore `CAFrameRateRange` for an effective display refresh rate.
+///
+/// Returns `None` (`CAFrameRateRangeDefault`) when idle or coasting (`!active`), when
+/// `refresh_hz` is non-finite/zero/negative or below `MIN_CAPPED_HZ` (`1.0 Hz`), when no sub-60 Hz
+/// cap is active at or below `HIGH_REFRESH_THRESHOLD_HZ`, or when the effective rate sits in the
+/// 60 Hz band (`SUB_60_THRESHOLD_HZ..=HIGH_REFRESH_THRESHOLD_HZ`, including Low Power Mode and
+/// 59.94/60 Hz outputs).
+///
+/// Above `HIGH_REFRESH_THRESHOLD_HZ`, returns a ProMotion range (`80.0.min(max)..=max`). When
+/// `sub_60_cap` is true and `MIN_CAPPED_HZ <= refresh_hz < SUB_60_THRESHOLD_HZ` (e.g.
+/// `ambient_fps`, `unfocused_fps`, `ThermalState::Serious` 30 Hz ambient, or
+/// `ThermalState::Critical` 30 Hz steered / 20 Hz ambient — even on 60 Hz displays), returns a
+/// bounded sub-60 Hz range (`1.0 <= minimum <= preferred <= maximum <= refresh_hz as f32`) so
+/// QuartzCore paces `CADisplayLink` in hardware instead of waking the main run loop at 60/120 Hz.
+pub(crate) fn compute_promotion_range(
+    refresh_hz: f64,
+    active: bool,
+    sub_60_cap: bool,
+) -> Option<FrameRateRange> {
+    if !active || !refresh_hz.is_finite() || refresh_hz <= 0.0 {
         return None;
     }
-    let max_hz = refresh_hz.min(MAX_PROMOTION_HZ).round() as f32;
-    let min_hz = PROMOTION_MIN_HZ.min(max_hz);
-    Some(FrameRateRange {
-        minimum: min_hz,
-        maximum: max_hz,
-        preferred: max_hz,
-    })
+    if refresh_hz > HIGH_REFRESH_THRESHOLD_HZ {
+        let upper = refresh_hz.min(MAX_PROMOTION_HZ);
+        let max_hz = upper.round().min(upper) as f32;
+        let min_hz = PROMOTION_MIN_HZ.min(max_hz);
+        return Some(FrameRateRange {
+            minimum: min_hz,
+            maximum: max_hz,
+            preferred: max_hz,
+        });
+    }
+    if sub_60_cap && refresh_hz >= f64::from(MIN_CAPPED_HZ) && refresh_hz < SUB_60_THRESHOLD_HZ {
+        let upper = refresh_hz.min(MAX_PROMOTION_HZ);
+        let target_hz = upper.round().min(upper).max(f64::from(MIN_CAPPED_HZ)) as f32;
+        let min_hz = (target_hz * 0.5).floor().clamp(MIN_CAPPED_HZ, target_hz);
+        return Some(FrameRateRange {
+            minimum: min_hz,
+            maximum: target_hz,
+            preferred: target_hz,
+        });
+    }
+    None
 }
 
 /// Resolves the effective target refresh rate (in Hz) by starting from the display's hardware
@@ -355,465 +645,8 @@ pub(crate) fn step(state: &mut PromotionState, event: PromotionEvent) -> Effects
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-mod native {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use objc2::encode::{Encode, Encoding};
-    use objc2::rc::{Retained, Weak};
-    use objc2::runtime::{AnyClass, AnyObject, NSObject};
-    use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, define_class, msg_send, sel};
-    use objc2_app_kit::NSView;
-    use objc2_foundation::{NSObjectProtocol, NSString};
-    use winit::window::Window;
-
-    use super::{
-        CaLinkState, FrameRateRange, PromotionEffect, PromotionEvent, PromotionState, step,
-    };
-
-    #[link(name = "Foundation", kind = "framework")]
-    unsafe extern "C" {
-        // SAFETY: `NSRunLoopCommonModes` is an immutable, non-null global `NSString * const`
-        // exported by Foundation (macOS 10.5+, toll-free bridged to `kCFRunLoopCommonModes`).
-        // `CFRunLoop` checks pointer identity rather than string value to recognize the
-        // common-modes pseudo-mode; a freshly allocated `NSString` with the same text is treated
-        // as an ordinary mode name and never ticks.
-        static NSRunLoopCommonModes: &'static NSString;
-    }
-
-    #[link(name = "QuartzCore", kind = "framework")]
-    unsafe extern "C" {
-        fn CACurrentMediaTime() -> f64;
-    }
-
-    /// Reads QuartzCore's monotonic media clock (`CACurrentMediaTime()`, in seconds), the exact
-    /// clock domain of `CADisplayLink.timestamp` and `CADisplayLink.targetTimestamp`.
-    #[inline]
-    pub(crate) fn current_media_time() -> f64 {
-        // SAFETY: `CACurrentMediaTime` is a thread-safe QuartzCore C function with no preconditions.
-        unsafe { CACurrentMediaTime() }
-    }
-
-    fn add_link_to_main_run_loop(link: &AnyObject) -> bool {
-        let Some(rl_cls) = AnyClass::get(c"NSRunLoop") else { return false };
-        // SAFETY: `+[NSRunLoop mainRunLoop]` is a Foundation getter on the main thread;
-        // `NSRunLoopCommonModes` is the linked Foundation extern static whose pointer identity
-        // `CFRunLoop` requires.
-        unsafe {
-            let run_loop: *mut AnyObject = msg_send![rl_cls, mainRunLoop];
-            if run_loop.is_null() { return false; }
-            let _: () = msg_send![link, addToRunLoop: run_loop, forMode: NSRunLoopCommonModes];
-        }
-        true
-    }
-
-    fn invalidate_raw_link(link: &AnyObject) {
-        // SAFETY: invalidating detaches `CADisplayLink` from `NSRunLoop.mainRunLoop` and breaks
-        // its strong retain on its target.
-        unsafe { let _: () = msg_send![link, invalidate]; }
-    }
-
-    type CaTickFn = Box<dyn Fn(f64, f64, f64) + Send + Sync>;
-
-    struct CaTargetIvars {
-        alive: Arc<AtomicBool>,
-        on_tick: CaTickFn,
-    }
-
-    define_class!(
-        /// Main-run-loop `CADisplayLink` target holding only an atomic `alive` gate and lock-free
-        /// tick callback (zero references to `NSView`, `NSWindow`, `CADisplayLink`, or
-        /// `DisplayLink`) so `CADisplayLink`'s strong retain on its target cannot form a retain
-        /// cycle and callbacks remain strictly lock-free with no re-entrant borrows.
-        #[unsafe(super(NSObject))]
-        #[name = "RuneMacDisplayLinkTarget"]
-        #[ivars = CaTargetIvars]
-        struct CaDisplayLinkTarget;
-
-        impl CaDisplayLinkTarget {
-            #[unsafe(method(onDisplayLink:))]
-            fn on_display_link(&self, link: *mut AnyObject) {
-                if !self.ivars().alive.load(Ordering::Acquire) {
-                    return;
-                }
-                let (timestamp, target_timestamp, duration) = if link.is_null() {
-                    (0.0, 0.0, 0.0)
-                } else {
-                    // SAFETY: `CADisplayLink` passes a live `CADisplayLink *` on the main thread;
-                    // `timestamp`, `targetTimestamp`, and `duration` are `CFTimeInterval` (`f64`)
-                    // readonly properties on macOS 14+ QuartzCore `CADisplayLink`.
-                    unsafe {
-                        let timestamp: f64 = msg_send![&*link, timestamp];
-                        let target_timestamp: f64 = msg_send![&*link, targetTimestamp];
-                        let duration: f64 = msg_send![&*link, duration];
-                        (timestamp, target_timestamp, duration)
-                    }
-                };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    (self.ivars().on_tick)(timestamp, target_timestamp, duration);
-                }))
-                .is_err()
-                {
-                    eprintln!("rune: CADisplayLink callback panicked");
-                }
-            }
-        }
-    );
-
-    impl CaDisplayLinkTarget {
-        fn new(alive: Arc<AtomicBool>, on_tick: CaTickFn) -> Retained<Self> {
-            let this = Self::alloc().set_ivars(CaTargetIvars { alive, on_tick });
-            // SAFETY: `NSObject`'s `-init` initializes a freshly allocated instance whose ivars
-            // were just populated with `set_ivars`.
-            unsafe { msg_send![super(this), init] }
-        }
-    }
-
-    /// Unified macOS 14+ `NSView` `CADisplayLink` driving BOTH main-run-loop frame pacing AND
-    /// `CAFrameRateRange` ProMotion voting without creating a background `CVDisplayLink` thread.
-    pub(crate) struct CaDisplayLink {
-        view: Option<Weak<NSView>>,
-        view_ptr: usize,
-        link: Option<Retained<AnyObject>>,
-        _target: Option<Retained<CaDisplayLinkTarget>>,
-        alive: Arc<AtomicBool>,
-        state: CaLinkState,
-    }
-
-    impl CaDisplayLink {
-        /// Probes macOS 14+ `-[NSView displayLinkWithTarget:selector:]` on `window`'s content view
-        /// and registers a paused `CADisplayLink` on `NSRunLoop.mainRunLoop` in
-        /// `NSRunLoopCommonModes`. Returns `None` on macOS < 14, off the main thread, when no
-        /// `NSView` exists, or if AppKit/Foundation cannot attach the link so `DisplayLink` falls
-        /// back cleanly to `CVDisplayLink`.
-        pub(crate) fn new(
-            window: &Window,
-            on_tick: impl Fn(f64, f64, f64) + Send + Sync + 'static,
-        ) -> Option<Self> {
-            MainThreadMarker::new()?;
-            let view = crate::platform::macos::content_view(window)?;
-            if !view.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
-                return None;
-            }
-            let view_ptr = Retained::as_ptr(&view) as usize;
-            let weak_view = Weak::from_retained(&view);
-            let view_obj: &AnyObject = &view;
-            // SAFETY: `view` is a live main-thread `NSView` verified to respond to
-            // `displayLinkWithTarget:selector:` above.
-            let mut ca = unsafe { Self::attach_to_object(view_obj, Some(weak_view), view_ptr, on_tick)? };
-            if !ca.add_to_main_run_loop() {
-                ca.invalidate();
-                return None;
-            }
-            Some(ca)
-        }
-
-        /// Creates a paused `CADisplayLink` from any Objective-C object responding to
-        /// `displayLinkWithTarget:selector:` (`NSView` in production; mock view in tests).
-        ///
-        /// # Safety
-        /// `view_obj` must be a live Objective-C object safe to message on the current thread.
-        pub(super) unsafe fn attach_to_object(
-            view_obj: &AnyObject,
-            view: Option<Weak<NSView>>,
-            view_ptr: usize,
-            on_tick: impl Fn(f64, f64, f64) + Send + Sync + 'static,
-        ) -> Option<Self> {
-            // SAFETY: caller guarantees `view_obj` is a live Objective-C object.
-            let responds: bool = unsafe {
-                msg_send![view_obj, respondsToSelector: sel!(displayLinkWithTarget:selector:)]
-            };
-            if !responds {
-                return None;
-            }
-            let alive = Arc::new(AtomicBool::new(true));
-            let target = CaDisplayLinkTarget::new(Arc::clone(&alive), Box::new(on_tick));
-            // SAFETY: `view_obj` answered `respondsToSelector:` for
-            // `displayLinkWithTarget:selector:`; `target` implements `onDisplayLink:` and the
-            // selector returns an autoreleased `CADisplayLink`.
-            let link: Option<Retained<AnyObject>> = unsafe {
-                msg_send![view_obj, displayLinkWithTarget: &*target, selector: sel!(onDisplayLink:)]
-            };
-            let link = link?;
-            // SAFETY: `link` is a live `CADisplayLink`; probe `setPreferredFrameRateRange:` with
-            // `respondsToSelector:` and start paused before run-loop registration.
-            let supports_range: bool = unsafe {
-                let has_range: bool =
-                    msg_send![&*link, respondsToSelector: sel!(setPreferredFrameRateRange:)];
-                let _: () = msg_send![&*link, setPaused: true];
-                has_range
-            };
-            Some(Self {
-                view,
-                view_ptr,
-                link: Some(link),
-                _target: Some(target),
-                alive,
-                state: CaLinkState::new(supports_range),
-            })
-        }
-
-        fn add_to_main_run_loop(&self) -> bool {
-            self.link.as_deref().is_some_and(|link| add_link_to_main_run_loop(link))
-        }
-
-        /// Whether `window`'s current content view is still the same live `NSView` this link was
-        /// created from.
-        pub(crate) fn matches_view(&self, window: &Window) -> bool {
-            let Some(view) = crate::platform::macos::content_view(window) else {
-                return false;
-            };
-            let ptr = Retained::as_ptr(&view) as usize;
-            ptr == self.view_ptr
-                && self
-                    .view
-                    .as_ref()
-                    .and_then(Weak::load)
-                    .is_some_and(|prev| Retained::as_ptr(&prev) as usize == ptr)
-        }
-
-        /// Reconciles `CADisplayLink.preferredFrameRateRange` with `desired` (`None` resets to
-        /// `CAFrameRateRangeDefault` so caps / Low Power Mode / 60 Hz panels cast no ProMotion
-        /// vote while staying unpaused to pace frames).
-        pub(crate) fn set_desired_range(&mut self, desired: Option<FrameRateRange>) {
-            let Some(range) = self.state.set_desired_range(desired) else { return };
-            if let Some(link) = &self.link {
-                // SAFETY: `link` is a live `CADisplayLink` verified to respond to
-                // `setPreferredFrameRateRange:` when attached; `FrameRateRange` matches
-                // QuartzCore's `{CAFrameRateRange=fff}` C ABI.
-                unsafe {
-                    let _: () = msg_send![&**link, setPreferredFrameRateRange: range];
-                }
-            }
-        }
-
-        /// Updates `CADisplayLink.paused` when the requested state changed.
-        pub(crate) fn set_paused(&mut self, paused: bool) {
-            if !self.state.set_paused(paused) { return; }
-            if let Some(link) = &self.link {
-                // SAFETY: `CADisplayLink.paused` is a standard main-thread boolean property.
-                unsafe { let _: () = msg_send![&**link, setPaused: paused]; }
-            }
-        }
-
-        /// Disarms the target, calls `-[CADisplayLink invalidate]` to detach from
-        /// `NSRunLoop.mainRunLoop` and break `CADisplayLink`'s strong retain on its target, and
-        /// releases both handles. Strictly idempotent.
-        pub(crate) fn invalidate(&mut self) {
-            self.alive.store(false, Ordering::Release);
-            let _ = self.state.invalidate();
-            if let Some(link) = self.link.take() { invalidate_raw_link(&link); }
-            self._target = None;
-        }
-
-        #[cfg(test)]
-        pub(super) fn fire_test_tick(&self) {
-            if let (Some(link), Some(target)) = (&self.link, &self._target) {
-                let link_ptr: *const AnyObject = &**link;
-                // SAFETY: both `target` and `link` are live Objective-C instances owned by `self`.
-                unsafe { let _: () = msg_send![&**target, onDisplayLink: link_ptr.cast_mut()]; }
-            }
-        }
-    }
-
-    impl Drop for CaDisplayLink { fn drop(&mut self) { self.invalidate(); } }
-
-    // SAFETY: matches QuartzCore's `CAFrameRateRange` struct encoding (`{CAFrameRateRange=fff}`),
-    // with three contiguous `c_float` (`f32`) fields in `(minimum, maximum, preferred)` order.
-    unsafe impl Encode for FrameRateRange {
-        const ENCODING: Encoding =
-            Encoding::Struct("CAFrameRateRange", &[f32::ENCODING, f32::ENCODING, f32::ENCODING]);
-    }
-
-    define_class!(
-        /// Stateless no-op `CADisplayLink` callback target holding zero back-references so
-        /// `CADisplayLink`'s strong retain on its target can never form a retain cycle.
-        #[unsafe(super(NSObject))]
-        #[name = "RuneMacPromotionTarget"]
-        struct PromotionTarget;
-
-        impl PromotionTarget {
-            #[unsafe(method(onDisplayLink:))]
-            fn on_display_link(&self, _link: *mut AnyObject) {}
-        }
-    );
-
-    impl PromotionTarget {
-        fn new() -> Retained<Self> {
-            // SAFETY: `PromotionTarget` inherits directly from `NSObject` with no ivars; `+new`
-            // allocates and initializes a fresh +1 retained instance.
-            unsafe { msg_send![Self::class(), new] }
-        }
-    }
-
-    /// Reads `NSScreen.maximumFramesPerSecond` (macOS 12+) for `window`'s current screen.
-    pub(crate) fn screen_max_refresh_hz(window: &Window) -> Option<f64> {
-        let screen = crate::platform::macos::ns_window(window)?.screen()?;
-        if !screen.respondsToSelector(sel!(maximumFramesPerSecond)) {
-            return None;
-        }
-        let fps = screen.maximumFramesPerSecond();
-        (fps > 0).then_some(fps as f64)
-    }
-
-    /// Owns an optional, lazily allocated `NSView` `CADisplayLink` that casts a macOS 14+
-    /// ProMotion `preferredFrameRateRange` vote alongside `CVDisplayLink`.
-    #[derive(Default)]
-    pub(crate) struct PromotionHint {
-        state: PromotionState,
-        view: Option<Weak<NSView>>,
-        view_ptr: usize,
-        link: Option<Retained<AnyObject>>,
-        _target: Option<Retained<PromotionTarget>>,
-    }
-
-    impl PromotionHint {
-        pub(crate) fn new(window: &Window) -> Self {
-            let mut hint = Self::default();
-            hint.set_view(window);
-            hint
-        }
-
-        /// Re-binds the weak `NSView` pointer; if the window's content view ever changes,
-        /// invalidates the old `CADisplayLink` so the next active `sync` attaches to the new view.
-        pub(crate) fn set_view(&mut self, window: &Window) {
-            let Some(view) = crate::platform::macos::content_view(window) else {
-                if self.view_ptr != 0 {
-                    self.invalidate();
-                    self.view = None;
-                    self.view_ptr = 0;
-                }
-                return;
-            };
-            let ptr = Retained::as_ptr(&view) as usize;
-            let same_live = ptr == self.view_ptr
-                && self
-                    .view
-                    .as_ref()
-                    .and_then(Weak::load)
-                    .is_some_and(|prev| Retained::as_ptr(&prev) as usize == ptr);
-            if !same_live {
-                self.invalidate();
-                self.view = Some(Weak::from_retained(&view));
-                self.view_ptr = ptr;
-            }
-        }
-
-        /// Reconciles the native `CADisplayLink` with `desired`, emitting zero Objective-C calls
-        /// when the state is unchanged (including every frame on 60 Hz displays and macOS < 14).
-        pub(crate) fn sync(&mut self, desired: Option<FrameRateRange>) {
-            for effect in step(&mut self.state, PromotionEvent::Sync(desired)) {
-                match effect {
-                    PromotionEffect::Create { range } => {
-                        if let Some(follow_up) = self.create_link(range) {
-                            let effects = step(&mut self.state, follow_up);
-                            debug_assert!(effects.is_empty());
-                        }
-                    }
-                    PromotionEffect::SetRange(range) => {
-                        if let Some(link) = &self.link {
-                            // SAFETY: `link` is a live `CADisplayLink` verified to respond to
-                            // `setPreferredFrameRateRange:` when created on the main thread.
-                            unsafe {
-                                let _: () = msg_send![&**link, setPreferredFrameRateRange: range];
-                            }
-                        }
-                    }
-                    PromotionEffect::SetPaused(paused) => {
-                        if let Some(link) = &self.link {
-                            // SAFETY: `CADisplayLink.paused` is a standard main-thread boolean
-                            // property.
-                            unsafe {
-                                let _: () = msg_send![&**link, setPaused: paused];
-                            }
-                        }
-                    }
-                    PromotionEffect::Invalidate => self.detach_link(),
-                }
-            }
-        }
-
-        /// Detaches the `CADisplayLink` from `NSRunLoop.mainRunLoop` and drops its target.
-        pub(crate) fn invalidate(&mut self) {
-            for effect in step(&mut self.state, PromotionEvent::Invalidate) {
-                if effect == PromotionEffect::Invalidate {
-                    self.detach_link();
-                }
-            }
-        }
-
-        fn detach_link(&mut self) {
-            if let Some(link) = self.link.take() {
-                invalidate_raw_link(&link);
-            }
-            self._target = None;
-        }
-
-        fn create_link(&mut self, range: FrameRateRange) -> Option<PromotionEvent> {
-            MainThreadMarker::new()?;
-            let view = self.view.as_ref().and_then(Weak::load)?;
-            if !view.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
-                return Some(PromotionEvent::MarkUnsupported);
-            }
-            let target = PromotionTarget::new();
-            // SAFETY: verified main thread above and guarded with `respondsToSelector:` for
-            // macOS 14+ `-[NSView displayLinkWithTarget:selector:]`; `target` implements
-            // `onDisplayLink:` and the selector returns an autoreleased `CADisplayLink`.
-            let link: Option<Retained<AnyObject>> = unsafe {
-                msg_send![&*view, displayLinkWithTarget: &*target, selector: sel!(onDisplayLink:)]
-            };
-            let link = link?;
-            // SAFETY: `link` is a live `CADisplayLink` on the main thread; guard
-            // `setPreferredFrameRateRange:` with `respondsToSelector:` before sending.
-            let has_range: bool = unsafe {
-                msg_send![&*link, respondsToSelector: sel!(setPreferredFrameRateRange:)]
-            };
-            if !has_range {
-                invalidate_raw_link(&link);
-                return Some(PromotionEvent::MarkUnsupported);
-            }
-            // SAFETY: `link` is a freshly created main-thread `CADisplayLink`; start paused before
-            // registering on `NSRunLoop.mainRunLoop` (`NSRunLoopCommonModes`).
-            unsafe { let _: () = msg_send![&*link, setPaused: true]; }
-            if !add_link_to_main_run_loop(&link) {
-                invalidate_raw_link(&link);
-                return None;
-            }
-            // SAFETY: `range` matches `CAFrameRateRange` and `setPreferredFrameRateRange:` passed
-            // `respondsToSelector:` above.
-            unsafe {
-                let _: () = msg_send![&*link, setPreferredFrameRateRange: range];
-                let _: () = msg_send![&*link, setPaused: false];
-            }
-            self.link = Some(link);
-            self._target = Some(target);
-            Some(PromotionEvent::Attached { range })
-        }
-    }
-
-    impl Drop for PromotionHint {
-        fn drop(&mut self) {
-            self.invalidate();
-            self.detach_link();
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn smoke_test_target() -> bool {
-        let target = PromotionTarget::new();
-        // SAFETY: `respondsToSelector:` and `onDisplayLink:` are standard Objective-C sends on
-        // the freshly allocated `RuneMacPromotionTarget` instance.
-        unsafe {
-            let responds: bool = msg_send![&*target, respondsToSelector: sel!(onDisplayLink:)];
-            if responds {
-                let nil: *mut AnyObject = std::ptr::null_mut();
-                let _: () = msg_send![&*target, onDisplayLink: nil];
-            }
-            responds
-        }
-    }
-
-}
+#[path = "promotion/native.rs"]
+mod native;
 
 #[cfg(target_os = "macos")]
 pub(crate) use native::{CaDisplayLink, PromotionHint, current_media_time, screen_max_refresh_hz};
@@ -821,3 +654,142 @@ pub(crate) use native::{CaDisplayLink, PromotionHint, current_media_time, screen
 #[cfg(test)]
 #[path = "promotion_tests.rs"]
 mod tests;
+
+/// Consecutive slow active `CADisplayLink` ticks (`actual_period >= hw_period * 3 / 2`) required
+/// while voting ProMotion (`preferred > HIGH_REFRESH_THRESHOLD_HZ`) within CPU budget before
+/// [`ProMotionWatchdog`] requests a `DisplayLink::rebuild`.
+pub(crate) const WATCHDOG_WEDGED_TICKS: u8 = 6;
+
+/// Exponential cooldown schedule gating consecutive [`ProMotionWatchdog`] rebuilds so OS-enforced
+/// 60 Hz caps (Accessibility "Limit Frame Rate", Low Power Mode, AirPlay mirroring) never thrash.
+pub(crate) const WATCHDOG_COOLDOWNS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(30),
+];
+
+/// Pure, clock-injected closed-loop watchdog detecting a wedged macOS 14+ ProMotion
+/// `CADisplayLink`.
+///
+/// Triggers a rebuild when an active `CaDisplayLink` voting `preferred > HIGH_REFRESH_THRESHOLD_HZ`
+/// (`60.5 Hz`) with prior CPU work `< hw_period` delivers `actual_period >= hw_period * 3 / 2`
+/// (`>= 12.5 ms` on a 120 Hz panel, catching `16.67 ms` and `25.00 ms` ticks) for
+/// [`WATCHDOG_WEDGED_TICKS`] consecutive active ticks. Consecutive rebuilds back off along
+/// [`WATCHDOG_COOLDOWNS`] and reset immediately on any tick with `actual_period < hw_period * 3 / 2`
+/// or an explicit uncover / sleep-wake / Space-change rebuild.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProMotionWatchdog {
+    slow_streak: u8,
+    backoff_step: usize,
+    cooldown_until: Option<Instant>,
+}
+
+impl ProMotionWatchdog {
+    pub(crate) const fn new() -> Self {
+        Self { slow_streak: 0, backoff_step: 0, cooldown_until: None }
+    }
+
+    /// Clears the consecutive slow-tick streak while preserving any active OS-cap backoff
+    /// (called on idle pause/stop or transactional live-resize frames).
+    pub(crate) fn reset_streak(&mut self) {
+        self.slow_streak = 0;
+    }
+
+    /// Resets streak and exponential backoff completely (called on any healthy `< 1.5x` tick or
+    /// explicit uncover / sleep-wake / Space-change / monitor-change rebuild).
+    pub(crate) fn reset(&mut self) {
+        self.slow_streak = 0;
+        self.backoff_step = 0;
+        self.cooldown_until = None;
+    }
+
+    /// Records one consumed `CADisplayLink` tick observation and returns `true` when the caller
+    /// should rebuild the display link.
+    ///
+    /// - Missing/invalid `actual_period` without `target_lagged` breaks the consecutive streak
+    ///   without losing active backoff.
+    /// - Any healthy tick (`actual_period < hw_period * 3 / 2` and `!target_lagged`) resets
+    ///   streak and exponential backoff immediately, even on non-voting ticks.
+    /// - Counting toward a rebuild requires `is_slow || target_lagged`, an active `CaDisplayLink`,
+    ///   a ProMotion vote (`preferred > HIGH_REFRESH_THRESHOLD_HZ`), and a measured prior frame
+    ///   CPU duration strictly below `hw_period` (`Some(work) if work < hw_period`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe(
+        &mut self,
+        now: Instant,
+        active_ca: bool,
+        desired: Option<FrameRateRange>,
+        hw_period: Duration,
+        actual_period: Option<Duration>,
+        cpu_work: Option<Duration>,
+        target_lagged: bool,
+    ) -> bool {
+        let hw_ns = hw_period.as_nanos();
+        if hw_ns == 0 {
+            self.slow_streak = 0;
+            return false;
+        }
+        let actual_ns = actual_period.map(|d| d.as_nanos()).filter(|&ns| ns > 0);
+        let is_slow = actual_ns.is_some_and(|ns| ns.saturating_mul(2) >= hw_ns.saturating_mul(3));
+        if !is_slow && !target_lagged {
+            if actual_ns.is_some() {
+                self.reset();
+            } else {
+                self.slow_streak = 0;
+            }
+            return false;
+        }
+        let voting_high = active_ca
+            && desired.is_some_and(|r| {
+                let pref = f64::from(r.preferred);
+                pref.is_finite() && pref > HIGH_REFRESH_THRESHOLD_HZ
+            });
+        if !voting_high || !cpu_work.is_some_and(|work| work < hw_period) {
+            self.slow_streak = 0;
+            return false;
+        }
+        self.slow_streak = self.slow_streak.saturating_add(1);
+        if self.slow_streak < WATCHDOG_WEDGED_TICKS {
+            return false;
+        }
+        if self.in_cooldown(now) {
+            return false;
+        }
+        self.note_rebuild(now);
+        true
+    }
+
+    /// Whether this watchdog is currently inside its exponential rebuild backoff cooldown.
+    pub(crate) fn in_cooldown(&self, now: Instant) -> bool {
+        self.cooldown_until.is_some_and(|until| now < until)
+    }
+
+    /// Advances the shared exponential rebuild backoff clock after a rebuild so neither
+    /// `ProMotionWatchdog` nor the legacy inter-callback watchdog can bypass cooldown.
+    pub(crate) fn note_rebuild(&mut self, now: Instant) {
+        self.slow_streak = 0;
+        let idx = self.backoff_step.min(WATCHDOG_COOLDOWNS.len() - 1);
+        let cooldown = WATCHDOG_COOLDOWNS[idx];
+        self.backoff_step = (self.backoff_step + 1).min(WATCHDOG_COOLDOWNS.len() - 1);
+        self.cooldown_until = Some(now.checked_add(cooldown).unwrap_or(now));
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn slow_streak(&self) -> u8 { self.slow_streak }
+
+    #[cfg(test)]
+    pub(crate) const fn backoff_step(&self) -> usize { self.backoff_step }
+
+    #[cfg(test)]
+    pub(crate) const fn cooldown_until(&self) -> Option<Instant> { self.cooldown_until }
+}
+
+#[cfg(test)]
+#[path = "promotion/reassert_tests.rs"]
+mod reassert_tests;
+
+#[cfg(test)]
+#[path = "promotion/watchdog_tests.rs"]
+mod watchdog_tests;

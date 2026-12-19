@@ -50,29 +50,41 @@ pub struct SurfaceCounts {
 impl SurfaceCounts {
     /// Every `get_current_texture` call that gave no drawable.
     pub fn failed(&self) -> u64 {
-        self.occluded + self.timeouts + self.outdated
+        self.occluded
+            .saturating_add(self.timeouts)
+            .saturating_add(self.outdated)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn since(&self, earlier: &SurfaceCounts) -> SurfaceCounts {
         SurfaceCounts {
-            redraws: self.redraws - earlier.redraws,
-            unpaced: self.unpaced - earlier.unpaced,
-            presents: self.presents - earlier.presents,
-            skipped: self.skipped - earlier.skipped,
-            occluded: self.occluded - earlier.occluded,
-            timeouts: self.timeouts - earlier.timeouts,
-            outdated: self.outdated - earlier.outdated,
-            turns: self.turns - earlier.turns,
-            wakes: self.wakes - earlier.wakes,
-            configures: self.configures - earlier.configures,
+            redraws: self.redraws.saturating_sub(earlier.redraws),
+            unpaced: self.unpaced.saturating_sub(earlier.unpaced),
+            presents: self.presents.saturating_sub(earlier.presents),
+            skipped: self.skipped.saturating_sub(earlier.skipped),
+            occluded: self.occluded.saturating_sub(earlier.occluded),
+            timeouts: self.timeouts.saturating_sub(earlier.timeouts),
+            outdated: self.outdated.saturating_sub(earlier.outdated),
+            turns: self.turns.saturating_sub(earlier.turns),
+            wakes: self.wakes.saturating_sub(earlier.wakes),
+            configures: self.configures.saturating_sub(earlier.configures),
         }
     }
 
     /// Per second over `secs`, rounded.
     #[cfg(not(target_arch = "wasm32"))]
     fn per(&self, secs: f64) -> SurfaceCounts {
-        let r = |n: u64| (n as f64 / secs).round() as u64;
+        if !secs.is_finite() || secs <= 0.0 {
+            return SurfaceCounts::default();
+        }
+        let r = |n: u64| {
+            let ratio = n as f64 / secs;
+            if !ratio.is_finite() {
+                u64::MAX
+            } else {
+                ratio.clamp(0.0, u64::MAX as f64).round() as u64
+            }
+        };
         SurfaceCounts {
             redraws: r(self.redraws),
             unpaced: r(self.unpaced),
@@ -147,10 +159,21 @@ impl SurfaceStats {
 
     /// One line: `main: 120 presents/s, 0 failed/s (...), pacing: display link`.
     pub fn summary(&self) -> String {
-        let (t, r) = (&self.totals, &self.per_second);
-        format!(
+        SummaryDisplay(self).to_string()
+    }
+}
+
+/// Zero-allocation [`std::fmt::Display`] adapter for [`SurfaceStats::summary`].
+struct SummaryDisplay<'a>(&'a SurfaceStats);
+
+impl std::fmt::Display for SummaryDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let stats = self.0;
+        let (t, r) = (&stats.totals, &stats.per_second);
+        write!(
+            f,
             "{}: {} redraws/s ({} unpaced), {} presents/s, {} failed acquires/s (occluded {}, timeout {}, outdated {}), {} skipped/s, {} loop turns/s ({} wakes); totals {} presents, {} failed, {} skipped, {} configures; pacing: {}",
-            self.name,
+            stats.name,
             r.redraws,
             r.unpaced,
             r.presents,
@@ -165,7 +188,7 @@ impl SurfaceStats {
             t.failed(),
             t.skipped,
             t.configures,
-            self.pacing,
+            stats.pacing,
         )
     }
 }
@@ -184,6 +207,7 @@ const STALE: Duration = Duration::from_secs(2);
 /// Counts one surface's frames, rolls them into per-second rates and publishes them.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct SurfaceMeter {
+    name: String,
     totals: SurfaceCounts,
     /// `totals` when the current one-second window began.
     base: SurfaceCounts,
@@ -245,8 +269,10 @@ fn step(spin: &mut Spin, event: Rolled) -> Effects<SpinEffect> {
 #[cfg(not(target_arch = "wasm32"))]
 impl SurfaceMeter {
     pub fn new(name: &str, shared: Arc<Mutex<SurfaceStats>>) -> Self {
-        rune_core::sync::lock_unpoisoned(&shared).name = name.to_owned();
+        // Reuses the shared stats' existing `name` buffer (a renamed or re-created meter).
+        name.clone_into(&mut rune_core::sync::lock_unpoisoned(&shared).name);
         Self {
+            name: name.to_owned(),
             totals: SurfaceCounts::default(),
             base: SurfaceCounts::default(),
             started: rune_core::time::now(),
@@ -255,6 +281,12 @@ impl SurfaceMeter {
             spin: Spin::Calm,
             shared,
         }
+    }
+
+    /// Window key or overlay name associated with this surface meter, if non-empty.
+    #[doc(hidden)]
+    pub fn name(&self) -> Option<&str> {
+        (!self.name.is_empty()).then_some(self.name.as_str())
     }
 
     pub fn shared(&self) -> Arc<Mutex<SurfaceStats>> {
@@ -335,7 +367,7 @@ impl SurfaceMeter {
     /// warning, if this roll is it.
     fn tick(&mut self, now: Instant) -> Option<String> {
         let elapsed = now.saturating_duration_since(self.started);
-        let (summary, effects) = {
+        let (warn_snapshot, effects) = {
             let mut stats = rune_core::sync::lock_unpoisoned(&self.shared);
             stats.totals = self.totals;
             if elapsed < WINDOW {
@@ -350,27 +382,45 @@ impl SurfaceMeter {
                     spinning: rates.failed() > SPIN_RATE || rates.unpaced > SPIN_RATE,
                 },
             );
-            (stats.summary(), effects)
+            let warn_snapshot = (!effects.is_empty()).then(|| stats.clone());
+            (warn_snapshot, effects)
         };
         self.base = self.totals;
         self.started = now;
         let mut warned = None;
-        for effect in effects {
-            let SpinEffect::Warn { seconds } = effect;
-            let warning =
-                format!("rune: surface has spun for {seconds} s, a bug in Rune: {summary}");
-            eprintln!("{warning}");
-            warned = Some(warning);
+        if let Some(snapshot) = warn_snapshot {
+            for effect in effects {
+                let SpinEffect::Warn { seconds } = effect;
+                warned = Some(emit_spin_warning(seconds, &snapshot));
+            }
         }
         warned
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn emit_spin_warning(seconds: u32, stats: &SurfaceStats) -> String {
+    let warning = format!(
+        "rune: surface has spun for {seconds} s, a bug in Rune: {}",
+        SummaryDisplay(stats)
+    );
+    eprintln!("{warning}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::SurfaceSpinDetected,
+        (!stats.name.is_empty()).then_some(stats.name.as_str()),
+        &warning,
+    );
+    warning
+}
+
 /// The published stats, with rates zeroed once they are stale.
 pub fn read(shared: &Mutex<SurfaceStats>) -> SurfaceStats {
-    rune_core::sync::lock_unpoisoned(shared)
-        .clone()
-        .aged(rune_core::time::now())
+    let snapshot = rune_core::sync::lock_unpoisoned(shared).clone();
+    snapshot.aged(rune_core::time::now())
 }
 
 #[cfg(test)]

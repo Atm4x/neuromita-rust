@@ -10,17 +10,23 @@ pub(crate) mod icon;
 pub(crate) mod machine;
 pub(crate) mod protocol;
 pub(crate) mod setup;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod wire;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod x11_ops;
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) use wire::{WindowGuard, begin_drag, pump, shutdown};
 
+#[cfg(test)]
+#[path = "drag_source/protocol_tests.rs"]
+mod protocol_tests;
 #[cfg(test)]
 #[path = "drag_source/setup_tests.rs"]
 mod setup_tests;
 #[cfg(test)]
 #[path = "drag_source/tests.rs"]
 mod tests;
+#[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+#[path = "drag_source/wire_tests.rs"]
+mod wire_tests;

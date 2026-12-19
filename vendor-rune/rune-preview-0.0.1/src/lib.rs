@@ -8,6 +8,7 @@
 //! with no GPU, windowing, or runtime dependencies.
 
 pub mod assets;
+mod blake3;
 pub mod bundle;
 pub mod codec;
 pub mod diff;
@@ -48,6 +49,17 @@ pub use render::{
     render_interactive_loader_js, render_snapshot_frame_html,
 };
 pub use sanitize::{escape_style_text, sanitize_html_fragment, validate_svg_still};
+
+/// Rune git revision captured at compile time (empty when built outside a git or Cargo git
+/// checkout), re-exported for `rune::tooling::inspect_socket` so lean builds without `devtools`
+/// skip compiling a build script.
+#[doc(hidden)]
+pub const RUNE_BUILD_REV: &str = env!("RUNE_BUILD_REV");
+
+/// Compile-time compiler, target, and profile fingerprint captured by `build.rs` (`"hot-disabled"`
+/// unless the `hot` feature is enabled on a native target), re-exported for `rune::hot`.
+#[doc(hidden)]
+pub const RUNE_DYLIB_ABI_FINGERPRINT: &str = env!("RUNE_DYLIB_ABI_FINGERPRINT");
 
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]

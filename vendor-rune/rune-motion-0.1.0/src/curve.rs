@@ -50,22 +50,26 @@ impl Curve {
 
     /// When the animation "logically" completes (SwiftUI `.logicallyComplete`): a spring's
     /// perceptual duration, a tween's duration. Choreography cues on this, not on physical rest.
+    /// Non-finite or non-positive durations return `0.0`.
     pub fn logical_duration(&self) -> f32 {
-        match *self {
+        let duration = match *self {
             Curve::Spring(s) => s.duration,
             Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } => duration,
             Curve::Decay(d) => 1.0 / d.k(),
             Curve::Instant => 0.0,
-        }
+        };
+        if duration.is_finite() && duration > 0.0 { duration } else { 0.0 }
     }
 
     /// Whether this curve lands immediately with no motion (`Instant`, `Spring::NONE`, or a
-    /// non-positive tween/Hermite duration).
+    /// non-positive or non-finite duration).
     pub(crate) fn is_instant(self) -> bool {
         match self {
             Curve::Instant => true,
-            Curve::Spring(s) => s == Spring::NONE,
-            Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } => duration <= 0.0 || duration.is_nan(),
+            Curve::Spring(s) => s == Spring::NONE || !s.duration.is_finite() || s.duration <= 0.0,
+            Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } => {
+                !duration.is_finite() || duration <= 0.0
+            }
             Curve::Decay(_) => false,
         }
     }
@@ -106,7 +110,38 @@ impl Decay {
 
     #[inline]
     pub(crate) fn k(self) -> f32 {
-        self.rate.max(1e-3)
+        self.sanitized_rate() as f32
+    }
+
+    /// Sanitized decay rate `k` in `1/s` (`f64`), falling back to [`Self::IOS_NORMAL`] on
+    /// non-finite rates and clamping at `1e-3`.
+    #[inline]
+    pub fn sanitized_rate(self) -> f64 {
+        if self.rate.is_finite() {
+            f64::from(self.rate.max(1e-3))
+        } else {
+            f64::from(Self::IOS_NORMAL.rate)
+        }
+    }
+
+    /// Seconds until `|v0| · e^{-k t}` decays down to `vel_eps`, clamped to `[0.0, max_secs]`.
+    #[inline]
+    pub fn settling_duration(self, v0: f64, vel_eps: f64, max_secs: f64) -> f64 {
+        if !v0.is_finite() || !vel_eps.is_finite() || vel_eps <= 0.0 || v0.abs() <= vel_eps {
+            return 0.0;
+        }
+        let k = self.sanitized_rate();
+        let dur = (v0.abs() / vel_eps).ln() / k;
+        if dur.is_finite() { dur.clamp(0.0, max_secs.max(0.0)) } else { 0.0 }
+    }
+
+    /// Evaluates `(position, velocity)` at elapsed seconds `dt >= 0` starting from
+    /// `(origin, v0)` under `v(t) = v0 · e^{-k t}`.
+    #[inline]
+    pub fn sample_from(self, origin: f64, v0: f64, dt: f64) -> (f64, f64) {
+        let k = self.sanitized_rate();
+        let factor = (-k * dt.max(0.0)).exp();
+        (origin + (v0 / k) * (1.0 - factor), v0 * factor)
     }
 }
 
@@ -165,12 +200,13 @@ pub struct Anim {
     pub preserve_reduced_easing: bool,
     /// Optional per-animation settle position threshold, in the property's own units.
     ///
-    /// When `Some(pos)` with a finite positive `pos`, springs and decays settle once both
-    /// `|offset| <= pos` and `|velocity| <= pos * 10.0` (matching
-    /// [`PropClass::eps`](crate::PropClass::eps) and
-    /// [`Spring::settling_duration_from`](crate::Spring::settling_duration_from)) and snap both
-    /// position and velocity to `(target, 0)`. When `None` (the default), or when set directly
-    /// to a non-finite, zero, or negative value, the property class default is used.
+    /// When `Some(pos)` with a finite positive `pos`, springs and decays settle once the
+    /// remaining future position envelope stays within `pos` (position-only envelope, never
+    /// snapping early on an overshoot or zero-crossing), snapping both position and velocity to
+    /// `(target, 0)`. [`PropClass::eps`](crate::PropClass::eps) and
+    /// [`Spring::settling_duration_from`](crate::Spring::settling_duration_from) remain unchanged.
+    /// When `None` (the default), or when set directly to a non-finite, zero, or negative value,
+    /// the property class default is used.
     pub rest_within: Option<f32>,
 }
 
@@ -285,12 +321,15 @@ pub trait AnimExt: Into<Anim> + Sized {
     fn preserve_reduced_easing(self) -> Anim {
         Anim { preserve_reduced_easing: true, ..self.into() }
     }
-    /// Set the settle position threshold, in the property's own units (with velocity threshold
-    /// derived as `pos * 10.0`).
+    /// Set the settle position threshold, in the property's own units.
     ///
-    /// For example, `spring.rest_within(0.5 / scale)` lets a point-valued offset settle once
-    /// within half a device pixel of its target instead of waiting for `PropClass::Spatial`'s
-    /// default `1 / (128 * scale)` pt tail, snapping both position and velocity to `(target, 0)`.
+    /// Springs and decays settle once the remaining future position envelope stays within `pos`
+    /// (position-only envelope, never snapping early on an overshoot or zero-crossing), snapping
+    /// both position and velocity to `(target, 0)`. For example, `spring.rest_within(0.5 / scale)`
+    /// lets a point-valued offset settle once within half a device pixel of its target instead of
+    /// waiting for `PropClass::Spatial`'s default `1 / (128 * scale)` pt tail. Default
+    /// [`PropClass::eps`](crate::PropClass::eps) and
+    /// [`Spring::settling_duration_from`](crate::Spring::settling_duration_from) remain unchanged.
     /// Non-finite (`NaN`, `±inf`), zero, or negative values clear the override and fall back to
     /// the property class's default [`PropClass::eps`](crate::PropClass::eps).
     fn rest_within(self, pos: f32) -> Anim {

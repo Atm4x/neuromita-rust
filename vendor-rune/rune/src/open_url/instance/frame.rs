@@ -15,41 +15,12 @@
 //!
 //! Legacy v2 (`MAGIC_V2`, NUL-separated UTF-8) remains accepted on the receiving side.
 
+#[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos"))]
 use std::ffi::OsString;
+#[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
 
-/// Command-line arguments and working directory forwarded from a secondary launch by
-/// [`single_instance`](crate::single_instance) to [`App::on_open_args`](crate::App::on_open_args).
-///
-/// `args` holds every argument after the executable name (`argv[1..]`) as raw [`OsString`]s,
-/// preserving non-UTF-8 Unix filenames and arbitrary flags verbatim. `cwd` holds the secondary
-/// process's working directory when available, so relative paths in `args` can be resolved against
-/// the caller's directory rather than the primary process's.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct LaunchArgs {
-    /// Raw command-line arguments after the executable name (`argv[1..]`).
-    pub args: Vec<OsString>,
-    /// The invoking process's working directory, when known.
-    pub cwd: Option<PathBuf>,
-}
-
-impl LaunchArgs {
-    /// Builds a [`LaunchArgs`] payload from raw arguments and an optional working directory.
-    pub fn new(args: Vec<OsString>, cwd: Option<PathBuf>) -> Self {
-        Self { args, cwd }
-    }
-
-    /// Raw command-line arguments after the executable name (`argv[1..]`).
-    pub fn args(&self) -> &[OsString] {
-        &self.args
-    }
-
-    /// The invoking process's working directory, when known.
-    pub fn cwd(&self) -> Option<&Path> {
-        self.cwd.as_deref()
-    }
-}
+pub use crate::app::shell_hooks::LaunchArgs;
 
 /// Legacy v2 message prefix: `u32` LE body length followed by NUL-separated UTF-8 strings.
 #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -116,23 +87,26 @@ pub(super) fn encode_v3_raw(
     cwd: Option<&[u8]>,
     args: &[&[u8]],
 ) -> Vec<u8> {
-    let mut body = Vec::new();
+    // One buffer sized for every record (5 header bytes each): write the head with a zero body
+    // length, append the records in place, then patch the length, instead of a second body copy.
+    let payload = id.len() + token.map_or(0, str::len) + cwd.map_or(0, <[u8]>::len) + args.iter().map(|a| a.len()).sum::<usize>();
+    let mut message = Vec::with_capacity(HEAD_LEN + 5 * (3 + args.len()) + payload);
+    message.extend_from_slice(MAGIC_V3);
+    message.extend_from_slice(&[0; 4]);
     if !id.is_empty() {
-        push_record(&mut body, TAG_ID, id.as_bytes());
+        push_record(&mut message, TAG_ID, id.as_bytes());
     }
     if let Some(token) = token.filter(|t| !t.is_empty()) {
-        push_record(&mut body, TAG_TOKEN, token.as_bytes());
+        push_record(&mut message, TAG_TOKEN, token.as_bytes());
     }
     if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
-        push_record(&mut body, TAG_CWD, cwd);
+        push_record(&mut message, TAG_CWD, cwd);
     }
     for arg in args {
-        push_record(&mut body, TAG_ARG, arg);
+        push_record(&mut message, TAG_ARG, arg);
     }
-    let mut message = Vec::with_capacity(HEAD_LEN + body.len());
-    message.extend_from_slice(MAGIC_V3);
-    message.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    message.extend_from_slice(&body);
+    let body_len = (message.len() - HEAD_LEN) as u32;
+    message[MAGIC_LEN..HEAD_LEN].copy_from_slice(&body_len.to_le_bytes());
     message
 }
 

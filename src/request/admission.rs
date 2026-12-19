@@ -141,6 +141,21 @@ impl ChatApiState {
         }
     }
 
+    pub(crate) fn submit_game_invite(
+        &self,
+        policy: &crate::games::GamePolicy,
+        character: CharacterId,
+        invite: crate::games::ReactionInvite,
+        source: super::RequestSource,
+    ) -> Option<Result<RequestHandle, SubmitError>> {
+        if invite.auto_gated && !policy.auto_reactions {
+            return None;
+        }
+        Some(self.send(super::ReactRequest::new(
+            character, invite.event_id, invite.instruction, source,
+        )))
+    }
+
     pub(crate) fn close(&self) {
         *self.accepting.lock().expect("admission mutex poisoned") = false;
         self.registry.cancel_all();
@@ -271,20 +286,11 @@ impl ChatApiState {
         if from_game && (!settings.values.game_link.enabled || settings.values.game_link.ignore_requests) {
             return Err(SubmitError::GameRequestsDisabled);
         }
-        let preset_id = settings
-            .values
-            .selected_preset(request.character_id(), request.intent());
-        let preset = self
-            .presets
-            .get(preset_id)
-            .map_err(|_| SubmitError::PresetUnavailable)?
+        let (id, prompt_set, model) = self.presets.assigned_model(request.character_id(), Some(request.intent()));
+        let preset_id = id.ok_or(SubmitError::PresetUnavailable)?;
+        let preset = model.map_err(|_| SubmitError::PresetUnavailable)?
             .ok_or(SubmitError::PresetUnavailable)?;
-        let selected = settings
-            .values
-            .characters
-            .for_character(request.character_id())
-            .prompt_set
-            .as_deref();
+        let selected = prompt_set.as_deref();
         if selected.is_some() && self.prompts.is_none() {
             return Err(SubmitError::PromptUnavailable(
                 "prompt catalog is not configured for the explicitly selected prompt set".into(),
@@ -378,8 +384,8 @@ impl ChatApiState {
             id,
             admission,
             AdmittedConfiguration {
-                settings: Some(settings),
-                preset: Some(preset),
+                settings,
+                preset,
                 prompt,
             },
             protocol,

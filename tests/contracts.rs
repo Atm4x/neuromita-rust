@@ -338,10 +338,7 @@ async fn complete_minimal_contracts() {
     let call = next(&mut generations).await;
     assert!(
         call.context
-            .history
-            .events
-            .iter()
-            .any(|event| event.id == observation)
+            .view.message_by_event(observation).is_some()
     );
     call.reply.send(Ok(Arc::from("blue lamp"))).unwrap();
     assert!(matches!(
@@ -354,9 +351,7 @@ async fn complete_minimal_contracts() {
             .context(CharacterId::Crazy, origin)
             .await
             .unwrap()
-            .history
-            .events
-            .is_empty()
+            .view.count() == 0
     );
     let old = presenter
         .characters
@@ -364,16 +359,14 @@ async fn complete_minimal_contracts() {
         .await
         .unwrap();
     assert_eq!(old.state.accepted_replies, 0);
-    assert_eq!(old.history.events.len(), 1);
+    assert_eq!(old.view.count(), 1);
     assert!(
         presenter
             .characters
             .context(CharacterId::Kind, observed_at)
             .await
             .unwrap()
-            .history
-            .events
-            .is_empty()
+            .view.count() == 0
     );
 
     assert!(matches!(
@@ -405,7 +398,7 @@ async fn complete_minimal_contracts() {
         .initiate(CharacterId::Kind, "say hello".into())
         .unwrap();
     let call = next(&mut generations).await;
-    assert!(call.context.history.events.is_empty());
+    assert!(call.context.view.count() == 0);
     call.reply.send(Ok(Arc::from("hello"))).unwrap();
     assert!(matches!(
         done(&initiative).await.state,

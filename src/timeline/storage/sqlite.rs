@@ -16,6 +16,7 @@ use crate::timeline::{
     ContextAnchor, ContextReadVersion, KnowledgeDispatchSource, PersistentTimelineObservation,
     RegenerateAdmissionReceipt,
     context_summary::{ContextSummary, ContextSummaryCache, IndexedContext},
+    prefix::{self, CommittedPrefix, ProjectionPrefixRead},
 };
 
 mod backup;
@@ -195,9 +196,24 @@ fn encode<T: serde::Serialize>(value: &T) -> Result<String, TimelineError> {
 #[derive(Clone)]
 pub struct SqliteTimelineRepository {
     path: PathBuf,
+    commit_updates: Option<tokio::sync::watch::Sender<()>>,
 }
 
 impl SqliteTimelineRepository {
+    pub(crate) fn attach_commit_observer(&mut self, updates: tokio::sync::watch::Sender<()>) {
+        self.commit_updates = Some(updates);
+    }
+
+    /// Notify only after SQLite acknowledges the transaction. Detached readers,
+    /// schema maintenance and failed transactions never publish logical changes.
+    fn commit_observed(&self, connection: &Connection, changed: bool) -> Result<(), TimelineError> {
+        connection.exec("COMMIT")?;
+        if changed && let Some(updates) = &self.commit_updates {
+            updates.send_replace(());
+        }
+        Ok(())
+    }
+
     pub fn open_or_create_session(&mut self) -> Result<(SessionId, BranchId), TimelineError> {
         self.with_write(|connection, store| {
             let selected = read_selection(connection)?;
@@ -228,6 +244,7 @@ impl SqliteTimelineRepository {
         }
         let repo = Self {
             path: path.to_path_buf(),
+            commit_updates: None,
         };
         let conn = repo.connection()?;
         conn.exec("PRAGMA journal_mode = WAL")?;
@@ -478,7 +495,7 @@ impl SqliteTimelineRepository {
                     .iter()
                     .any(|source| matches!(source, KnowledgeDispatchSource::History(..)));
                 let memories = if needs_memories {
-                    crate::character::projection::character_memories_at(
+                    crate::timeline::character_projection::character_memories_at(
                         &store.world(turn.selection.branch_id)?,
                         turn.character,
                     )?
@@ -552,20 +569,39 @@ impl SqliteTimelineRepository {
         result
     }
 
-    pub(in crate::timeline) fn read_context(
+    pub(in crate::timeline) fn read_projection_prefix(
+        &self,
+        session: SessionId,
+        at: ContextAnchor,
+        previous: Option<CommittedPrefix>,
+    ) -> Result<ProjectionPrefixRead, TimelineError> {
+        self.read_snapshot(|connection| {
+            let branch = BranchId(at.branch_id);
+            let info = branch_info(connection, branch)?;
+            if info.session_id != session || at.through > info.head_sequence {
+                return Err(TimelineError::Invalid("projection prefix is outside the session"));
+            }
+            prefix::read_projection_prefix(session, at, previous, |after, through, limit| {
+                read_page(connection, branch, after, Some(through), limit, None)
+            })
+        })
+    }
+
+    fn read_context_projected<T>(
         &self,
         character: CharacterId,
         at: ContextAnchor,
         require_current_epoch: bool,
-        cache: &mut ContextSummaryCache,
-    ) -> Result<Option<IndexedContext>, TimelineError> {
+        project: impl FnOnce(&IndexedWorld<'_>, ContextReadVersion, SessionId) -> Result<T, TimelineError>,
+    ) -> Result<Option<T>, TimelineError> {
         self.read_snapshot(|connection| {
             let branch = BranchId(at.branch_id);
             let selection = read_selection(connection)?.ok_or(TimelineError::NotFound)?;
             if require_current_epoch && selection.branch_id != branch {
                 return Err(TimelineError::ConcurrentWrite);
             }
-            let head = branch_info(connection, branch)?.head_sequence;
+            let info = branch_info(connection, branch)?;
+            let head = info.head_sequence;
             let world = IndexedWorld::through(connection, branch, Some(at.through))?;
             let epoch = world.latest_reset(character)?;
             if require_current_epoch
@@ -584,16 +620,43 @@ impl SqliteTimelineRepository {
                 selection,
                 Some(revision(connection)?),
             );
-            let summary = cache.get_or_project(version, || {
-                ContextSummary::from_effects(
-                    character,
-                    at,
-                    &world.context_facts(character)?,
-                    world.count_replies(character)?,
-                )
-            })?;
-            Ok(Some((version, summary, world.view(character)?)))
+            Ok(Some(project(&world, version, info.session_id)?))
         })
+    }
+
+    pub(in crate::timeline) fn read_context(
+        &self,
+        character: CharacterId,
+        at: ContextAnchor,
+        require_current_epoch: bool,
+        cache: &mut ContextSummaryCache,
+    ) -> Result<Option<IndexedContext>, TimelineError> {
+        self.read_context_projected(character, at, require_current_epoch, |world, version, _| {
+            let summary = cache.get_or_project(version, || {
+                ContextSummary::from_effects(character, at, &world.context_facts(character)?, world.count_replies(character)?)
+            })?;
+            Ok((version, summary, world.view(character)?))
+        })
+    }
+
+    pub(in crate::timeline) fn read_conversation_context(
+        &self,
+        character: CharacterId,
+        at: ContextAnchor,
+        cache: &mut ContextSummaryCache,
+    ) -> Result<crate::timeline::CharacterConversationView, TimelineError> {
+        self.read_context_projected(character, at, false, |world, version, session| {
+            let branch = BranchId(at.branch_id);
+            let read = |after, through, limit| read_page(world.connection, branch, after, Some(through), limit, None);
+            let prefix = CommittedPrefix::read(session, at, read)?;
+            cache.conversation_view(
+                version,
+                prefix,
+                |prior| prior.certifies_extension(session, at, read),
+                |after| world.view_after(character, after),
+                |after| Ok((world.state_facts_after(character, after)?, world.count_replies_after(character, after)?)),
+            )
+        })?.ok_or(TimelineError::ConcurrentWrite)
     }
 
     pub(crate) fn observe_changes(
@@ -636,7 +699,7 @@ impl SqliteTimelineRepository {
             Ok(value)
         })();
         if result.is_ok() {
-            connection.exec("COMMIT")?;
+            self.commit_observed(&connection, true)?;
         } else {
             connection.exec("ROLLBACK")?;
         }
@@ -941,6 +1004,10 @@ impl<'a> IndexedWorld<'a> {
     }
 
     fn view(&self, character: CharacterId) -> Result<Vec<KnownEvent>, TimelineError> {
+        self.view_after(character, 0)
+    }
+
+    fn view_after(&self, character: CharacterId, after: u64) -> Result<Vec<KnownEvent>, TimelineError> {
         let reset = self
             .max_position("timeline_resets", character, None)?
             .unwrap_or(0);
@@ -958,7 +1025,7 @@ impl<'a> IndexedWorld<'a> {
                 FROM lineage l
                 JOIN timeline_acquisitions a
                   ON a.branch_id=l.branch_id AND a.sequence<=l.cutoff
-                WHERE a.character_id=?2 AND a.sequence>=?3
+                WHERE a.character_id=?2 AND a.sequence>=?3 AND a.sequence>?4
                 GROUP BY a.event_id
              )
              SELECT e.fact_json, a.learned_at
@@ -975,7 +1042,7 @@ impl<'a> IndexedWorld<'a> {
                   AND kf.sequence>=a.learned_at
              )
              ORDER BY a.learned_at,k.sequence",
-                &[&lineage, &character.to_string(), &reset.to_string()],
+                &[&lineage, &character.to_string(), &reset.to_string(), &after.to_string()],
             )?
             .into_iter()
             .map(|row| {
@@ -1024,13 +1091,37 @@ impl<'a> IndexedWorld<'a> {
         Ok(facts)
     }
 
+    fn state_facts_after(&self, character: CharacterId, after: u64) -> Result<Vec<TimelineFact>, TimelineError> {
+        let mut facts = Vec::new();
+        for (branch, cutoff) in &self.lineage {
+            if *cutoff <= after { continue; }
+            for row in self.connection.query(
+                "SELECT fact_json FROM timeline_events
+                 WHERE branch_id=?1 AND sequence<=?2 AND sequence>?4
+                   AND json_extract(fact_json,'$.draft.actor')=?3
+                   AND json_extract(fact_json,'$.draft.actor') IS NOT NULL
+                   AND json_extract(fact_json,'$.draft.kind')='CharacterStateChanged'",
+                &[&branch.0.to_string(), &cutoff.to_string(), character.as_str(), &after.to_string()],
+            )? {
+                facts.push(decode::<TimelineFact>(&row[0])?);
+            }
+        }
+        facts.sort_unstable_by_key(|fact| fact.sequence);
+        Ok(facts)
+    }
+
     fn count_replies(&self, character: CharacterId) -> Result<u64, TimelineError> {
+        self.count_replies_after(character, 0)
+    }
+
+    fn count_replies_after(&self, character: CharacterId, after: u64) -> Result<u64, TimelineError> {
         let mut count = 0_u64;
         for (branch, cutoff) in &self.lineage {
+            if *cutoff <= after { continue; }
             count += self.connection.count_matching_text(
                 "SELECT json_extract(fact_json,'$.draft.payload.request_id')
                  FROM timeline_events
-                 WHERE branch_id=?1 AND sequence<=?2
+                 WHERE branch_id=?1 AND sequence<=?2 AND sequence>?4
                    AND json_extract(fact_json,'$.draft.actor')=?3
                    AND json_extract(fact_json,'$.draft.actor') IS NOT NULL
                    AND json_extract(fact_json,'$.draft.kind')='CharacterMessage'
@@ -1039,6 +1130,7 @@ impl<'a> IndexedWorld<'a> {
                     &branch.0.to_string(),
                     &cutoff.to_string(),
                     character.as_str(),
+                    &after.to_string(),
                 ],
                 |id| Uuid::parse_str(id).is_ok(),
             )?;
@@ -1412,7 +1504,7 @@ impl SqliteTimelineRepository {
             if let Some(row) = rows.first() {
                 let receipt: Receipt = decode(&row[0])?;
                 return if receipt.matches(&command, &drafts) {
-                    Ok(receipt.result().to_vec())
+                    Ok((receipt.result().to_vec(), false))
                 } else {
                     Err(TimelineError::Conflict)
                 };
@@ -1457,11 +1549,11 @@ impl SqliteTimelineRepository {
             let receipt = Receipt::new(command, drafts, facts.clone());
             save_indexed_append(&connection, branch, expected_head, key, &receipt)?;
             advance_revision(&connection, current_revision)?;
-            Ok(facts)
+            Ok((facts, true))
         })();
         match result {
-            Ok(facts) => {
-                connection.exec("COMMIT")?;
+            Ok((facts, changed)) => {
+                self.commit_observed(&connection, changed)?;
                 Ok(facts)
             }
             Err(error) => {
@@ -1827,7 +1919,7 @@ impl TimelineSelectionRepository for SqliteTimelineRepository {
         connection.exec("BEGIN IMMEDIATE")?;
         let result = select_branch_in_transaction(&connection, branch, expected);
         if result.is_ok() {
-            connection.exec("COMMIT")?;
+            self.commit_observed(&connection, true)?;
         } else {
             connection.exec("ROLLBACK")?;
         }
@@ -1855,6 +1947,45 @@ mod tests {
                 let _ = std::fs::remove_file(format!("{}{}", self.0.display(), suffix));
             }
         }
+    }
+
+    #[test]
+    fn commit_observation_covers_append_selection_and_fork_after_success_only() {
+        let db = TestDb::new();
+        let mut owner = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (send, mut updates) = tokio::sync::watch::channel(());
+        owner.attach_commit_observer(send);
+        let parent = BranchId::new();
+        owner.create_session(SessionId::new(), parent).unwrap();
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        let mut selection_owner = owner.clone();
+        let selected = selection_owner.select_branch(parent, None).unwrap();
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        let mark = checkpoint();
+        let checkpoint_id = mark.id;
+        owner.append(parent, 0, "mark", json!({}), vec![mark.clone()]).unwrap();
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        owner.append(parent, 0, "mark", json!({}), vec![mark]).unwrap();
+        assert!(!updates.has_changed().unwrap());
+        assert!(owner.append(parent, 0, "stale", json!({}), vec![checkpoint()]).is_err());
+        assert!(!updates.has_changed().unwrap());
+        let connection = Connection::open(&db.0).unwrap();
+        connection.exec("CREATE TRIGGER deny_observed_commit BEFORE INSERT ON timeline_events BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+        assert!(owner.append(parent, 1, "fail", json!({}), vec![checkpoint()]).is_err());
+        assert!(!updates.has_changed().unwrap());
+        connection.exec("DROP TRIGGER deny_observed_commit").unwrap();
+        let child = BranchId::new();
+        let next = selection_owner.fork_and_select_checkpoint(parent, 1, checkpoint_id, child, selected).unwrap();
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        assert_eq!(owner.selection().unwrap(), Some(next));
+        assert!(selection_owner.select_branch(parent, Some(selected)).is_err());
+        assert!(!updates.has_changed().unwrap());
+        owner.rebuild_derived_indexes().unwrap();
+        assert!(!updates.has_changed().unwrap());
     }
 
     #[test]

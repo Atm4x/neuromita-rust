@@ -19,44 +19,42 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Zero-GPU, zero-windowing foundation primitives for Rune: colour, design tokens, themes, vector shapes, state machines, clocks, off-UI tasks, tracked reads, growth curves, live values, latest-wins requests, launch marks, app directories, and preferences."
+description = "Zero-GPU, zero-windowing foundation primitives for Rune: colour, design tokens, themes, state machines, clocks, off-UI tasks, tracked reads, growth curves, live values, latest-wins requests, launch marks, app directories, and preferences."
 readme = false
 license = "MIT"
 
 [features]
-default = ["jspi"]
+default = [
+    "jspi",
+    "json",
+]
+json = ["dep:rune-json"]
 jspi = []
 
 [lib]
 name = "rune_core"
 path = "src/lib.rs"
 
-[dependencies]
-portable-atomic = "1"
+[[test]]
+name = "handoff_scrub"
+path = "tests/handoff_scrub.rs"
+harness = false
+
+[dependencies.rune-json]
+path = '..\rune-json'
+optional = true
 
 [dependencies.rune-motion]
 path = '..\rune-motion'
 
-[dependencies.rustc-hash]
-version = "2"
-
-[dependencies.serde]
-version = "1"
-
-[dependencies.serde_json]
-version = "1"
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-web-time = "1"
-
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"
 
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.rune-time]
+path = '..\rune-time'
+
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
 version = "0.2"
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen-futures]
-version = "0.4"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
 version = "0.3"
@@ -66,15 +64,10 @@ features = [
 ]
 
 [target."cfg(unix)".dependencies.libc]
-version = "0.2"
+version = "0.2.191"
 
-[target."cfg(windows)".dependencies.windows-sys]
-version = "0.61"
-features = [
-    "Win32_Foundation",
-    "Win32_System_Threading",
-    "Win32_System_Time",
-]
+[target."cfg(windows)".dependencies.rune-win32]
+path = '..\rune-win32'
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -111,3 +104,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

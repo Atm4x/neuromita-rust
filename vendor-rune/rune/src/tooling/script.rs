@@ -1,42 +1,18 @@
 //! Parsing a `--script`'s JSON into input events.
+//!
+//! Key input rules:
+//! - `"type"` steps send character key events to the currently focused element and ignore `"key"`
+//!   as a typing target; focus the element first with `"tap"` or `"focus_key"`.
+//! - `"key"` and `"key-up"` steps use `"cmd": true` for cross-platform primary shortcuts
+//!   (Command on macOS/iOS, Control on Linux/Windows) and `"ctrl": true` for physical Control only.
 
 use super::*;
 
-/// `{"text": …, "html": …, "rtf": …, "png": "path/to/image.png"}`, each optional, as another
-/// app's clipboard would hold. When `allow_file_io` is false (used by `--inspect-socket` parsing),
-/// `png` file paths are refused without touching the filesystem.
-fn paste_content(e: &Value, allow_file_io: bool) -> Result<crate::ClipboardContent, String> {
-    let mut content = crate::ClipboardContent::new(e["text"].as_str().unwrap_or(""));
-    if let Some(html) = e["html"].as_str() { content = content.with_html(html); }
-    if let Some(rtf) = e["rtf"].as_str() { content = content.with_rtf(rtf); }
-    if let Some(png_val) = e.get("png") && !png_val.is_null() {
-        if !allow_file_io {
-            return Err("paste \"png\" file paths are not allowed during --inspect-socket input parsing".into());
-        }
-        let Some(path) = png_val.as_str() else {
-            return Err("paste \"png\" must be a file path string".into());
-        };
-        let bytes = read_bounded_paste_png(path)?;
-        let image = crate::ClipboardImage::from_png(bytes)
-            .ok_or_else(|| format!("paste png {path}: not a PNG, or over clipboard::MAX_IMAGE_BYTES"))?;
-        content = content.with_image(image);
-    }
-    Ok(content)
-}
-
-fn read_bounded_paste_png(path: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let max = crate::clipboard::MAX_IMAGE_BYTES;
-    let file = std::fs::File::open(path).map_err(|err| format!("paste png {path}: {err}"))?;
-    let mut buf = Vec::new();
-    file.take((max as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|err| format!("paste png {path}: {err}"))?;
-    if buf.len() > max {
-        return Err(format!("paste png {path}: over clipboard::MAX_IMAGE_BYTES ({max} bytes)"));
-    }
-    Ok(buf)
-}
+#[path = "script/payloads.rs"]
+mod payloads;
+#[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(unused_imports))]
+pub(crate) use payloads::{parse_prefer_event, parse_text_scale_event};
+use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_content};
 
 /// The longest moment a script may name: a day. A finite `1e300` would otherwise reach a
 /// `Duration::from_secs_f64` or ask for an unbounded run.
@@ -58,7 +34,7 @@ pub(crate) fn try_parse_script_bounded(
     max_events: Option<usize>,
     allow_file_io: bool,
 ) -> Result<Vec<Ev>, String> {
-    let Value::Array(items) = list else {
+    let Some(items) = list.into_array() else {
         return Err("script must be an array of events or {\"events\": [...]}".into());
     };
     if let Some(limit) = max_events
@@ -83,7 +59,7 @@ pub(crate) fn try_parse_script_bounded(
                 .ok_or_else(|| "a script event's \"window\" must be a non-empty window key string".to_owned())?;
             out.push(Ev { t, kind: Kind::SelectWindow(key.to_owned()), pos: Pos::Rel(0.0, 0.0) });
             let is_switch_only = e.as_object().is_some_and(|obj| {
-                obj.keys().all(|k| k == "t" || k == "window" || (k == "type" && obj[k] == "window"))
+                obj.iter().all(|(k, _)| k == "t" || k == "window" || (k == "type" && e["type"] == "window"))
             });
             if is_switch_only {
                 continue;
@@ -152,9 +128,10 @@ pub(crate) fn try_parse_script_bounded(
         if let Some(qr) = e.get("quit_request") {
             let parse_reason = |s: &str| match s {
                 "user" => Ok(crate::QuitReason::User),
+                "update" => Ok(crate::QuitReason::Update),
                 "session_end" | "session-end" => Ok(crate::QuitReason::SessionEnd),
                 "unknown" => Ok(crate::QuitReason::Unknown),
-                other => Err(format!("unknown quit_request reason {other:?}; expected user, session_end, or unknown")),
+                other => Err(format!("unknown quit_request reason {other:?}; expected user, update, session_end, or unknown")),
             };
             if qr.as_bool() == Some(true) {
                 let reason = e["reason"].as_str().map(parse_reason).transpose()?;
@@ -184,9 +161,14 @@ pub(crate) fn try_parse_script_bounded(
             out.push(Ev { t, kind: Kind::Service { message, input }, pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
+        if let Some(share) = e.get("share") {
+            let content = parse_share(share)?;
+            out.push(Ev { t, kind: Kind::Share(content), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
         if e.get("prefer").is_some() || e.get("text_scale").is_some() {
             if let Some(obj) = e.as_object() {
-                for key in obj.keys() {
+                for (key, _) in obj {
                     if !matches!(key.as_str(), "t" | "window" | "prefer" | "text_scale") {
                         return Err(format!("unknown key {key:?} in preference script event"));
                     }
@@ -263,9 +245,14 @@ pub(crate) fn try_parse_script_bounded(
             out.push(Ev { t, kind: Kind::Shortcut(shortcut), pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
+        if let Some(clip) = e.get("clipboard") && !clip.is_null() {
+            eased_input::check_event_budget(out.len(), 1, max_events)?;
+            out.push(Ev { t, kind: Kind::Clipboard(parse_clipboard_payload(clip, allow_file_io)?), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
         if !e["paste"].is_null() {
             eased_input::check_event_budget(out.len(), 1, max_events)?;
-            let paste = if e["paste"].is_string() { serde_json::json!({ "text": e["paste"] }) } else { e["paste"].clone() };
+            let paste = if e["paste"].is_string() { json!({ "text": &e["paste"] }) } else { e["paste"].clone() };
             out.push(Ev { t, kind: Kind::Paste(paste_content(&paste, allow_file_io)?), pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
@@ -372,6 +359,8 @@ pub(crate) fn try_parse_script_bounded(
                 };
                 out.push(Ev { t: t + dur + 0.02, kind: up, pos: end_pos });
             }
+            // Sends character key events to whichever element currently holds focus.
+            // Does not focus or target `pos` / `"key"`; scripts must `"tap"` or `"focus_key"` first.
             "type" => {
                 let text = e["text"].as_str().unwrap_or("");
                 let every = script_secs(&e, "every", 0.035)?;
@@ -449,6 +438,10 @@ pub(crate) fn try_parse_script_bounded(
                 gesture_at(&mut out, &pos);
                 out.push(Ev { t, kind: Kind::SmartMagnify, pos });
             }
+            "clipboard" => {
+                eased_input::check_event_budget(out.len(), 1, max_events)?;
+                out.push(Ev { t, kind: Kind::Clipboard(paste_content(&e, allow_file_io)?), pos: Pos::Rel(0.0, 0.0) });
+            }
             "paste" => {
                 eased_input::check_event_budget(out.len(), 1, max_events)?;
                 out.push(Ev { t, kind: Kind::Paste(paste_content(&e, allow_file_io)?), pos: Pos::Rel(0.0, 0.0) });
@@ -494,21 +487,35 @@ pub(crate) fn try_parse_script_bounded(
                 out.push(Ev { t, kind: Kind::PopupMenu(Some(id.into())), pos: Pos::Rel(0.0, 0.0) });
             }
             "menu-cancel" => out.push(Ev { t, kind: Kind::PopupMenu(None), pos: Pos::Rel(0.0, 0.0) }),
-            "file-dialog" => match (e.get("path"), e.get("paths")) {
-                (Some(_), Some(_)) => return Err("file-dialog takes either \"path\" or \"paths\", not both".into()),
-                (Some(p), None) => {
-                    let path = p.as_str().ok_or_else(|| "file-dialog \"path\" must be a string".to_owned())?;
-                    out.push(Ev { t, kind: Kind::FileDialog(Some(path.into())), pos: Pos::Rel(0.0, 0.0) });
-                }
-                (None, Some(ps)) => {
-                    let paths: Vec<std::path::PathBuf> = ps.as_array()
-                        .ok_or_else(|| "file-dialog \"paths\" must be an array of strings".to_owned())?
+            "file-dialog" => {
+                let checked = match e.get("checked") {
+                    None => None,
+                    Some(cs) => Some(cs.as_array()
+                        .ok_or_else(|| "file-dialog \"checked\" must be an array of strings".to_owned())?
                         .iter()
-                        .map(|p| p.as_str().map(std::path::PathBuf::from).ok_or_else(|| "file-dialog \"paths\" entries must be strings".to_owned()))
-                        .collect::<Result<_, _>>()?;
-                    out.push(Ev { t, kind: Kind::FileDialogFiles(paths), pos: Pos::Rel(0.0, 0.0) });
-                }
-                (None, None) => return Err("file-dialog needs a \"path\" or \"paths\" (file-dialog-cancel cancels)".into()),
+                        .map(|c| c.as_str().map(str::to_owned).ok_or_else(|| "file-dialog \"checked\" entries must be strings".to_owned()))
+                        .collect::<Result<Vec<_>, _>>()?),
+                };
+                let kind = match (e.get("path"), e.get("paths"), checked) {
+                    (Some(_), Some(_), _) => return Err("file-dialog takes either \"path\" or \"paths\", not both".into()),
+                    (Some(p), None, None) => Kind::FileDialog(Some(p.as_str().ok_or_else(|| "file-dialog \"path\" must be a string".to_owned())?.into())),
+                    (Some(p), None, Some(checked)) => Kind::FileDialogChoice(crate::FileDialogChoice::new(
+                        vec![p.as_str().ok_or_else(|| "file-dialog \"path\" must be a string".to_owned())?.into()], None, checked,
+                    )),
+                    (None, Some(ps), checked) => {
+                        let paths: Vec<std::path::PathBuf> = ps.as_array()
+                            .ok_or_else(|| "file-dialog \"paths\" must be an array of strings".to_owned())?
+                            .iter()
+                            .map(|p| p.as_str().map(std::path::PathBuf::from).ok_or_else(|| "file-dialog \"paths\" entries must be strings".to_owned()))
+                            .collect::<Result<_, _>>()?;
+                        match checked {
+                            None => Kind::FileDialogFiles(paths),
+                            Some(checked) => Kind::FileDialogChoice(crate::FileDialogChoice::new(paths, None, checked)),
+                        }
+                    }
+                    (None, None, _) => return Err("file-dialog needs a \"path\" or \"paths\" (file-dialog-cancel cancels)".into()),
+                };
+                out.push(Ev { t, kind, pos: Pos::Rel(0.0, 0.0) });
             }
             "file-dialog-cancel" => out.push(Ev { t, kind: Kind::FileDialog(None), pos: Pos::Rel(0.0, 0.0) }),
             "user-presence" => {
@@ -539,7 +546,16 @@ pub(crate) fn try_parse_script_bounded(
         }
     }
     eased_input::check_event_budget(out.len(), 0, max_events)?;
-    out.sort_by(|a, b| a.t.total_cmp(&b.t));
+    // IEEE-754 total-order key matching `f64::total_cmp` (same mapping as `f32_sort_key`).
+    rune_core::sort::sort_by_u64_key_stable(&mut out, |ev| {
+        let bits = ev.t.to_bits();
+        let mask = if bits & (1u64 << 63) != 0 {
+            u64::MAX
+        } else {
+            1u64 << 63
+        };
+        bits ^ mask
+    });
     Ok(out)
 }
 
@@ -598,72 +614,6 @@ fn script_secs(v: &Value, key: &str, default: f64) -> Result<f64, String> {
         return Err(format!("a script's \"{key}\" must be between 0 and {MAX_SCRIPT_SECS} seconds: {secs}"));
     }
     Ok(secs)
-}
-
-fn parse_service(spec: &Value) -> Result<(String, crate::ServiceInput), String> {
-    let obj = spec.as_object().ok_or_else(|| "service must be a JSON object with \"message\"".to_owned())?;
-    let message = obj.get("message").and_then(Value::as_str).filter(|s| !s.is_empty())
-        .ok_or_else(|| "service needs a non-empty \"message\" string".to_owned())?.to_owned();
-    let opt_str = |key: &str| -> Result<Option<String>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) => Ok(Some(s.clone())),
-            Some(_) => Err(format!("service.{key} must be a string")),
-        }
-    };
-    let opt_str_vec = |key: &str| -> Result<Vec<String>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(Vec::new()),
-            Some(Value::Array(arr)) => arr.iter()
-                .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| format!("service.{key} entries must be strings")))
-                .collect(),
-            Some(_) => Err(format!("service.{key} must be an array of strings")),
-        }
-    };
-    let image = match obj.get("image") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(arr)) => Some(arr.iter().map(|v| {
-            v.as_u64().and_then(|n| u8::try_from(n).ok())
-                .ok_or_else(|| "service.image entries must be byte integers 0..=255".to_owned())
-        }).collect::<Result<Vec<u8>, _>>()?),
-        Some(_) => return Err("service.image must be an array of byte integers".to_owned()),
-    };
-    let input = crate::ServiceInput {
-        text: opt_str("text")?,
-        urls: opt_str_vec("urls")?,
-        files: opt_str_vec("files")?.into_iter().map(std::path::PathBuf::from).collect(),
-        image,
-        user_data: opt_str("user_data")?,
-    };
-    Ok((message, input))
-}
-
-pub(crate) fn parse_prefer_event(spec: &Value) -> Result<PreferPrefs, String> {
-    let obj = spec.as_object().ok_or_else(|| {
-        "prefer must be a JSON object with boolean keys reduce_motion, reduce_transparency, or increase_contrast".to_owned()
-    })?;
-    let mut prefs = PreferPrefs::default();
-    for (key, value) in obj {
-        let slot = match key.as_str() {
-            "reduce_motion" => &mut prefs.reduce_motion,
-            "reduce_transparency" => &mut prefs.reduce_transparency,
-            "increase_contrast" => &mut prefs.increase_contrast,
-            other => return Err(format!(
-                "unknown prefer key {other:?}; expected reduce_motion, reduce_transparency, or increase_contrast"
-            )),
-        };
-        *slot = Some(value.as_bool().ok_or_else(|| format!("prefer.{key} must be a boolean"))?);
-    }
-    Ok(prefs)
-}
-
-pub(crate) fn parse_text_scale_event(spec: &Value) -> Result<f32, String> {
-    let raw = spec.as_f64().ok_or_else(|| "text_scale must be a finite number above 0".to_owned())?;
-    if !raw.is_finite() || raw <= 0.0 {
-        return Err(format!("text_scale must be a finite number above 0: {raw}"));
-    }
-    crate::platform::text_scale::sanitize(raw as f32)
-        .ok_or_else(|| format!("text_scale must be a finite number above 0: {raw}"))
 }
 
 fn parse_wait_s(v: Option<&Value>) -> Result<Option<f64>, String> {

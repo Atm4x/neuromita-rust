@@ -11,7 +11,7 @@ use winit::window::WindowLevel;
 
 use super::{Host, WindowApp};
 use crate::window::DriverBridge;
-use crate::app::{Activation, WindowRequest};
+use crate::app::WindowRequest;
 use crate::el::Shell;
 use crate::window::chrome::{self, sync_chrome_core};
 use crate::window::file_drop::FileDrop;
@@ -20,7 +20,7 @@ use crate::window::is_wayland;
 use crate::window::state::minimize::{HiddenPoll, shell_take_core};
 use crate::window::state::{
     Cover, Found, FrameHoldEffect, FrameHoldEvent, HoldFacts, Life, MinimizeEvent, RestEffect,
-    RestEvent, Reveal, RevealEffect, WakeFacts, WakeWork, found_for_window, hold, rest,
+    RestEvent, Reveal, RevealEffect, found_for_window, hold, rest,
 };
 use crate::window::surface::{BackoffEvent, Win};
 #[cfg(target_os = "windows")]
@@ -28,6 +28,7 @@ use crate::window::win32::covered_draw::CoveredDrawEvent;
 
 mod appearance;
 mod close;
+mod drain;
 mod offscreen;
 mod outer_frame;
 mod show;
@@ -36,7 +37,7 @@ mod transparency;
 pub(in crate::window) use show::flash_applies_in_life;
 
 #[cfg(test)]
-pub(in crate::window) use close::{quit_cleanup_hook_core, should_defer_close_for_quit_cleanup, should_park_released_gpu};
+pub(in crate::window) use close::{quit_cleanup_hook_core, should_ask_quit_consent_on_last_window_close, should_defer_close_for_quit_cleanup, should_park_released_gpu};
 
 /// What `Host::shell` does with the pending shell, user-close, and minimize requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +81,7 @@ pub(in crate::window) enum CloseDecision {
 /// starting a quit or hiding the window. Flushes clipboard updates produced by the hook.
 pub(in crate::window) fn quit_request_core(
     app: &mut dyn WindowApp,
-    clipboard: &mut crate::clipboard::Client,
+    clipboard: &mut dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient,
     finished: bool,
     exiting: bool,
     reason: crate::QuitReason,
@@ -101,7 +102,7 @@ pub(in crate::window) fn quit_request_core(
 /// itself for a fast-exiting last window.
 pub(in crate::window) fn close_request_core(
     app: &mut dyn WindowApp,
-    clipboard: &mut crate::clipboard::Client,
+    clipboard: &mut dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient,
     closes: bool,
     exiting: bool,
     ends_app: &mut bool,
@@ -242,7 +243,7 @@ impl Host {
 
     pub(in crate::window) fn set_size_limits(&mut self, limits: crate::window::spec::WindowSizeLimits) {
         let prev = self.options.size_limits(self.geometry.min_size);
-        limits.apply_to_options(&mut self.options);
+        crate::window::spec::limits::apply_to_options(limits, &mut self.options);
         let next = self.options.size_limits(self.geometry.min_size);
         let Some(w) = &mut self.win else { return };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -288,13 +289,12 @@ impl Host {
         } else if let Some(r) = ratio {
             w.native.aspect_ratio = crate::platform::win32::AspectRatio::install(&w.window, r);
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if !self.wayland {
             crate::platform::x11::aspect_ratio::set_aspect_ratio(&w.window, ratio);
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", x11)))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))))]
         let _ = w;
-
     }
 
     /// Whether this window is currently idle and eligible to defer a redraw for `Tx::hold_frame`.
@@ -383,152 +383,6 @@ impl Host {
         }
     }
 
-    /// Begins programmatic quit (`Windows::exiting` carries out its effects), cancels any open
-    /// pop-up or file dialog (a tracking menu holds the event loop until it ends), and exits the
-    /// event loop unless suppressed.
-    pub(in crate::window::host) fn quit_from(&mut self, event_loop: &ActiveEventLoop, after: crate::quit::After) {
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.try_defer_quit_for_wayland_flash(event_loop, after) {
-            return;
-        }
-        let exit_now = crate::quit::request_programmatic_quit(after);
-        self.app.popup_cancel(&mut self.popup);
-        self.app.file_dialog_cancel(&mut self.file_dialog);
-        self.app.share_cancel();
-        self.app.user_presence_cancel();
-        if exit_now {
-            event_loop.exit();
-        }
-    }
-
-    /// Applies everything other threads asked for since the last wake-up. A `wake` polls a
-    /// hidden window first, so a reveal in the same turn sees what `poll` changed.
-    pub(in crate::window) fn drain(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
-        #[cfg(x11)]
-        crate::platform::x11::drag_source::pump();
-        if self.poll_gpu_loss() {
-            self.drain_terminal(event_loop, wake);
-            return;
-        }
-        if wake && self.app.compositor_offscreen_pending() && self.app.rt().has_input_waiting() {
-            self.run_immediate_dispatch(event_loop);
-            if self.life.finished() || event_loop.exiting() || self.gpu_loss_failed() { return; }
-        }
-        let _ = self.app.rt_mut().take_hold_frame();
-        let (shown, stale_before) = (self.shown_win().is_some(), self.app.rt().needs_commit());
-        #[cfg(target_os = "linux")]
-        if self.app.rt().primary_selection_wanted() {
-            self.app.driver(|rt, app| rt.serve_primary(app));
-        }
-        let clipboard = self.clipboard.receive_core(self.app.rt_mut());
-        let captured = self.frame_capture.receive_core(self.app.rt_mut());
-        let answered = self.app.popup_answer(&mut self.popup) | self.file_dialog.answer_core(self.app.rt_mut()) | self.app.rt_mut().take_share_answers();
-        let producer_only = !(clipboard || captured || answered);
-        let (requests, had_updates, updated) = self.app.drain_window(&self.shortcuts, &mut self.menus);
-        let poll_only = requests.poll_only();
-        let changed = clipboard || captured || answered || updated || self.app.rt().drag_ends_pending() || self.app.rt().has_pending_frame_captures() || self.app.rt().has_pending_after_presented();
-        // Only updates that changed nothing (`AppHandle::update_if`), or an empty startup drain
-        // after `try_create` already drew the first frame, ran: no poll, no frame.
-        let mut quiet = (had_updates || (!wake && !stale_before)) && !changed && requests.only_updates()
-            && !self.app.rt().patch_pending() && (stale_before || !self.app.rt().needs_commit()) && !self.app.compositor_animating();
-        self.clipboard.flush_core(self.app.rt_mut());
-        // The next frame polls for the wake.
-        if wake && !quiet { self.app.rt_mut().cancel_timer_frame(); }
-        // A plain visible wake polls first. A no-op neither requests pixels nor disqualifies
-        // the next loop-only frame. Covered/hidden hosts keep their own polling and input drain.
-        if wake && !quiet && !changed && poll_only && shown
-            && self.idle && self.life.uncovered() && self.win.as_ref().is_some_and(|w| !w.minimized() && w.rests())
-            && !self.app.compositor_animating()
-            && let Some(frame) = self.app.app_wake()
-        {
-            quiet = !frame;
-            self.clipboard.flush_core(self.app.rt_mut());
-        }
-        if let Some(after) = requests.quit {
-            self.quit_from(event_loop, after);
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(visible) = requests.dock {
-            crate::platform::macos::set_dock_icon(visible);
-        }
-        if let Some(scheme) = requests.color_scheme {
-            self.set_app_color_scheme(scheme);
-        }
-        let shows = matches!(requests.window, Some(WindowRequest::Show | WindowRequest::Open(_)));
-        let polled = wake && !quiet && self.poll_hidden(event_loop, shows);
-        if let Some(position) = requests.position { self.set_position(event_loop, position); }
-        if let Some(position) = requests.logical_position { self.set_logical_position(event_loop, position); }
-        if let Some(place) = requests.place { self.place(event_loop, place); }
-        if let Some(request) = requests.window { self.window_request(event_loop, request); }
-        if requests.activation == Some(Activation::Focus) { self.focus(event_loop); }
-        // After the show it may follow; `focus` and `minimize` are last-wins (`AppHandle`).
-        if requests.activation == Some(Activation::Minimize) { self.app.rt_mut().minimize_step(MinimizeEvent::Asked); }
-        self.shell(event_loop);
-        let offscreen = (wake && self.win.is_some() && !self.life.finished() && !event_loop.exiting())
-            .then(|| self.run_offscreen_turn(event_loop))
-            .flatten();
-        let offscreen_changed = offscreen.is_some_and(|result| result.redraw);
-        // A pop-up or file dialog a quiet update asked for may have been answered at once.
-        let answered = quiet && ((!stale_before && self.app.rt().needs_commit()) || self.app.rt().has_pending_input());
-        if quiet { self.clipboard.flush_core(self.app.rt_mut()); }
-        let (changed, quiet) = (changed || answered || offscreen_changed, quiet && !answered && !offscreen_changed);
-        let untouched_before = self.win.as_ref().is_some_and(|w| w.loop_frame.is_untouched());
-        if wake && !quiet && let Some(w) = &mut self.win { w.loop_frame.touched(); }
-        let urgent = requests.urgent || self.app.rt_mut().take_urgent_frame();
-        let asked_hold = self.app.rt_mut().take_hold_frame();
-        // A launcher's cached reveal draws nothing; a hidden one renders its changes hidden,
-        // paced (`refresh_hidden`). A covered or minimised one runs them without asking for a
-        // frame it wouldn't draw.
-        let work = WakeWork::of(
-            WakeFacts {
-                window: self.win.is_some(),
-                launcher: self.launcher(),
-                visible: self.life.shown(),
-                was_shown: shown,
-                changed,
-                quiet,
-                covered: self.life.covered(),
-            },
-            || self.win.as_ref().is_some_and(Win::minimized),
-        );
-        let framed = match work {
-            WakeWork::Nothing => false,
-            WakeWork::HiddenFrame => {
-                self.reset_frame_hold();
-                self.refresh_hidden()
-            }
-            WakeWork::CoveredFrame => {
-                self.reset_frame_hold();
-                let _guard = offscreen.is_some().then(crate::compose::suppress_offscreen_dialogs);
-                self.covered_frame();
-                self.shell_with_native_dialogs(event_loop, offscreen.is_none());
-                if offscreen.is_some() { self.clipboard.flush_core(self.app.rt_mut()); }
-                true
-            }
-            WakeWork::Paint => {
-                let now = crate::time::now();
-                if let Some(w) = &mut self.win && urgent && !w.backing_off(now) { w.admit_urgent_frame(); }
-                let can_hold = shown && self.can_hold_frame(self.app.compositor_animating(), now);
-                let quiet_app = self.can_arm_quiet_app_wake(wake, producer_only && !answered && !offscreen_changed, !stale_before, untouched_before, poll_only, urgent, asked_hold.is_none(), shown, now);
-                let requested = self.arm_or_redraw_frame_hold(asked_hold, can_hold, now);
-                if quiet_app && requested && let Some(w) = self.win.as_mut() { w.timer_frame.asked_quiet_app(); }
-                if !requested && self.frame_hold.is_holding() {
-                    self.idle = false;
-                    if let Some(w) = self.win.as_mut() {
-                        crate::window::Presented::invalidate(&mut w.presented);
-                        w.timer_frame.no_longer_quiet();
-                        w.loop_frame.touched();
-                    }
-                }
-                requested
-            }
-        };
-        // Neither a poll nor a frame comes to schedule the updates' `wake_after`s.
-        if !polled && !framed { self.app.rt_mut().schedule_pending_wakes(); }
-        if offscreen.is_some() { self.app.compositor_offscreen_wake_finished(); }
-    }
-
     /// A hidden, keep-running or windowless window still reads its inbox when woken: `poll` runs
     /// with no drawable, present or animation, and its changes render when the window is next
     /// shown. A hidden launcher renders poll's changes hidden, paced, keeping its cached frame
@@ -585,7 +439,7 @@ impl Host {
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
-        self.apply_tx_keep_awake(); self.apply_tx_window_opacity();
+        self.apply_tx_keep_awake(); self.apply_tx_inhibit_shortcuts(); self.apply_tx_system_chrome(); self.apply_tx_window_opacity();
         if !self.gpu_loss_failed() {
             self.apply_tx_window_appearance(event_loop);
             if self.life.shown() && let Some(w) = &mut self.win {
@@ -608,11 +462,12 @@ impl Host {
             #[cfg(target_os = "windows")] { crate::platform::win32::apply_window_styles(&w.window, &self.windows_window); self.reapply_win32_opacity(); }
             self.placement_watch.mark_dirty();
         }
-        if let Some(menu) = self.app.rt_mut().take_window_menu() && native_dialogs && let Some(w) = self.shown_win() {
+        if let Some(menu) = self.app.rt_mut().take_window_menu() && native_dialogs && self.life.shown() && let Some(w) = &mut self.win {
             let rt = self.app.rt();
             let at = (menu == crate::runtime::WindowMenu::Pointer)
                 .then(|| rt.pointer().map(|(x, y)| (x * rt.zoom(), y * rt.zoom()))).flatten();
             chrome::window_menu(&w.window, menu, at);
+            super::events::finish_os_grab(&mut *self.app, w);
         }
         // A new `Cx::set_titlebar` or `Cx::titlebar_height` resizes the caption buttons and the band
         // the frame hit-tests, and moves the traffic lights.
@@ -622,12 +477,18 @@ impl Host {
         }
         for _ in 0..8 {
             if !native_dialogs { self.refuse_offscreen_in_shell(); }
+            let consent = self.app.rt_mut().take_quit_consent();
             match take_shell_action(self.app.rt_mut()) {
                 ShellCloseAction::Quit(after) => self.quit_from(event_loop, after),
-                ShellCloseAction::ProgrammaticClose => self.close_programmatic(event_loop),
-                ShellCloseAction::UserCloseRequest => self.close_requested_with_native_dialogs(event_loop, native_dialogs),
-                ShellCloseAction::Minimize => self.minimize(),
-                ShellCloseAction::None => {}
+                other => {
+                    if let Some(consent) = consent { self.apply_tx_quit_consent(event_loop, consent); }
+                    match other {
+                        ShellCloseAction::ProgrammaticClose => self.close_programmatic(event_loop),
+                        ShellCloseAction::UserCloseRequest => self.close_requested_with_native_dialogs(event_loop, native_dialogs),
+                        ShellCloseAction::Minimize => self.minimize(),
+                        ShellCloseAction::Quit(_) | ShellCloseAction::None => {}
+                    }
+                }
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             if self.deferred_flash_close.is_pending() || crate::platform::wayland::flash::has_deferred_quit() {
@@ -637,12 +498,13 @@ impl Host {
                 if !native_dialogs { self.app.driver(|rt, app| { rt.refuse_offscreen_requests(app, false); }); }
                 self.app.popup_cancel(&mut self.popup);
                 self.app.file_dialog_cancel(&mut self.file_dialog);
-                self.app.share_cancel();
-                self.app.user_presence_cancel();
+                if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
+                if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
                 return;
             }
             if self.gpu_loss_failed() {
                 if self.app.rt().shell_request.is_none()
+                    && !self.app.rt().has_quit_consent()
                     && !self.app.rt().has_user_close_request()
                     && !self.app.rt().host.minimize.field()
                 {
@@ -666,14 +528,17 @@ impl Host {
                 let window = shown.map(|w| &w.window);
                 if self.app.popup_open(&mut self.popup, window, paints) && let Some(w) = shown { w.request_redraw(); }
                 if !self.file_dialog.virtual_dialogs() && self.file_dialog.open_core(self.app.rt_mut(), window.map(|w| &**w)) && let Some(w) = shown { w.request_redraw(); }
-                if crate::share::show_in_window(self.app.rt_mut(), window.map(|w| &**w), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
-                if self.app.rt_mut().refuse_user_presence() && let Some(w) = shown { w.request_redraw(); }
+                if crate::overlay::runtime_hooks::shell_presenters::share_show_in_window(self.app.rt_mut(), window.map(|w| &**w), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
+                #[cfg(target_os = "macos")]
+                if let Some(req) = self.app.rt_mut().host.take_look_up_requests().pop() && let Some(w) = shown { crate::platform::macos::lookup::show_definition_deferred(&w.window, req); }
+                if crate::runtime::hooks::user_presence_registered() && self.app.rt_mut().refuse_user_presence() && let Some(w) = shown { w.request_redraw(); }
             } else {
                 self.refuse_offscreen_in_shell();
             }
             // A callback that ran (a menu that couldn't open) may have asked to close, quit or
             // minimize.
             if self.app.rt().shell_request.is_none()
+                && !self.app.rt().has_quit_consent()
                 && !self.app.rt().has_user_close_request()
                 && !self.app.rt().host.minimize.field()
             {
@@ -681,7 +546,6 @@ impl Host {
             }
         }
     }
-
 
     /// `cover` starts or stops covering the window. Covered, it stops pacing and rests, and is
     /// no longer live; uncovered, its first frame paints the settled state of what changed
@@ -692,7 +556,9 @@ impl Host {
         { l.native.prime.stop(); }
         let was = self.life.cover(cover, on);
         l.backoff_step(BackoffEvent::Uncovered);
-        l.presented = None;
+        if was != self.life.covered() {
+            l.presented = None;
+        }
         let live = self.life.uncovered() && !l.minimized();
         if self.life.covered() {
             let _ = hold::step(&mut self.frame_hold, FrameHoldEvent::Reset);
@@ -704,8 +570,13 @@ impl Host {
             self.app.set_live_visible(live);
             self.app.rt_mut().cancel_timer_frame();
             self.edr_watch.reset_armed();
+            #[cfg(target_os = "macos")]
+            {
+                self.sync_metal_surface_host_occluded(true);
+                self.revoke_metal_pose_lease();
+            }
             self.rest_step(RestEvent::Unseen);
-            if !self.launcher() {
+            if !self.launcher() && !rune_image::gpu_budget_active() {
                 self.app.rt_mut().drop_images();
             }
             return;
@@ -713,6 +584,8 @@ impl Host {
         // Its first frame uncovered draws what a covered one owed.
         #[cfg(target_os = "windows")]
         { l.covered_draw = l.covered_draw.step(CoveredDrawEvent::Drawn); }
+        #[cfg(target_os = "macos")]
+        self.sync_metal_surface_host_occluded(!live);
         self.app.set_live_visible(live);
         let Some(l) = self.win.as_mut() else { return };
         sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
@@ -732,7 +605,8 @@ impl Host {
     }
 
     pub(in crate::window) fn rest_step(&mut self, event: RestEvent) {
-        for effect in rest::step(&mut self.rest, event) {
+        #[cfg(target_os = "macos")] if matches!(event, RestEvent::Unseen) { crate::platform::macos::launch::on_window_rest(self.slot as u64); }
+        for effect in rest::step_with_delay(&mut self.rest, event, self.rest_after) {
             match effect {
                 RestEffect::TrimUnused => self.trim_unused(),
                 RestEffect::GiveBackUnused => self.give_back(false),
@@ -744,26 +618,26 @@ impl Host {
     /// Runs a due non-blocking retry of what a give-back left in flight; once it retires on a
     /// rested window, the staging chunks it held are trimmed too.
     pub(in crate::window) fn retire_due(&mut self, now: crate::time::Instant) {
-        if self.retire.poll_due(now) && self.rest == crate::window::Rest::Rested {
-            if let Some((_, renderer)) = &mut self.gpu {
-                renderer.trim_uploads();
-            }
+        if !self.retire.poll_due(now) { return; }
+        #[cfg(target_os = "macos")] self.on_macos_drawable_retire_due();
+        if self.rest == crate::window::Rest::Rested {
+            if let Some((_, renderer)) = &mut self.gpu { renderer.trim_uploads(); }
             #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
-            if let Some((_, renderer)) = &mut self.parked_gpu {
-                renderer.trim_uploads();
-            }
+            if let Some((_, renderer)) = &mut self.parked_gpu { renderer.trim_uploads(); }
         }
     }
 
     fn trim_unused(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease();
         if super::app::trim_unused_app(&mut *self.app) {
             self.request_active_redraw();
         }
         if let Some((gpu, renderer)) = &mut self.gpu {
-            self.retire.trim_unused(gpu, renderer, self.app.rt_mut());
-            self.native_handle.sync_gpu_snapshots(Some(self.app.rt().residency_snapshot()), self.app.rt().gpu_resource_usage());
+            let pools = self.retire.trim_unused(gpu, renderer, self.app.rt_mut(), self.native_handle.residency_detail());
+            self.native_handle.sync_runtime_residency(self.app.rt(), pools);
         } else {
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut()) {
                 p.trim_unused(&mut self.app.rt_mut().text.atlas.resident_caches);
             }
@@ -771,24 +645,33 @@ impl Host {
         crate::window::rest::maybe_trim_heap();
     }
 
-    fn give_back(&mut self, all: bool) {
+    fn give_back(&mut self, all: bool) { self.give_back_with_warning(all, false); }
+
+    pub(in crate::window) fn give_back_with_warning(&mut self, all: bool, memory_warning: bool) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease();
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
             w.presented = None;
         }
         let launcher = self.launcher();
-        if super::app::give_back_app(&mut *self.app, all, launcher) {
-            self.request_active_redraw();
-        }
+        let stale = if memory_warning {
+            super::app::memory_warning_app(&mut *self.app, all, launcher)
+        } else {
+            super::app::give_back_app(&mut *self.app, all, launcher)
+        };
+        if stale { self.request_active_redraw(); }
         if let Some((gpu, renderer)) = &mut self.gpu {
             // Out of sight, what the last frame used goes too, and the staging chunks, without
             // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).
-            self.retire.give_back(gpu, renderer, self.app.rt_mut(), all, crate::time::now());
-            self.native_handle.sync_gpu_snapshots(Some(self.app.rt().residency_snapshot()), self.app.rt().gpu_resource_usage());
+            let pools = self.retire.give_back(gpu, renderer, self.app.rt_mut(), all, crate::time::now(), self.native_handle.residency_detail());
+            self.native_handle.sync_runtime_residency(self.app.rt(), pools);
         } else {
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut())
                 && p.give_back(all, &mut self.app.rt_mut().text.atlas.resident_caches) { self.app.rt_mut().invalidate(); }
         }
+        #[cfg(target_os = "macos")]
+        if !memory_warning { self.on_macos_drawable_rest(all); crate::platform::macos::launch::on_window_rest(self.slot as u64); }
         crate::window::rest::maybe_trim_heap();
     }
 }

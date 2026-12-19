@@ -2,26 +2,26 @@
 //!
 //! A [`ProducerFence`] represents in-flight GPU work in an external producer (another queue, API,
 //! or process) that must complete before Rune samples or copies a frame:
-//! - **macOS:** retained `MTLSharedEvent` pointer + target `u64` value.
+//! - **macOS and iOS:** retained `MTLSharedEvent` pointer + target `u64` value.
 //! - **Linux:** owned `sync_file` file descriptor (`std::os::fd::OwnedFd`).
 //! - **Windows:** named shared `ID3D11Fence`/`ID3D12Fence` or owned NT shared fence handle +
 //!   target `u64` value.
-//! - **Other targets (`ios`, `android`, `wasm32`, …):** uninhabited (`Option<ProducerFence>` is
+//! - **Other targets (`wasm32`, WASI, …):** uninhabited (`Option<ProducerFence>` is
 //!   zero-sized while shared cross-platform signatures compile without `#[cfg]` branches).
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 use std::sync::Arc;
 #[cfg(all(
     not(target_arch = "wasm32"),
-    any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)
+    any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows", test)
 ))]
 mod waiter;
 #[cfg(all(
     not(target_arch = "wasm32"),
-    any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)
+    any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows", test)
 ))]
 pub(crate) use waiter::{DeferredWaiter, PollStatus, WaitStep};
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows"))]
 pub(crate) use waiter::ImportStep;
 
 /// How Rune synchronizes with a frame's [`ProducerFence`] before sampling or copying it.
@@ -46,7 +46,7 @@ pub enum FenceWaitMode {
 }
 
 /// Strategy selected when importing a frame that may carry a [`ProducerFence`].
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitStrategy {
     /// No fence is attached, or the fence has already reached its target value.
@@ -58,7 +58,7 @@ pub(crate) enum WaitStrategy {
 }
 
 /// Selects how an importer should wait for a frame's producer acquire fence.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows", test))]
 pub(crate) const fn resolve_wait_strategy(
     has_fence: bool,
     already_signaled: bool,
@@ -77,15 +77,26 @@ pub(crate) const fn resolve_wait_strategy(
 }
 
 /// Retained macOS `MTLSharedEvent` acquire fence (`signaledValue >= value`).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[derive(Clone)]
 pub(crate) struct MetalFence {
-    event: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+    event: rune_objc::Retained<rune_objc::metal::MTLSharedEvent>,
     value: u64,
     mode: FenceWaitMode,
 }
 
-#[cfg(target_os = "macos")]
+// SAFETY: `MTLSharedEvent` is thread-safe across queues and threads (atomic `signaledValue`
+// reads/waits and thread-safe `objc_retain`/`objc_release`).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(unsafe_code)]
+unsafe impl Send for MetalFence {}
+
+// SAFETY: `MTLSharedEvent` is safe to inspect concurrently from multiple threads.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(unsafe_code)]
+unsafe impl Sync for MetalFence {}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl std::fmt::Debug for MetalFence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MetalFence")
@@ -95,34 +106,38 @@ impl std::fmt::Debug for MetalFence {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl MetalFence {
     #[allow(unsafe_code)]
     unsafe fn from_raw(shared_event: *mut std::ffi::c_void, value: u64) -> Result<Self, String> {
-        use objc2::rc::Retained;
-        use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-        use objc2_metal::MTLSharedEvent;
+        use rune_objc::metal::MTLSharedEvent;
+        use rune_objc::runtime::objc_getProtocol;
+        use rune_objc::{AnyObject, BOOL, Retained, from_objc_bool, msg_send};
 
         if shared_event.is_null() {
             return Err("null MTLSharedEvent".into());
         }
-        // SAFETY: caller guarantees `shared_event` is a live Objective-C object safe to message.
-        let ns = unsafe { &*shared_event.cast::<ProtocolObject<dyn NSObjectProtocol>>() };
-        if let Some(proto) = <dyn MTLSharedEvent as objc2::ProtocolType>::protocol()
-            && !ns.conformsToProtocol(proto)
-        {
-            return Err("object does not conform to MTLSharedEvent".into());
+        // SAFETY: `c"MTLSharedEvent"` is a valid NUL-terminated protocol name.
+        let proto = unsafe { objc_getProtocol(c"MTLSharedEvent".as_ptr()) };
+        if !proto.is_null() {
+            // SAFETY: caller guarantees `shared_event` is a live Objective-C object safe to
+            // message, and `proto` is the live `MTLSharedEvent` protocol descriptor.
+            let conforms: BOOL = unsafe {
+                msg_send![shared_event.cast::<AnyObject>(), conformsToProtocol: proto]
+            };
+            if !from_objc_bool(conforms) {
+                return Err("object does not conform to MTLSharedEvent".into());
+            }
         }
         // SAFETY: `shared_event` is non-null, live, and conforms to `MTLSharedEvent`;
-        // `Retained::retain` adds an owned +1 retain without consuming the caller's retain.
-        let event = unsafe { Retained::retain(shared_event.cast::<ProtocolObject<dyn MTLSharedEvent>>()) }
+        // `Retained::retain_raw` adds an owned +1 retain without consuming the caller's retain.
+        let event = unsafe { Retained::retain_raw(shared_event.cast::<MTLSharedEvent>()) }
             .ok_or_else(|| "null MTLSharedEvent".to_string())?;
         Ok(Self { event, value, mode: FenceWaitMode::GpuOrDefer })
     }
 
     pub(crate) fn is_signaled(&self) -> bool {
-        use objc2_metal::MTLSharedEvent;
-        self.event.signaledValue() >= self.value
+        self.event.signaled_value() >= self.value
     }
 
     pub(crate) fn strategy(&self) -> WaitStrategy {
@@ -135,14 +150,14 @@ impl MetalFence {
 
     /// Encodes `encodeWaitForEvent:value:` onto Rune's native Metal `CommandEncoder` when this
     /// fence is configured for GPU waits and has not yet signaled. Returns `true` if encoded.
-    pub(crate) fn encode_native_wait(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
+    pub(crate) fn encode_native_wait(&self, encoder: &mut rune_gpu::CommandEncoder) -> bool {
         if !self.needs_gpu_wait() {
             return false;
         }
         #[cfg(feature = "metal-backend")]
         {
-            let event = objc2::runtime::ProtocolObject::<dyn objc2_metal::MTLEvent>::from_ref(&*self.event);
-            rune_gpu::metal::wait_for_event(encoder, event, self.value)
+            encoder.wait_for_metal_event(&self.event, self.value);
+            true
         }
         #[cfg(not(feature = "metal-backend"))]
         {
@@ -151,47 +166,31 @@ impl MetalFence {
         }
     }
 
-    /// Enables strict relay-event sync lazily on a `wgpu` Metal queue before encoding starts.
-    #[allow(unsafe_code)]
-    pub(crate) fn ensure_wgpu_strict_sync(queue: &wgpu::Queue) -> Result<(), String> {
-        // SAFETY: borrows the underlying wgpu Metal queue only to call the idempotent
-        // `enable_strict_event_sync` helper.
-        if let Some(hal) = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() } {
-            hal.enable_strict_event_sync()
-                .map_err(|e| format!("enable Metal strict event sync: {e}"))?;
-        }
+    /// Direct Metal encodes event waits on `CommandEncoder` directly; no queue setup needed.
+    pub(crate) fn ensure_wgpu_strict_sync(_queue: &rune_gpu::Queue) -> Result<(), String> {
         Ok(())
     }
 
-    /// Stages `(event, value)` on a `wgpu` Metal queue immediately before `queue.submit`.
-    #[allow(unsafe_code)]
-    pub(crate) fn stage_wgpu_wait(&self, queue: &wgpu::Queue) -> bool {
-        if !self.needs_gpu_wait() {
-            return false;
-        }
-        // SAFETY: borrows the underlying wgpu Metal queue to stage a wait on the next submit.
-        if let Some(hal) = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() } {
-            hal.add_wait_event(self.event.clone(), self.value);
-            return true;
-        }
+    /// Direct Metal encodes event waits via `encode_native_wait`; queue staging is unused.
+    pub(crate) fn stage_wgpu_wait(&self, _queue: &rune_gpu::Queue) -> bool {
         false
+    }
+
+    fn poll_wait(&self, timeout_ms: u32) -> PollStatus {
+        if self.event.signaled_value() >= self.value
+            || (timeout_ms > 0
+                && self.event.wait_until_signaled_value(self.value, u64::from(timeout_ms)))
+        {
+            PollStatus::Ready
+        } else {
+            PollStatus::Pending
+        }
     }
 
     /// Builds a bounded off-UI-thread polling step for `FenceWaitMode::DeferUntilSignaled`.
     pub(crate) fn make_wait_step(&self) -> WaitStep {
-        use objc2_metal::MTLSharedEvent;
-        let event = self.event.clone();
-        let value = self.value;
-        Box::new(move |timeout_ms| {
-            if event.signaledValue() >= value
-                || (timeout_ms > 0
-                    && event.waitUntilSignaledValue_timeoutMS(value, u64::from(timeout_ms)))
-            {
-                PollStatus::Ready
-            } else {
-                PollStatus::Pending
-            }
-        })
+        let fence = self.clone();
+        Box::new(move |timeout_ms| fence.poll_wait(timeout_ms))
     }
 }
 
@@ -314,7 +313,7 @@ impl WinFence {
     pub(crate) fn handle(handle: std::os::windows::io::OwnedHandle, value: u64) -> Result<Self, String> {
         use std::os::windows::io::AsRawHandle;
         let raw = handle.as_raw_handle();
-        if raw.is_null() || raw == (-1_isize) as *mut std::ffi::c_void {
+        if raw.is_null() || raw.addr() == (-1_isize) as usize {
             return Err("invalid D3D12 shared fence handle".into());
         }
         Ok(Self::from_arc_handle(Arc::new(handle), value))
@@ -329,7 +328,7 @@ impl WinFence {
 }
 
 enum FenceInner {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     Metal(MetalFence),
     #[cfg(any(target_os = "linux", target_os = "android"))]
     SyncFile(SyncFileFence),
@@ -350,6 +349,7 @@ impl std::fmt::Debug for ProducerFence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         #[cfg(not(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "android",
             target_os = "windows"
@@ -360,12 +360,13 @@ impl std::fmt::Debug for ProducerFence {
         }
         #[cfg(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "android",
             target_os = "windows"
         ))]
         match &self.0 {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             FenceInner::Metal(m) => f.debug_tuple("ProducerFence").field(m).finish(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             FenceInner::SyncFile(s) => f.debug_tuple("ProducerFence").field(s).finish(),
@@ -386,7 +387,7 @@ impl ProducerFence {
     /// (`conformsToProtocol:` / `retain`). With [`FenceWaitMode::GpuOrDefer`] (default), the
     /// producer must eventually signal `shared_event` to at least `value` so Metal does not fail
     /// the waiting command buffer and trigger device loss.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[allow(unsafe_code)]
     pub unsafe fn from_metal_shared_event(
         shared_event: *mut std::ffi::c_void,
@@ -452,7 +453,7 @@ impl ProducerFence {
         value: u64,
     ) -> Result<Self, String> {
         use std::os::windows::io::FromRawHandle;
-        if handle.is_null() || handle == (-1_isize) as *mut std::ffi::c_void {
+        if handle.is_null() || handle.addr() == (-1_isize) as usize {
             return Err("invalid D3D12 shared fence handle".into());
         }
         // SAFETY: caller transfers unique ownership of a valid non-null, non-invalid Win32 handle.
@@ -466,6 +467,7 @@ impl ProducerFence {
     pub fn with_wait_mode(self, mode: FenceWaitMode) -> Self {
         #[cfg(not(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "android",
             target_os = "windows"
@@ -476,6 +478,7 @@ impl ProducerFence {
         }
         #[cfg(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "android",
             target_os = "windows"
@@ -483,7 +486,7 @@ impl ProducerFence {
         {
             let mut this = self;
             match &mut this.0 {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
                 FenceInner::Metal(m) => m.mode = mode,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 FenceInner::SyncFile(s) => s.mode = mode,
@@ -498,6 +501,7 @@ impl ProducerFence {
     pub const fn wait_mode(&self) -> FenceWaitMode {
         #[cfg(not(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "android",
             target_os = "windows"
@@ -505,12 +509,13 @@ impl ProducerFence {
         match self.0 {}
         #[cfg(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "android",
             target_os = "windows"
         ))]
         match &self.0 {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             FenceInner::Metal(m) => m.mode,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             FenceInner::SyncFile(s) => s.mode,
@@ -524,6 +529,7 @@ impl ProducerFence {
     pub const fn value(&self) -> Option<u64> {
         #[cfg(not(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "android",
             target_os = "windows"
@@ -531,12 +537,13 @@ impl ProducerFence {
         match self.0 {}
         #[cfg(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "android",
             target_os = "windows"
         ))]
         match &self.0 {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             FenceInner::Metal(m) => Some(m.value),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             FenceInner::SyncFile(_) => None,
@@ -551,6 +558,7 @@ impl ProducerFence {
     pub fn try_is_signaled(&self) -> Option<bool> {
         #[cfg(not(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "android",
             target_os = "windows"
@@ -558,12 +566,13 @@ impl ProducerFence {
         match self.0 {}
         #[cfg(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "android",
             target_os = "windows"
         ))]
         match &self.0 {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             FenceInner::Metal(m) => Some(m.is_signaled()),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             FenceInner::SyncFile(s) => s.poll_ready().ok(),
@@ -572,7 +581,7 @@ impl ProducerFence {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub(crate) fn into_metal(self) -> MetalFence {
         match self.0 {
             FenceInner::Metal(m) => m,

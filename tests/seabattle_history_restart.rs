@@ -3,11 +3,11 @@
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use neuromita::{
-    api::{CharacterApi, ChatApi},
+    api::{CharacterApi, ChatApi, GameApi},
     app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
     character::CharacterId,
     games::{
-        GameApi, GamePolicy,
+        GamePolicy,
         seabattle::{Coordinate, Orientation},
     },
     generation::{

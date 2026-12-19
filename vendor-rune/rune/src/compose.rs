@@ -6,15 +6,22 @@
 //! Rune re-exports `wgpu` at [`crate::wgpu`] so compositors can name the exact `wgpu` version and
 //! features Rune built with without adding a separate `wgpu` dependency.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
-
 use crate::render::{EffectBackdropHook, Instance, Kind, Renderer};
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, RuntimeCore};
 pub use crate::runtime::{PaintBuffers, ScaledPaint};
 
+mod cpu;
+mod effect;
+mod gpu_handle;
 mod paint;
-pub(crate) use paint::draw_default_ui;
+pub use crate::render::cpu_boot::{
+    CpuBackdrop, CpuEffectHook, CpuEffectSite, CpuEffectTarget, CpuPixelFormat,
+};
+pub use cpu::{CpuFrame, CpuPaintFrame};
+pub use effect::{
+    EffectCompositor, EffectPainter, EffectRegistry, PaintFrame, StatelessCompositor,
+};
+pub(crate) use paint::{draw_default_ui, precheck_pose_arm_stream};
 
 /// Draws a frame in place of Rune's default.
 ///
@@ -58,7 +65,7 @@ pub trait Compositor<S: 'static>: 'static {
     /// [`crate::App::gpu_experimental_features`] or [`crate::set_gpu_experimental_features`] with
     /// `unsafe { wgpu::ExperimentalFeatures::enabled() }`; always check `f.device.features()`, and
     /// raise feature-gated limits with [`crate::App::gpu_limits`].
-    fn features(&self) -> wgpu::Features { wgpu::Features::empty() }
+    fn features(&self) -> rune_gpu::Features { rune_gpu::Features::empty() }
 
     /// Draws the frame into `f.target`. Runs after `Runtime::frame` built the instances, in the
     /// window and headless alike. Nothing has been recorded yet; `El::pixels` images are uploaded.
@@ -68,6 +75,17 @@ pub trait Compositor<S: 'static>: 'static {
     /// this: wgpu compares them by id, and every Rune GPU has its own instance, whose first device
     /// has the same id as the last one's (hex#982).
     fn render(&mut self, f: &mut Frame<'_, S>);
+
+    /// Whether this compositor can render frames on the CPU via [`Compositor::render_cpu`].
+    ///
+    /// Defaults to `false` so GPU-only compositors keep reporting `NeedsGpu::Effect` under
+    /// CPU-first startup and headless runs.
+    fn supports_cpu(&self) -> bool { false }
+
+    /// Draws the frame on the CPU when [`Compositor::supports_cpu`] returns `true`.
+    fn render_cpu(&mut self, f: &mut CpuFrame<'_, S>) {
+        f.draw_ui().ok();
+    }
 
     /// Whether the next native app wake needs offscreen work. Rune handles any waiting
     /// platform input first, before the wake's synthetic updates enter the runtime.
@@ -146,9 +164,66 @@ pub trait Compositor<S: 'static>: 'static {
         false
     }
     /// Printed after a headless run (e.g. GPU timings).
-    fn summary(&mut self, _device: &wgpu::Device) -> Option<String> {
+    fn summary(&mut self, _device: &rune_gpu::Device) -> Option<String> {
         None
     }
+    /// Internal dispatch hook table used by native window hosts so apps without a compositor
+    /// do not root the compositor render/offscreen bridge in `WindowApp`'s vtable.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    fn __rune_compositor_hooks(&self) -> &'static (dyn std::any::Any + Send + Sync) {
+        compositor_hooks_any::<S>()
+    }
+}
+
+/// Function-pointer bridge populated only when a concrete [`Compositor<S>`] is coerced to
+/// `dyn Compositor<S>`, keeping `crate::frame::compositor::render` and `offscreen_wake` out of
+/// `WindowApp`'s vtable in apps without a compositor.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct CompositorHooks<S: 'static> {
+    pub(crate) render: fn(&mut dyn Compositor<S>, &mut crate::app::shared_runtime::HostRuntime<S>, crate::frame::compositor::CompositorArgs<'_>) -> bool,
+    pub(crate) render_cpu: fn(&mut dyn Compositor<S>, &mut crate::app::shared_runtime::HostRuntime<S>, crate::frame::compositor::CpuCompositorArgs<'_>) -> crate::frame::compositor::CpuCompositorOutcome,
+    pub(crate) offscreen_wake: fn(&mut dyn Compositor<S>, &mut crate::app::shared_runtime::HostRuntime<S>, Option<(&crate::render::Gpu, &mut Renderer)>) -> Option<OffscreenUpdate>,
+    pub(crate) offscreen_wake_finished: fn(&mut dyn Compositor<S>, &mut crate::app::shared_runtime::HostRuntime<S>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compositor_render_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::app::shared_runtime::HostRuntime<S>, args: crate::frame::compositor::CompositorArgs<'_>) -> bool {
+    rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compositor_render_cpu_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::app::shared_runtime::HostRuntime<S>, args: crate::frame::compositor::CpuCompositorArgs<'_>) -> crate::frame::compositor::CpuCompositorOutcome {
+    rt.with_runtime_mut(|rt| crate::frame::compositor::render_cpu(Some(comp), rt, args))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compositor_offscreen_wake_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::app::shared_runtime::HostRuntime<S>, gpu: Option<(&crate::render::Gpu, &mut Renderer)>) -> Option<OffscreenUpdate> {
+    rt.with_runtime_mut(|rt| comp.offscreen_wake(rt, gpu))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compositor_offscreen_wake_finished_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::app::shared_runtime::HostRuntime<S>) {
+    rt.with_runtime_mut(|rt| comp.offscreen_wake_finished(rt));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CompositorHooksStorage<S: 'static>(std::marker::PhantomData<fn() -> S>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: 'static> CompositorHooksStorage<S> {
+    const HOOKS: CompositorHooks<S> = CompositorHooks {
+        render: compositor_render_hook::<S>,
+        render_cpu: compositor_render_cpu_hook::<S>,
+        offscreen_wake: compositor_offscreen_wake_hook::<S>,
+        offscreen_wake_finished: compositor_offscreen_wake_finished_hook::<S>,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn compositor_hooks_any<S: 'static>() -> &'static (dyn std::any::Any + Send + Sync) {
+    &CompositorHooksStorage::<S>::HOOKS
 }
 
 /// The results of one completed native offscreen turn.
@@ -162,69 +237,28 @@ pub struct OffscreenUpdate {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-std::thread_local! {
-    static OFFSCREEN_DIALOGS_SUPPRESSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static OFFSCREEN_REFUSAL_KEYS_SUPPRESSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct OffscreenGuard(&'static std::thread::LocalKey<std::cell::Cell<usize>>);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl OffscreenGuard {
-    fn enter(key: &'static std::thread::LocalKey<std::cell::Cell<usize>>) -> Self {
-        key.with(|depth| depth.set(depth.get() + 1));
-        Self(key)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for OffscreenGuard {
-    fn drop(&mut self) {
-        self.0.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-}
+pub(crate) use rune_core::offscreen_latch::{OffscreenGuard, suppress_offscreen_refusal_keys};
+pub(crate) use rune_core::offscreen_latch::{
+    offscreen_dialogs_suppressed, offscreen_refusal_keys_suppressed,
+};
 
 /// Suppresses native dialogs, print sheets, and external link/path launches on the current thread
 /// while an offscreen automation turn runs. Re-entrant and panic-safe.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn suppress_offscreen_dialogs() -> OffscreenGuard {
-    OffscreenGuard::enter(&OFFSCREEN_DIALOGS_SUPPRESSED)
+    crate::ensure_el_hooks();
+    rune_core::offscreen_latch::suppress_offscreen_dialogs()
 }
-
-/// Whether the current thread is inside an offscreen turn that must not activate native UI.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn offscreen_dialogs_suppressed() -> bool {
-    OFFSCREEN_DIALOGS_SUPPRESSED.with(|depth| depth.get() > 0)
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) const fn offscreen_dialogs_suppressed() -> bool { false }
-
-/// Drops synthetic `Tx::send_key` requests latched while running an offscreen refusal callback
-/// (including any nested `Tx::element_at` or `App::on_panic` hook). Re-entrant and panic-safe.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn suppress_offscreen_refusal_keys() -> OffscreenGuard {
-    OffscreenGuard::enter(&OFFSCREEN_REFUSAL_KEYS_SUPPRESSED)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn offscreen_refusal_keys_suppressed() -> bool {
-    OFFSCREEN_REFUSAL_KEYS_SUPPRESSED.with(|depth| depth.get() > 0)
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) const fn offscreen_refusal_keys_suppressed() -> bool { false }
 
 /// One frame handed to a compositor.
 pub struct Frame<'a, S: 'static> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub encoder: &'a mut wgpu::CommandEncoder,
+    pub device: &'a rune_gpu::Device,
+    pub queue: &'a rune_gpu::Queue,
+    pub encoder: &'a mut rune_gpu::CommandEncoder,
     /// The window surface or the offscreen target. Its texture can be larger than `size` on
     /// Windows drag-resize frames when `Compositor::draws_own` is `false` (see `draws_own`).
-    pub target: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
+    pub target: &'a rune_gpu::TextureView,
+    pub format: rune_gpu::TextureFormat,
     /// Target size in device pixels.
     pub size: (u32, u32),
     /// Real seconds since the previous frame (0 on the first).
@@ -239,126 +273,19 @@ pub struct Frame<'a, S: 'static> {
     pub ui: &'a mut Renderer,
 }
 
+pub use gpu_handle::GpuHandle;
+pub(crate) use gpu_handle::Lease;
 pub use rune_render::DeviceKey;
-
-/// What a [`GpuHandle`] lends: a Rune GPU's device and queue. The GPU holds the only strong
-/// reference, so no handle keeps a device alive after Rune lets it go.
-pub(crate) struct Lease {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    /// D3D12 removes a device before wgpu hears of it, as `Gpu::is_lost` knows.
-    removal: rune_gpu::health::Removal,
-}
-
-impl Lease {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Arc<Lease> {
-        Arc::new(Lease { device: device.clone(), queue: queue.clone(), removal: rune_gpu::health::Removal::watch(device) })
-    }
-}
-
-/// Rune's device and queue for work off the frame: worker threads upload buffers and atlases and
-/// build pipelines ahead of the compositor that draws with them. `Clone`, and `Send + Sync` off
-/// the web; take one from [`Frame::gpu_handle`] whenever [`Frame::device_key`] changes, or, on
-/// macOS, before the first frame from [`prewarm_gpu_with`](crate::prewarm_gpu_with).
-///
-/// - **Borrow, don't keep.** [`GpuHandle::with`] lends the device and queue for one closure. Keep
-///   what it makes (buffers, textures, pipelines), not clones of the device or queue.
-/// - **Loss.** [`GpuHandle::is_lost`] turns true, and `with` returns `None`, once the device is
-///   lost (a driver reset, a failed Metal command buffer, `Device::destroy`) or Rune has let it go
-///   (replaced after a loss, its window closed, `GpuLossPolicy::Terminal`). Drop what you made on
-///   it then, as [`Compositor::release_gpu`] drops the compositor's: everything made on a device
-///   keeps it alive, and on D3D12 a removed device blocks its replacement until it's gone. The
-///   compositor's next frame has a new key and a new handle to build on.
-/// - **Matching frames.** What a handle made draws in frames whose `device_key` is its
-///   [`GpuHandle::key`].
-/// - **Pipelines.** Build them on a worker too, while Rune draws the first frames. Pass a
-///   `wgpu::PipelineCache` when `device.features()` has `PIPELINE_CACHE` (Rune's native Metal
-///   device does; wgpu's Metal backend doesn't): save its `get_data` and pass it back on the next
-///   launch, and pipelines it holds are made without compiling. Stale data (another GPU, OS or
-///   Rune build) just compiles again.
-/// - **Ordering.** `Queue::write_buffer` and `write_texture` calls land ahead of the queue's next
-///   submission, so a resource handed to the compositor after `with` returns has its bytes in the
-///   frame that draws it. Command buffers a worker submits run in submission order with Rune's
-///   frames; wait for them off the frame with `Queue::on_submitted_work_done` and `Device::poll`.
-///
-/// ```no_run
-/// # use rune::compose::{Compositor, DeviceKey, Frame, GpuHandle};
-/// # use rune::wgpu;
-/// # use std::sync::mpsc::Sender;
-/// struct Pages { key: Option<DeviceKey>, worker: Sender<GpuHandle> }
-///
-/// impl Compositor<()> for Pages {
-///     fn render(&mut self, f: &mut Frame<'_, ()>) {
-///         if self.key != Some(f.device_key()) && let Some(gpu) = f.gpu_handle() {
-///             self.key = Some(gpu.key());
-///             self.worker.send(gpu).ok(); // the worker builds on this device from now on
-///         }
-///         f.draw_ui();
-///     }
-/// }
-///
-/// // On the worker thread:
-/// fn upload(gpu: &GpuHandle, bytes: &[u8]) -> Option<wgpu::Buffer> {
-///     gpu.with(|device, queue| {
-///         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-///             label: Some("scene"), size: bytes.len() as u64,
-///             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-///         });
-///         queue.write_buffer(&buffer, 0, bytes);
-///         buffer
-///     })
-/// }
-/// ```
-#[derive(Clone)]
-pub struct GpuHandle {
-    lease: Weak<Lease>,
-    lost: Arc<AtomicBool>,
-    key: DeviceKey,
-}
-
-impl GpuHandle {
-    pub(crate) fn new(lease: Weak<Lease>, lost: Arc<AtomicBool>, key: DeviceKey) -> GpuHandle {
-        GpuHandle { lease, lost, key }
-    }
-
-    /// The [`Frame::device_key`] of the frames this device draws.
-    pub fn key(&self) -> DeviceKey {
-        self.key
-    }
-
-    /// Whether the device was lost or Rune let it go: drop what was made on it.
-    pub fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::Acquire) || self.lease.upgrade().is_none_or(|lease| lease.removal.removed())
-    }
-
-    /// Runs `f` with the device and queue, or returns `None` once [`GpuHandle::is_lost`]. The
-    /// device stays alive while `f` runs, even if Rune lets it go meanwhile, so keep `f` short.
-    pub fn with<R>(&self, f: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> R) -> Option<R> {
-        if self.lost.load(Ordering::Acquire) { return None }
-        let lease = self.lease.upgrade().filter(|lease| !lease.removal.removed())?;
-        Some(f(&lease.device, &lease.queue))
-    }
-}
-
-impl std::fmt::Debug for GpuHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GpuHandle").field("key", &self.key).field("lost", &self.is_lost()).finish()
-    }
-}
 
 impl<S: 'static> Frame<'_, S> {
     /// Key of the window rendering this frame ([`Runtime::window_key`], [`Cx::window_key`](crate::Cx::window_key), [`Tx::window_key`](crate::Tx::window_key)).
     pub fn window_key(&self) -> Option<&str> { self.rt.window_key() }
     /// The device `device` is, as a key that changes whenever the frame moves to another one.
-    pub fn device_key(&self) -> DeviceKey {
-        self.ui.device_key()
-    }
+    #[inline] pub fn device_key(&self) -> DeviceKey { self.ui.device_key() }
 
     /// A handle to this frame's device and queue for worker threads ([`GpuHandle`]), when the
     /// renderer belongs to a Rune host; `None` for a standalone [`Renderer::new`].
-    pub fn gpu_handle(&self) -> Option<GpuHandle> {
-        self.ui.gpu_handle()
-    }
+    #[inline] pub fn gpu_handle(&self) -> Option<GpuHandle> { self.ui.gpu_handle() }
 
     /// The `wgpu::Instance` that created this frame's device, when the renderer belongs to a Rune
     /// host.
@@ -409,9 +336,7 @@ impl<S: 'static> Frame<'_, S> {
     ///     }
     /// }
     /// ```
-    pub fn instance(&self) -> Option<&wgpu::Instance> {
-        self.ui.gpu_instance()
-    }
+    #[inline] pub fn instance(&self) -> Option<&rune_gpu::Instance> { self.ui.gpu_instance() }
 
     /// The `wgpu::Adapter` that created this frame's device, when the renderer belongs to a Rune
     /// host.
@@ -433,9 +358,7 @@ impl<S: 'static> Frame<'_, S> {
     /// f.adapter().map(wgpu::Adapter::get_info)
     /// # }
     /// ```
-    pub fn adapter(&self) -> Option<&wgpu::Adapter> {
-        self.ui.gpu_adapter()
-    }
+    #[inline] pub fn adapter(&self) -> Option<&rune_gpu::Adapter> { self.ui.gpu_adapter() }
 
     /// Re-installs Rune's device-lost and uncaptured-error callbacks on `self.device`.
     ///
@@ -466,11 +389,9 @@ impl<S: 'static> Frame<'_, S> {
     /// }
     /// # }
     /// ```
-    pub fn restore_device_callbacks(&self) {
-        self.ui.restore_device_callbacks(self.device);
-    }
+    #[inline] pub fn restore_device_callbacks(&self) { self.ui.restore_device_callbacks(self.device); }
     /// Active per-device Vulkan `wgpu::PipelineCache` (call [`Self::note_pipeline_compiled`] after builds).
-    pub fn pipeline_cache(&self) -> Option<wgpu::PipelineCache> { crate::render::wgpu_pipeline_cache(self.device) }
+    pub fn pipeline_cache(&self) -> Option<rune_gpu::PipelineCache> { crate::render::wgpu_pipeline_cache(self.device) }
     /// Marks `self.device`'s persistent `wgpu::PipelineCache` dirty for async save after present.
     pub fn note_pipeline_compiled(&self) { crate::render::note_pipeline_compiled(self.device); }
 
@@ -478,22 +399,16 @@ impl<S: 'static> Frame<'_, S> {
     /// premultiplied colours, in `ui` passes and in layers, are sRGB-encoded. False: linear
     /// premultiplied values, encoded by the `*Srgb` target on write. Build effect pipelines and
     /// encode their output to match (`FxRenderer::set_srgb_blend` in rune-fx).
-    pub fn srgb_blend(&self) -> bool {
-        self.ui.srgb_blend()
-    }
+    #[inline] pub fn srgb_blend(&self) -> bool { self.ui.srgb_blend() }
 
     /// Packed explicit scroll-fade stops for this frame (`FxRenderer::set_fade_stops` in rune-fx
     /// or `clip_alpha_stops` in `CLIP_WGSL`).
-    pub fn fade_stops(&self) -> [f32; 2] {
-        self.rt.fade_stops()
-    }
+    #[inline] pub fn fade_stops(&self) -> [f32; 2] { self.rt.fade_stops() }
 
     /// `queue.write_buffer` without its per-call staging buffer: `data` goes through Rune's
     /// reused staging memory and lands in `buffer` at `offset` ahead of the commands recorded
     /// into `encoder` after this call. `offset` and `data.len()` are multiples of 4.
-    pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
-        self.ui.write_buffer(self.device, self.queue, self.encoder, buffer, offset, data);
-    }
+    #[inline] pub fn write_buffer(&mut self, buffer: &rune_gpu::Buffer, offset: u64, data: &[u8]) { self.ui.write_buffer(self.device, self.queue, self.encoder, buffer, offset, data); }
 
     /// Iterates every `El::effect` slot in this frame's laid-out instances, in painter order.
     ///
@@ -566,10 +481,10 @@ impl<S: 'static> Frame<'_, S> {
     ///     }
     /// }
     /// ```
+    #[cfg(feature = "media")]
+    #[inline]
     pub fn surface_texture(&mut self, surface: &crate::NativeSurface) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
-        let imported = self.ui.surface_texture(self.device, self.queue, surface)?;
-        if let Some(s) = &imported { let _ = s.encode_wait(self.encoder); }
-        Ok(imported)
+        frame_surface_texture(self.ui, self.device, self.queue, self.encoder, surface)
     }
 
     /// Every effect slot of this frame paints what it painted in the last: with
@@ -579,9 +494,7 @@ impl<S: 'static> Frame<'_, S> {
     /// was and is: its instance changed). Frames with a backdrop slot (`El::effect_backdrop`)
     /// still draw whole, but may present only the dirty rectangles when every backdrop slot lies
     /// inside one. Without `partial_frames` it does nothing.
-    pub fn effects_unchanged(&mut self) {
-        self.ui.effects_unchanged();
-    }
+    #[inline] pub fn effects_unchanged(&mut self) { self.ui.effects_unchanged(); }
 
     /// Schedules one follow-up frame without keeping [`Compositor::animating`] true.
     ///
@@ -593,9 +506,7 @@ impl<S: 'static> Frame<'_, S> {
     /// For work finishing later on a background thread, keep [`Compositor::animating`] false
     /// and wake the window once with [`Waker`](crate::Waker) or
     /// [`AppHandle::wake`](crate::AppHandle::wake).
-    pub fn request_redraw(&mut self) {
-        self.rt.core_mut().frame.request_compositor_redraw();
-    }
+    #[inline] pub fn request_redraw(&mut self) { self.rt.core_mut().frame.request_compositor_redraw(); }
 
     /// Repaints the window's live UI into an isolated [`ScaledPaint`] at `scale` device pixels per
     /// view point (with grayscale text smoothing for off-window / 3D-plane textures) without
@@ -604,15 +515,19 @@ impl<S: 'static> Frame<'_, S> {
     /// Pass the result to [`Self::draw_scaled_range_with`],
     /// [`Renderer::prepare_scaled`], or [`Renderer::prepare_lists`] to draw complete painter
     /// scopes into an app-owned texture.
-    pub fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String> {
-        self.rt.paint_at_scale(scale)
-    }
+    #[inline] pub fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String> { self.rt.paint_at_scale(scale) }
+
+    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the window's live
+    /// UI into an isolated, origin-translated [`ScaledPaint`] at `scale` device pixels per view
+    /// point without modifying the live frame.
+    ///
+    /// Capture limits apply only to `rect`'s scaled pixel size while preserving ancestor clips,
+    /// siblings, and overlays and culling elements outside `rect`.
+    #[inline] pub fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String> { self.rt.paint_rect_at_scale(rect, scale) }
 
     /// Repaints the mounted element subtree named `key` into an isolated, origin-translated
     /// [`ScaledPaint`] at `scale` device pixels per view point without modifying the live frame.
-    pub fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String> {
-        self.rt.paint_subtree_at_scale(key, scale)
-    }
+    #[inline] pub fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String> { self.rt.paint_subtree_at_scale(key, scale) }
 
     /// Repaints the window's UI at `scale` device pixels per view point and encodes it directly
     /// into `view` on this frame's `encoder` with grayscale text blending (`lcd_frame = false`),
@@ -620,18 +535,17 @@ impl<S: 'static> Frame<'_, S> {
     ///
     /// The window's own `env.scale`, live instances, and subsequent draws (such as
     /// [`Self::draw_ui`]) on the same `encoder` remain unaffected.
-    pub fn draw_ui_at_scale(
-        &mut self,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: wgpu::LoadOp<wgpu::Color>,
-        scale: f32,
-    ) -> Result<(u32, u32), String> {
-        let scaled = self.rt.paint_at_scale(scale)?;
-        let size = scaled.size;
-        let range = scaled.instance_range();
-        self.draw_scaled_range_with(&scaled, view, format, load, range, &mut |_, _| {});
-        Ok(size)
+    #[inline]
+    pub fn draw_ui_at_scale(&mut self, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, scale: f32) -> Result<(u32, u32), String> {
+        draw_ui_scaled_core(self.scaled_draw_ctx(), None, view, format, load, scale)
+    }
+
+    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the window's UI at
+    /// `scale` device pixels per view point and encodes it directly into `view` on this frame's
+    /// `encoder`, returning the painted `(width, height)` in device pixels.
+    #[inline]
+    pub fn draw_ui_rect_at_scale(&mut self, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, rect: [f32; 4], scale: f32) -> Result<(u32, u32), String> {
+        draw_ui_scaled_core(self.scaled_draw_ctx(), Some(rect), view, format, load, scale)
     }
 
     /// Draws `range` of a [`ScaledPaint`] into an app-owned `view` on this frame's `encoder` with
@@ -640,34 +554,46 @@ impl<S: 'static> Frame<'_, S> {
     /// Restores the renderer's per-frame settings (and re-prepares the window's native surfaces if
     /// any were present) so [`Self::draw_ui`] or other window-scale passes on the same `encoder`
     /// stay unaffected.
-    pub fn draw_scaled_range_with(
-        &mut self,
-        scaled: &ScaledPaint,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: wgpu::LoadOp<wgpu::Color>,
-        range: std::ops::Range<u32>,
-        hook: &mut EffectBackdropHook<'_>,
-    ) {
-        let paint = self.rt.paint_buffers_mut();
-        let had_live_surfaces = !paint.surfaces.is_empty();
-        self.ui.draw_scaled_target_range_with(
-            self.device,
-            self.queue,
-            self.encoder,
-            paint.images,
-            paint.atlas,
-            scaled,
-            view,
-            format,
-            load,
-            range,
-            hook,
-        );
-        if had_live_surfaces || !scaled.surfaces.is_empty() {
-            self.ui.prepare_surfaces(self.device, self.queue, paint.surfaces, self.size);
-        }
+    #[inline]
+    pub fn draw_scaled_range_with(&mut self, scaled: &ScaledPaint, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
+        draw_scaled_range_core(self.scaled_draw_ctx(), scaled, view, format, load, range, hook);
     }
+
+    #[inline(always)]
+    fn scaled_draw_ctx(&mut self) -> ScaledDrawCtx<'_> {
+        ScaledDrawCtx { core: self.rt.core_mut(), ui: self.ui, device: self.device, queue: self.queue, encoder: self.encoder, size: self.size }
+    }
+}
+
+struct ScaledDrawCtx<'a> { core: &'a mut RuntimeCore, ui: &'a mut Renderer, device: &'a rune_gpu::Device, queue: &'a rune_gpu::Queue, encoder: &'a mut rune_gpu::CommandEncoder, size: (u32, u32) }
+
+#[cfg(feature = "media")]
+#[inline(never)]
+fn frame_surface_texture(ui: &mut Renderer, device: &rune_gpu::Device, queue: &rune_gpu::Queue, encoder: &mut rune_gpu::CommandEncoder, surface: &crate::NativeSurface) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
+    let imported = ui.surface_texture(device, queue, surface)?;
+    if let Some(s) = &imported { let _ = s.encode_wait(encoder); }
+    Ok(imported)
+}
+
+#[inline(never)]
+fn draw_ui_scaled_core(ctx: ScaledDrawCtx<'_>, rect: Option<[f32; 4]>, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, scale: f32) -> Result<(u32, u32), String> {
+    let scaled = match rect { Some(r) => ctx.core.paint_rect_at_scale(r, scale)?, None => ctx.core.paint_at_scale(scale)? };
+    let (size, range) = (scaled.size, scaled.instance_range());
+    draw_scaled_range_core(ctx, &scaled, view, format, load, range, &mut |_, _| {});
+    Ok(size)
+}
+
+#[inline(never)]
+fn draw_scaled_range_core(ctx: ScaledDrawCtx<'_>, scaled: &ScaledPaint, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
+    ctx.core.frame.clear_default_ui_prepared();
+    let paint = ctx.core.paint_buffers_mut();
+    #[cfg(feature = "media")]
+    let had_live_surfaces = !paint.surfaces.is_empty();
+    #[cfg(not(feature = "media"))]
+    let _ = ctx.size;
+    ctx.ui.draw_scaled_target_range_with(ctx.device, ctx.queue, ctx.encoder, paint.images, paint.atlas, scaled, view, format, load, range, hook);
+    #[cfg(feature = "media")]
+    if had_live_surfaces || !scaled.surfaces.is_empty() { ctx.ui.prepare_surfaces(ctx.device, ctx.queue, paint.surfaces, ctx.size); }
 }
 
 /// One `El::effect` slot present in a frame's laid-out instances ([`Frame::effect_slots`],
@@ -708,20 +634,32 @@ impl<S: 'static> Frame<'_, S> {
 pub use rune_render::EffectSlot;
 pub(crate) use rune_render::effect_slots_in;
 
-impl<S: 'static> Runtime<S> {
-    pub fn effect_slots(&self) -> impl Iterator<Item = EffectSlot<'_>> {
-        effect_slots_in(&self.instances)
-    }
-
-    pub fn effect_slot(&self, mark: u32) -> Option<EffectSlot<'_>> {
-        self.effect_slots().find(|slot| slot.mark == mark)
-    }
+#[inline(never)]
+pub(crate) fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<EffectSlot<'_>> {
+    effect_slots_in(instances).find(|slot| slot.mark == mark)
 }
 
 pub fn is_glyph(i: &Instance) -> bool {
     i.kind() == Some(Kind::Glyph)
 }
 
+impl<S: 'static> Frame<'_, S> {
+    /// Current Extended Dynamic Range (EDR) headroom of the display hosting this window, for
+    /// tone-mapping wide-color content inside [`Compositor::render`](crate::Compositor::render).
+    ///
+    /// Matches [`Runtime::edr_headroom`](crate::Runtime::edr_headroom) and defaults to
+    /// [`EdrHeadroom::SDR`](crate::EdrHeadroom::SDR) (`1.0`) when unavailable or in headless runs
+    /// until overridden with [`Runtime::set_edr_headroom`](crate::Runtime::set_edr_headroom).
+    #[inline(always)]
+    pub fn edr_headroom(&self) -> crate::EdrHeadroom {
+        self.rt.edr_headroom()
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "compose_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "cpu-boot", not(target_arch = "wasm32")))]
+#[path = "compose/cpu_tests.rs"]
+mod cpu_tests;

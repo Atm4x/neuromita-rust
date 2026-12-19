@@ -4,166 +4,100 @@
 //! `<clipPath>` definitions and `clip-path="url(#...)"` on groups and shapes). What
 //! `defs`, `clipPath`, `mask` and the like hold doesn't paint directly.
 
-pub(crate) mod aaa;
+pub(crate) use rune_svg::aaa;
 pub(crate) mod anim;
-mod area;
+pub(crate) mod area;
 mod clip;
 pub(crate) mod color;
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
+#[path = "icon/color_canvas/web.rs"]
+mod color_canvas;
+#[cfg(all(test, feature = "svg"))]
+#[path = "icon/color_canvas_tests.rs"]
+mod color_canvas_tests;
 mod convex;
 mod dash;
 pub(crate) mod dynamic;
 pub(crate) mod stroke_scale;
+// Compiled alongside the live module so CI typechecks every stub signature ahead of gating `icon/`
+// behind `#[cfg(feature = "icons")]`; `clippy::duplicate_mod` covers `stub` mounting the shared
+// `stroke_scale.rs` leaf via `#[path]`.
+#[cfg(feature = "text-full")]
+#[allow(dead_code, unused_imports, clippy::duplicate_mod)]
+mod stub;
 mod view_box;
 
 pub use dynamic::{
     DynamicIconCache, DynamicIconError, DynamicIconId, DynamicIconLimits, IconCacheKey,
     IconSource, OwnedIcon,
 };
-pub use rune_image::{
-    SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
+pub use rune_text_types::icon::{
+    Facing, Icon, SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg,
+    sanitize_svg, set_icon_swap, set_icon_swap_size, swap_id, swap_state, swapped_size,
 };
+pub(crate) use rune_text_types::icon::swapped;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use zeno::{Cap, Fill, Join, Point, Transform};
+use rune_svg::{Cap, Fill, Join, Point, Transform};
 
 use super::{Atlas, Rasterized};
 
-/// An SVG icon body as found in `@opencode/ui`'s catalog, drawn in its element's colour.
-///
-/// For square `0 0 view view` fragments, set `view` and pass the inner elements in `body`. For a
-/// non-square or non-zero-origin viewBox, wrap `body` in a root `<svg viewBox="min-x min-y w h">`
-/// (or use [`Icon::svg`]): Rune fits and centres it inside the icon's square box following SVG's
-/// default `preserveAspectRatio="xMidYMid meet"`. A body that names its own colours (`fill="#…"`,
-/// gradients), such as a file-type badge, draws in them instead, as full SVG (`use`, clips,
-/// gradients).
-#[derive(Debug)]
-pub struct Icon {
-    pub name: &'static str,
-    pub view: f32,
-    pub body: &'static str,
-}
-
-impl Icon {
-    /// An SVG icon whose `body` is a root `<svg viewBox="...">...</svg>` (square, non-square, or
-    /// with a non-zero origin). Equivalent to `Icon { name, view: 0.0, body }`.
-    pub const fn svg(name: &'static str, body: &'static str) -> Self {
-        Self { name, view: 0.0, body }
-    }
-
-    /// The resolved `[min_x, min_y, width, height]` viewBox used to map this icon into its square
-    /// box: parsed from a root `<svg viewBox="...">` in `body` when present, otherwise
-    /// `[0.0, 0.0, self.view, self.view]`. Returns `None` if the viewBox is missing, malformed,
-    /// non-positive, or exceeds the viewBox dimension cap.
-    pub fn view_box(&self) -> Option<[f32; 4]> {
-        view_box::resolve(self.body, self.view)
-    }
-
-    /// Validates an untrusted restricted icon SVG through [`admit_icon_svg`] and returns an
-    /// owned, refcounted [`OwnedIcon`] backed by `Arc<str>` (zero `Box::leak`).
-    pub fn from_restricted_svg(
-        name: impl Into<std::sync::Arc<str>>,
-        raw_svg: &str,
-    ) -> Result<OwnedIcon, SvgDiagnostic> {
-        OwnedIcon::from_restricted_svg(name, raw_svg)
-    }
-
-    /// Like [`Self::from_restricted_svg`], enforcing caller-supplied [`SvgLimits`].
-    pub fn from_restricted_svg_with_limits(
-        name: impl Into<std::sync::Arc<str>>,
-        raw_svg: &str,
-        limits: &SvgLimits,
-    ) -> Result<OwnedIcon, SvgDiagnostic> {
-        OwnedIcon::from_restricted_svg_with_limits(name, raw_svg, limits)
-    }
-}
-
-/// What draws in place of each icon: an app's alternative icon set (`set_icon_swap`).
-type Swap = fn(&Icon) -> Option<&'static Icon>;
-
-static SWAP: std::sync::RwLock<Option<Swap>> = std::sync::RwLock::new(None);
-/// Fast-path flag: false when no swap is installed, avoiding `SWAP.read()` on every icon lookup.
-static SWAP_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// Draws each icon `swap` gives another for as that one, and every icon as itself with `None`:
-/// an alternative icon set an app's setting turns on, such as Desktop's New icons. Every window
-/// draws its next frame with it; an icon keeps its element's size unless [set_icon_swap_size]
-/// gives swapped ones another.
-pub fn set_icon_swap(swap: Option<Swap>) {
-    *SWAP.write().unwrap_or_else(std::sync::PoisonError::into_inner) = swap;
-    SWAP_ACTIVE.store(swap.is_some(), Ordering::Release);
-}
-
-/// The size a swapped icon's element takes for the size it's asked for (`set_icon_swap_size`).
-type SwapSize = fn(f32) -> f32;
-
-static SWAP_SIZE: std::sync::RwLock<Option<SwapSize>> = std::sync::RwLock::new(None);
-
-/// Sizes the elements of the icons the swap draws others for: `size` takes the points asked for
-/// and gives the element's, such as Desktop's New icons, drawn on a 16 pt grid, which stay 16 pt
-/// where the icons they replace shrink to 14. Elements made after the call take it, and views
-/// build again (every `memo` included) once it or the swap changes. Icons the swap leaves alone
-/// keep their size.
-pub fn set_icon_swap_size(size: Option<SwapSize>) {
-    *SWAP_SIZE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = size;
-}
-
-/// `icon`, or what the icon swap draws in its place.
-#[inline]
-pub(crate) fn swapped(icon: &'static Icon) -> &'static Icon {
-    if !SWAP_ACTIVE.load(Ordering::Acquire) {
-        return icon;
-    }
-    let swap = *SWAP.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    swap.and_then(|f| f(icon)).unwrap_or(icon)
-}
-
-/// The points an element for `icon` takes when asked for `size` (`set_icon_swap_size`).
-#[doc(hidden)]
-pub fn swapped_size(icon: &'static Icon, size: f32) -> f32 {
-    let Some(grow) = *SWAP_SIZE.read().unwrap_or_else(std::sync::PoisonError::into_inner) else { return size };
-    if std::ptr::eq(swapped(icon), icon) { size } else { grow(size) }
-}
-
-/// Which icon swap and swap size are on, for memos to build again when either changes.
-#[doc(hidden)]
-pub fn swap_state() -> (usize, usize) {
-    (swap_id(), SWAP_SIZE.read().unwrap_or_else(std::sync::PoisonError::into_inner).map_or(0, |f| f as usize))
-}
-
-/// Which icon swap is on, for a cached layer's paint state.
-#[doc(hidden)]
-pub fn swap_id() -> usize {
-    if !SWAP_ACTIVE.load(Ordering::Acquire) {
-        return 0;
-    }
-    SWAP.read().unwrap_or_else(std::sync::PoisonError::into_inner).map_or(0, |f| f as usize)
-}
-
 fn attr<'a>(el: &'a str, name: &str) -> Option<&'a str> {
-    let mut rest = el;
-    loop {
-        let i = rest.find(name)?;
-        let before = rest[..i].chars().last();
-        let after = &rest[i + name.len()..];
-        if before.is_some_and(|c| c.is_whitespace()) {
-            let trimmed = after.trim_start();
-            if let Some(after_eq) = trimmed.strip_prefix('=') {
-                let val = after_eq.trim_start();
-                if let Some(v) = val.strip_prefix('"') {
-                    return Some(&v[..v.find('"')?]);
-                }
-                if let Some(v) = val.strip_prefix('\'') {
-                    return Some(&v[..v.find('\'')?]);
-                }
-            }
-        }
-        rest = &rest[i + name.len()..];
+    let bytes = el.as_bytes();
+    let mut i = usize::from(bytes.first() == Some(&b'<'));
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'>' | b'/') {
+        i += 1;
     }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || (bytes[i] == b'/' && bytes.get(i + 1).is_none_or(|&b| b == b'>')) {
+            return None;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/' | b'"' | b'\'')
+        {
+            i += 1;
+        }
+        let key = &el[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            if matches!(bytes.get(i), Some(b'"' | b'\'')) {
+                i = view_box::skip_quoted(bytes, i)?;
+            } else if name_start == i {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if !matches!(bytes.get(i), Some(b'"' | b'\'')) {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'>' | b'/') {
+                i += 1;
+            }
+            continue;
+        }
+        let val_start = i + 1;
+        let after_q = view_box::skip_quoted(bytes, i)?;
+        if !key.is_empty() && key == name {
+            return Some(&el[val_start..after_q - 1]);
+        }
+        i = after_q;
+    }
+    None
 }
 
 fn num(el: &str, name: &str) -> f32 {
-    attr(el, name).and_then(|v| v.trim_end_matches("px").parse().ok()).unwrap_or(0.0)
+    attr(el, name)
+        .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
 }
 
 /// SVG path data for one icon element, in viewBox units.
@@ -233,14 +167,14 @@ fn element_shape(el: &str) -> Option<area::Shape<'static>> {
     }
 }
 
-/// Which way an icon's drawing faces.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Facing {
-    /// As drawn.
-    Upright,
-    /// Mirrored left to right: a directional icon in a right-to-left element (`El::mirror_in_rtl`).
-    Mirrored,
+/// Releases all of this thread's icon stroking, dashing, mask, and convex scratch buffers on idle
+/// rest.
+///
+/// Wraps `area::shrink_idle_scratch` at the `icon` module root so callers outside `icon/` (such as
+/// `layout/cache/maintenance.rs`) do not reach into the `icon::area` rasterizer submodule directly.
+#[inline]
+pub(crate) fn shrink_idle_scratch() {
+    area::shrink_idle_scratch();
 }
 
 /// `icon` drawn `size` device pixels across (its viewBox's scale) on a `px` × `px` canvas,
@@ -294,6 +228,44 @@ pub fn icon_coverage(icon: &Icon, px: u32) -> Vec<u8> {
 pub fn icon_coverage_source(icon: &IconSource, px: u32) -> Vec<u8> {
     let (data, _) = icon.resolved();
     icon_coverage_at(data, px, px as f32, Point::new(0.0, 0.0), 1.0)
+}
+
+/// Monochrome coverage at `px` × `px` device pixels for a runtime-owned [`OwnedIcon`],
+/// matching [`icon_coverage`].
+pub fn icon_coverage_owned(icon: &OwnedIcon, px: u32) -> Vec<u8> {
+    icon_coverage_data(dynamic::IconData::from_owned(icon), px, 1.0)
+}
+
+/// [`icon_coverage_owned`] with every stroked element's `stroke-width` multiplied by
+/// `stroke_scale` (sanitized and quantized identically to `El::icon_stroke_scale`).
+pub fn icon_coverage_owned_scaled(icon: &OwnedIcon, px: u32, stroke_scale: f32) -> Vec<u8> {
+    let (_, scale) = stroke_scale::quantize(stroke_scale);
+    icon_coverage_data(dynamic::IconData::from_owned(icon), px, scale)
+}
+
+/// `rune-svg`-free coverage extension trait kept unconditionally when `icon/` is gated behind
+/// `#[cfg(feature = "icons")]` (mirrored 1:1 in `icon/stub.rs`).
+mod coverage_trait {
+    /// Extension methods for rasterizing monochrome coverage directly from an `OwnedIcon`.
+    pub trait OwnedIconCoverage {
+        /// Monochrome coverage at `px` × `px` device pixels, matching `icon_coverage`.
+        fn coverage(&self, px: u32) -> Vec<u8>;
+        /// Monochrome coverage at `px` × `px` device pixels with `stroke_scale`, matching
+        /// `icon_coverage_scaled`.
+        fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8>;
+    }
+}
+
+pub use coverage_trait::OwnedIconCoverage;
+
+impl OwnedIconCoverage for OwnedIcon {
+    fn coverage(&self, px: u32) -> Vec<u8> {
+        icon_coverage_owned(self, px)
+    }
+
+    fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8> {
+        icon_coverage_owned_scaled(self, px, stroke_scale)
+    }
 }
 
 pub(crate) fn icon_coverage_data(icon: dynamic::IconData<'_>, px: u32, stroke_scale: f32) -> Vec<u8> {
@@ -357,25 +329,25 @@ fn paint_shape_clipped(
     if alpha <= 0.0 || !ctm_is_safe(ctm) {
         return;
     }
-    match area::op(shape, ctm, pen) {
+    let dirty = match area::op(shape, ctm, pen) {
         area::Op::Hairline(width) => {
             let placed = Transform { x: ctm.x + origin.x, y: ctm.y + origin.y, ..ctm };
-            convex::hairline(&area::elements(shape), placed, width, [origin.x, origin.y], px, buf);
+            area::render_hairline(shape, placed, width, [origin.x, origin.y], px, buf)
         }
-        area::Op::Path => area::render_aaa(shape, pen, fill, ctm, origin, px, buf),
-        area::Op::ConvexStroke => {
-            let placed = Transform { x: ctm.x + origin.x, y: ctm.y + origin.y, ..ctm };
-            match pen.and_then(|p| convex::stroke(&area::elements(shape), placed, p.width, p.join, p.miter_limit)) {
-                Some(mesh) => convex::fill_triangles(&mesh, [origin.x, origin.y], px, buf),
-                None => area::render_aaa(shape, pen, fill, ctm, origin, px, buf),
-            }
-        }
+        area::Op::Path => area::render_aaa_dirty(shape, pen, fill, ctm, origin, px, buf),
+        area::Op::ConvexStroke => match pen {
+            Some(p) => area::render_convex_stroke(shape, p, fill, ctm, origin, px, buf),
+            None => area::render_aaa_dirty(shape, pen, fill, ctm, origin, px, buf),
+        },
         op => op.render(px, buf),
-    }
+    };
+    let Some(rect) = dirty else {
+        return;
+    };
     if let Some(mask) = clip_mask {
-        clip::mul_mask(buf, mask);
+        clip::mul_mask_rect(buf, mask, px as usize, rect);
     }
-    union(into, buf, alpha);
+    union_rect(into, buf, px as usize, rect, alpha);
 }
 
 /// An isolated group layer for group `opacity` and/or `clip-path`.
@@ -506,7 +478,10 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
             paint_shape_clipped(&shape, ctm, origin, px, None, rule, whole * opacity(get("fill-opacity")), direct_clip, &mut buf, target);
         }
         if stroke {
-            let raw_w = get("stroke-width").and_then(|v| v.trim_end_matches("px").parse().ok()).unwrap_or(1.0f32);
+            let raw_w = get("stroke-width")
+                .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(1.0f32);
             let non_scaling = attr(el, "vector-effect").is_some_and(|v| v.trim() == "non-scaling-stroke");
             let w = if non_scaling { raw_w } else { raw_w * stroke_scale };
             if w.is_finite() && w > 0.0 {
@@ -520,7 +495,10 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
                     Some("bevel") => Join::Bevel,
                     _ => Join::Miter,
                 };
-                let miter_limit = get("stroke-miterlimit").and_then(|v| v.parse().ok()).unwrap_or(4.0);
+                let miter_limit = get("stroke-miterlimit")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(4.0);
                 let dash_array = attr(el, "stroke-dasharray")
                     .and_then(|v| dash::parse_dash_array(v, vb_diag, false))
                     .or_else(|| {
@@ -571,6 +549,23 @@ pub(super) fn union(acc: &mut [u8], top: &[u8], alpha: f32) {
     }
 }
 
+/// Coverage `top` at `alpha` over `acc` over the half-open rectangle `[x0, y0, x1, y1]`
+/// within a row-major buffer of width `stride`, skipping transparent source pixels.
+pub(super) fn union_rect(acc: &mut [u8], top: &[u8], stride: usize, rect: [u32; 4], alpha: f32) {
+    let [x0, y0, x1, y1] = rect.map(|v| v as usize);
+    for y in y0..y1 {
+        let start = y * stride + x0;
+        let end = y * stride + x1;
+        for (a, &b) in acc[start..end].iter_mut().zip(&top[start..end]) {
+            if b == 0 {
+                continue;
+            }
+            let (fa, fb) = (*a as u32, (b as f32 * alpha).round() as u32);
+            *a = (fa + fb - fa * fb / 255).min(255) as u8;
+        }
+    }
+}
+
 /// An opacity attribute (`0.5` or `50%`), clamped; 1 when absent or unreadable.
 fn opacity(v: Option<&str>) -> f32 {
     let Some(v) = v.map(str::trim) else { return 1.0 };
@@ -578,7 +573,7 @@ fn opacity(v: Option<&str>) -> f32 {
         Some(p) => p.trim().parse::<f32>().map(|p| p / 100.0),
         None => v.parse::<f32>(),
     };
-    n.map_or(1.0, |n| n.clamp(0.0, 1.0))
+    n.ok().filter(|n| n.is_finite()).map_or(1.0, |n| n.clamp(0.0, 1.0))
 }
 
 /// An SVG `transform` list as one transform from the element's units to its parent's: the
@@ -611,8 +606,7 @@ fn transform(list: &str) -> Transform {
     m
 }
 
-/// `a`, then `b`. zeno's `Transform::then` mixes up its off-diagonal terms (a skew under a
-/// translate moves the wrong way), so compose here as `Transform::transform_point` reads them.
+/// Composes `a`, then `b` (`p -> b(a(p))`), matching `Transform::transform_point`.
 pub(super) fn then(a: Transform, b: Transform) -> Transform {
     Transform::new(
         a.xx * b.xx + a.xy * b.yx,
@@ -626,22 +620,23 @@ pub(super) fn then(a: Transform, b: Transform) -> Transform {
 
 /// The numbers in a transform's arguments or a `points` list, which commas, spaces or a sign
 /// separate.
+///
+/// Each number is a contiguous slice of `s` (separators never join one), so it parses in place
+/// without an owned scratch `String`.
 fn numbers(s: &str) -> Vec<f32> {
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut start = 0;
     let mut prev = ' ';
-    for c in s.chars() {
+    for (i, c) in s.char_indices() {
+        let sep = c == ',' || c.is_whitespace();
         let starts = (c == '-' || c == '+') && !matches!(prev, 'e' | 'E');
-        if c == ',' || c.is_whitespace() || (starts && !cur.is_empty()) {
-            out.extend(cur.parse::<f32>().ok());
-            cur.clear();
-        }
-        if !(c == ',' || c.is_whitespace()) {
-            cur.push(c);
+        if sep || (starts && start < i) {
+            out.extend(s[start..i].parse::<f32>().ok().filter(|v| v.is_finite()));
+            start = if sep { i + c.len_utf8() } else { i };
         }
         prev = c;
     }
-    out.extend(cur.parse::<f32>().ok());
+    out.extend(s[start..].parse::<f32>().ok().filter(|v| v.is_finite()));
     out
 }
 

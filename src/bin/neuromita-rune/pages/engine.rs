@@ -1,8 +1,8 @@
-//! Native AI Engine settings. Card geometry follows the connected Slint reference.
+//! Native AI Engine settings. Shared card geometry and typed status projections.
 use super::super::{
-    engine_state::Maintenance,
+    engine_state::{EngineRead, EngineIntent, Maintenance},
     settings_kit as sk,
-    state::{Connection, Page, State},
+    state::State,
     strings as tr,
     theme::*,
 };
@@ -55,22 +55,15 @@ fn chip(text: impl Into<String>, kind: &str) -> El {
         .center()
         .child(label(text, 11.0, 650.0, fg))
 }
-fn hardware(s: &State) -> El {
-    let ui = &s.engine_ui;
-    let refresh = s.engine_live() && !ui.refreshing && ui.hardware.is_some();
+fn hardware(s: &State, ui: &EngineRead<'_>) -> El {
+    let refresh = ui.live && !ui.refreshing && ui.hardware.is_some();
     let mut details = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(7.0)
         .child(title(s.t(tr::engine_hardware())))
         .child(subtitle(s.t(tr::engine_hardware_detail())));
-    if ui.refreshing
-        || (ui.hardware.is_none()
-            && matches!(
-                s.connection,
-                Connection::Connecting | Connection::Connected(_)
-            ))
-    {
+    if ui.detecting {
         details = details.child(
             row()
                 .gap(7.0)
@@ -79,8 +72,8 @@ fn hardware(s: &State) -> El {
                 .child(subtitle(s.t(tr::engine_detecting()))),
         );
     }
-    if let Some(snapshot) = &ui.hardware {
-        if !s.preview && !s.engine_live() {
+    if let Some(snapshot) = ui.hardware {
+        if ui.stale {
             details = details.child(sk::hint(s.t(tr::engine_stale())));
         }
         if snapshot.devices.is_empty() {
@@ -114,25 +107,22 @@ fn hardware(s: &State) -> El {
         for error in &snapshot.errors {
             details = details.child(label(error, 12.0, 400.0, SETTINGS_WARNING).wrap());
         }
-    } else if !matches!(
-        s.connection,
-        Connection::Connecting | Connection::Connected(_)
-    ) {
+    } else if !ui.detecting {
         details = details.child(subtitle(s.t(tr::engine_hardware_unavailable())));
     }
-    if let Some(error) = &ui.hardware_error {
+    if let Some(error) = ui.hardware_error {
         details = details.child(label(error, 12.0, 400.0, DANGER).wrap());
     }
+    let binding = ui.binding;
     let button = sk::button_enabled(
         "engine-refresh",
         String::new(),
         Some('\u{f2f1}'),
         false,
-        refresh,
-    )
+        refresh, |visual| visual
     .label(s.t(tr::engine_refresh()))
-    .size(32.0, 32.0)
-    .on_press(|s: &mut State| s.engine_refresh());
+    .size(32.0, 32.0))
+    .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::Refresh)).build();
     card(
         "engine-hardware",
         '\u{f108}',
@@ -145,28 +135,19 @@ fn hardware(s: &State) -> El {
     )
     .min_h(116.0)
 }
-fn components(s: &State) -> El {
+fn components(s: &State, ui: &EngineRead<'_>) -> El {
+    let binding = ui.binding;
     let mut body = col()
         .gap(8.0)
         .child(title(s.t(tr::engine_components())))
         .child(subtitle(s.t(tr::engine_components_detail())));
-    if s.hub.loaded {
-        let mut available = std::collections::BTreeMap::new();
-        for p in &s.hub.packages {
-            for b in &p.backends {
-                if b.available {
-                    available
-                        .entry(b.title())
-                        .and_modify(|ready| *ready |= b.missing.is_none())
-                        .or_insert(b.missing.is_none());
-                }
-            }
-        }
+    if ui.catalog.loaded {
+        let available = &ui.catalog.backends;
         if available.is_empty() {
             body = body.child(sk::hint(s.t(tr::engine_backend_none())));
         } else {
             let mut badges = row().w_full().gap(6.0).flex_wrap().items_center();
-            for (name, ready) in available {
+            for (&name, &ready) in available {
                 badges = badges.child(chip(
                     if ready {
                         name.to_owned()
@@ -180,7 +161,7 @@ fn components(s: &State) -> El {
                 .child(sk::hint(s.t(tr::engine_backends())))
                 .child(badges);
         }
-        if s.hub.discovery_errors > 0 {
+        if ui.catalog.discovery_error {
             body = body.child(label(
                 s.t(tr::engine_worker_failed()),
                 12.0,
@@ -188,10 +169,10 @@ fn components(s: &State) -> El {
                 SETTINGS_WARNING,
             ));
         }
-    } else if s.engine_live() {
+    } else if ui.live {
         body = body.child(sk::hint(s.t(tr::engine_catalog_wait())));
     }
-    if let Some(error) = &s.hub.error {
+    if let Some(error) = ui.catalog.error.as_deref() {
         body = body.child(label(error, 12.0, 400.0, SETTINGS_WARNING).wrap());
     }
     card(
@@ -203,21 +184,16 @@ fn components(s: &State) -> El {
                     "engine-open-hub",
                     s.t(tr::engine_open_hub()),
                     Some('\u{f35d}'),
-                    true,
-                )
-                .h(38.0)
-                .on_press(|s: &mut State| s.navigate(Page::AiHub)),
+                    true, |visual| visual
+                .h(38.0))
+                .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::OpenHub)).build(),
             ),
         ),
     )
     .min_h(128.0)
 }
-fn service(s: &State, name: &str, id: AiService) -> El {
-    let status = s
-        .engine_ui
-        .runtime_observed
-        .then(|| s.runtime_status.services.get(&id))
-        .flatten();
+fn service(s: &State, ui: &EngineRead<'_>, name: &str, id: AiService) -> El {
+    let status = ui.runtime.and_then(|runtime| runtime.services.get(&id));
     let phase = status.map(|v| v.phase);
     let (text, kind) = match phase {
         Some(RuntimePhase::Stopped) => (tr::settings_stopped(), ""),
@@ -243,21 +219,14 @@ fn service(s: &State, name: &str, id: AiService) -> El {
     if let Some(model) = status.and_then(|status| status.active_model.as_ref()) {
         result = result.child(subtitle(model.plugin_id.clone()));
     }
-    let pending = status.and_then(|status| status.pending_model.as_ref());
-    let error = status.and_then(|status| status.last_error.as_ref());
-    let feedback = match (pending, error) {
-        (Some(model), Some(error)) => Some((format!("{model} • {error}"), SETTINGS_WARNING)),
-        (_, Some(error)) => Some((error.clone(), SETTINGS_WARNING)),
-        (Some(model), _) => Some((model.clone(), MUTED)),
-        _ => None,
-    };
-    result.child(sk::operation_feedback(&format!("engine-service-{name}-feedback"), feedback))
+    result.children(crate::desktop::components::worker_diagnostics::lines(
+        s, &format!("engine-service-{name}-feedback"),
+        crate::desktop::features::engine::WorkerDiagnostics::project(status),
+    ))
 }
-fn processes(s: &State) -> El {
-    let status = if s.engine_ui.runtime_observed {
-        let n = s
-            .runtime_status
-            .services
+fn processes(s: &State, ui: &EngineRead<'_>) -> El {
+    let status = if let Some(runtime) = ui.runtime {
+        let n = runtime.services
             .values()
             .filter(|v| v.phase == RuntimePhase::ModelReady)
             .count();
@@ -267,7 +236,7 @@ fn processes(s: &State) -> El {
         )
     } else {
         chip(
-            s.t(if s.engine_live() {
+            s.t(if ui.live {
                 tr::engine_runtime_wait()
             } else {
                 tr::engine_unavailable()
@@ -311,9 +280,8 @@ fn processes(s: &State) -> El {
                         s.t(tr::engine_unavailable()),
                         None,
                         false,
-                        false,
-                    )
-                    .w(128.0),
+                        false, |visual| visual
+                    .w(128.0)).build(),
                 ),
         )
         .child(subtitle(s.t(tr::engine_native_detail())))
@@ -326,12 +294,12 @@ fn processes(s: &State) -> El {
                     ("RVC", AiService::VoiceConversion),
                 ]
                 .into_iter()
-                .map(|(name, id)| col().grow(1.0).min_w(140.0).child(service(s, name, id))),
+                .map(|(name, id)| col().grow(1.0).min_w(140.0).child(service(s, ui, name, id))),
             ),
         );
     card("engine-processes", '\u{f0e8}', body).min_h(178.0)
 }
-fn knowledge(s: &State) -> El {
+fn knowledge(s: &State, ui: &EngineRead<'_>) -> El {
     card(
         "engine-knowledge",
         '\u{f0c3}',
@@ -339,17 +307,18 @@ fn knowledge(s: &State) -> El {
             .gap(8.0)
             .child(title(s.t(tr::engine_knowledge_workers())))
             .child(subtitle(s.t(tr::engine_knowledge_detail())))
-            .child(service(s, "Embedding", AiService::Embedding))
-            .child(service(s, "Reranker", AiService::Reranker)),
+            .child(service(s, ui, "Embedding", AiService::Embedding))
+            .child(service(s, ui, "Reranker", AiService::Reranker)),
     )
 }
-fn maintenance(s: &State) -> El {
+fn maintenance(s: &State, ui: &EngineRead<'_>) -> El {
+    let binding = ui.binding;
     let clean = s.t(i18n(
         "settings.ai-engine.cleanup-runtime",
         "Очистить неиспользуемые зависимости",
     ));
     let mut body=col().w_full().gap(10.0).child(subtitle(s.t(tr::engine_cleanup_detail()))).child(sk::hint(s.t(tr::engine_cleanup_scope())));
-    match &s.engine_ui.maintenance {
+    match ui.maintenance {
         Maintenance::Confirm => {
             body = body
                 .child(sk::ink(s.t(tr::engine_cleanup_review())).wrap())
@@ -362,14 +331,13 @@ fn maintenance(s: &State) -> El {
                                 s.t(tr::hub_confirm()),
                                 None,
                                 false,
-                                s.engine_can_clean(),
-                            )
-                            .fill(c("#DB4348"))
-                            .on_press(|s: &mut State| s.engine_cleanup()),
+                                ui.can_clean, |visual| visual
+                            .fill(c("#DB4348")))
+                            .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::Confirm)).build(),
                         )
                         .child(
-                            sk::button("engine-clean-cancel", s.t(tr::hub_cancel()), None, false)
-                                .on_press(|s: &mut State| s.engine_ui.close_confirmation()),
+                            sk::button("engine-clean-cancel", s.t(tr::hub_cancel()), None, false, std::convert::identity)
+                                .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::Cancel)).build(),
                         ),
                 );
         }
@@ -380,18 +348,17 @@ fn maintenance(s: &State) -> El {
                     clean,
                     Some('\u{f1f8}'),
                     false,
-                    s.engine_can_clean(),
-                )
+                    ui.can_clean, |visual| visual
                 .w_full()
-                .fill(c(if s.engine_can_clean() {
+                .fill(c(if ui.can_clean {
                     "#DB4348"
                 } else {
                     SETTINGS_BUTTON
-                }))
-                .on_press(|s: &mut State| s.engine_review_cleanup()),
+                })))
+                .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::Review)).build(),
             );
             let status = match other {
-                Maintenance::Running => Some((s.t(tr::engine_cleanup_running()), MUTED)),
+                Maintenance::Running(_) => Some((s.t(tr::engine_cleanup_running()), MUTED)),
                 Maintenance::Finished(Ok(0)) => Some((s.t(tr::engine_cleanup_empty()), SUCCESS)),
                 Maintenance::Finished(Ok(n)) => Some((s.t(tr::engine_cleanup_done().arg("count", n.to_string())), SUCCESS)),
                 Maintenance::Finished(Err(error)) => Some((error.clone(), DANGER)),
@@ -401,7 +368,7 @@ fn maintenance(s: &State) -> El {
         }
     }
     body = body.child(sk::operation_feedback("engine-cleanup-blocked-feedback",
-        s.hub.busy().then(|| (s.t(tr::engine_cleanup_blocked()), MUTED))));
+        ui.catalog.busy.then(|| (s.t(tr::engine_cleanup_blocked()), MUTED))));
     sk::collapsible(
         s,
         "engine-maintenance",
@@ -413,6 +380,7 @@ fn maintenance(s: &State) -> El {
     )
 }
 pub(super) fn view(s: &State) -> El {
+    let ui = s.engine_read();
     col()
         .key("engine-workspace")
         .w_full()
@@ -420,9 +388,9 @@ pub(super) fn view(s: &State) -> El {
         .gap(14.0)
         .pl(2.0)
         .pr(10.0)
-        .child(hardware(s))
-        .child(components(s))
-        .child(processes(s))
-        .child(knowledge(s))
-        .child(maintenance(s))
+        .child(hardware(s, &ui))
+        .child(components(s, &ui))
+        .child(processes(s, &ui))
+        .child(knowledge(s, &ui))
+        .child(maintenance(s, &ui))
 }

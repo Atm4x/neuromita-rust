@@ -7,41 +7,12 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
-use uuid::Uuid;
 
-pub use crate::character::state::{CharacterBehavior, CharacterStateDelta, CharacterWorkingState};
+pub use crate::character_state::{CharacterBehavior, CharacterStateDelta, CharacterWorkingState};
 use crate::identity::{ActorId, CharacterId, EventId};
 use crate::memory::MemoryChange;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct SessionId(pub Uuid);
-
-impl SessionId {
-    pub fn new() -> Self {
-        Self(Uuid::new_v4())
-    }
-}
-
-impl Default for SessionId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct BranchId(pub Uuid);
-
-impl BranchId {
-    pub fn new() -> Self {
-        Self(Uuid::new_v4())
-    }
-}
-
-impl Default for BranchId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub use crate::identity::{SessionId, BranchId};
 
 /// Mutable-state key of one character instance inside a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -188,7 +159,7 @@ pub enum AppliedEffect {
     CharacterMemoryChanged(MemoryChange),
     /// Sanitized public match fact committed together with the reply.
     GameAdvanced(crate::games::GameFact),
-    ReminderChanged(crate::reminders::ReminderChange),
+    ReminderChanged(crate::reminder_contract::ReminderChange),
     ReminderToolResult(String),
 }
 

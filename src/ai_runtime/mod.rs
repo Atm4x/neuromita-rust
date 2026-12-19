@@ -3,6 +3,7 @@
 pub mod install_operation;
 pub mod installation_owner;
 pub mod live_speech;
+pub mod legacy_models;
 pub mod model_identity;
 pub mod native_approval;
 pub mod native_controller;
@@ -37,18 +38,7 @@ pub mod voice_set;
 mod voice_set_archive;
 pub mod voice_set_distribution;
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AiService {
-    Tts,
-    Asr,
-    Embedding,
-    Reranker,
-    Beats,
-    VoiceConversion,
-}
+pub use crate::ai_contract::AiService;
 
 pub(crate) fn valid_segment(name: &str) -> bool {
     !name.is_empty()

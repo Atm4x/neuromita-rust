@@ -10,16 +10,22 @@ static CACHED: OnceLock<Vec<String>> = OnceLock::new();
 #[cfg(target_os = "windows")]
 static LANG_SETTING_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// Serializes unit tests that mutate the process-wide Android language store.
+#[cfg(test)]
+pub(crate) static ANDROID_LANGUAGES_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The OS's preferred user languages as normalized BCP 47 tags (RFC 5646), most preferred first
 /// (for example `["en-US", "de-AT"]`), with empty and duplicate entries dropped.
 ///
 /// Queries the platform directly: `HKCU\Control Panel\International\User Profile\Languages`
 /// (falling back to `GetUserPreferredUILanguages`) on Windows, `NSLocale.preferredLanguages` on
-/// macOS and iOS, `navigator.languages` (falling back to `navigator.language`) on web, and POSIX
-/// `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere. Safe to call before any window or
-/// [`Cx`](crate::Cx) exists and from background threads; because each call reads the current OS
-/// list directly, it stays consistent across live locale updates (such as Windows
-/// `WM_SETTINGCHANGE` `"Intl"` or browser `languagechange`).
+/// macOS and iOS, per-app `LocaleManager.getApplicationLocales()` (API 33+) merged ahead of
+/// `Configuration.locales` (`LocaleList`) on Android, `navigator.languages` (falling back to
+/// `navigator.language`) on web, and POSIX `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere.
+/// Safe to call before any window or [`Cx`](crate::Cx) exists and from background threads; because
+/// each call reads the current OS list directly, it stays consistent across live locale updates
+/// (such as Windows `WM_SETTINGCHANGE` `"Intl"`, Android configuration changes, or browser
+/// `languagechange`).
 ///
 /// Inside a view, prefer [`Cx::system_languages`](crate::Cx::system_languages) or
 /// [`Cx::locale`](crate::Cx::locale), which avoid per-frame OS queries, honor
@@ -34,6 +40,7 @@ static LANG_SETTING_GEN: AtomicU64 = AtomicU64::new(0);
 /// }
 /// ```
 pub fn system_languages() -> Vec<String> {
+    crate::ensure_el_hooks();
     platform()
 }
 
@@ -87,7 +94,7 @@ pub(crate) use rune_core::languages::posix_languages;
 /// when queried during app startup), matching `text_scale.rs`'s registry-first pattern.
 #[cfg(target_os = "windows")]
 fn windows_profile_languages() -> Option<Vec<String>> {
-    let key = windows_registry::CURRENT_USER
+    let key = rune_core::win_reg::CURRENT_USER
         .open(r"Control Panel\International\User Profile")
         .ok()?;
     let langs = normalize(key.get_multi_string("Languages").ok()?);
@@ -131,16 +138,21 @@ fn platform() -> Vec<String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(unsafe_code)]
 fn platform() -> Vec<String> {
-    use objc2::rc::autoreleasepool;
-    use objc2_foundation::NSLocale;
+    use rune_objc::foundation::NSLocale;
+    use rune_objc::{NSString, autoreleasepool};
 
-    autoreleasepool(|_| {
-        let langs = NSLocale::preferredLanguages();
+    autoreleasepool(|| {
+        let langs = NSLocale::preferred_languages();
         let mut out = Vec::new();
         for i in 0..langs.count() {
-            let tag = langs.objectAtIndex(i).to_string();
-            push_tag(&mut out, &tag);
+            if let Some(item) = langs.object_at_index(i) {
+                // SAFETY: `NSLocale.preferredLanguages` is `NSArray<NSString *>`, so every entry
+                // is a valid non-null `NSString *` kept alive by `item`.
+                let tag = unsafe { NSString::read_ptr(item.as_ptr()) };
+                push_tag(&mut out, &tag);
+            }
         }
         out
     })
@@ -149,7 +161,7 @@ fn platform() -> Vec<String> {
 #[cfg(target_arch = "wasm32")]
 fn platform() -> Vec<String> {
     let mut out = Vec::new();
-    for value in crate::platform::web::platform::preferred_languages().iter() {
+    for value in crate::platform::target_hooks::web_preferred_languages().iter() {
         if let Some(tag) = value.as_string() {
             push_tag(&mut out, &tag);
         }
@@ -157,7 +169,64 @@ fn platform() -> Vec<String> {
     out
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
+/// Parses a comma-separated BCP 47 tag list (as returned by Android's
+/// `LocaleList.toLanguageTags()`) into normalized, deduplicated tags in preference order.
+#[cfg(test)]
+pub(crate) fn parse_bcp47_tag_list(tags: &str) -> Vec<String> {
+    rune_core::languages::parse_bcp47_tag_list(tags)
+}
+
+/// Merges comma-separated Android per-app (`LocaleManager.getApplicationLocales()`) and system
+/// (`Configuration.locales`) BCP 47 tag lists with per-app locales ordered first and duplicates
+/// removed.
+#[cfg(test)]
+pub(crate) fn merge_bcp47_tag_lists(app_tags: &str, system_tags: &str) -> Vec<String> {
+    rune_core::languages::merge_bcp47_tag_lists(app_tags, system_tags)
+}
+
+/// Stores the ordered BCP 47 language tags forwarded from Android (API 33+ per-app
+/// `LocaleManager.getApplicationLocales()` merged ahead of `Configuration.locales`) in the
+/// shared `rune-core` store so `rune::system_languages()` and `rune_i18n::system_languages()`
+/// read the exact same live list.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn set_android_languages_from_tags(tags: &str) -> Vec<String> {
+    rune_core::languages::set_android_languages_from_tags(tags)
+}
+
+/// Snapshot of the latest Android locale list pushed from `RuneView`, or `None` before the first
+/// JNI sync.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn android_languages() -> Option<Vec<String>> {
+    rune_core::languages::android_languages()
+}
+
+/// Clears the shared Android locale store back to `None` (for tests).
+#[cfg(test)]
+pub(crate) fn clear_android_languages() {
+    rune_core::languages::clear_android_languages();
+}
+
+/// Resolves Android's preferred language list from the shared `rune-core` store, falling back to
+/// `fallback` only before the first Android JNI sync.
+#[cfg(any(test, target_os = "android"))]
+fn android_platform_languages(fallback: impl FnOnce() -> Vec<String>) -> Vec<String> {
+    android_languages().unwrap_or_else(fallback)
+}
+
+#[cfg(target_os = "android")]
+fn platform() -> Vec<String> {
+    android_platform_languages(|| {
+        posix_languages(|name| std::env::var_os(name).and_then(|value| value.into_string().ok()))
+    })
+}
+
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    target_arch = "wasm32",
+)))]
 fn platform() -> Vec<String> {
     posix_languages(|name| std::env::var_os(name).and_then(|value| value.into_string().ok()))
 }

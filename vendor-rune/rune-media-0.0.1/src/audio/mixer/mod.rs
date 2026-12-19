@@ -2,21 +2,19 @@
 //! sample-boundary solo/mute/gain/pan automation, pre-allocated mixing buffers, and direct
 //! [`AudioOutput`](super::AudioOutput) pull-mode integration.
 
-mod track;
+mod output;
 #[cfg(test)]
 mod tests;
+mod track;
 
-pub use track::TrackConfig;
-pub use track::TrackHandle;
-pub use track::TrackId;
-pub use track::TrackRole;
+pub use output::AudioMixerOutput;
+pub use track::{TrackConfig, TrackHandle, TrackId, TrackRole};
 
+use super::MAX_CHANNELS;
 use super::scrub::{PcmWindowSource, ScrubError, sanitize_sample, validate_pcm_format};
-use super::{AudioOutput, AudioOutputError, AudioOutputSpec, MAX_CHANNELS};
-use crate::lock::{lock, try_lock};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use track::{AtomicTrackControls, MAX_LINEAR_GAIN, TrackSlot, stereo_pan_gains};
 
 /// Default pre-allocated per-track read block size in frames.
@@ -233,6 +231,9 @@ pub struct MultiTrackMixer {
     channels: usize,
     next_track_id: u64,
     tracks: Vec<TrackSlot>,
+    /// Per-track linear gain-ramp state kept aligned with `tracks` so sub-span splitting never
+    /// changes ramp trajectories.
+    track_ramps: Vec<GainRamp>,
     /// Bounded, time-sorted scheduled events.
     events: Vec<MixerEvent>,
     /// Pre-allocated scratch buffer sized for `max_block_frames * MAX_CHANNELS` samples.
@@ -272,7 +273,8 @@ impl MultiTrackMixer {
             channels: usize::from(config.channels),
             next_track_id: 1,
             tracks: Vec::new(),
-            events: Vec::with_capacity(config.max_events),
+            track_ramps: Vec::new(),
+            events: Vec::with_capacity(config.max_events.min(DEFAULT_MAX_EVENTS)),
             track_scratch: vec![0.0; scratch_len].into_boxed_slice(),
             master_gain_bits: Arc::new(AtomicU32::new(config.master_gain.to_bits())),
             master_muted: Arc::new(AtomicBool::new(false)),
@@ -361,6 +363,7 @@ impl MultiTrackMixer {
         let slot = TrackSlot::new(id, config.role, source, controls);
         let handle = slot.handle();
         self.tracks.push(slot);
+        self.track_ramps.push(GainRamp::default());
         Ok(handle)
     }
 
@@ -370,6 +373,7 @@ impl MultiTrackMixer {
             return Err(MixerError::TrackNotFound(id));
         };
         self.tracks.remove(pos);
+        self.track_ramps.remove(pos);
         self.events.retain(|e| e.track_id != id);
         Ok(())
     }
@@ -426,19 +430,22 @@ impl MultiTrackMixer {
         }
         out.fill(0.0);
 
-        let end_frame = start_frame.saturating_add(total_frames as u64);
-        let mut cursor = start_frame;
+        let mut cursor = u128::from(start_frame);
+        let end_frame = cursor + (total_frames as u128);
         let mut out_offset = 0usize;
 
         while cursor < end_frame {
-            self.apply_due_events(cursor);
+            if let Ok(event_frame) = u64::try_from(cursor) {
+                self.apply_due_events(event_frame);
+            }
 
             let remaining = (end_frame - cursor) as usize;
             let next_event_delta = self
                 .events
                 .first()
-                .filter(|ev| ev.sample_frame > cursor && ev.sample_frame < end_frame)
-                .map(|ev| (ev.sample_frame - cursor) as usize);
+                .map(|ev| u128::from(ev.sample_frame))
+                .filter(|&ev_frame| ev_frame > cursor && ev_frame < end_frame)
+                .map(|ev_frame| (ev_frame - cursor) as usize);
             let span = remaining
                 .min(self.config.max_block_frames)
                 .min(next_event_delta.unwrap_or(usize::MAX));
@@ -446,7 +453,7 @@ impl MultiTrackMixer {
             let sub_out = &mut out[out_offset * ch..(out_offset + span) * ch];
             self.mix_sub_span(cursor, span, sub_out)?;
 
-            cursor = cursor.saturating_add(span as u64);
+            cursor += span as u128;
             out_offset += span;
         }
 
@@ -475,7 +482,7 @@ impl MultiTrackMixer {
 
     fn mix_sub_span(
         &mut self,
-        cursor: u64,
+        cursor: u128,
         span: usize,
         sub_out: &mut [f32],
     ) -> Result<(), MixerError> {
@@ -484,24 +491,13 @@ impl MultiTrackMixer {
         let solo_mode = self.config.solo_mode;
         let ramp_frames = self.config.ramp_frames;
 
-        for track in &mut self.tracks {
+        for (track, ramp) in self.tracks.iter_mut().zip(&mut self.track_ramps) {
             let muted = track.controls.is_muted();
             let solo = track.controls.is_solo();
-            let audible = match solo_mode {
-                SoloMode::SoloInPlace => {
-                    if any_solo {
-                        solo && !muted
-                    } else {
-                        !muted
-                    }
-                }
-                SoloMode::SoloOverridesMute => {
-                    if any_solo {
-                        solo
-                    } else {
-                        !muted
-                    }
-                }
+            let audible = if any_solo {
+                solo && (solo_mode == SoloMode::SoloOverridesMute || !muted)
+            } else {
+                !muted
             };
             let target_gain = if audible { track.controls.gain() } else { 0.0 };
             let prev_gain = if track.gain_initialized {
@@ -509,30 +505,43 @@ impl MultiTrackMixer {
             } else {
                 track.gain_initialized = true;
                 track.smoothed_gain = target_gain;
+                ramp.reset(target_gain);
                 target_gain
             };
 
             if target_gain == 0.0 && (ramp_frames == 0 || prev_gain == 0.0) {
                 track.smoothed_gain = 0.0;
+                ramp.reset(0.0);
                 continue;
             }
+            ramp.set_target(prev_gain, target_gain, ramp_frames);
 
+            let Ok(cursor) = u64::try_from(cursor) else {
+                track.smoothed_gain = ramp.advance(prev_gain, target_gain, span);
+                continue;
+            };
             let track_start = track.controls.start_frame();
             let leading_silence = track_start.saturating_sub(cursor).min(span as u64) as usize;
             let active_frames = span - leading_silence;
             if active_frames == 0 {
-                track.smoothed_gain = advance_smoothed_gain(prev_gain, target_gain, span, ramp_frames);
+                track.smoothed_gain = ramp.advance(prev_gain, target_gain, span);
                 continue;
             }
 
-            let source_offset = cursor.saturating_add(leading_silence as u64) - track_start;
+            let Some(active_start) = cursor.checked_add(leading_silence as u64) else {
+                track.smoothed_gain = ramp.advance(prev_gain, target_gain, span);
+                continue;
+            };
+            let source_offset = active_start - track_start;
             let total_src = track.source.total_frames();
             if source_offset >= total_src {
-                track.smoothed_gain = advance_smoothed_gain(prev_gain, target_gain, span, ramp_frames);
+                track.smoothed_gain = ramp.advance(prev_gain, target_gain, span);
                 continue;
             }
 
-            let want = (total_src - source_offset).min(active_frames as u64) as usize;
+            let max_timeline_frames = (u128::from(u64::MAX) - u128::from(active_start) + 1)
+                .min(active_frames as u128) as u64;
+            let want = (total_src - source_offset).min(max_timeline_frames) as usize;
             let track_ch = usize::from(track.source.channels()).clamp(1, usize::from(MAX_CHANNELS));
             let scratch_samples = want * track_ch;
             let read = track
@@ -541,20 +550,11 @@ impl MultiTrackMixer {
                 .min(want);
 
             let (pan_l, pan_r) = stereo_pan_gains(track.controls.pan());
-            let gain_step = if ramp_frames > 0 && prev_gain != target_gain {
-                (target_gain - prev_gain) / (ramp_frames as f32)
-            } else {
-                0.0
-            };
-            let mut cur_gain = if ramp_frames == 0 {
-                target_gain
-            } else {
-                advance_smoothed_gain(prev_gain, target_gain, leading_silence, ramp_frames)
-            };
+            let mut cur_gain = ramp.advance(prev_gain, target_gain, leading_silence);
 
             for i in 0..read {
-                if ramp_frames > 0 && cur_gain != target_gain {
-                    cur_gain = step_towards(cur_gain, target_gain, gain_step);
+                if cur_gain != target_gain {
+                    cur_gain = ramp.step_one(cur_gain, target_gain);
                 }
                 let src_base = i * track_ch;
                 let dst_base = (leading_silence + i) * out_ch;
@@ -568,11 +568,7 @@ impl MultiTrackMixer {
             }
 
             let rem_after_read = active_frames.saturating_sub(read);
-            track.smoothed_gain = if ramp_frames == 0 {
-                target_gain
-            } else {
-                advance_smoothed_gain(cur_gain, target_gain, rem_after_read, ramp_frames)
-            };
+            track.smoothed_gain = ramp.advance(cur_gain, target_gain, rem_after_read);
         }
 
         Ok(())
@@ -591,10 +587,8 @@ impl MultiTrackMixer {
         let apply_gain = (master - 1.0).abs() > f32::EPSILON;
         match self.config.limiter {
             OutputLimiter::None => {
-                if apply_gain {
-                    for s in out.iter_mut() {
-                        *s = sanitize_sample(*s * master);
-                    }
+                for s in out.iter_mut() {
+                    *s = sanitize_sample(if apply_gain { *s * master } else { *s });
                 }
             }
             OutputLimiter::HardClip => {
@@ -624,17 +618,57 @@ fn step_towards(current: f32, target: f32, step: f32) -> f32 {
     }
 }
 
-#[inline]
-fn advance_smoothed_gain(current: f32, target: f32, frames: usize, ramp_frames: usize) -> f32 {
-    if ramp_frames == 0 || current == target {
-        return target;
+#[derive(Clone, Copy, Debug, Default)]
+struct GainRamp {
+    target: f32,
+    step: f32,
+    remaining: usize,
+}
+
+impl GainRamp {
+    #[inline]
+    fn reset(&mut self, gain: f32) {
+        self.target = gain;
+        self.step = 0.0;
+        self.remaining = 0;
     }
-    let step = (target - current) / (ramp_frames as f32);
-    let moved = current + step * (frames as f32);
-    if step > 0.0 {
-        moved.min(target)
-    } else {
-        moved.max(target)
+
+    #[inline]
+    fn set_target(&mut self, current: f32, target: f32, ramp_frames: usize) {
+        if ramp_frames == 0 || current == target {
+            self.reset(target);
+        } else if self.target != target || self.remaining == 0 {
+            self.target = target;
+            self.step = (target - current) / (ramp_frames as f32);
+            self.remaining = ramp_frames;
+        }
+    }
+
+    #[inline]
+    fn step_one(&mut self, current: f32, target: f32) -> f32 {
+        if self.remaining <= 1 || current == target {
+            self.reset(target);
+            target
+        } else {
+            self.remaining -= 1;
+            step_towards(current, target, self.step)
+        }
+    }
+
+    #[inline]
+    fn advance(&mut self, mut current: f32, target: f32, frames: usize) -> f32 {
+        if frames == 0 {
+            return if self.remaining == 0 { target } else { current };
+        }
+        if frames >= self.remaining || current == target {
+            self.reset(target);
+            return target;
+        }
+        for _ in 0..frames {
+            current = step_towards(current, target, self.step);
+        }
+        self.remaining -= frames;
+        current
     }
 }
 
@@ -643,144 +677,29 @@ fn accumulate_frame(src: &[f32], dst: &mut [f32], gain: f32, pan_l: f32, pan_r: 
     let src_ch = src.len();
     let dst_ch = dst.len();
     if dst_ch == 2 {
-        if src_ch == 1 {
-            let s = sanitize_sample(src[0]) * gain;
-            dst[0] += s * pan_l;
-            dst[1] += s * pan_r;
+        let l = sanitize_sample(src[0]) * gain;
+        let r = if src_ch == 1 {
+            l
         } else {
-            let l = sanitize_sample(src[0]) * gain;
-            let r = sanitize_sample(src[1]) * gain;
-            dst[0] += l * pan_l;
-            dst[1] += r * pan_r;
-        }
+            sanitize_sample(src[1]) * gain
+        };
+        dst[0] += l * pan_l;
+        dst[1] += r * pan_r;
         return;
     }
     if dst_ch == 1 {
-        let mut sum = 0.0f32;
-        for &sample in src {
-            sum += sanitize_sample(sample);
-        }
+        let sum = src
+            .iter()
+            .fold(0.0f32, |sum, &sample| sum + sanitize_sample(sample));
         dst[0] += (sum / (src_ch.max(1) as f32)) * gain;
         return;
     }
     if src_ch == 1 {
         let s = sanitize_sample(src[0]) * gain;
-        for out_s in dst.iter_mut() {
-            *out_s += s;
-        }
+        dst.iter_mut().for_each(|out_s| *out_s += s);
         return;
     }
-    let copy_ch = src_ch.min(dst_ch);
-    for c in 0..copy_ch {
-        dst[c] += sanitize_sample(src[c]) * gain;
-    }
-}
-
-/// Real-time [`AudioOutput`] driver backed by a [`MultiTrackMixer`] through
-/// [`AudioOutputSpec::on_render`].
-///
-/// Per-track [`TrackHandle`] controls remain completely lock-free on the UI thread while playback
-/// renders sample-exact audio on the audio worker. The real-time render callback acquires the mixer
-/// strictly via non-blocking `try_lock` and emits silence on brief contention rather than blocking.
-#[derive(Clone)]
-pub struct AudioMixerOutput {
-    mixer: Arc<Mutex<MultiTrackMixer>>,
-    base_frame: Arc<AtomicU64>,
-    output: AudioOutput,
-}
-
-impl fmt::Debug for AudioMixerOutput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AudioMixerOutput")
-            .field("position_frame", &self.position_frame())
-            .field("output", &self.output)
-            .finish()
-    }
-}
-
-impl AudioMixerOutput {
-    /// Opens a real OS audio stream (or silent fallback in headless mode) driven by `mixer`.
-    pub fn open(mixer: MultiTrackMixer, spec: AudioOutputSpec) -> Result<Self, AudioOutputError> {
-        Self::open_inner(mixer, spec, AudioOutput::open)
-    }
-
-    /// Opens a silent clock-paced virtual audio stream driven by `mixer` (works on all targets,
-    /// including `wasm32`).
-    pub fn open_silent(
-        mixer: MultiTrackMixer,
-        spec: AudioOutputSpec,
-    ) -> Result<Self, AudioOutputError> {
-        Self::open_inner(mixer, spec, AudioOutput::open_silent)
-    }
-
-    fn open_inner(
-        mixer: MultiTrackMixer,
-        spec: AudioOutputSpec,
-        open_fn: impl FnOnce(AudioOutputSpec) -> Result<AudioOutput, AudioOutputError>,
-    ) -> Result<Self, AudioOutputError> {
-        let shared_mixer = Arc::new(Mutex::new(mixer));
-        let base_frame = Arc::new(AtomicU64::new(0));
-        let cb_mixer = shared_mixer.clone();
-        let cb_base = base_frame.clone();
-
-        let configured = spec.on_render(move |dst, info| {
-            let timeline_frame = cb_base
-                .load(Ordering::Acquire)
-                .saturating_add(info.frame_index());
-            let frames = dst.len() / usize::from(info.channels()).max(1);
-            let Some(mut m) = try_lock(&cb_mixer) else {
-                dst.fill(0.0);
-                return frames;
-            };
-            match m.mix_block(timeline_frame, dst) {
-                Ok(mixed) => mixed,
-                Err(_) => {
-                    dst.fill(0.0);
-                    frames
-                }
-            }
-        });
-
-        let output = open_fn(configured)?;
-        Ok(Self {
-            mixer: shared_mixer,
-            base_frame,
-            output,
-        })
-    }
-
-    /// Starts or resumes playback without blocking.
-    pub fn play(&self) {
-        self.output.play();
-    }
-
-    /// Pauses playback without blocking.
-    pub fn pause(&self) {
-        self.output.pause();
-    }
-
-    /// Seeks the timeline playback anchor to `frame` and flushes buffered device audio.
-    pub fn seek_frame(&self, frame: u64) {
-        self.base_frame.store(frame, Ordering::Release);
-        self.output.flush();
-    }
-
-    /// Current heard timeline frame (`base_frame + heard_frames`).
-    #[must_use]
-    pub fn position_frame(&self) -> u64 {
-        self.base_frame
-            .load(Ordering::Acquire)
-            .saturating_add(self.output.position().heard_frames())
-    }
-
-    /// Schedules a sample-exact [`MixerEvent`] on the underlying mixer.
-    pub fn schedule_event(&self, event: MixerEvent) -> Result<(), MixerError> {
-        lock(&self.mixer).schedule_event(event)
-    }
-
-    /// Accesses the underlying [`AudioOutput`] handle.
-    #[must_use]
-    pub fn output(&self) -> &AudioOutput {
-        &self.output
+    for (out_s, &sample) in dst.iter_mut().zip(src) {
+        *out_s += sanitize_sample(sample) * gain;
     }
 }

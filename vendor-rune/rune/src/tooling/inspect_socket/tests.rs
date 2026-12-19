@@ -2,7 +2,7 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::protocol::{
     ClockMode, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, Method,
@@ -143,10 +143,10 @@ fn parse_tree_and_snap_validation() {
         panic!("expected snap");
     };
     match req.method {
-        Method::Snap { window, path, rect } => {
-            assert_eq!(window.as_deref(), Some("main"));
-            assert_eq!(path, PathBuf::from("/tmp/out.png"));
-            assert_eq!(rect, Some([10.0, 20.0, 300.0, 200.0]));
+        Method::Snap(m) => {
+            assert_eq!(m.window.as_deref(), Some("main"));
+            assert_eq!(m.path, PathBuf::from("/tmp/out.png"));
+            assert_eq!(m.rect, Some([10.0, 20.0, 300.0, 200.0]));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -176,12 +176,12 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected inline input");
     };
     match req.method {
-        Method::Input { window, events, await_frame, paced, timeout } => {
-            assert_eq!(window.as_deref(), Some("auth"));
-            assert_eq!(events.len(), 3, "tap expands to move + down + up");
-            assert!(await_frame);
-            assert!(!paced);
-            assert_eq!(timeout, Duration::from_secs_f64(DEFAULT_WAIT_TIMEOUT_S));
+        Method::Input(m) => {
+            assert_eq!(m.window.as_deref(), Some("auth"));
+            assert_eq!(m.events.len(), 3, "tap expands to move + down + up");
+            assert!(m.await_frame);
+            assert!(!m.paced);
+            assert_eq!(m.timeout, Duration::from_secs_f64(DEFAULT_WAIT_TIMEOUT_S));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -193,12 +193,12 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected wrapped input");
     };
     match req.method {
-        Method::Input { window, events, await_frame, paced, timeout } => {
-            assert_eq!(window, None);
-            assert_eq!(events.len(), 2);
-            assert!(!await_frame);
-            assert!(!paced);
-            assert_eq!(timeout, Duration::from_secs_f64(2.5));
+        Method::Input(m) => {
+            assert_eq!(m.window, None);
+            assert_eq!(m.events.len(), 2);
+            assert!(!m.await_frame);
+            assert!(!m.paced);
+            assert_eq!(m.timeout, Duration::from_secs_f64(2.5));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -210,7 +210,7 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected events array");
     };
     match req.method {
-        Method::Input { events, .. } => assert_eq!(events.len(), 2),
+        Method::Input(m) => assert_eq!(m.events.len(), 2),
         other => panic!("unexpected {other:?}"),
     }
 
@@ -251,13 +251,13 @@ fn parse_wait_and_clock_validation() {
         panic!("expected wait");
     };
     match req.method {
-        Method::Wait { window, condition, timeout } => {
-            assert_eq!(window, None);
-            assert_eq!(condition.key.as_deref(), Some("gallery"));
-            assert_eq!(condition.text.as_deref(), Some("Ready"));
-            assert!(condition.idle);
-            assert_eq!(condition.frame, Some(5));
-            assert_eq!(timeout, Duration::from_secs(3));
+        Method::Wait(m) => {
+            assert_eq!(m.window, None);
+            assert_eq!(m.condition.key.as_deref(), Some("gallery"));
+            assert_eq!(m.condition.text.as_deref(), Some("Ready"));
+            assert!(m.condition.idle);
+            assert_eq!(m.condition.frame, Some(5));
+            assert_eq!(m.timeout, Duration::from_secs(3));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -283,10 +283,10 @@ fn parse_wait_and_clock_validation() {
         panic!("expected clock");
     };
     match req.method {
-        Method::Clock { mode, advance, await_frame, .. } => {
-            assert_eq!(mode, Some(ClockMode::Virtual));
-            assert_eq!(advance, Some(0.016));
-            assert!(await_frame);
+        Method::Clock(m) => {
+            assert_eq!(m.mode, Some(ClockMode::Virtual));
+            assert_eq!(m.advance, Some(0.016));
+            assert!(m.await_frame);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -497,10 +497,10 @@ fn parse_input_events(raw: &str) -> Vec<crate::tooling::Ev> {
     let ParseOutcome::Request(req) = parse_line(raw) else {
         panic!("expected valid input request for {raw}");
     };
-    let Method::Input { events, .. } = req.method else {
+    let Method::Input(m) = req.method else {
         panic!("expected Method::Input for {raw}");
     };
-    events
+    m.events
 }
 
 fn dispatch_raw<S: 'static>(
@@ -524,10 +524,14 @@ fn dispatch_raw<S: 'static>(
     (res, dismissed)
 }
 
+fn tree_json(rt: &crate::runtime::RuntimeCore) -> Value {
+    crate::tooling::tree_json_core(rt, rt.clock)
+}
+
 #[test]
 fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
     use crate::file_dialog::FileDialogOptions;
-    use crate::tooling::{InspectDismiss, tree_json_core};
+    use crate::tooling::InspectDismiss;
 
     #[derive(Default)]
     struct State {
@@ -561,7 +565,7 @@ fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.core_mut().take_file_dialog().is_some(), "transition Requested -> Showing");
-    let tree = tree_json_core(rt.core(), rt.core().clock);
+    let tree = tree_json(rt.core());
     assert_eq!(tree["fileDialog"]["kind"], "open");
     assert_eq!(tree["fileDialog"]["title"], "Open Doc");
 
@@ -573,7 +577,7 @@ fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
     assert_eq!(res.expect("resolve open_file"), 1);
     assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
     assert!(rt.has_pending_input());
-    assert!(tree_json_core(rt.core(), rt.core().clock).get("fileDialog").is_none());
+    assert!(tree_json(rt.core()).get("fileDialog").is_none());
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.single, Some(Some(PathBuf::from("/abs/doc.md"))));
 
@@ -583,7 +587,7 @@ fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
         tx.open_files(opts, |s: &mut State, res, _| s.many = Some(res.unwrap()));
     });
     rt.frame(1.0 / 60.0);
-    let tree = tree_json_core(rt.core(), rt.core().clock);
+    let tree = tree_json(rt.core());
     assert_eq!(tree["fileDialog"]["kind"], "open");
     assert_eq!(tree["fileDialog"]["multiple"], true);
 
@@ -601,7 +605,7 @@ fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
     let cancel = r#"{"jsonrpc":"2.0","id":6,"method":"input","params":{"type":"file-dialog-cancel"}}"#;
     rt.update(|_, tx| tx.save_file(FileDialogOptions::default(), |s: &mut State, res, _| s.saved = Some(res.unwrap())));
     rt.frame(1.0 / 60.0);
-    assert_eq!(tree_json_core(rt.core(), rt.core().clock)["fileDialog"]["kind"], "save");
+    assert_eq!(tree_json(rt.core())["fileDialog"]["kind"], "save");
     let (res, dismissed) = dispatch_raw(&mut rt, cancel, no_menu);
     assert_eq!(res.expect("cancel save_file"), 1);
     assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
@@ -620,7 +624,7 @@ fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
     // 4. Folder dialog + partial-batch dismissal: event 0 dismisses even when event 1 errors.
     rt.update(|_, tx| tx.open_folder(FileDialogOptions::default(), |s: &mut State, res, _| s.folder = Some(res.unwrap())));
     rt.frame(1.0 / 60.0);
-    assert_eq!(tree_json_core(rt.core(), rt.core().clock)["fileDialog"]["kind"], "folder");
+    assert_eq!(tree_json(rt.core())["fileDialog"]["kind"], "folder");
     let (res, dismissed) = dispatch_raw(
         &mut rt,
         r#"{"jsonrpc":"2.0","id":7,"method":"input","params":{"events":[{"type":"file-dialog","path":"/abs/dir"},{"type":"file-dialog-cancel"}]}}"#,
@@ -636,7 +640,7 @@ fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
 #[test]
 fn inspect_input_resolves_popup_menu_and_native_menu_events() {
     use crate::native_menu::MenuGuard;
-    use crate::tooling::{InspectDismiss, tree_json_core};
+    use crate::tooling::InspectDismiss;
     use crate::{App, AppSpec, MenuItem, PopupItem, PopupMenu, Tx};
 
     #[derive(Default)]
@@ -663,7 +667,7 @@ fn inspect_input_resolves_popup_menu_and_native_menu_events() {
         tx.popup_menu(menu, "anchor", |s: &mut State, picked, _| s.picked.push(picked.map(str::to_owned)));
     });
     rt.frame(1.0 / 60.0);
-    assert!(tree_json_core(rt.core(), rt.core().clock).get("popupMenu").is_some());
+    assert!(tree_json(rt.core()).get("popupMenu").is_some());
 
     // Unknown and disabled items error while keeping the pop-up open.
     for raw in [
@@ -833,7 +837,7 @@ mod unix_roundtrip {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use serde_json::{Value, json};
+    use rune_json::{Value, json};
 
     use super::super::MAX_REQUEST_BYTES;
     use super::super::protocol::{ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, Method};
@@ -890,14 +894,14 @@ mod unix_roundtrip {
         client.write_all(b"{bad json\n").unwrap();
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
+        let err: Value = rune_json::parse_owned(&line).unwrap();
         assert_eq!(err["error"]["code"], ERR_PARSE);
 
         // 2. Unknown method returns -32601.
         line.clear();
         client.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}\n").unwrap();
         reader.read_line(&mut line).unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
+        let err: Value = rune_json::parse_owned(&line).unwrap();
         assert_eq!(err["id"], 2);
         assert_eq!(err["error"]["code"], ERR_METHOD_NOT_FOUND);
 
@@ -909,7 +913,7 @@ mod unix_roundtrip {
             c.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tree\"}\n").unwrap();
             let mut resp = String::new();
             BufReader::new(c).read_line(&mut resp).unwrap();
-            serde_json::from_str::<Value>(&resp).unwrap()
+            rune_json::parse_owned(&resp).unwrap()
         });
         let incoming = wait_for_request(&server);
         assert!(wakes.load(Ordering::SeqCst) >= 1);
@@ -925,7 +929,7 @@ mod unix_roundtrip {
         client.write_all(&big).ok();
         line.clear();
         reader.read_line(&mut line).unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
+        let err: Value = rune_json::parse_owned(&line).unwrap();
         assert_eq!(err["error"]["code"], ERR_INVALID_REQUEST);
 
         // 5. Dropping `server` removes the socket file.

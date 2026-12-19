@@ -8,7 +8,7 @@ use super::{
     ReactionInvite, UserGameCommand, chess, seabattle,
 };
 use crate::identity::EventId;
-use crate::timeline::domain::BranchId;
+use crate::identity::BranchId;
 
 const START_INSTRUCTION: &str = "[Sea Battle] The player started a Sea Battle match with you. \
 React briefly in character to the invitation. Do not start or end a game in this reply.";
@@ -45,17 +45,26 @@ pub enum GameError {
 
 pub struct GameReceipt {
     pub game: GameId,
+    pub branch: BranchId,
     pub key: Option<GameKey>,
+    pub next_generation: u64,
     pub view: Option<GameProjection>,
     pub chess: Option<chess::ChessProjection>,
     pub events: Vec<EventId>,
     pub auto_reactions: bool,
 }
 
+impl GameReceipt {
+    pub fn position(&self) -> super::GamePosition {
+        super::GamePosition { branch: self.branch, key: self.key, next_generation: self.next_generation, auto_reactions: self.auto_reactions }
+    }
+}
+
 impl std::fmt::Debug for GameReceipt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GameReceipt")
             .field("game", &self.game)
+            .field("branch", &self.branch)
             .field("key", &self.key)
             .field("events", &self.events.len())
             .field("auto_reactions", &self.auto_reactions)
@@ -237,6 +246,10 @@ impl std::fmt::Debug for GameSlot {
 }
 
 impl GameSlot {
+    pub(crate) fn position(&self, branch: BranchId) -> super::GamePosition {
+        super::GamePosition { branch, key: self.key(), next_generation: self.next_generation, auto_reactions: self.auto_reactions() }
+    }
+
     pub fn key(&self) -> Option<GameKey> {
         self.chess
             .as_ref()

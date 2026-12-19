@@ -60,6 +60,7 @@ pub struct NativeServiceWorkerSnapshot {
     pub service: NativeSpeechKind,
     pub choice: NativeRevisionChoice,
     pub worker: Option<NativeModelSnapshot>,
+    pub recovery: Option<super::runtime_status::RecoveryAttempts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +127,7 @@ impl NativeSpeechSession {
             service: self.service,
             choice: self.choice.clone(),
             worker: self.observed.borrow().clone(),
+            recovery: None,
         }
     }
 

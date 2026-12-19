@@ -4,6 +4,8 @@
 //! `Home`/`End`/`PageUp`/`PageDown`), and WAI-ARIA `tree` / `treeitem` wiring.
 
 mod builder;
+mod edit;
+mod nav;
 
 #[cfg(test)]
 #[path = "tree/tests.rs"]
@@ -14,14 +16,16 @@ pub use builder::{
     TreeRowRenderState, TreeStateRef, TreeToggleHandler, can_drop_tree_node, resolve_tree_drop,
     resolve_tree_reparent, tree_item_key,
 };
+pub use nav::{TreeNavAction, TreeNodeState, VisibleTreeRow, decode_tree_key, flatten_visible};
 
 use std::cell::{Ref, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
-use rune::{El, Key, KeyEvent, Mods, Tx};
+use rune::{El, KeyEvent, Mods, Tx};
 
-use crate::list_nav::{self, NavAction, NavPolicy, TypeAhead, allows_list_mods, page_size};
+use crate::list_nav::{self, TypeAhead, page_size};
 use crate::nonblank;
 
 /// What a key did to a [`TreeState`] (or `rune_kit::TreeModel`).
@@ -50,12 +54,13 @@ pub struct TreeRow<'a> {
     /// A filter matched this row (`false` when no filter is active).
     pub matched: bool,
     multi: bool,
+    editing: bool,
 }
 
 impl<'a> TreeRow<'a> {
     /// Creates a row state snapshot for drawing a tree item outside a [`TreeState`].
     pub fn new(id: &'a str, depth: u32) -> TreeRow<'a> {
-        TreeRow { id, depth, expanded: None, selected: false, cursor: false, matched: false, multi: false }
+        TreeRow { id, depth, expanded: None, selected: false, cursor: false, matched: false, multi: false, editing: false }
     }
     /// Sets the branch disclosure state (`Some(open)` for a branch, `None` for a leaf).
     pub fn expanded(mut self, open: Option<bool>) -> Self { self.expanded = open; self }
@@ -65,133 +70,10 @@ impl<'a> TreeRow<'a> {
     pub fn multi(mut self, on: bool) -> Self { self.multi = on; self }
     /// Whether this row belongs to a multi-select tree (e.g. for drawing a separate cursor ring).
     pub const fn is_multi(&self) -> bool { self.multi }
-}
-
-/// One flattened visible entry produced by [`flatten_visible`], carrying WAI-ARIA hierarchy and
-/// 1-based sibling position metadata (`aria-level = depth + 1`, `aria-posinset`, `aria-setsize`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VisibleTreeRow {
-    pub node: usize,
-    pub depth: u32,
-    pub pos_in_set: usize,
-    pub set_size: usize,
-}
-
-/// Flattens a tree into depth-first visible rows with 1-based sibling `pos_in_set` / `set_size`.
-pub fn flatten_visible<'a>(
-    roots: &[usize],
-    children_of: impl Fn(usize) -> &'a [usize],
-    is_expanded: impl Fn(usize) -> bool,
-    is_shown: impl Fn(usize) -> bool,
-) -> Vec<VisibleTreeRow> {
-    let mut out = Vec::new();
-    let mut stack: Vec<(usize, u32, usize, usize)> = Vec::new();
-    let push_siblings = |stack: &mut Vec<(usize, u32, usize, usize)>, ids: &[usize], depth: u32| {
-        let shown: Vec<usize> = ids.iter().copied().filter(|&id| is_shown(id)).collect();
-        let set_size = shown.len();
-        for (pos, id) in shown.into_iter().enumerate().rev() {
-            stack.push((id, depth, pos + 1, set_size));
-        }
-    };
-    push_siblings(&mut stack, roots, 0);
-    while let Some((node, depth, pos_in_set, set_size)) = stack.pop() {
-        out.push(VisibleTreeRow { node, depth, pos_in_set, set_size });
-        if is_expanded(node) {
-            push_siblings(&mut stack, children_of(node), depth + 1);
-        }
-    }
-    out
-}
-
-/// Minimal state of the currently focused row passed to [`decode_tree_key`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TreeNodeState {
-    pub is_branch: bool,
-    pub expanded: bool,
-    pub has_visible_children: bool,
-    pub parent_row: Option<usize>,
-}
-
-/// Pure keyboard action decoded by [`decode_tree_key`] for custom headless trees.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TreeNavAction {
-    Ignored,
-    Consume,
-    SelectAll,
-    Activate { row: usize },
-    Move { row: usize, extend: bool },
-    Expand { row: usize },
-    Collapse { row: usize },
-    TypeAhead(String),
-}
-
-/// Decodes a [`KeyEvent`] according to the WAI-ARIA Tree View keyboard pattern:
-/// - `ArrowUp` / `ArrowDown` / `Home` / `End` / `PageUp` / `PageDown` (with optional `Shift` extend)
-/// - `ArrowRight` (`ArrowLeft` in RTL): expand closed branch or move to first visible child
-/// - `ArrowLeft` (`ArrowRight` in RTL): collapse open branch or move to parent row
-/// - `Enter` / `Space`: activate current row
-/// - `Cmd+A` (when `multi`): select all visible rows
-/// - Printable text: type-ahead jump
-pub fn decode_tree_key(
-    ev: &KeyEvent,
-    len: usize,
-    cursor: Option<usize>,
-    page: usize,
-    multi: bool,
-    rtl: bool,
-    node_at: impl FnOnce(usize) -> TreeNodeState,
-) -> TreeNavAction {
-    let m = ev.mods;
-    if len == 0 || !allows_list_mods(m) {
-        return TreeNavAction::Ignored;
-    }
-    if let Some(action) = NavPolicy::list(multi).space_activates().decode(ev, page) {
-        return match action {
-            NavAction::SelectAll => TreeNavAction::SelectAll,
-            NavAction::Activate => cursor.map_or(TreeNavAction::Ignored, |row| TreeNavAction::Activate { row }),
-            NavAction::Escape => TreeNavAction::Ignored,
-            NavAction::Move { step, extend } => step
-                .target(cursor, len, false)
-                .map_or(TreeNavAction::Ignored, |row| TreeNavAction::Move { row, extend }),
-        };
-    }
-    if m.cmd {
-        return TreeNavAction::Ignored;
-    }
-    let key = match (&ev.key, rtl) {
-        (Key::Left, true) => Key::Right,
-        (Key::Right, true) => Key::Left,
-        (k, _) => k.clone(),
-    };
-    match key {
-        Key::Right | Key::Left if m.shift => TreeNavAction::Ignored,
-        Key::Right => {
-            let Some(r) = cursor else { return TreeNavAction::Move { row: 0, extend: false } };
-            let st = node_at(r);
-            if !st.is_branch {
-                TreeNavAction::Consume
-            } else if !st.expanded {
-                TreeNavAction::Expand { row: r }
-            } else if !st.has_visible_children {
-                TreeNavAction::Consume
-            } else {
-                TreeNavAction::Move { row: (r + 1).min(len - 1), extend: false }
-            }
-        }
-        Key::Left => {
-            let Some(r) = cursor else { return TreeNavAction::Move { row: 0, extend: false } };
-            let st = node_at(r);
-            if st.is_branch && st.expanded {
-                TreeNavAction::Collapse { row: r }
-            } else if let Some(parent_row) = st.parent_row {
-                TreeNavAction::Move { row: parent_row, extend: false }
-            } else {
-                TreeNavAction::Consume
-            }
-        }
-        Key::Text(t) if !t.trim().is_empty() => TreeNavAction::TypeAhead(t),
-        _ => TreeNavAction::Ignored,
-    }
+    /// Sets whether this row is currently being renamed inline.
+    pub fn editing(mut self, on: bool) -> Self { self.editing = on; self }
+    /// Whether this row is currently being renamed inline.
+    pub const fn is_editing(&self) -> bool { self.editing }
 }
 
 struct NodeMeta {
@@ -224,6 +106,7 @@ pub struct TreeState {
     filter: Option<Filter>,
     visible: RefCell<Option<Visible>>,
     type_ahead: TypeAhead,
+    edit: Option<edit::TreeEdit>,
     key: String,
     viewport: f32,
     row_height: f32,
@@ -240,7 +123,7 @@ impl TreeState {
         Self {
             nodes: Vec::new(), index: HashMap::new(), roots: Vec::new(),
             cursor: None, anchor: None, multi: false, filter: None,
-            visible: RefCell::new(None), type_ahead: TypeAhead::Idle,
+            visible: RefCell::new(None), type_ahead: TypeAhead::Idle, edit: None,
             key: "tree".into(), viewport: 0.0, row_height: 24.0, rtl: false,
         }
     }
@@ -282,15 +165,19 @@ impl TreeState {
     /// Inserts `id` under `parent` (`None` for top level). Returns `false` if `id` already exists
     /// or `parent` is missing.
     pub fn insert(&mut self, parent: Option<&str>, id: String, branch: bool) -> bool {
-        if self.index.contains_key(&id) { return false; }
         let parent = match parent {
             Some(p) => match self.index.get(p) { Some(&p) => Some(p), None => return false },
             None => None,
         };
         let i = self.nodes.len();
+        // One probe: a vacant slot both proves `id` is new and records its index.
+        let Entry::Vacant(slot) = self.index.entry(id) else {
+            return false;
+        };
+        let id = slot.key().clone();
+        slot.insert(i);
         let depth = parent.map_or(0, |p| self.nodes[p].depth + 1);
         match parent { Some(p) => self.nodes[p].children.push(i), None => self.roots.push(i) }
-        self.index.insert(id.clone(), i);
         self.nodes.push(NodeMeta { id, parent, children: Vec::new(), depth, branch, open: false, selected: false });
         if let Some(f) = &mut self.filter {
             f.shown.push(Shown::Hidden);
@@ -300,7 +187,7 @@ impl TreeState {
         true
     }
 
-    /// Removes all nodes, selection, cursor, and filter while keeping key, multi, and viewport metrics.
+    /// Removes all nodes, selection, cursor, filter, and inline edit state while keeping key, multi, and viewport metrics.
     pub fn clear(&mut self) {
         *self = Self {
             key: std::mem::take(&mut self.key), multi: self.multi,
@@ -347,8 +234,11 @@ impl TreeState {
     }
 
     pub fn sort_by(&mut self, cmp: &mut dyn FnMut(usize, usize) -> Ordering) {
-        for n in &mut self.nodes { n.children.sort_by(|&a, &b| cmp(a, b)); }
-        self.roots.sort_by(|&a, &b| cmp(a, b));
+        let mut scratch = Vec::new();
+        for n in &mut self.nodes {
+            sort_indices_stable(&mut n.children, &mut scratch, cmp);
+        }
+        sort_indices_stable(&mut self.roots, &mut scratch, cmp);
         self.dirty();
     }
 
@@ -363,6 +253,9 @@ impl TreeState {
                 if !self.multi && self.nodes[c].selected { self.select_only(i); } else { self.cursor = Some(i); }
             }
             if let Some(a) = self.anchor && self.is_under(a, i) { self.anchor = Some(i); }
+            if self.edit.as_ref().is_some_and(|e| self.index.get(&e.id).is_some_and(|&ei| self.is_under(ei, i))) {
+                self.edit = None;
+            }
         }
         self.dirty();
     }
@@ -456,13 +349,23 @@ impl TreeState {
         true
     }
 
-    pub fn click_row(&mut self, id: &str, openable: bool, mods: Mods) -> Option<bool> {
+    /// Applies a click on `id` with `mods` held and returns `(plain_click, toggled_expanded)`.
+    /// `plain_click` is `true` for an unmodified click on an existing node (neither Shift-range nor
+    /// Cmd-toggle in a multi-select tree); `toggled_expanded` is `Some(new_open)` when an
+    /// `openable` branch toggled.
+    pub fn click_row_outcome(&mut self, id: &str, openable: bool, mods: Mods) -> (bool, Option<bool>) {
         let plain = self.click(id, mods);
-        if openable && plain {
+        let toggled = if openable && plain {
             self.toggle(id);
-            return Some(self.is_expanded(id));
-        }
-        None
+            Some(self.is_expanded(id))
+        } else {
+            None
+        };
+        (plain, toggled)
+    }
+
+    pub fn click_row(&mut self, id: &str, openable: bool, mods: Mods) -> Option<bool> {
+        self.click_row_outcome(id, openable, mods).1
     }
 
     pub fn reveal(&mut self, id: &str, tx: &mut Tx) -> bool {
@@ -489,18 +392,27 @@ impl TreeState {
         }
         self.filter = Some(Filter { shown, closed: vec![false; n] });
         self.dirty();
-        let (hide_cursor, hide_anchor) = {
+        let (hide_cursor, hide_anchor, hide_edit) = {
             let vis = self.rows();
             (
                 self.cursor.is_some_and(|c| vis.row_of[c] == usize::MAX),
                 self.anchor.is_some_and(|a| vis.row_of[a] == usize::MAX),
+                self.edit.as_ref().is_some_and(|e| self.index.get(&e.id).is_none_or(|&i| vis.row_of[i] == usize::MAX)),
             )
         };
         if hide_cursor { self.cursor = None; }
         if hide_anchor { self.anchor = self.cursor; }
+        if hide_edit { self.edit = None; }
     }
 
-    pub fn clear_filter(&mut self) { if self.filter.take().is_some() { self.dirty(); } }
+    pub fn clear_filter(&mut self) {
+        if self.filter.take().is_some() {
+            self.dirty();
+            if self.edit.as_ref().is_some_and(|e| self.visible_row(&e.id).is_none()) {
+                self.edit = None;
+            }
+        }
+    }
 
     pub fn is_match(&self, id: &str) -> bool {
         self.index.get(id).is_some_and(|&i| self.filter.as_ref().is_none_or(|f| f.shown[i] == Shown::Match))
@@ -561,6 +473,7 @@ impl TreeState {
             selected: n.selected, cursor: self.cursor == Some(i),
             matched: self.filter.as_ref().is_some_and(|f| f.shown[i] == Shown::Match),
             multi: self.multi,
+            editing: self.is_editing(&n.id),
         }))
     }
 
@@ -615,6 +528,9 @@ impl TreeState {
         let i = self.rows().rows[row];
         if self.openable(i) {
             self.set_open(i, !self.open(i));
+            return TreeKey::Handled;
+        }
+        if self.nodes[i].branch || !self.nodes[i].children.is_empty() {
             return TreeKey::Handled;
         }
         TreeKey::Open(self.nodes[i].id.clone())
@@ -681,94 +597,22 @@ pub fn aria_tree_item(el: El, item: TreeItemAria<'_>) -> El {
     e
 }
 
-#[cfg(test)]
-mod tests {
-    use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, row, text};
-
-    use super::*;
-
-    fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-        if v["key"] == key { return Some(v); }
-        v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+fn sort_indices_stable(
+    slice: &mut [usize],
+    scratch: &mut Vec<(usize, usize)>,
+    cmp: &mut dyn FnMut(usize, usize) -> Ordering,
+) {
+    if slice.is_sorted_by(|&a, &b| cmp(a, b).is_le()) {
+        return;
     }
-
-    #[test]
-    fn flatten_visible_computes_depth_and_sibling_positions() {
-        let children: [&[usize]; 5] = [&[1, 2, 3], &[], &[], &[], &[]];
-        let flat = flatten_visible(&[0, 4], |n| children[n], |n| n == 0, |n| n != 2);
-        assert_eq!(
-            flat,
-            vec![
-                VisibleTreeRow { node: 0, depth: 0, pos_in_set: 1, set_size: 2 },
-                VisibleTreeRow { node: 1, depth: 1, pos_in_set: 1, set_size: 2 },
-                VisibleTreeRow { node: 3, depth: 1, pos_in_set: 2, set_size: 2 },
-                VisibleTreeRow { node: 4, depth: 0, pos_in_set: 2, set_size: 2 },
-            ]
-        );
-    }
-
-    #[test]
-    fn tree_state_keyboard_expand_child_collapse_parent_home_end_and_typeahead() {
-        let mut st = TreeState::new();
-        assert!(st.insert(None, "src".into(), true));
-        assert!(st.insert(Some("src"), "alpha.rs".into(), false));
-        assert!(st.insert(Some("src"), "beta.rs".into(), false));
-        assert!(st.insert(None, "readme".into(), false));
-        let labels = ["src", "alpha.rs", "beta.rs", "readme"];
-        let mut tx = Tx::default();
-        let key = |k: Key| KeyEvent { key: k, mods: Mods::default() };
-
-        assert_eq!(st.handle_key(&key(Key::Home), &|i| labels[i], &mut tx), TreeKey::Handled);
-        assert_eq!(st.cursor(), Some("src"));
-        assert_eq!(st.visible_len(), 2);
-
-        assert_eq!(st.handle_key(&key(Key::Right), &|i| labels[i], &mut tx), TreeKey::Handled);
-        assert!(st.is_expanded("src"));
-        assert_eq!(st.visible_len(), 4);
-        assert_eq!(st.sibling_position(1), Some((1, 2)));
-        assert_eq!(st.sibling_position(2), Some((2, 2)));
-
-        assert_eq!(st.handle_key(&key(Key::Right), &|i| labels[i], &mut tx), TreeKey::Handled);
-        assert_eq!(st.cursor(), Some("alpha.rs"));
-
-        assert_eq!(st.handle_key(&key(Key::Text("b".into())), &|i| labels[i], &mut tx), TreeKey::Handled);
-        assert_eq!(st.cursor(), Some("beta.rs"));
-
-        assert_eq!(
-            st.handle_key(&key(Key::Enter), &|i| labels[i], &mut tx),
-            TreeKey::Open("beta.rs".into())
-        );
-
-        assert_eq!(st.handle_key(&key(Key::Left), &|i| labels[i], &mut tx), TreeKey::Handled);
-        assert_eq!(st.cursor(), Some("src"));
-        assert_eq!(st.handle_key(&key(Key::Left), &|i| labels[i], &mut tx), TreeKey::Handled);
-        assert!(!st.is_expanded("src"));
-
-        assert_eq!(st.handle_key(&key(Key::End), &|i| labels[i], &mut tx), TreeKey::Handled);
-        assert_eq!(st.cursor(), Some("readme"));
-    }
-
-    #[test]
-    fn aria_tree_and_tree_item_wire_level_expanded_selected_and_set_pos() {
-        fn view(_: &(), _: &mut Cx<()>) -> El {
-            let folder = TreeRow::new("src", 0).expanded(Some(true)).selected(false);
-            let file = TreeRow::new("lib", 1).selected(true);
-            aria_tree(col().key("files"), Some("Files"), true, Some("lib"))
-                .child(TreeItemAria::from_row(&folder).label("src").position(1, 2).apply(row().key("src").size(100.0, 20.0).child(text("src"))))
-                .child(TreeItemAria::from_row(&file).label("lib.rs").position(1, 1).apply(row().key("lib").size(100.0, 20.0).child(text("lib.rs"))))
-        }
-
-        let mut rt = Runtime::new((), view, (200.0, 80.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let tree = rt.accessibility_json();
-        let root = find_a11y(&tree, "files").expect("tree root");
-        assert_eq!(root["role"], "tree");
-        assert_eq!(root["activeDescendant"], "lib");
-        let src = find_a11y(&tree, "src").expect("src item");
-        assert_eq!(src["role"], "tree-item");
-        assert_eq!(src["level"], 1);
-        assert_eq!(src["position"], 1);
-        let lib = find_a11y(&tree, "lib").expect("lib item");
-        assert_eq!(lib["level"], 2);
+    scratch.clear();
+    scratch.extend(slice.iter().enumerate().map(|(pos, &id)| (id, pos)));
+    scratch.sort_unstable_by(|&(a, pa), &(b, pb)| cmp(a, b).then_with(|| pa.cmp(&pb)));
+    for (dst, &(id, _)) in slice.iter_mut().zip(scratch.iter()) {
+        *dst = id;
     }
 }
+
+#[cfg(test)]
+#[path = "tree/state_tests.rs"]
+mod tests;

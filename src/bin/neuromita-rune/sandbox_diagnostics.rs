@@ -1,4 +1,4 @@
-use super::{settings_kit as sk, state::State, theme::*};
+use super::{settings_kit as sk, state::{State, ChatSurfaceStamp}, theme::*};
 use neuromita::request::{BoundedText, DiagnosticView};
 use rune::{El, ScrollSpec, TextEdit, TextStyle, col, row, text_input};
 use rune_kit::Dialog;
@@ -19,7 +19,8 @@ enum Section {
 #[derive(Default)]
 pub(super) struct DiagnosticsUi {
     pub open: bool,
-    ticket: Option<Uuid>,
+    session: Option<Uuid>,
+    revision: u64,
     ready: bool,
     view: Option<Arc<DiagnosticView>>,
     section: Section,
@@ -28,22 +29,41 @@ pub(super) struct DiagnosticsUi {
     format: bool,
 }
 
+#[derive(Clone, Copy)]
+struct DiagnosticBinding { surface: ChatSurfaceStamp, session: Uuid, revision: u64 }
+
 impl DiagnosticsUi {
     pub fn begin(&mut self, ticket: Uuid) {
-        *self = Self { open: true, ticket: Some(ticket), format: true, ..Default::default() };
+        *self = Self { open: true, session: Some(ticket), format: true, ..Default::default() };
     }
     pub fn observe(&mut self, ticket: Uuid, view: Option<Arc<DiagnosticView>>) -> bool {
-        if !self.open || self.ticket != Some(ticket) { return false; }
-        self.ticket = None;
+        if !self.open || self.ready || self.session != Some(ticket) { return false; }
         self.ready = true;
         self.view = view;
+        self.changed();
         true
     }
     pub fn ready(&self) -> bool { self.ready }
     #[cfg(test)]
     pub fn view(&self) -> Option<&DiagnosticView> { self.view.as_deref() }
-    fn close(s: &mut State) { s.sandbox_ui.diagnostics = Self::default(); }
-    fn select_section(&mut self, section: Section) { self.section=section; self.selected=0; }
+    fn changed(&mut self) { self.revision = self.revision.checked_add(1).expect("diagnostic publication exhausted"); }
+    fn binding(&self, s: &State) -> Option<DiagnosticBinding> {
+        self.session.filter(|_| self.open).map(|session| DiagnosticBinding { surface: s.chat_surface_stamp(), session, revision: self.revision })
+    }
+    fn admits(&self, binding: DiagnosticBinding) -> bool {
+        self.open && self.session == Some(binding.session) && self.revision == binding.revision
+    }
+    fn at(s: &mut State, binding: DiagnosticBinding) -> Option<&mut Self> {
+        if !s.chat_surface_current(binding.surface) || !s.sandbox_ui.diagnostics.admits(binding) { return None; }
+        Some(&mut s.sandbox_ui.diagnostics)
+    }
+    fn close(s: &mut State, binding: DiagnosticBinding) {
+        if s.chat_surface_current(binding.surface) && s.sandbox_ui.diagnostics.session == Some(binding.session) {
+            s.sandbox_ui.diagnostics = Self::default();
+        }
+    }
+    fn select_section(&mut self, section: Section) { if self.section != section { self.section=section; self.selected=0; self.changed(); } }
+    fn select(&mut self, selected: usize) { if self.selected != selected { self.selected=selected; self.changed(); } }
 }
 
 struct Block { title: String, text: String }
@@ -116,65 +136,88 @@ fn highlighted(value:&str,query:&str)->El {
     let spans=search_pattern(query).into_iter().flat_map(|p|p.find_iter(value).take(1024).map(|m|rune::Span::new(m.start(),m.end()).bg(c(ACCENT_SOFT),1.0).color(c(SETTINGS_WARNING))).collect::<Vec<_>>()).collect();
     rune::rich(value,spans).font(TextStyle::new(12.0,400.0)).color(c(TEXT)).wrap_anywhere().selectable(true)
 }
-fn tab(s:&State, section:Section, key:&str, ru:&str, en:&str)->El {
-    sk::button(&format!("diagnostic-tab-{key}"),local(s,ru,en),None,s.sandbox_ui.diagnostics.section==section).grow(1.0).min_w(0.0)
-        .on_press(move|s:&mut State|s.sandbox_ui.diagnostics.select_section(section))
+fn tab(s:&State, ui:&DiagnosticsUi, binding:DiagnosticBinding, section:Section, key:&str, ru:&str, en:&str)->El {
+    sk::button(&format!("diagnostic-tab-{key}"),local(s,ru,en),None,ui.section==section, |visual| visual.grow(1.0).min_w(0.0))
+        .on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding) { ui.select_section(section); }).build()
 }
-fn summary(s:&State,v:&DiagnosticView)->El {
+fn summary(s:&State,v:&DiagnosticView,binding:DiagnosticBinding)->El {
     let actual=v.usage.actual.as_ref().and_then(|v|v.total_tokens).map(|n|n.to_string()).unwrap_or_else(||"—".into());
     let estimated=if v.usage.estimated.method.is_empty(){"—".into()}else{format!("~{}",v.usage.estimated.total_tokens)};
     row().w_full().items_center().gap(12.0)
         .child(label(format!("{} · {} ms",if v.complete{local(s,"Завершён","Complete")}else{local(s,"В процессе","In progress")},v.timing.elapsed_ms),12.0,600.0,TEXT))
         .child(label(format!("{}: {actual} · {}: {estimated}",local(s,"Токены","Tokens"),local(s,"Оценка","Estimate")),12.0,500.0,MUTED).grow(1.0).truncate())
-        .child(sk::button("diagnostic-copy-all",local(s,"JSON целиком","Copy all JSON"),None,false).on_press(|s:&mut State,tx: &mut rune::Tx|if let Some(v)=&s.sandbox_ui.diagnostics.view{tx.copy(json(&**v));}))
+        .child(sk::button("diagnostic-copy-all",local(s,"JSON целиком","Copy all JSON"),None,false, std::convert::identity).on_press(move|s:&mut State,tx: &mut rune::Tx|if let Some(v)=DiagnosticsUi::at(s,binding).and_then(|ui|ui.view.as_deref()){tx.copy(json(v));}).build())
 }
-fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView)->El {
+fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView,binding:DiagnosticBinding)->El {
     let blocks=blocks(s,ui,v);
     let matches=matching(&blocks,&ui.search.text);
     let position=ui.selected.min(matches.len().saturating_sub(1));
     let current=matches.get(position).and_then(|&i|blocks.get(i));
     let count=matches.len();
     let navigation=row().w_full().items_center().gap(6.0)
-        .child(text_input(&ui.search,TextStyle::new(13.0,450.0)).key("diagnostic-search").single_line().h(36.0).padding(8.0).grow(1.0).min_w(0.0).radius(8.0).fill(c(SETTINGS_FIELD)).color(c(TEXT)).placeholder(local(s,"Поиск по разделу","Search section"),c(MUTED))
-            .on_edit(|s:&mut State|&mut s.sandbox_ui.diagnostics.search).on_input_change(|s:&mut State,_|s.sandbox_ui.diagnostics.selected=0))
-        .child(sk::button_enabled("diagnostic-prev","‹".into(),None,false,count>1).on_press(move|s:&mut State|if count>1{s.sandbox_ui.diagnostics.selected=(position+count-1)%count;}))
+        .child(text_input(&ui.search,TextStyle::new(13.0,450.0)).key("diagnostic-search").label(local(s,"Поиск по разделу","Search section")).single_line().h(36.0).padding(8.0).grow(1.0).min_w(0.0).radius(8.0).fill(c(SETTINGS_FIELD)).color(c(TEXT)).placeholder(local(s,"Поиск по разделу","Search section"),c(MUTED))
+            .on_edit_opt(rune::edit_access_opt(move|s:&mut State|DiagnosticsUi::at(s,binding).map(|ui|&mut ui.search))).on_input_change(move|s:&mut State,_|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.selected=0;ui.changed();}))
+        .child(sk::button_enabled("diagnostic-prev","‹".into(),None,false,count>1, std::convert::identity).on_press(move|s:&mut State|if count>1 && let Some(ui)=DiagnosticsUi::at(s,binding){ui.select((position+count-1)%count); }).build())
         .child(label(format!("{}/{}",if count==0{0}else{position+1},count),12.0,500.0,MUTED))
-        .child(sk::button_enabled("diagnostic-next","›".into(),None,false,count>1).on_press(move|s:&mut State|if count>1{s.sandbox_ui.diagnostics.selected=(position+1)%count;}))
-        .children(matches!(ui.section,Section::Request|Section::Response).then(||sk::button("diagnostic-format",local(s,"Формат JSON","Format JSON"),None,ui.format).on_press(|s:&mut State|{let ui=&mut s.sandbox_ui.diagnostics;ui.format=!ui.format;ui.selected=0;})));
+        .child(sk::button_enabled("diagnostic-next","›".into(),None,false,count>1, std::convert::identity).on_press(move|s:&mut State|if count>1 && let Some(ui)=DiagnosticsUi::at(s,binding){ui.select((position+1)%count); }).build())
+        .children(matches!(ui.section,Section::Request|Section::Response).then(||sk::button("diagnostic-format",local(s,"Формат JSON","Format JSON"),None,ui.format, std::convert::identity).on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.format=!ui.format;ui.selected=0;ui.changed();}).build()));
     let list=col().key("diagnostic-block-list").w(215.0).shrink().min_h(0.0).gap(4.0).scroll(ScrollSpec::default())
         .children(matches.iter().enumerate().map(|(i,&index)| {
-            sk::button(&format!("diagnostic-block-{i}"),blocks[index].title.clone(),None,i==position).w_full().justify_start().on_press(move|s:&mut State|s.sandbox_ui.diagnostics.selected=i)
+            sk::button(&format!("diagnostic-block-{i}"),blocks[index].title.clone(),None,i==position, |visual| visual.w_full().justify_start()).on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.select(i);}).build()
         }));
     let body=if let Some(block)=current {
         let copy=block.text.clone();
         col().grow(1.0).min_w(0.0).min_h(0.0).gap(6.0)
-            .child(row().w_full().items_center().gap(8.0).child(label(&block.title,13.0,600.0,TEXT).grow(1.0).truncate()).child(sk::button("diagnostic-copy-block",local(s,"Копировать","Copy"),None,false).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(copy.clone()))))
+            .child(row().w_full().items_center().gap(8.0).child(label(&block.title,13.0,600.0,TEXT).grow(1.0).truncate()).child(sk::button("diagnostic-copy-block",local(s,"Копировать","Copy"),None,false, std::convert::identity).on_press(move|s:&mut State,tx: &mut rune::Tx|if DiagnosticsUi::at(s,binding).is_some(){tx.copy(copy.clone());}).build()))
             .child(col().key(format!("diagnostic-text-{position}")).w_full().grow(1.0).min_h(0.0).padding(10.0).radius(8.0).fill(c(SETTINGS_FIELD)).scroll(ScrollSpec::default())
                 .child(highlighted(&block.text,&ui.search.text)))
     } else {col().grow(1.0).min_w(0.0).child(sk::hint(local(s,"Нет данных или совпадений.","No data or matches.")))};
     col().w_full().gap(8.0).shrink().min_h(0.0)
-        .child(summary(s,v))
+        .child(summary(s,v,binding))
         .child(row().w_full().gap(4.0)
-            .child(tab(s,Section::Prompt,"prompt","Контекст","Context"))
-            .child(tab(s,Section::Request,"request","Запрос","Request"))
-            .child(tab(s,Section::Response,"response","Ответ","Response"))
-            .child(tab(s,Section::Usage,"usage","Токены","Usage"))
-            .child(tab(s,Section::Lifecycle,"lifecycle","События","Lifecycle"))
-            .child(tab(s,Section::All,"all","JSON","JSON")))
+            .child(tab(s,ui,binding,Section::Prompt,"prompt","Контекст","Context"))
+            .child(tab(s,ui,binding,Section::Request,"request","Запрос","Request"))
+            .child(tab(s,ui,binding,Section::Response,"response","Ответ","Response"))
+            .child(tab(s,ui,binding,Section::Usage,"usage","Токены","Usage"))
+            .child(tab(s,ui,binding,Section::Lifecycle,"lifecycle","События","Lifecycle"))
+            .child(tab(s,ui,binding,Section::All,"all","JSON","JSON")))
         .child(navigation)
         .child(row().w_full().h(350.0).shrink().min_h(0.0).gap(10.0).child(list).child(body))
 }
 pub(super) fn overlay(s:&State,layer:&mut Vec<El>) {
     let ui=&s.sandbox_ui.diagnostics;
-    if !ui.open{return;}
-    let body=if let Some(v)=&ui.view{viewer(s,ui,v)}else{sk::hint(if ui.ready(){local(s,"Нет сохранённой трассы запроса.","No retained request trace.")}else{local(s,"Чтение диагностики…","Reading diagnostics…")})};
+    let Some(binding)=ui.binding(s) else {return;};
+    let body=if let Some(v)=&ui.view{viewer(s,ui,v,binding)}else{sk::hint(if ui.ready(){local(s,"Нет сохранённой трассы запроса.","No retained request trace.")}else{local(s,"Чтение диагностики…","Reading diagnostics…")})};
     Dialog::new("sandbox-diagnostics",local(s,"Диагностика последнего запроса","Last request diagnostics")).open(true).fit().width(920.0)
-        .on_close(DiagnosticsUi::close).child(col().w_full().padding(12.0).shrink().min_h(0.0).child(body)).build(&sk::form_kit(),layer);
+        .on_close(move|s:&mut State|DiagnosticsUi::close(s,binding)).child(col().w_full().padding(12.0).shrink().min_h(0.0).child(body)).build(&sk::form_kit(),layer);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostic_publication_retires_content_and_close_from_previous_session() {
+        let mut state = State::fixture();
+        state.navigate(crate::desktop::state::Page::Sandbox);
+        let first = Uuid::new_v4();
+        state.sandbox_ui.diagnostics.begin(first);
+        let loading = state.sandbox_ui.diagnostics.binding(&state).unwrap();
+        assert!(state.sandbox_ui.diagnostics.observe(first, None));
+        assert!(DiagnosticsUi::at(&mut state, loading).is_none());
+        let ready = state.sandbox_ui.diagnostics.binding(&state).unwrap();
+        DiagnosticsUi::at(&mut state, ready).unwrap().select_section(Section::Response);
+        assert!(DiagnosticsUi::at(&mut state, ready).is_none());
+        let current = state.sandbox_ui.diagnostics.binding(&state).unwrap();
+        DiagnosticsUi::close(&mut state, current);
+        let second = Uuid::new_v4();
+        state.sandbox_ui.diagnostics.begin(second);
+        DiagnosticsUi::close(&mut state, current);
+        assert!(state.sandbox_ui.diagnostics.open);
+        assert!(DiagnosticsUi::at(&mut state, current).is_none());
+        assert!(!state.sandbox_ui.diagnostics.observe(first, None));
+        assert!(state.sandbox_ui.diagnostics.observe(second, None));
+    }
+
     #[test]
     fn diagnostic_search_and_late_result_fence() {
         let blocks=vec![Block{title:"system".into(),text:"Привет".into()},Block{title:"user".into(),text:"ПРИВЕТ ещё".into()}];

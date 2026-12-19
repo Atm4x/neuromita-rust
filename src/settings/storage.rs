@@ -6,7 +6,16 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::python_presets::sha256_hex;
+use crate::portable::{
+    PublicationDurability,
+    file_publication::{atomic_replace, atomic_replace_report, writer_lock},
+};
+
+fn storage_error(error: std::io::Error) -> SettingsError {
+    SettingsError::Storage(error.to_string())
+}
+
+use crate::portable::sha256_hex;
 use super::{
     AppSettings, PythonSettingsMigration, PythonSettingsPreview, SettingsError,
     SettingsImportFormat, SettingsInstanceLease, SettingsTransfer, SettingsTransferError,
@@ -20,10 +29,16 @@ pub struct StoredSettings {
 }
 
 pub trait SettingsRepository: Send + Sync + 'static {
-    /// Validates the current document before publishing settings; does not migrate old formats.
+    /// Validates the document before publishing settings; boundary normalization does not write it.
     fn migrate(&self) -> Result<(), SettingsError>;
     fn load(&self) -> Result<StoredSettings, SettingsError>;
     fn save(&self, settings: &StoredSettings) -> Result<(), SettingsError>;
+    fn save_report(&self, settings: &StoredSettings) -> Result<PublicationDurability, SettingsError> {
+        self.save(settings)?;
+        Ok(PublicationDurability::PublishedDurabilityUnconfirmed(
+            "settings repository does not report durability".into(),
+        ))
+    }
     fn lifecycle_root(&self) -> Option<&Path> {
         None
     }
@@ -64,6 +79,10 @@ impl SettingsRepository for MemorySettingsRepository {
         *self.value.lock().expect("settings storage poisoned") = Some(settings.clone());
         Ok(())
     }
+    fn save_report(&self, settings: &StoredSettings) -> Result<PublicationDurability, SettingsError> {
+        self.save(settings)?;
+        Ok(PublicationDurability::Durable)
+    }
 }
 
 /// Offline Python import outcome: a complete Rust transfer, preview and optional backup.
@@ -99,7 +118,7 @@ impl JsonSettingsRepository {
     }
 
     pub fn export_to(&self, destination: &Path) -> Result<SettingsTransfer, SettingsError> {
-        let transfer = SettingsTransfer::new(self.load()?)?;
+        let transfer = SettingsTransfer::portable(self.load()?)?;
         atomic_write(destination, &transfer.encode()?)?;
         Ok(transfer)
     }
@@ -117,8 +136,17 @@ impl JsonSettingsRepository {
         if format == SettingsImportFormat::Python {
             return Err(SettingsTransferError::PythonNeedsTarget.into());
         }
-        let transfer = SettingsTransfer::prepare(format, bytes)?;
+        let mut imported = SettingsTransfer::prepare(format, bytes)?.into_stored();
         let _maintenance = self.maintenance_lock()?;
+        // A missing destination has the restrictive default; a corrupt
+        // destination cannot establish its local policy and must not be overwritten.
+        let local = match std::fs::read(&self.path) {
+            Ok(local) => SettingsTransfer::decode(&local)?.into_stored().settings,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => AppSettings::initial_profile(),
+            Err(error) => return Err(storage_error(error)),
+        };
+        imported.settings.retain_local(&local);
+        let transfer = SettingsTransfer::new(imported)?;
         atomic_write(&self.path, &transfer.encode()?)?;
         Ok(transfer)
     }
@@ -139,6 +167,14 @@ impl JsonSettingsRepository {
         settings: &StoredSettings,
         lease: &SettingsInstanceLease,
     ) -> Result<(), SettingsError> {
+        self.save_with_owner_report(settings, lease).map(log_publication)
+    }
+
+    fn save_with_owner_report(
+        &self,
+        settings: &StoredSettings,
+        lease: &SettingsInstanceLease,
+    ) -> Result<PublicationDurability, SettingsError> {
         if !lease
             .matches_root(self.path.parent().ok_or_else(|| {
                 SettingsError::Storage("settings path has no portable root".into())
@@ -150,7 +186,7 @@ impl JsonSettingsRepository {
             ));
         }
         let transfer = SettingsTransfer::new(settings.clone())?;
-        atomic_write(&self.path, &transfer.encode()?)
+        atomic_write_report(&self.path, &transfer.encode()?)
     }
 
     fn maintenance_lock(&self) -> Result<SettingsInstanceLease, SettingsError> {
@@ -175,7 +211,7 @@ impl JsonSettingsRepository {
         &self,
         bytes: &[u8],
     ) -> Result<(PythonSettingsPreview, PythonSettingsFileReview), SettingsError> {
-        let _lock = writer_lock(&self.path)?;
+        let _lock = writer_lock(&self.path).map_err(storage_error)?;
         self.python_review_snapshot(bytes)
     }
 
@@ -196,6 +232,12 @@ impl JsonSettingsRepository {
             },
         };
         let mut preview = PythonSettingsMigration.preview(bytes, &baseline)?;
+        for character in preview.prompt_sets.keys() {
+            let key = format!("PROMPT_SET_{character}");
+            preview.imported_keys.retain(|field| field != &key);
+            preview.skipped_keys.push(key);
+        }
+        preview.skipped_keys.sort();
         preview.changed |= original.is_none();
         let review = PythonSettingsFileReview {
             source_sha256: sha256_hex(bytes),
@@ -241,7 +283,7 @@ impl JsonSettingsRepository {
         approved: Option<&PythonSettingsFileReview>,
     ) -> Result<PythonImportOutcome, SettingsError> {
         let _instance = self.maintenance_lock()?;
-        let _lock = writer_lock(&self.path)?;
+        let _lock = writer_lock(&self.path).map_err(storage_error)?;
         let (mut preview, actual) = self.python_review_snapshot(bytes)?;
         if let Some(approved) = approved {
             if actual != *approved {
@@ -274,7 +316,7 @@ impl JsonSettingsRepository {
         } else {
             None
         };
-        atomic_replace(&self.path, &encoded)?;
+        atomic_replace(&self.path, &encoded).map_err(storage_error)?;
         preview.transfer = transfer;
         Ok(PythonImportOutcome {
             preview,
@@ -351,9 +393,12 @@ impl SettingsRepository for JsonSettingsRepository {
         Ok(SettingsTransfer::decode(&bytes)?.into_stored())
     }
     fn save(&self, settings: &StoredSettings) -> Result<(), SettingsError> {
+        self.save_report(settings).map(log_publication)
+    }
+    fn save_report(&self, settings: &StoredSettings) -> Result<PublicationDurability, SettingsError> {
         let _lease = self.maintenance_lock()?;
         let transfer = SettingsTransfer::new(settings.clone())?;
-        atomic_write(&self.path, &transfer.encode()?)
+        atomic_write_report(&self.path, &transfer.encode()?)
     }
 }
 
@@ -389,91 +434,34 @@ impl SettingsRepository for LeasedJsonSettingsRepository {
     fn save(&self, settings: &StoredSettings) -> Result<(), SettingsError> {
         self.inner.save_with_owner(settings, &self.lease)
     }
+
+    fn save_report(&self, settings: &StoredSettings) -> Result<PublicationDurability, SettingsError> {
+        self.inner.save_with_owner_report(settings, &self.lease)
+    }
 }
 
 /// Serializes cooperating writers using a stable sidecar lock, then publishes
-/// one complete file. Directory/power-loss durability is not promised.
+/// one complete file. A successful write acknowledges publication; the shared
+/// writer attempts directory durability and logs an unconfirmed outcome.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
-    let _lock = writer_lock(path)?;
-    atomic_replace(path, bytes)
+    let _lock = writer_lock(path).map_err(storage_error)?;
+    atomic_replace(path, bytes).map_err(storage_error)
 }
 
-/// Explicitly releases the OS lock independently of inherited file handles.
-pub(crate) struct SettingsWriterLease {
-    file: std::fs::File,
+fn atomic_write_report(path: &Path, bytes: &[u8]) -> Result<PublicationDurability, SettingsError> {
+    let _lock = writer_lock(path).map_err(storage_error)?;
+    atomic_replace_report(path, bytes).map_err(storage_error)
 }
 
-impl Drop for SettingsWriterLease {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
+fn log_publication(report: PublicationDurability) {
+    if let PublicationDurability::PublishedDurabilityUnconfirmed(reason) = report {
+        tracing::warn!(%reason, "settings published; durability unconfirmed");
     }
-}
-
-pub(crate) fn writer_lock(path: &Path) -> Result<SettingsWriterLease, SettingsError> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| SettingsError::Storage("settings path has no file name".into()))?;
-    let mut lock_name = name.to_os_string();
-    lock_name.push(".lock");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_file_name(lock_name))
-        .map_err(|error| SettingsError::Storage(error.to_string()))?;
-    file.lock()
-        .map_err(|error| SettingsError::Storage(error.to_string()))?;
-    Ok(SettingsWriterLease { file })
-}
-
-pub(crate) fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| SettingsError::Storage("settings path has no file name".into()))?;
-    let mut temporary = name.to_os_string();
-    temporary.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let temporary = path.with_file_name(temporary);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|error| SettingsError::Storage(error.to_string()))?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result.map_err(|error| SettingsError::Storage(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    #[test]
-    fn writer_unlocks_while_inherited_descriptor_is_still_open() {
-        let root = std::env::temp_dir().join(format!("settings-lock-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("settings.json");
-        let first = writer_lock(&path).unwrap();
-        let inherited = first.file.try_clone().unwrap();
-        drop(first);
-        let second = writer_lock(&path).unwrap();
-        drop(second);
-        drop(inherited);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     #[test]
     fn rejects_previous_dev_document_without_rewriting() {
         let path =
@@ -584,6 +572,29 @@ mod tests {
         assert!(foreign.save(&stored).is_err());
         assert!(!second.join("settings.json").exists());
         drop(foreign);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn offline_profile_import_preserves_local_mcp_policy_and_defaults_when_absent() {
+        let root = std::env::temp_dir().join(format!("nm-settings-local-policy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("settings.json");
+        let repository = JsonSettingsRepository::new(destination.clone());
+        let mut imported = StoredSettings { revision: 9, settings: AppSettings::initial_profile() };
+        imported.settings.mcp.endpoint = "http://127.0.0.1:8767/other".into();
+        imported.settings.mcp.allow_content = true;
+        let bytes = SettingsTransfer::new(imported.clone()).unwrap().encode().unwrap();
+        let merged = repository.import(&bytes).unwrap();
+        assert_eq!(merged.stored().settings.mcp, super::super::McpSettings::default());
+        let mut local = repository.load().unwrap();
+        local.settings.mcp.endpoint = "http://127.0.0.1:8768/local".into();
+        repository.save(&local).unwrap();
+        assert_eq!(repository.import(&bytes).unwrap().stored().settings.mcp, local.settings.mcp);
+        assert_eq!(repository.load().unwrap().settings.mcp, local.settings.mcp);
+        std::fs::write(&destination, b"corrupt").unwrap();
+        assert!(repository.import(&bytes).is_err());
+        assert_eq!(std::fs::read(destination).unwrap(), b"corrupt");
         std::fs::remove_dir_all(root).unwrap();
     }
 

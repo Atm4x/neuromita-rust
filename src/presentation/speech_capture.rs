@@ -1,0 +1,126 @@
+use std::sync::Arc;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::{ai_runtime::AiService, audio::controller::SpeechSessionStamp, identity::CharacterId};
+
+/// Shared application speech capture administration for GUI and MCP clients.
+/// Neither interface owns a separate ASR worker, controller, or transcript queue.
+#[derive(Clone)]
+pub(crate) struct SharedSpeechCapture {
+    pub(crate) settings: Arc<crate::settings::SettingsOwner>,
+    pub(crate) runtime: super::RuntimeStatePresenter,
+    pub(crate) recognizer: Option<Arc<dyn crate::audio::session::SpeechTranscriber>>,
+    pub(crate) audio_input: Arc<crate::audio::input_owner::AudioInputOwner>,
+    pub(crate) controller: Arc<tokio::sync::Mutex<crate::audio::controller::SpeechSessionController>>,
+    pub(crate) transcripts: Arc<crate::audio::transcript_bridge::SpeechTranscriptHub>,
+    pub(crate) stop: CancellationToken,
+}
+
+impl SharedSpeechCapture {
+    pub(crate) fn transcripts(&self) -> Arc<crate::audio::transcript_bridge::SpeechTranscriptHub> {
+        Arc::clone(&self.transcripts)
+    }
+
+    pub(crate) async fn start(
+        &self,
+        character: CharacterId,
+        selection_revision: u64,
+        ffmpeg: std::path::PathBuf,
+        ffplay: std::path::PathBuf,
+        voice_activity: bool,
+        expected: Option<SpeechSessionStamp>,
+        hold: Option<uuid::Uuid>,
+    ) -> Result<(), String> {
+        if self.stop.is_cancelled() {
+            return Err("application is stopping".into());
+        }
+        let settings = self
+            .settings
+            .snapshot_all()
+            .map_err(|error| error.to_string())?;
+        let preferences = &settings.values.speech.asr;
+        if !preferences.enabled {
+            return Err("Включите распознавание речи в настройках".into());
+        }
+        let runtime = self.runtime.refresh_status().await;
+        if runtime.service(AiService::Asr).phase
+            != crate::ai_runtime::runtime_status::RuntimePhase::ModelReady
+        {
+            return Err("ASR model must be initialized before capture".into());
+        }
+        let recognizer = self
+            .recognizer
+            .as_ref()
+            .ok_or("ASR worker has not been activated")?;
+        let ffmpeg = if ffmpeg.as_os_str().is_empty() {
+            self.audio_input.ffmpeg().unwrap_or_default()
+        } else {
+            ffmpeg
+        };
+        let ffplay = if ffplay.as_os_str().is_empty() {
+            self.audio_input.ffplay().unwrap_or_default()
+        } else {
+            ffplay
+        };
+        let devices = self
+            .audio_input
+            .devices(Some(&ffmpeg))
+            .await
+            .map_err(|error| error.to_string())?;
+        if !devices.iter().any(|device| {
+            device.id == preferences.device_id && device.backend == preferences.audio_backend
+        }) {
+            return Err("selected recording device is unavailable for configured backend".into());
+        }
+        let config = crate::audio::controller::SpeechCaptureConfig::from_preferences(
+            preferences,
+            ffmpeg,
+            ffplay,
+        )
+        .map_err(|error| error.to_string())?;
+        let config = if voice_activity {
+            config.with_voice_activity()
+        } else {
+            config
+        };
+        let handler = crate::audio::session::SpeechInputHandler::new(
+            Arc::clone(recognizer),
+            self.transcripts.destination(character, selection_revision),
+            crate::audio::controller::playback(&config),
+        );
+        self.audio_input
+            .start_capture_at(handler, self.stop.child_token(), config, expected, hold)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn stop(&self) {
+        self.audio_input.stop_capture().await;
+    }
+
+    pub(crate) async fn stop_at(&self, expected: SpeechSessionStamp) -> Result<(), String> {
+        self.audio_input.stop_capture_at(Some(expected)).await.map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn begin_hold(&self, expected: SpeechSessionStamp, hold: uuid::Uuid) -> Result<(), String> {
+        if self.stop.is_cancelled() { return Err("application is stopping".into()); }
+        self.controller.lock().await.begin_hold(expected, hold).await.map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn end_hold(&self, hold: uuid::Uuid) {
+        self.controller.lock().await.end_hold(hold).await;
+    }
+
+    pub(crate) async fn press(&self, pressed: bool) -> Result<(), String> {
+        if self.stop.is_cancelled() {
+            return Err("application is stopping".into());
+        }
+        self.controller
+            .lock()
+            .await
+            .press(pressed)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}

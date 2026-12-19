@@ -18,9 +18,11 @@ fn eager_image(seed: u8, colors: &[[u8; 4]], ends: Vec<f64>) -> Image {
     let first = chains.next().unwrap();
     let decoded = Decoded {
         mips: first,
+        blocks: None,
         motion: Some(Box::new(Motion::eager(chains.collect(), ends, None))),
         intrinsic: None,
         gamut: ColorGamut::Srgb,
+        opaque: false,
     };
     let state = Arc::new(State::new([seed; 32], Pixels::new()));
     let img = Image::new(state);
@@ -31,20 +33,12 @@ fn eager_image(seed: u8, colors: &[[u8; 4]], ends: Vec<f64>) -> Image {
 fn pixel_at(atlas: &ImageAtlas, placed: Placed) -> [u8; 4] {
     let page = &atlas.pages[placed.page];
     let off = ((placed.rect[1] * page.width + placed.rect[0]) * 4) as usize;
-    [page.data[off], page.data[off + 1], page.data[off + 2], page.data[off + 3]]
+    [page.data()[off], page.data()[off + 1], page.data()[off + 2], page.data()[off + 3]]
 }
 
 fn encode_solid_gif(w: u32, h: u32, frames: &[([u8; 4], u32)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
-    enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
-    for &(rgba, delay_ms) in frames {
-        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
-        let delay = image::Delay::from_numer_denom_ms(delay_ms, 1);
-        enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay)).unwrap();
-    }
-    drop(enc);
-    out
+    let conv: Vec<([u8; 4], u16)> = frames.iter().map(|&(c, d)| (c, d as u16)).collect();
+    crate::test_fixtures::encode_gif_solid_frames(w as u16, h as u16, &conv, true)
 }
 
 #[test]
@@ -68,7 +62,6 @@ fn pause_holds_frame_suppresses_deadlines_and_resumes_without_burst_skip() {
     assert!(!atlas.set_animated_images_paused(true));
 
     // Advance far across many loop periods while paused: frame 1 stays held, zero copies, zero deadline.
-    #[cfg(debug_assertions)]
     let copies_at_pause = atlas.copies;
     for t in [1.5, 2.0, 5.0, 100.0, 10_000.0] {
         let (p, next) = atlas.place_at(img.pixels(), [4.0, 4.0], Some(t)).unwrap();
@@ -76,7 +69,6 @@ fn pause_holds_frame_suppresses_deadlines_and_resumes_without_burst_skip() {
         assert_eq!(pixel_at(&atlas, p), GREEN, "held frame must not flicker or advance at t={t}");
         assert_eq!(next, None, "paused image must schedule no wake deadline at t={t}");
     }
-    #[cfg(debug_assertions)]
     assert_eq!(atlas.copies, copies_at_pause, "paused repaints must copy zero pixels");
 
     // Resume after 10_000s paused: state flips once, repeat resume is idempotent no-op.

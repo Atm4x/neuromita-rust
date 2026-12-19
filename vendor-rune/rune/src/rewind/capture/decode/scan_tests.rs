@@ -18,7 +18,7 @@ fn pack_raw_runecap_for_test(
     prefix[20..24].copy_from_slice(&element_count.to_le_bytes());
     prefix[24..28].copy_from_slice(&semantic_node_count.to_le_bytes());
     prefix[28..32].copy_from_slice(&semantic_delta_count.to_le_bytes());
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(&prefix);
     hasher.update(raw);
     let mut out = Vec::with_capacity(RUNECAP_HEADER_LEN + raw.len());
@@ -92,9 +92,9 @@ fn decode_rejects_crafted_payloads_and_skips_unknown_keys_without_dom() {
     }
 
     // 3. Delta referencing an element ID outside timelineElements is rejected in both key orders.
-    let mut val: serde_json::Value = serde_json::from_str(base_json).expect("json");
-    val["timelineFrames"] = serde_json::json!([[0.0, [[999_999, 1, 0, [42]]]]]);
-    let bad_delta_raw = serde_json::to_vec(&val).expect("serialize");
+    let mut val = rune_json::parse_owned(base_json).expect("json");
+    val["timelineFrames"] = rune_json::json!([[0.0, [[999_999, 1, 0, [42]]]]]);
+    let bad_delta_raw = rune_json::to_vec(&val).expect("serialize");
     let bad_delta_packed = pack_raw_runecap_for_test(
         &bad_delta_raw,
         header.flags,
@@ -114,9 +114,8 @@ fn decode_rejects_crafted_payloads_and_skips_unknown_keys_without_dom() {
     }
 
     // Reversed key order: `timelineFrames` precedes `timelineElements`.
-    let mut obj = val.as_object().expect("obj").clone();
-    obj.remove("timelineFrames");
-    let rest_raw = serde_json::to_string(&serde_json::Value::Object(obj)).expect("rest");
+    val.remove("timelineFrames");
+    let rest_raw = rune_json::to_string(&val).expect("rest");
     let reversed = format!(
         "{{\"timelineFrames\":[[0.0,[[999999,1,0,[42]]]]],{}",
         &rest_raw[1..]
@@ -140,12 +139,12 @@ fn decode_rejects_crafted_payloads_and_skips_unknown_keys_without_dom() {
     }
 
     // 4. Oversized frameIntervals (> MAX_FRAME_INTERVALS) is rejected during streaming parse.
-    let mut over_iv: serde_json::Value = serde_json::from_str(base_json).expect("json");
-    let ivs: Vec<serde_json::Value> = (0..=MAX_FRAME_INTERVALS)
-        .map(|i| serde_json::json!([i, 16.6]))
+    let mut over_iv = rune_json::parse_owned(base_json).expect("json");
+    let ivs: Vec<rune_json::Value> = (0..=MAX_FRAME_INTERVALS)
+        .map(|i| rune_json::json!([i, 16.6]))
         .collect();
-    over_iv["frameIntervals"] = serde_json::Value::Array(ivs);
-    let over_iv_raw = serde_json::to_vec(&over_iv).expect("serialize");
+    over_iv["frameIntervals"] = rune_json::Value::Array(ivs);
+    let over_iv_raw = rune_json::to_vec(&over_iv).expect("serialize");
     let over_iv_packed = pack_raw_runecap_for_test(
         &over_iv_raw,
         header.flags,

@@ -1,6 +1,6 @@
 use crate::identity::{CharacterId, EventId};
 
-use super::domain::{ActorKey, BranchId, SessionId, TimelineError, TimelineRepository};
+use super::domain::{ActorKey, BranchId, TimelineError, TimelineRepository};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimelineSelection {
@@ -41,7 +41,7 @@ impl TimelineTurn {
             selection,
             context_head,
             character,
-            owner: ActorKey::new(SessionId::new(), crate::identity::ActorId::new()),
+            owner: ActorKey::new(crate::identity::SessionId::new(), crate::identity::ActorId::new()),
             context_epoch,
             trigger,
         }

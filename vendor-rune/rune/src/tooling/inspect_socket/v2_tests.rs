@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::protocol::{
     ActionTarget, ERR_INVALID_PARAMS, Method, ParseOutcome, SemanticAction, parse_line,
@@ -27,14 +27,10 @@ fn parse_v2_methods_tree_diff_action_and_capture_save() {
         panic!("expected tree.diff");
     };
     match req.method {
-        Method::TreeDiff {
-            window,
-            since_revision,
-            allow_keys,
-        } => {
-            assert_eq!(window.as_deref(), Some("main"));
-            assert_eq!(since_revision, Some(4));
-            assert_eq!(allow_keys, vec!["submit"]);
+        Method::TreeDiff(m) => {
+            assert_eq!(m.window.as_deref(), Some("main"));
+            assert_eq!(m.since_revision, Some(4));
+            assert_eq!(m.allow_keys, vec!["submit"]);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -46,17 +42,11 @@ fn parse_v2_methods_tree_diff_action_and_capture_save() {
         panic!("expected action");
     };
     match req.method {
-        Method::Action {
-            revision,
-            target,
-            action,
-            await_frame,
-            ..
-        } => {
-            assert_eq!(revision, 7);
-            assert_eq!(target, ActionTarget::NodeId(3));
-            assert_eq!(action, SemanticAction::Click);
-            assert!(!await_frame);
+        Method::Action(m) => {
+            assert_eq!(m.revision, 7);
+            assert_eq!(m.target, ActionTarget::NodeId(3));
+            assert_eq!(m.action, SemanticAction::Click);
+            assert!(!m.await_frame);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -68,15 +58,10 @@ fn parse_v2_methods_tree_diff_action_and_capture_save() {
         panic!("expected custom action");
     };
     match req.method {
-        Method::Action {
-            target,
-            action,
-            custom_id,
-            ..
-        } => {
-            assert_eq!(target, ActionTarget::Key("card".into()));
-            assert_eq!(action, SemanticAction::Custom);
-            assert_eq!(custom_id.as_deref(), Some("archive"));
+        Method::Action(m) => {
+            assert_eq!(m.target, ActionTarget::Key("card".into()));
+            assert_eq!(m.action, SemanticAction::Custom);
+            assert_eq!(m.custom_id.as_deref(), Some("archive"));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -103,17 +88,11 @@ fn parse_v2_methods_tree_diff_action_and_capture_save() {
         panic!("expected capture.save");
     };
     match req.method {
-        Method::CaptureSave {
-            path,
-            max_bytes,
-            build_id,
-            allow_keys,
-            ..
-        } => {
-            assert_eq!(path, PathBuf::from("out.runecap"));
-            assert_eq!(max_bytes, DEFAULT_CAPTURE_MAX_BYTES);
-            assert_eq!(build_id.as_deref(), Some("dev-1"));
-            assert!(allow_keys.is_empty());
+        Method::CaptureSave(m) => {
+            assert_eq!(m.path, PathBuf::from("out.runecap"));
+            assert_eq!(m.max_bytes, DEFAULT_CAPTURE_MAX_BYTES);
+            assert_eq!(m.build_id.as_deref(), Some("dev-1"));
+            assert!(m.allow_keys.is_empty());
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -448,7 +427,7 @@ fn dropping_server_with_inflight_reply_does_not_deadlock() {
 
     let reply_line = client_thread.join().expect("client exited");
     if !reply_line.is_empty() {
-        let v: Value = serde_json::from_str(&reply_line).unwrap();
+        let v: Value = rune_json::parse_owned(&reply_line).unwrap();
         assert_eq!(v["id"], 77);
         assert_eq!(v["error"]["code"], ERR_SHUTDOWN);
     }
@@ -466,7 +445,7 @@ mod windows_roundtrip {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use serde_json::{Value, json};
+    use rune_json::{Value, json};
 
     use super::super::MAX_REQUEST_BYTES;
     use super::super::protocol::{ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, Method};
@@ -545,7 +524,7 @@ mod windows_roundtrip {
         client.write_all(b"{bad json\n").unwrap();
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
+        let err: Value = rune_json::parse_owned(&line).unwrap();
         assert_eq!(err["error"]["code"], ERR_PARSE);
 
         // 2. Unknown method -> -32601.
@@ -554,7 +533,7 @@ mod windows_roundtrip {
             .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}\n")
             .unwrap();
         reader.read_line(&mut line).unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
+        let err: Value = rune_json::parse_owned(&line).unwrap();
         assert_eq!(err["id"], 2);
         assert_eq!(err["error"]["code"], ERR_METHOD_NOT_FOUND);
 
@@ -570,7 +549,7 @@ mod windows_roundtrip {
                 .unwrap();
             let mut resp = String::new();
             BufReader::new(c).read_line(&mut resp).unwrap();
-            serde_json::from_str::<Value>(&resp).unwrap()
+            rune_json::parse_owned(&resp).unwrap()
         });
         let incoming = wait_for_request(&server);
         assert!(wakes.load(Ordering::SeqCst) >= 1);
@@ -592,7 +571,7 @@ mod windows_roundtrip {
         client.write_all(&big).ok();
         line.clear();
         reader.read_line(&mut line).unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
+        let err: Value = rune_json::parse_owned(&line).unwrap();
         assert_eq!(err["error"]["code"], ERR_INVALID_REQUEST);
 
         drop(reader);
@@ -690,7 +669,7 @@ fn unix_long_socket_path_bind_connect_stale_replace_and_cleanup() {
             .unwrap();
         let mut resp = String::new();
         BufReader::new(s).read_line(&mut resp).unwrap();
-        serde_json::from_str::<Value>(&resp).unwrap()
+        rune_json::parse_owned(&resp).unwrap()
     });
 
     let deadline = crate::time::now() + Duration::from_secs(3);
@@ -729,4 +708,191 @@ fn unix_long_socket_path_bind_connect_stale_replace_and_cleanup() {
     assert_eq!(std::fs::read(&long_sock).unwrap(), b"keep");
 
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn parse_and_eval_a11y_audit_roundtrip_and_strict_redaction() {
+    use crate::a11y::A11yAuditRule;
+    use super::query::eval_a11y_audit;
+
+    let ParseOutcome::Request(req) = parse_line(
+        r#"{"jsonrpc":"2.0","id":42,"method":"a11y.audit","params":{"window":"main","contrast":true,"minTargetSize":20.0,"disable":["duplicate-sibling-name"],"allowKeys":["legacy-icon"]}}"#,
+    ) else {
+        panic!("expected a11y.audit");
+    };
+    let options = match req.method {
+        Method::A11yAudit(m) => {
+            assert_eq!(m.window.as_deref(), Some("main"));
+            assert!(m.options.is_enabled(A11yAuditRule::LowTextContrast));
+            assert!(!m.options.is_enabled(A11yAuditRule::DuplicateSiblingName));
+            m.options
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Unknown rule slug is rejected with ERR_INVALID_PARAMS.
+    let ParseOutcome::Error(Some(err)) = parse_line(
+        r#"{"jsonrpc":"2.0","id":43,"method":"a11y.audit","params":{"disable":["not-a-rule"]}}"#,
+    ) else {
+        panic!("expected invalid params error");
+    };
+    assert_eq!(err["error"]["code"], ERR_INVALID_PARAMS);
+
+    // Evaluate against a headless runtime with an unnamed icon button, a 16x16 hit box, and a
+    // secure unnamed text input.
+    #[derive(Default)]
+    struct AuditState {
+        secret: crate::TextEdit,
+    }
+    fn view(s: &AuditState, _: &mut Cx<AuditState>) -> El {
+        crate::col().w_full().gap(8.0)
+            .child(
+                crate::el()
+                    .key("legacy-icon")
+                    .role("button")
+                    .size(32.0, 32.0)
+                    .on_press(|_: &mut AuditState| {}),
+            )
+            .child(
+                crate::el()
+                    .key("tiny-hit")
+                    .size(16.0, 16.0)
+                    .on_background_press(|_: &mut AuditState| {}),
+            )
+            .child(
+                crate::row()
+                    .key("public-wrap")
+                    .role("button")
+                    .label("Action")
+                    .size(80.0, 32.0)
+                    .on_press(|_: &mut AuditState| {})
+                    .child(
+                        crate::el()
+                            .key("secure-child-img")
+                            .role("img")
+                            .secure()
+                            .label("SECRET_IMG_MUST_NOT_LEAK")
+                            .size(16.0, 16.0),
+                    ),
+            )
+            .child(
+                crate::text_input(&s.secret, crate::tok::type_::BODY)
+                    .key("secret-box")
+                    .single_line()
+                    .secure()
+                    .size(120.0, 32.0)
+                    .on_edit(|s: &mut AuditState| &mut s.secret),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        AuditState { secret: crate::TextEdit::new("TOP_SECRET_VALUE").secure() },
+        view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+
+    let payload = eval_a11y_audit(rt.core(), &options, "main", 5, true);
+    assert_eq!(payload["window"], "main");
+    assert_eq!(payload["frame"], 5);
+    assert_eq!(payload["idle"], true);
+    // legacy-icon is allowed by allowKeys; tiny-hit (< 20pt) and secret-box (unnamed) remain.
+    let issues = payload["issues"].as_array().expect("issues array");
+    assert_eq!(payload["count"], 2);
+    assert_eq!(issues.len(), 2);
+    assert!(issues.iter().any(|i| i["key"] == "tiny-hit" && i["rule"] == "small-target"));
+    let secret_issue = issues
+        .iter()
+        .find(|i| i["key"] == "secret-box" && i["rule"] == "unnamed-control")
+        .expect("secret-box issue");
+    assert!(
+        secret_issue["detail"].as_str().unwrap_or("").contains("redacted"),
+        "expected redacted detail on secure node, got: {secret_issue}"
+    );
+    let serialized = payload.to_string();
+    assert!(!serialized.contains("TOP_SECRET_VALUE"));
+    assert!(!serialized.contains("SECRET_IMG_MUST_NOT_LEAK"));
+}
+
+#[test]
+fn dispatch_semantic_action_rejects_pending_clipboard_and_input() {
+    #[derive(Default)]
+    struct State {
+        clicks: u32,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        crate::col().trace_name("root").size(200.0, 120.0).child(
+            crate::el()
+                .key("submit-btn")
+                .trace_name("submit")
+                .size(80.0, 28.0)
+                .on_press(|st: &mut State| st.clicks += 1),
+        )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (200.0, 120.0), Env::new(false, 1.0));
+    rt.frame(1.0 / 60.0);
+
+    let mut tracker = SemanticTracker::default();
+    let initial = tracker.diff_json(rt.core(), "main", 1, true, None, &PrivacyPolicy::Strict);
+    let rev = initial["revision"].as_u64().expect("revision");
+    let submit_id = initial["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "submit")
+        .expect("submit node")["id"]
+        .as_u64()
+        .unwrap() as u32;
+
+    assert!(!rt.core().stale());
+    assert!(!rt.core().has_pending_input());
+    assert!(!rt.core().has_pending_clipboard());
+
+    // Pending clipboard work without `stale()` or `has_pending_input()` must still fence actions.
+    rt.core_mut().queue_paste_request(None);
+    assert!(!rt.core().stale());
+    assert!(!rt.core().has_pending_input());
+    assert!(rt.core().has_pending_clipboard());
+    assert_eq!(
+        dispatch_semantic_action(
+            rt.core_mut(),
+            &tracker,
+            rev,
+            &ActionTarget::NodeId(submit_id),
+            SemanticAction::Click,
+            None,
+        ),
+        Err(ActionDispatchError::StalePending { current: rev }),
+    );
+
+    // Clearing pending clipboard work allows queuing; pending input then fences a second action.
+    rt.core_mut().cancel_pending_pastes();
+    assert!(!rt.core().has_pending_clipboard());
+    assert_eq!(
+        dispatch_semantic_action(
+            rt.core_mut(),
+            &tracker,
+            rev,
+            &ActionTarget::NodeId(submit_id),
+            SemanticAction::Click,
+            None,
+        ),
+        Ok(()),
+    );
+    assert!(rt.core().has_pending_input());
+    assert_eq!(
+        dispatch_semantic_action(
+            rt.core_mut(),
+            &tracker,
+            rev,
+            &ActionTarget::NodeId(submit_id),
+            SemanticAction::Click,
+            None,
+        ),
+        Err(ActionDispatchError::StalePending { current: rev }),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 1);
 }

@@ -1,13 +1,15 @@
 //! State container and segment-editing operations for [`DateTimeField`](super::DateTimeField).
 
+use super::labels::DateLabels;
 use super::machine::{
-    Change, DateTimeSegment, DateTimeSpec, FormattedSegment, SegmentEditEvent, SegmentEditPhase,
-    apply_no_effect, next_field_id,
+    Change, DateSegment, DateTimeSegment, DateTimeSpec, FormattedSegment, SegmentEditEvent,
+    SegmentEditPhase, apply_no_effect, next_field_id,
 };
 use super::picker_state::{DatePickerState, DatePopoverPhase};
 use super::slots::DateSlots;
 use super::time_state::TimeFieldState;
 use super::value::{DateTimeValue, DateValue, TimeValue};
+use super::wiring::PasteSlot;
 
 /// State for an editable [`DateTimeField`](super::DateTimeField): holds the validated
 /// [`DateTimeValue`] (`None` when empty or incomplete), date segment drafts, an embedded
@@ -20,6 +22,7 @@ pub struct DateTimeFieldState {
     pub(crate) time: TimeFieldState,
     pub(crate) phase: SegmentEditPhase<DateTimeSegment>,
     pub(crate) popover: DatePopoverPhase,
+    pub(crate) paste: PasteSlot,
     out_of_range: bool,
 }
 
@@ -39,6 +42,7 @@ impl DateTimeFieldState {
             time: TimeFieldState::empty(),
             phase: SegmentEditPhase::Idle,
             popover: DatePopoverPhase::Closed,
+            paste: PasteSlot::default(),
             out_of_range: false,
         };
         s.set_value(value);
@@ -58,6 +62,42 @@ impl DateTimeFieldState {
     /// The last accepted valid [`DateTimeValue`] (`None` when empty or incomplete).
     pub fn value(&self) -> Option<DateTimeValue> {
         self.value
+    }
+
+    /// Current draft value stored in `segment`, or `None` if that segment is still empty.
+    pub fn draft(&self, segment: DateTimeSegment) -> Option<u32> {
+        match segment {
+            DateTimeSegment::Date(seg) => self.slots.draft(seg),
+            DateTimeSegment::Time(seg) => self.time.draft(seg),
+        }
+    }
+
+    /// Current draft value stored in date `segment`, or `None` if that segment is still empty.
+    pub fn date_draft(&self, segment: DateSegment) -> Option<u32> {
+        self.slots.draft(segment)
+    }
+
+    /// Current draft year slot, if entered.
+    pub fn year(&self) -> Option<i32> {
+        self.slots.year
+    }
+
+    /// Current draft month slot (`1..=12`), if entered.
+    pub fn month(&self) -> Option<u8> {
+        self.slots.month
+    }
+
+    /// Current draft day slot (`1..=31`), if entered.
+    pub fn day(&self) -> Option<u8> {
+        self.slots.day
+    }
+
+    /// Whether any date or time segment currently holds a draft value or an active in-progress
+    /// digit buffer.
+    pub fn has_draft(&self) -> bool {
+        self.slots.has_any()
+            || self.time.has_draft()
+            || matches!(self.phase, SegmentEditPhase::Typing { .. })
     }
 
     /// The current complete [`DateValue`], if year, month, and day are all filled.
@@ -161,7 +201,7 @@ impl DateTimeFieldState {
     }
 
     /// Updates only the date portion (for example from a calendar popover pick), preserving the
-    /// entered time and recomputing [`Self::value`].
+    /// entered time, settling any active typing buffer, and recomputing [`Self::value`].
     pub fn set_date(&mut self, date: Option<DateValue>) {
         self.slots = DateSlots::from_option(date);
         self.value = self.date().zip(self.time()).map(|(d, t)| DateTimeValue::new(d, t));
@@ -169,13 +209,20 @@ impl DateTimeFieldState {
         if let Some(picker) = self.popover.picker_mut() {
             picker.set_selected(date);
         }
+        if let Some(seg) = self.phase.active_segment() {
+            apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
+        }
     }
 
-    /// Updates only the time portion, preserving the entered date and recomputing [`Self::value`].
+    /// Updates only the time portion, preserving the entered date, settling any active typing
+    /// buffer, and recomputing [`Self::value`].
     pub fn set_time(&mut self, time: Option<TimeValue>) {
         self.time.set_value(time);
         self.value = self.date().zip(time).map(|(d, t)| DateTimeValue::new(d, t));
         self.out_of_range = false;
+        if let Some(seg) = self.phase.active_segment() {
+            apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
+        }
     }
 
     pub(crate) fn max_day_for_current(&self) -> u8 {
@@ -345,11 +392,16 @@ impl DateTimeFieldState {
         &self,
         seg: DateTimeSegment,
         spec: &DateTimeSpec,
+        labels: Option<&DateLabels>,
     ) -> FormattedSegment {
         let typing = self.phase.typing_for(seg);
         match seg {
-            DateTimeSegment::Date(dseg) => self.slots.format_segment(dseg, typing),
-            DateTimeSegment::Time(tseg) => self.time.format_segment(tseg, spec.time.cycle, typing),
+            DateTimeSegment::Date(dseg) => {
+                self.slots.format_segment(dseg, typing, &spec.format, labels)
+            }
+            DateTimeSegment::Time(tseg) => {
+                self.time.format_segment(tseg, spec.time.cycle, typing, labels)
+            }
         }
     }
 }

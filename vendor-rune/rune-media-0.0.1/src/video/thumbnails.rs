@@ -154,7 +154,7 @@ impl ThumbnailRequest {
     /// thumbnail backend yet, every slot settles immediately with an error and any waker fires
     /// once without spawning threads.
     pub fn start(self) -> Thumbnails {
-        #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media")))]
         {
             BatchState::start_queued(
                 self,
@@ -162,7 +162,7 @@ impl ThumbnailRequest {
                 None,
             )
         }
-        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
+        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"))))]
         {
             BatchState::start_unsupported(self)
         }
@@ -361,7 +361,15 @@ impl Drop for Handle {
 }
 
 /// Decoded RGBA8 still frame returned by a platform backend or test decoder.
-#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", feature = "macos-media"),
+        all(target_os = "ios", feature = "ios-media"),
+        all(target_os = "windows", feature = "windows-media"),
+        test
+    )),
+    allow(dead_code)
+)]
 pub(crate) struct DecodedFrame {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -448,5 +456,60 @@ mod unwind_tests {
         assert!(mid.is_done());
         assert!(mid.frame(0).unwrap().is_ready());
         assert!(mid.frame(1).unwrap().error().is_some());
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn wait_does_not_return_before_completion_waker_finishes() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_cb = Arc::clone(&finished);
+
+        let strip = Thumbnails::request("missing.mp4")
+            .at(0.0)
+            .waker(Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    tx.send(()).ok();
+                    release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2)).ok();
+                }
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+                finished_cb.store(true, Ordering::SeqCst);
+            }))
+            .start_with_decoder(Arc::new(|_, _, _, _| Err("open exploded".into())));
+
+        let waiter = strip.clone();
+        let (wait_tx, wait_rx) = mpsc::channel();
+        let wait_thread = std::thread::spawn(move || {
+            waiter.wait();
+            wait_tx.send(finished.load(Ordering::SeqCst)).ok();
+        });
+
+        assert!(entered_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!(
+            wait_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "Thumbnails::wait() returned before completion waker finished"
+        );
+        release_tx.send(()).unwrap();
+        let saw_finished = wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thumbnails::wait() should return after completion waker finishes");
+        wait_thread.join().unwrap();
+
+        assert!(saw_finished);
+        assert!(strip.is_done());
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
     }
 }

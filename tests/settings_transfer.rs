@@ -94,19 +94,24 @@ fn export_is_a_complete_canonical_envelope() {
     assert_eq!(
         section_keys,
         [
+            "beats",
             "capture",
-            "characters",
             "document_generation",
+            "game_link",
             "history_generation",
             "interface",
             "mcp",
             "memory",
+            "minigames",
+            "native_knowledge",
+            "native_workers",
             "onboarding",
-            "presets",
             "reminders",
             "speech",
+            "tensorrt",
             "tools",
-            "voice"
+            "voice",
+            "worker_inference",
         ]
     );
     assert_eq!(object["revision"], 12);
@@ -239,6 +244,65 @@ fn decode_classifies_strict_rejections() {
             "{broken}"
         );
     }
+}
+
+#[test]
+fn retired_speech_ids_are_normalized_only_at_the_document_boundary() {
+    use neuromita::{ai_runtime::AiService, settings::SpeechModelReference};
+    use serde_json::json;
+    let mut store = stored(17, 40);
+    let asr = SpeechModelReference::rust("whisper", "a".repeat(64));
+    let tts = SpeechModelReference::rust("silero", "b".repeat(64));
+    store.settings.speech.select_model(AiService::Asr, Some(asr.clone())).unwrap();
+    store.settings.speech.select_model(AiService::Tts, Some(tts.clone())).unwrap();
+    store.settings.speech.asr.enabled = true;
+    store.settings.speech.asr.model_languages.insert("whisper".into(), "en".into());
+    let canonical = serde_json::to_value(&store).unwrap();
+    assert!(canonical["settings"]["speech"]["asr"].get("recognizer_id").is_none());
+    assert!(canonical["settings"]["speech"]["tts"].get("local_model_id").is_none());
+    let mut previous = canonical.clone();
+    previous["settings"]["speech"]["asr"]["recognizer_id"] = json!("whisper");
+    previous["settings"]["speech"]["tts"]["local_model_id"] = json!("silero");
+    let bytes = serde_json::to_vec(&previous).unwrap();
+    let migrated = SettingsTransfer::decode(&bytes).unwrap();
+    assert_eq!(migrated.stored(), &store);
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&migrated.encode().unwrap()).unwrap(), canonical);
+    let directory = TempDir::new();
+    let path = directory.path("settings.json");
+    fs::write(&path, &bytes).unwrap();
+    let repository = JsonSettingsRepository::new(path.clone());
+    assert_eq!(repository.load().unwrap(), store);
+    assert_eq!(fs::read(&path).unwrap(), bytes, "load never writes the previous document");
+    repository.save(&store).unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(), canonical);
+
+    let duplicate = String::from_utf8(bytes).unwrap().replacen("\"recognizer_id\":\"whisper\"", "\"recognizer_id\":\"whisper\",\"recognizer_id\":\"whisper\"", 1);
+    assert!(matches!(SettingsTransfer::decode(duplicate.as_bytes()), Err(SettingsTransferError::InvalidEnvelope(_))));
+    previous["settings"]["speech"]["asr"]["recognizer_id"] = json!("different");
+    assert!(matches!(SettingsTransfer::decode(&serde_json::to_vec(&previous).unwrap()), Err(SettingsTransferError::InvalidValue(_))));
+    previous["settings"]["speech"]["asr"]["recognizer_id"] = json!(42);
+    assert!(SettingsTransfer::decode(&serde_json::to_vec(&previous).unwrap()).is_err());
+    previous["settings"]["speech"]["asr"]["recognizer_id"] = json!("whisper");
+    previous["settings"]["speech"]["asr"]["unexpected"] = json!(true);
+    assert!(matches!(SettingsTransfer::decode(&serde_json::to_vec(&previous).unwrap()), Err(SettingsTransferError::InvalidEnvelope(_))));
+}
+
+#[test]
+fn untyped_legacy_speech_id_never_activates_or_infers_a_worker() {
+    use neuromita::ai_runtime::AiService;
+    use serde_json::json;
+    let store = stored(18, 40);
+    let mut previous = serde_json::to_value(&store).unwrap();
+    previous["settings"]["speech"]["asr"]["recognizer_id"] = json!("whisper");
+    previous["settings"]["speech"]["tts"]["local_model_id"] = json!("silero");
+    previous["settings"]["speech"]["asr"]["model_languages"]["whisper"] = json!("en");
+    let migrated = SettingsTransfer::decode(&serde_json::to_vec(&previous).unwrap()).unwrap();
+    let speech = &migrated.stored().settings.speech;
+    assert_eq!(speech.model_for(AiService::Asr), None);
+    assert_eq!(speech.model_for(AiService::Tts), None);
+    assert_eq!(speech.asr.model_languages.get("whisper").map(String::as_str), Some("en"));
+    previous["settings"]["speech"]["asr"]["enabled"] = json!(true);
+    assert!(matches!(SettingsTransfer::decode(&serde_json::to_vec(&previous).unwrap()), Err(SettingsTransferError::InvalidValue(_))));
 }
 
 #[cfg(windows)]

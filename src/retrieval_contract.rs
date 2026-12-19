@@ -1,0 +1,91 @@
+//! Retrieval configuration and provider error contracts. No index or runtime owner.
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EmbeddingSpace {
+    pub backend: String,
+    pub model: String,
+    pub protocol: String,
+    pub dimensions: usize,
+}
+
+impl EmbeddingSpace {
+    pub fn new(
+        backend: &str,
+        model: &str,
+        protocol: &str,
+        dimensions: usize,
+    ) -> Result<Self, EmbeddingError> {
+        if [backend, model, protocol]
+            .iter()
+            .any(|s| s.trim().is_empty())
+            || !(1..=3072).contains(&dimensions)
+        {
+            return Err(EmbeddingError::Configuration(
+                "invalid embedding space".into(),
+            ));
+        }
+        Ok(Self {
+            backend: backend.into(),
+            model: model.into(),
+            protocol: protocol.into(),
+            dimensions,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum EmbeddingError {
+    #[error("invalid embedding configuration: {0}")]
+    Configuration(String),
+    #[error("embedding transport failure: {0}")]
+    Transport(String),
+    #[error("embedding provider HTTP {0}")]
+    Http(u16),
+    #[error("invalid embedding result: {0}")]
+    Response(String),
+    #[error("embedding model space mismatch: expected {expected:?}, received {actual:?}")]
+    ModelSpaceMismatch {
+        expected: Box<EmbeddingSpace>,
+        actual: Box<EmbeddingSpace>,
+    },
+    #[error("semantic retrieval context has been superseded")]
+    StaleKnowledge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FusionMode {
+    Union,
+    VectorOnly,
+    Intersect {
+        min_methods: usize,
+        require_vector: bool,
+    },
+    TwoStage,
+    Rrf {
+        k: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RerankPolicy {
+    pub alpha: f64,
+    pub limit: usize,
+}
+
+impl RerankPolicy {
+    pub fn validate(self) -> Result<Self, EmbeddingError> {
+        if !self.alpha.is_finite() || !(0.0..=1.0).contains(&self.alpha) {
+            return Err(EmbeddingError::Configuration(
+                "reranking alpha must be in [0,1]".into(),
+            ));
+        }
+        if !(1..=32).contains(&self.limit) {
+            return Err(EmbeddingError::Configuration(
+                "reranking limit must be within 1..=32".into(),
+            ));
+        }
+        Ok(self)
+    }
+}

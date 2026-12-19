@@ -8,7 +8,7 @@ use rune::machine::Effects;
 use rune::{El, HasPopup};
 
 use super::calendar::DateConstraints;
-use super::value::{DateOrder, DateTimeValue, HourCycle, TimeValue};
+use super::value::{DateFieldFormat, DateOrder, DateTimeValue, HourCycle, TimeValue};
 
 static NEXT_FIELD_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -20,7 +20,7 @@ pub(crate) fn next_field_id() -> u64 {
 
 /// Builds the deterministic element key for a field `prefix` and segment `suffix`.
 pub fn seg_key(prefix: &str, suffix: &str) -> String {
-    format!("{prefix}-{suffix}")
+    [prefix, "-", suffix].concat()
 }
 
 /// Editable segments of a [`TimeField`](super::TimeField).
@@ -32,25 +32,23 @@ pub enum TimeSegment {
     Period,
 }
 
+/// `(key_suffix, label)` per [`TimeSegment`], indexed by declaration order.
+const TIME_NAMES: [(&str, &str); 4] = [
+    ("hour", "Hour"),
+    ("minute", "Minute"),
+    ("second", "Second"),
+    ("period", "AM/PM"),
+];
+
 impl TimeSegment {
     /// Key suffix appended after the field prefix (`"hour"`, `"minute"`, `"second"`, `"period"`).
     pub const fn key_suffix(self) -> &'static str {
-        match self {
-            TimeSegment::Hour => "hour",
-            TimeSegment::Minute => "minute",
-            TimeSegment::Second => "second",
-            TimeSegment::Period => "period",
-        }
+        TIME_NAMES[self as usize].0
     }
 
     /// Default accessible label for this segment (`"Hour"`, `"Minute"`, `"Second"`, `"AM/PM"`).
     pub const fn label(self) -> &'static str {
-        match self {
-            TimeSegment::Hour => "Hour",
-            TimeSegment::Minute => "Minute",
-            TimeSegment::Second => "Second",
-            TimeSegment::Period => "AM/PM",
-        }
+        TIME_NAMES[self as usize].1
     }
 }
 
@@ -72,23 +70,18 @@ pub enum DateSegment {
     Day,
 }
 
+/// `(key_suffix, label)` per [`DateSegment`], indexed by declaration order.
+const DATE_NAMES: [(&str, &str); 3] = [("year", "Year"), ("month", "Month"), ("day", "Day")];
+
 impl DateSegment {
     /// Key suffix appended after the field prefix (`"year"`, `"month"`, `"day"`).
     pub const fn key_suffix(self) -> &'static str {
-        match self {
-            DateSegment::Year => "year",
-            DateSegment::Month => "month",
-            DateSegment::Day => "day",
-        }
+        DATE_NAMES[self as usize].0
     }
 
     /// Default accessible label for this segment (`"Year"`, `"Month"`, `"Day"`).
     pub const fn label(self) -> &'static str {
-        match self {
-            DateSegment::Year => "Year",
-            DateSegment::Month => "Month",
-            DateSegment::Day => "Day",
-        }
+        DATE_NAMES[self as usize].1
     }
 }
 
@@ -128,6 +121,9 @@ pub enum SegmentEditPhase<Seg: Copy + Eq> {
     Idle,
     /// `segment` is focused and ready for a fresh digit sequence or step.
     Focused { segment: Seg },
+    /// Focus just auto-advanced into `segment` from a completed previous segment, so one
+    /// immediate separator keystroke is swallowed without skipping `segment`.
+    AutoAdvanced { segment: Seg },
     /// `segment` is mid-way through a multi-digit entry.
     Typing { segment: Seg, buffer: u32, digits: u8 },
 }
@@ -137,9 +133,9 @@ impl<Seg: Copy + Eq> SegmentEditPhase<Seg> {
     pub const fn active_segment(self) -> Option<Seg> {
         match self {
             SegmentEditPhase::Idle => None,
-            SegmentEditPhase::Focused { segment } | SegmentEditPhase::Typing { segment, .. } => {
-                Some(segment)
-            }
+            SegmentEditPhase::Focused { segment }
+            | SegmentEditPhase::AutoAdvanced { segment }
+            | SegmentEditPhase::Typing { segment, .. } => Some(segment),
         }
     }
 
@@ -170,6 +166,10 @@ pub enum SegmentEditEvent<Seg: Copy + Eq> {
     FieldBlurred,
     /// A non-typing edit (step, clear, programmatic set) settled any in-progress digit buffer.
     Settled(Seg),
+    /// Digit entry on the previous segment completed and auto-advanced focus into `segment`.
+    AutoAdvanced(Seg),
+    /// A segment separator keystroke was typed while `segment` has focus.
+    Separator(Seg),
     /// An ASCII digit (`0..=9`) was typed into `segment` with `max_digits` and range `[min, max]`.
     Digit { segment: Seg, digit: u32, max_digits: u8, min: u32, max: u32, zero_to_max: bool },
 }
@@ -179,6 +179,8 @@ pub enum SegmentEditEvent<Seg: Copy + Eq> {
 pub enum SegmentEditEffect<Seg: Copy + Eq> {
     /// Apply `value` to `segment`, and optionally advance focus to the next segment.
     ApplyDigit { segment: Seg, value: u32, advance: bool },
+    /// Advance focus from the current segment to the next segment.
+    AdvanceFocus,
     /// The field lost focus and should commit/normalize any out-of-range or partial draft.
     CommitField,
 }
@@ -197,10 +199,7 @@ impl<T: PartialEq> Change<T> {
         if previous == next {
             Change::Unchanged
         } else {
-            match next {
-                Some(value) => Change::Set(value),
-                None => Change::Cleared,
-            }
+            next.map_or(Change::Cleared, Change::Set)
         }
     }
 }
@@ -212,9 +211,32 @@ pub fn step_segment_phase<Seg: Copy + Eq>(
 ) -> Effects<SegmentEditEffect<Seg>> {
     match event {
         SegmentEditEvent::SegmentFocused(seg) => {
+            if !matches!(*phase, SegmentEditPhase::AutoAdvanced { segment } if segment == seg) {
+                *phase = SegmentEditPhase::Focused { segment: seg };
+            }
+            Effects::none()
+        }
+        SegmentEditEvent::Settled(seg) => {
             *phase = SegmentEditPhase::Focused { segment: seg };
             Effects::none()
         }
+        SegmentEditEvent::AutoAdvanced(seg) => {
+            *phase = SegmentEditPhase::AutoAdvanced { segment: seg };
+            Effects::none()
+        }
+        SegmentEditEvent::Separator(seg) => match *phase {
+            SegmentEditPhase::AutoAdvanced { segment } if segment == seg => {
+                *phase = SegmentEditPhase::Focused { segment: seg };
+                Effects::none()
+            }
+            SegmentEditPhase::Focused { .. }
+            | SegmentEditPhase::Typing { .. }
+            | SegmentEditPhase::AutoAdvanced { .. } => {
+                *phase = SegmentEditPhase::Focused { segment: seg };
+                Effects::one(SegmentEditEffect::AdvanceFocus)
+            }
+            SegmentEditPhase::Idle => Effects::none(),
+        },
         SegmentEditEvent::SegmentBlurred(seg) => {
             if phase.active_segment() == Some(seg) {
                 *phase = SegmentEditPhase::Idle;
@@ -225,52 +247,40 @@ pub fn step_segment_phase<Seg: Copy + Eq>(
             *phase = SegmentEditPhase::Idle;
             Effects::one(SegmentEditEffect::CommitField)
         }
-        SegmentEditEvent::Settled(seg) => {
-            *phase = SegmentEditPhase::Focused { segment: seg };
-            Effects::none()
-        }
         SegmentEditEvent::Digit { segment, digit, max_digits, min, max, zero_to_max } => {
-            let (prev_buf, prev_digits) = match *phase {
-                SegmentEditPhase::Typing { segment: s, buffer, digits } if s == segment => {
-                    (buffer, digits)
-                }
-                _ => (0, 0),
-            };
+            let (prev_buf, prev_digits) = phase.typing_for(segment).unwrap_or((0, 0));
             let next_buf = prev_buf.saturating_mul(10).saturating_add(digit);
             let next_digits = prev_digits.saturating_add(1);
             // Finish immediately once `max_digits` have been entered, or when no further digit
             // could keep `next_buf * 10` within `max` (e.g. typing `3` in a 0..=23 hour slot).
-            let can_continue = next_digits < max_digits && next_buf.saturating_mul(10) <= max;
-            if can_continue {
-                *phase =
-                    SegmentEditPhase::Typing { segment, buffer: next_buf, digits: next_digits };
-                if next_buf >= min {
-                    Effects::one(SegmentEditEffect::ApplyDigit {
-                        segment,
-                        value: next_buf.clamp(min, max),
-                        advance: false,
-                    })
-                } else {
-                    Effects::none()
-                }
+            let advance = next_digits >= max_digits || next_buf.saturating_mul(10) > max;
+            *phase = if advance {
+                SegmentEditPhase::Focused { segment }
             } else {
-                *phase = SegmentEditPhase::Focused { segment };
-                let resolved = if next_buf == 0 && zero_to_max && min > 0 {
-                    max
-                } else {
-                    next_buf.clamp(min, max)
-                };
-                Effects::one(SegmentEditEffect::ApplyDigit {
+                SegmentEditPhase::Typing {
                     segment,
-                    value: resolved,
-                    advance: true,
-                })
+                    buffer: next_buf,
+                    digits: next_digits,
+                }
+            };
+            if !advance && next_buf < min {
+                return Effects::none();
             }
+            let value = if advance && next_buf == 0 && zero_to_max && min > 0 {
+                max
+            } else {
+                next_buf.clamp(min, max)
+            };
+            Effects::one(SegmentEditEffect::ApplyDigit {
+                segment,
+                value,
+                advance,
+            })
         }
     }
 }
 
-/// Applies an effect-free phase transition (`SegmentFocused`, `SegmentBlurred`, or `Settled`).
+/// Applies an effect-free phase transition (`SegmentFocused`, `SegmentBlurred`, `Settled`, or `AutoAdvanced`).
 pub(crate) fn apply_no_effect<Seg: Copy + Eq>(
     phase: &mut SegmentEditPhase<Seg>,
     event: SegmentEditEvent<Seg>,
@@ -282,14 +292,9 @@ pub(crate) fn apply_no_effect<Seg: Copy + Eq>(
 /// Ordered visible segments for a [`TimeField`](super::TimeField).
 pub fn time_segments(cycle: HourCycle, show_seconds: bool) -> Vec<TimeSegment> {
     let mut out = Vec::with_capacity(4);
-    out.push(TimeSegment::Hour);
-    out.push(TimeSegment::Minute);
-    if show_seconds {
-        out.push(TimeSegment::Second);
-    }
-    if cycle == HourCycle::H12 {
-        out.push(TimeSegment::Period);
-    }
+    out.extend([TimeSegment::Hour, TimeSegment::Minute]);
+    out.extend(show_seconds.then_some(TimeSegment::Second));
+    out.extend((cycle == HourCycle::H12).then_some(TimeSegment::Period));
     out
 }
 
@@ -309,9 +314,7 @@ pub fn date_time_segments(
     show_seconds: bool,
 ) -> Vec<DateTimeSegment> {
     let mut out = Vec::with_capacity(7);
-    for d in date_segments(order) {
-        out.push(DateTimeSegment::Date(d));
-    }
+    out.extend(date_segments(order).map(DateTimeSegment::Date));
     for t in time_segments(cycle, show_seconds) {
         out.push(DateTimeSegment::Time(t));
     }
@@ -320,13 +323,8 @@ pub fn date_time_segments(
 
 /// Adjacent segment in `segments` when moving by `offset` (`-1` or `+1`), stopping at ends.
 pub(crate) fn neighbor<Seg: Copy + Eq>(segments: &[Seg], current: Seg, offset: isize) -> Option<Seg> {
-    let idx = segments.iter().position(|&s| s == current)? as isize;
-    let next = idx + offset;
-    if next < 0 || (next as usize) >= segments.len() {
-        None
-    } else {
-        Some(segments[next as usize])
-    }
+    let idx = segments.iter().position(|&s| s == current)?;
+    segments.get(idx.checked_add_signed(offset)?).copied()
 }
 
 /// Steps an integer segment `cur` within `min..=max` by `delta` multiples of `step`.
@@ -337,35 +335,27 @@ pub(crate) fn step_segment(cur: i32, delta: i32, min: i32, max: i32, step: i32, 
     if min >= max {
         return min;
     }
+    // Align stepping to multiples of `step` anchored at `min` (a `step` of 1 is `cur + delta`).
     let step = step.max(1);
-    let span = max - min + 1;
-    if step == 1 {
-        let raw = cur + delta;
-        if wrap {
-            min + (raw - min).rem_euclid(span)
+    let offset = cur - min;
+    let next = if delta > 0 {
+        ((offset / step) + 1) * step + (delta - 1) * step
+    } else if delta < 0 {
+        let snapped_down = if offset % step == 0 {
+            offset - step
         } else {
-            raw.clamp(min, max)
-        }
-    } else {
-        // Align stepping to multiples of `step` anchored at `min`.
-        let offset = cur - min;
-        let next = if delta > 0 {
-            let snapped_up = ((offset / step) + 1) * step;
-            snapped_up + (delta - 1) * step
-        } else if delta < 0 {
-            let snapped_down =
-                if offset % step == 0 { offset - step } else { (offset / step) * step };
-            snapped_down + (delta + 1) * step
-        } else {
-            offset
+            (offset / step) * step
         };
-        if wrap {
-            let max_aligned = ((span - 1) / step) * step;
-            let grid_span = max_aligned + step;
-            min + next.rem_euclid(grid_span).min(max - min)
-        } else {
-            (min + next).clamp(min, max)
-        }
+        snapped_down + (delta + 1) * step
+    } else {
+        offset
+    };
+    if wrap {
+        // Wrap within the `step`-aligned grid that covers `min..=max`.
+        let grid_span = ((max - min) / step) * step + step;
+        min + next.rem_euclid(grid_span).min(max - min)
+    } else {
+        (min + next).clamp(min, max)
     }
 }
 
@@ -425,7 +415,7 @@ pub struct PickerButtonState<'a> {
 pub(crate) fn decorate_segment(
     mut seg: El,
     key: String,
-    label: &'static str,
+    label: &str,
     a11y_value: String,
     range: Option<(f64, f64, f64, f64)>,
     invalid: bool,
@@ -435,11 +425,13 @@ pub(crate) fn decorate_segment(
     seg = seg
         .key(key)
         .role("spinbutton")
-        .label(label)
         .a11y_value(a11y_value)
         .invalid(invalid)
         .read_only(read_only)
         .disabled(disabled);
+    if seg.label_ref().is_none_or(|l| l.trim().is_empty()) {
+        seg = seg.label(label);
+    }
     if let Some((val, min, max, step)) = range {
         seg = seg.range_value(val, min, max).range_step(step);
     }
@@ -453,6 +445,7 @@ pub(crate) fn decorate_segment(
 pub(crate) fn decorate_picker_button(
     mut btn: El,
     key: String,
+    label: &str,
     open: bool,
     controls: Option<String>,
     disabled: bool,
@@ -460,10 +453,12 @@ pub(crate) fn decorate_picker_button(
     btn = btn
         .key(key)
         .role("button")
-        .label("Choose date")
         .has_popup(HasPopup::Dialog)
         .expanded(open)
         .disabled(disabled);
+    if btn.label_ref().is_none_or(|l| l.trim().is_empty()) {
+        btn = btn.label(label);
+    }
     if let Some(ctrl) = controls.filter(|s| !s.is_empty()) {
         btn = btn.controls(ctrl);
     }
@@ -519,21 +514,15 @@ impl TimeSpec {
     }
 
     pub(crate) fn clamp(&self, v: TimeValue) -> TimeValue {
-        let mut out = v;
-        if let Some(lo) = self.min && out < lo {
-            out = lo;
-        }
-        if let Some(hi) = self.max && out > hi {
-            out = hi;
-        }
-        out
+        let v = self.min.map_or(v, |lo| v.max(lo));
+        self.max.map_or(v, |hi| v.min(hi))
     }
 }
 
 /// Sanitized configuration shared by [`DateField`](super::DateField) handlers.
 #[derive(Clone)]
 pub(crate) struct DateSpec {
-    pub order: DateOrder,
+    pub format: DateFieldFormat,
     pub constraints: DateConstraints,
     pub allow_empty: bool,
 }
@@ -541,7 +530,7 @@ pub(crate) struct DateSpec {
 /// Sanitized configuration shared by [`DateTimeField`](super::DateTimeField) handlers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DateTimeSpec {
-    pub order: DateOrder,
+    pub format: DateFieldFormat,
     pub time: TimeSpec,
     pub min: Option<DateTimeValue>,
     pub max: Option<DateTimeValue>,
@@ -550,7 +539,7 @@ pub(crate) struct DateTimeSpec {
 
 impl DateTimeSpec {
     pub(crate) fn normalized(
-        order: DateOrder,
+        format: DateFieldFormat,
         time: TimeSpec,
         min: Option<DateTimeValue>,
         max: Option<DateTimeValue>,
@@ -560,7 +549,7 @@ impl DateTimeSpec {
             other => other,
         };
         let allow_empty = time.allow_empty;
-        DateTimeSpec { order, time, min, max, allow_empty }
+        DateTimeSpec { format, time, min, max, allow_empty }
     }
 
     pub(crate) fn is_bounded(&self) -> bool {
@@ -572,13 +561,7 @@ impl DateTimeSpec {
     }
 
     pub(crate) fn clamp(&self, v: DateTimeValue) -> DateTimeValue {
-        let mut out = v;
-        if let Some(lo) = self.min && out < lo {
-            out = lo;
-        }
-        if let Some(hi) = self.max && out > hi {
-            out = hi;
-        }
-        out
+        let v = self.min.map_or(v, |lo| v.max(lo));
+        self.max.map_or(v, |hi| v.min(hi))
     }
 }

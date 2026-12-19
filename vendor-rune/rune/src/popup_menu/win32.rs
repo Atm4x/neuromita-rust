@@ -14,82 +14,34 @@
 
 #![allow(unsafe_code)]
 
-use std::{cell::{Cell, RefCell}, rc::Rc, sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering}}};
+use std::{rc::Rc, sync::Arc};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::{HWND, POINT, RECT};
+use rune_win32::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use rune_win32::Win32::UI::HiDpi::GetDpiForWindow;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, EndMenu, GetClientRect, GetCursorPos, GetForegroundWindow,
-    IsWindow, IsWindowVisible, KillTimer, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_LAYOUTRTL, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_VERTICAL, TPMPARAMS, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx,
-    WM_NCDESTROY, WM_NULL, WindowFromPoint,
+    IsWindow, IsWindowVisible, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
+    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_VERTICAL, TPMPARAMS, TrackPopupMenuEx,
+    WM_NULL, WindowFromPoint,
 };
+use winit::platform::windows::WindowExtWindows;
 use winit::window::Window;
 
 use super::{PopupEntry, PopupMenu, Session, Show};
 use crate::runtime::Waker;
 pub(crate) use crate::native_menu::win32::{OwnedMenu, format_item_label_with_access_key, format_title_with_access_key, wide};
+#[cfg(test)]
+use crate::platform::win32::frame::menu::turn;
+use crate::platform::win32::frame::menu::{enter_menu_loop, set_turn_waker};
+pub(crate) use crate::platform::win32::frame::menu::{Turns, layout, turns};
 
 pub(super) const SUPPORTED: bool = true;
 
 /// The menu's owner while `TrackPopupMenuEx` runs, so `EndMenu` (which ends whatever menu this
 /// thread tracks) only ends this one.
 pub(super) type Tracking = HWND;
-
-/// The next menu's subclass id. `GetWindowSubclass` would find an earlier one by a fixed id,
-/// but the comctl32 an app without a v6 manifest loads exports it by ordinal only.
-static NEXT: AtomicUsize = AtomicUsize::new(1);
-
-/// The timer asking for the event loop's idle turn while a menu tracks, about once a frame.
-/// Each active `Turns` gets its own timer id so nested modal loops never cancel each other's timer.
-static NEXT_TIMER: AtomicUsize = AtomicUsize::new(0x5255_4e50);
-const TURN_MS: u32 = 16;
-
-/// Whether this thread is currently inside a Win32 modal menu loop or turn timer trampoline.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ModalPhase {
-    #[default]
-    Idle,
-    Active,
-}
-
-thread_local! {
-    static TURN: RefCell<Option<Waker>> = const { RefCell::new(None) };
-    static IN_TURN: Cell<ModalPhase> = const { Cell::new(ModalPhase::Idle) };
-    static IN_MENU: Cell<ModalPhase> = const { Cell::new(ModalPhase::Idle) };
-}
-
-/// Guard preventing re-entrant Win32 modal menu loops (`TrackPopupMenu` / `TrackPopupMenuEx`) on
-/// the same thread.
-pub(crate) struct MenuLoopGuard;
-
-impl Drop for MenuLoopGuard {
-    fn drop(&mut self) {
-        IN_MENU.with(|phase| phase.set(ModalPhase::Idle));
-    }
-}
-
-/// Enters a Win32 modal menu loop on this thread, returning `None` if one is already active.
-pub(crate) fn enter_menu_loop() -> Option<MenuLoopGuard> {
-    IN_MENU.with(|phase| {
-        if phase.get() != ModalPhase::Idle {
-            return None;
-        }
-        phase.set(ModalPhase::Active);
-        Some(MenuLoopGuard)
-    })
-}
-
-struct TurnGuard;
-
-impl Drop for TurnGuard {
-    fn drop(&mut self) {
-        IN_TURN.with(|phase| phase.set(ModalPhase::Idle));
-    }
-}
 
 /// A menu handed over and waiting for its posted message.
 struct Pending { show: Show, dark: bool, session: Rc<Session>, wake: Option<Waker> }
@@ -100,24 +52,27 @@ struct Pending { show: Show, dark: bool, session: Rc<Session>, wake: Option<Wake
 /// answers `None`.
 pub(super) fn show(window: &Arc<Window>, show: Show, dark: bool, session: Rc<Session>, wake: Option<Waker>) -> bool {
     let Some(hwnd) = crate::platform::win32::hwnd(window) else { return false };
-    // Each menu has its own subclass, named in its message: one handed over earlier whose
-    // message hasn't come yet was cancelled, and goes when that message comes.
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: Win32 calls on a live window owned by this thread; a subclass's data is the
-    // `Pending` boxed here, taken back exactly once, by whoever removes the subclass.
-    unsafe {
-        let pending = Box::into_raw(Box::new(Pending { show, dark, session, wake }));
-        if SetWindowSubclass(hwnd, Some(procedure), id, pending as usize) == 0 {
-            drop(Box::from_raw(pending));
-            return false;
+    let raw = hwnd as isize;
+    let pending = Pending { show, dark, session, wake };
+    window.post_win32_deferred_action(Box::new(move |opens| {
+        let mut pointer = None;
+        let picked = if opens {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                track(raw as HWND, &pending, &mut pointer)
+            }))
+        } else {
+            Ok(None)
+        };
+        let picked = picked.unwrap_or_else(|_| {
+            eprintln!("rune: pop-up menu panicked");
+            None
+        });
+        if pending.session.resolve(picked, pointer)
+            && let Some(wake) = &pending.wake
+        {
+            wake();
         }
-        if PostMessageW(hwnd, open_message(), id, 0) == 0 {
-            RemoveWindowSubclass(hwnd, Some(procedure), id);
-            drop(Box::from_raw(pending));
-            return false;
-        }
-    }
-    true
+    }))
 }
 
 /// Stops the menu tracking on this thread. Its `TrackPopupMenuEx` returns once the handler that
@@ -131,79 +86,7 @@ pub(super) fn stop(_: Tracking) {
 /// says what it draws, and ask for `turn` while they track.
 pub(super) fn start(turn: Waker) {
     crate::platform::win32::dark_mode::follow_system();
-    TURN.with(|t| *t.borrow_mut() = Some(turn));
-}
-
-fn open_message() -> u32 {
-    static MESSAGE: OnceLock<u32> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(wide("Rune::PopupMenu").as_ptr()) })
-}
-
-unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, id: usize, data: usize) -> LRESULT {
-    if (message == open_message() && w == id) || message == WM_NCDESTROY {
-        // SAFETY: `data` is the `Pending` `show` boxed for this subclass, taken back once, here,
-        // as the subclass goes. A window destroyed first answers `None`.
-        let pending = unsafe {
-            RemoveWindowSubclass(hwnd, Some(procedure), id);
-            Box::from_raw(data as *mut Pending)
-        };
-        let opens = message != WM_NCDESTROY;
-        let mut pointer = None;
-        let picked = if opens { std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| track(hwnd, &pending, &mut pointer))) } else { Ok(None) };
-        let picked = picked.unwrap_or_else(|_| {
-            eprintln!("rune: pop-up menu panicked");
-            None
-        });
-        if pending.session.resolve(picked, pointer) && let Some(wake) = &pending.wake { wake(); }
-        if opens { return 0; }
-    }
-    // SAFETY: passes every other message on to winit's window procedure.
-    unsafe { DefSubclassProc(hwnd, message, w, l) }
-}
-
-unsafe extern "system" fn turn(_: HWND, _: u32, _: usize, _: u32) {
-    let entered = IN_TURN.with(|phase| {
-        if phase.get() != ModalPhase::Idle {
-            return false;
-        }
-        phase.set(ModalPhase::Active);
-        true
-    });
-    if !entered {
-        return;
-    }
-    let _guard = TurnGuard;
-    // Clone before invoking so the `RefCell` borrow is released before user code runs.
-    let waker = TURN.with(|t| t.borrow().clone());
-    if let Some(waker) = waker {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
-    }
-}
-
-/// Asks for the event loop's idle turn about once a frame while a modal loop over `hwnd` runs
-/// (a menu's), until it drops.
-pub(crate) struct Turns {
-    hwnd: HWND,
-    id: usize,
-    armed: bool,
-}
-
-pub(crate) fn turns(hwnd: HWND) -> Turns {
-    let id = NEXT_TIMER.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: a timer on this thread's live window, killed when the guard drops.
-    let armed = unsafe { IsWindow(hwnd) != 0 && SetTimer(hwnd, id, TURN_MS, Some(turn)) != 0 };
-    Turns { hwnd, id, armed }
-}
-
-impl Drop for Turns {
-    fn drop(&mut self) {
-        // SAFETY: `IsWindow` safely validates `self.hwnd` on this thread before killing the timer.
-        if self.armed && unsafe { IsWindow(self.hwnd) != 0 } {
-            // SAFETY: `self.hwnd` was just confirmed live and `self.id` is the timer `turns` armed on it.
-            unsafe { KillTimer(self.hwnd, self.id) };
-        }
-    }
+    set_turn_waker(turn);
 }
 
 /// Shows the menu over `hwnd` until it closes. The picked item's id, or `None` when it was
@@ -267,13 +150,6 @@ fn client_pointer(hwnd: HWND) -> Option<(f32, f32)> {
     }
 }
 
-/// How a menu lays out in the app's language ([`crate::labels::set_direction`]): from its left
-/// edge, or right to left from its right edge, mirrored, as a right-to-left Windows lays out its
-/// menus.
-pub(crate) fn layout() -> TRACK_POPUP_MENU_FLAGS {
-    if crate::labels::rtl() { TPM_LAYOUTRTL | TPM_RIGHTALIGN } else { TPM_LEFTALIGN }
-}
-
 /// Where the menu opens, in screen pixels: below an element anchor (from its left edge, or its
 /// right right to left), keeping clear of it when it has to flip up, or with its top-left corner
 /// (top-right right to left) at a point.
@@ -324,6 +200,7 @@ unsafe fn build(menu: &PopupMenu, ids: &mut Vec<String>) -> Option<OwnedMenu> {
                         std::mem::forget(submenu);
                     }
                 }
+                _ => {}
             }
         }
         Some(hmenu)

@@ -18,6 +18,7 @@ pub(super) struct NeuroMita {
     pub(super) allow_write: bool,
     pub(super) core_debug: bool,
     pub(super) allow_content: bool,
+    pub(super) diagnostic_key: Option<Uuid>,
     pub(super) timeout: Duration,
 }
 
@@ -103,8 +104,17 @@ impl ServerHandler for NeuroMita {
             ),
             inspection_tool(
                 "presenter_speech_draft",
-                "Read the application-owned speech/chat draft revision and optional text. Same owner is used by GUI; --allow-content is required for draft text.",
+                "Read the speech draft. With include_content and content permission, embedded MCP also returns the pending ASR review.",
                 &[], json!({"include_content":{"type":"boolean"}})),
+            admin_write_tool(
+                "presenter_speech_review",
+                "Resolve the pending ASR review in embedded MCP. Pass edited text to append it to the draft or explicit null to discard. Never sends a message. Requires content and write access.",
+                &["expected_character","expected_revision","review_revision","edited"], json!({
+                    "expected_character":{"type":"string"},
+                    "expected_revision":{"type":"integer","minimum":0},
+                    "review_revision":{"type":"integer","minimum":0},
+                    "edited":{"type":["string","null"],"maxLength":65536}
+                })),
             admin_write_tool(
                 "presenter_speech_draft_write",
                 "Set the shared speech/chat draft with selection CAS. GUI observes changes; requires --allow-write. No draft text is returned.",
@@ -126,7 +136,7 @@ impl ServerHandler for NeuroMita {
                 })),
             inspection_tool(
                 "presenter_diagnostic_export",
-                "Export exactly the latest retained full GUI request trace for a character. Contains PRIVATE prompt and provider data. Requires --allow-content, Core NEUROMITA_ENABLE_LOCAL_DIAGNOSTICS_EXPORT=1 and a shared random 32+ character NEUROMITA_LOCAL_DIAGNOSTICS_TOKEN on both processes. Do not share or log the token. Disabled by default.",
+                "Export exactly the latest retained full GUI request trace for a character. Contains PRIVATE prompt and provider data. Enable content access in MCP settings. External stdio bridges also require host authorization.",
                 &["character"], json!({"character":{"type":"string"}})),
             inspection_tool(
                 "presenter_chat_diagnostics",
@@ -750,6 +760,7 @@ impl ServerHandler for NeuroMita {
                 | "presenter_settings_retry"
                 | "presenter_select_character"
                 | "presenter_speech_draft_write"
+                | "presenter_speech_review"
         ) && !self.allow_write
         {
             return Err(ErrorData::invalid_params(
@@ -970,6 +981,19 @@ impl ServerHandler for NeuroMita {
             ));
         }
         let mut command = command_for_tool(request.name.as_ref(), args)?;
+        if request.name == "presenter_speech_draft" && command["query"]["include_content"] == true
+            && let Some(key) = self.diagnostic_key
+        {
+            command["query"]["authorization"] = json!(key.simple().to_string());
+        }
+        if request.name == "presenter_speech_review" {
+            if !self.allow_content {
+                return Err(ErrorData::invalid_params("speech review requires --allow-content", None));
+            }
+            let key = self.diagnostic_key.ok_or_else(|| ErrorData::invalid_params(
+                "speech review requires embedded MCP content access", None))?;
+            command["change"]["authorization"] = json!(key.simple().to_string());
+        }
         if request.name == "presenter_select_character" {
             let token = std::env::var("NEUROMITA_LOCAL_CHAT_SELECTION_TOKEN")
                 .map_err(|_| ErrorData::invalid_params("chat selection secret missing", None))?;
@@ -982,8 +1006,11 @@ impl ServerHandler for NeuroMita {
             command["change"]["authorization"] = json!(token);
         }
         if request.name == "presenter_diagnostic_export" {
-            let token = std::env::var("NEUROMITA_LOCAL_DIAGNOSTICS_TOKEN")
-                .map_err(|_| ErrorData::invalid_params("diagnostic export secret missing", None))?;
+            let token = match self.diagnostic_key {
+                Some(key) => key.simple().to_string(),
+                None => std::env::var("NEUROMITA_LOCAL_DIAGNOSTICS_TOKEN")
+                    .map_err(|_| ErrorData::invalid_params("external diagnostic export secret missing", None))?,
+            };
             if !(32..=256).contains(&token.len()) {
                 return Err(ErrorData::invalid_params(
                     "diagnostic export secret length invalid",
@@ -1144,6 +1171,19 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
             }
             json!({"command":"presenter_admin_read","query":{
                 "query":"speech_draft", "include_content":include_content}})
+        }
+        "presenter_speech_review" => {
+            let expected_character = string(&mut args, "expected_character")?;
+            let expected_revision = args.remove("expected_revision").and_then(|v| v.as_u64())
+                .ok_or_else(|| ErrorData::invalid_params("expected_revision must be u64", None))?;
+            let review_revision = args.remove("review_revision").and_then(|v| v.as_u64())
+                .ok_or_else(|| ErrorData::invalid_params("review_revision must be u64", None))?;
+            let edited = args.remove("edited").filter(|v| v.is_null() || v.as_str()
+                .is_some_and(|s| !s.trim().is_empty() && s.len() <= 65536))
+                .ok_or_else(|| ErrorData::invalid_params("edited text or explicit null required", None))?;
+            json!({"command":"presenter_admin_write","change":{
+                "change":"speech_review","expected_character":expected_character,
+                "expected_revision":expected_revision,"review_revision":review_revision,"edited":edited}})
         }
         "presenter_speech_draft_write" => {
             let expected_character = string(&mut args, "expected_character")?;
@@ -1861,7 +1901,7 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
             let request = args
                 .remove("request")
                 .ok_or_else(|| ErrorData::invalid_params("missing legacy Models request", None))?;
-            serde_json::from_value::<crate::migration::legacy_models::LegacyModelsRequest>(
+            serde_json::from_value::<crate::ai_runtime::legacy_models::LegacyModelsRequest>(
                 request.clone(),
             )
             .map_err(|_| ErrorData::invalid_params("invalid legacy Models request", None))?;
@@ -2235,6 +2275,7 @@ pub async fn run_stdio() -> Result<(), Box<dyn std::error::Error>> {
         allow_write,
         core_debug,
         allow_content,
+        diagnostic_key: None,
         timeout,
     }
     .serve(stdio())
@@ -2250,6 +2291,19 @@ mod tests {
 
     fn args(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn speech_review_requires_an_explicit_decision() {
+        let mut request = json!({"expected_character":"Crazy","expected_revision":2,"review_revision":7});
+        assert!(command_for_tool("presenter_speech_review", args(request.clone())).is_err());
+        for edited in [json!("confirmed"), Value::Null] {
+            request["edited"] = edited.clone();
+            let command = command_for_tool("presenter_speech_review", args(request.clone())).unwrap();
+            assert_eq!(command["change"]["review_revision"], 7);
+            assert_eq!(command["change"]["edited"], edited);
+            assert!(command["change"].get("authorization").is_none());
+        }
     }
 
     #[test]

@@ -84,6 +84,41 @@ fn the_snapshot_frame_is_its_pixel_aligned_crop() {
     assert_eq!(image.frame([10.2, 5.3, 20.0, 10.0], (0.0, 0.0), (41.0, 21.0)), [10.0, 5.0, 20.5, 10.5]);
 }
 
+#[test]
+fn drag_image_frame_preserves_non_finite_sizes_across_placements() {
+    let rect = [20.0, 40.0, 200.0, 32.0];
+    let press = (50.0, 60.0);
+    let natural = (64.0, 64.0);
+    let base = DragImage::rgba(1, 1, &[0; 4]).unwrap();
+
+    for (w, h) in [
+        (f32::NAN, 10.0),
+        (10.0, f32::NAN),
+        (f32::INFINITY, 10.0),
+        (10.0, f32::NEG_INFINITY),
+    ] {
+        let sized = base.clone().size(w, h);
+        let ptr = sized.frame(rect, press, natural);
+        assert_eq!(ptr[2].is_finite(), w.is_finite(), "Pointer width ({w}, {h})");
+        assert_eq!(ptr[3].is_finite(), h.is_finite(), "Pointer height ({w}, {h})");
+
+        let elem = sized.clone().over_element().frame(rect, press, natural);
+        assert_eq!(elem[2].is_finite(), w.is_finite(), "Element width ({w}, {h})");
+        assert_eq!(elem[3].is_finite(), h.is_finite(), "Element height ({w}, {h})");
+
+        let hot = sized.clone().hotspot(4.0, 6.0).frame(rect, press, natural);
+        assert_eq!(hot[2].is_finite(), w.is_finite(), "Hotspot width ({w}, {h})");
+        assert_eq!(hot[3].is_finite(), h.is_finite(), "Hotspot height ({w}, {h})");
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let at = sized.at_origin(10.0, 5.0).frame(rect, press, natural);
+            assert_eq!(at[2].is_finite(), w.is_finite(), "At width ({w}, {h})");
+            assert_eq!(at[3].is_finite(), h.is_finite(), "At height ({w}, {h})");
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn align_snapshot_to_bounds_shifts_only_after_handoff() {
@@ -101,12 +136,13 @@ fn align_snapshot_to_bounds_shifts_only_after_handoff() {
     assert_eq!(handed.frame(handoff_bounds, (240.0, 50.0), (80.0, 40.0)), handoff_bounds);
 }
 
+#[cfg(feature = "png")]
 #[test]
 fn an_opaque_backing_fills_transparent_pixels_and_keeps_opaque_ones() {
     let image = DragImage::rgba(3, 1, &[255, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 128]).unwrap().size(3.0, 1.0).over_element();
     let flat = image.over(Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }).unwrap();
     assert_eq!((flat.points(), flat.placement), (Some((3.0, 1.0)), Placement::Element), "size and placement survive");
-    let rgba = image::load_from_memory(flat.png_data()).unwrap().to_rgba8();
+    let rgba = rune_image::png_rgba8(flat.png_data()).unwrap();
     assert_eq!(rgba.get_pixel(0, 0).0, [255, 0, 0, 255]);
     assert_eq!(rgba.get_pixel(1, 0).0, [0, 0, 255, 255]);
     let half = rgba.get_pixel(2, 0).0;
@@ -121,8 +157,15 @@ fn the_picture_is_the_items_image_else_the_snapshot_over_the_backing() {
     assert_eq!(picture(&DragItem::new(), Some(snap.clone())), Some(snap.clone()));
     assert_eq!(picture(&DragItem::new().image(own.clone()), Some(snap.clone())), Some(own));
     assert_eq!(picture(&DragItem::new(), None), None);
-    let flat = picture(&DragItem::new().opaque(Color::WHITE), Some(snap)).unwrap();
-    assert_eq!(image::load_from_memory(flat.png_data()).unwrap().to_rgba8().get_pixel(0, 0).0, [255, 255, 255, 255]);
+    #[cfg(feature = "png")]
+    {
+        let flat = picture(&DragItem::new().opaque(Color::WHITE), Some(snap)).unwrap();
+        assert_eq!(rune_image::png_rgba8(flat.png_data()).unwrap().get_pixel(0, 0).0, [255, 255, 255, 255]);
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        assert_eq!(picture(&DragItem::new().opaque(Color::WHITE), Some(snap.clone())), Some(snap));
+    }
 }
 
 #[test]
@@ -241,12 +284,52 @@ fn drag_image_hotspot_places_frame_and_survives_backing() {
     let sanitized = image.clone().hotspot(f32::NAN, f32::INFINITY);
     assert_eq!(sanitized.hotspot_point(), Some((0.0, 0.0)));
 
-    let flat = hot.over(Color::WHITE).unwrap();
-    assert_eq!(flat.hotspot_point(), Some((12.0, 18.0)));
-    assert_eq!(flat.frame(rect, press, (64.0, 64.0)), [38.0, 42.0, 48.0, 48.0]);
+    #[cfg(feature = "png")]
+    {
+        let flat = hot.over(Color::WHITE).unwrap();
+        assert_eq!(flat.hotspot_point(), Some((12.0, 18.0)));
+        assert_eq!(flat.frame(rect, press, (64.0, 64.0)), [38.0, 42.0, 48.0, 48.0]);
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        assert!(hot.over(Color::WHITE).is_none());
+    }
 }
 
 
+#[test]
+fn encode_png_stored_emits_valid_png_chunks_without_codec_deps() {
+    assert!(encode_png_stored(0, 1, &[]).is_none());
+    assert!(encode_png_stored(1, 0, &[]).is_none());
+    assert!(encode_png_stored(2, 2, &[0; 12]).is_none());
+
+    let rgba = [255u8, 0, 128, 255, 10, 20, 30, 128];
+    let bytes = encode_png_stored(2, 1, &rgba).expect("encode 2x1 stored PNG");
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(&bytes[12..16], b"IHDR");
+    assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 2);
+    assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 1);
+    assert_eq!(bytes[24], 8); // 8-bit depth
+    assert_eq!(bytes[25], 6); // RGBA color type
+
+    // Walk top-level PNG chunks and verify sRGB + IDAT + IEND framing.
+    let mut chunks = Vec::new();
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind: [u8; 4] = bytes[pos + 4..pos + 8].try_into().unwrap();
+        let next = pos + 12 + len;
+        assert!(next <= bytes.len(), "truncated chunk {kind:?}");
+        chunks.push((kind, &bytes[pos + 8..pos + 8 + len]));
+        pos = next;
+    }
+    assert_eq!(pos, bytes.len());
+    assert_eq!(chunks.iter().map(|(k, _)| k).collect::<Vec<_>>(), vec![b"IHDR", b"sRGB", b"IDAT", b"IEND"]);
+    assert_eq!(chunks[1].1, &[0]); // Perceptual sRGB intent
+    assert!(chunks[2].1.starts_with(&[0x78, 0x01])); // zlib stored header
+}
+
+#[cfg(feature = "png")]
 #[test]
 fn encode_png_stored_roundtrips_small_and_multiblock_rgba_images() {
     assert!(encode_png_stored(0, 1, &[]).is_none());
@@ -281,12 +364,24 @@ fn encode_png_stored_roundtrips_small_and_multiblock_rgba_images() {
         }
     }
     let big_png = encode_png_stored(w, h, &big).expect("encode 200x100 stored PNG");
-    let decoder = png::Decoder::new(std::io::Cursor::new(&big_png));
-    let info = decoder.read_info().expect("read multi-block stored PNG header");
-    assert_eq!(info.info().srgb, Some(png::SrgbRenderingIntent::Perceptual));
+    let info = rune_codecs::png::read_info(&big_png, rune_codecs::DecodeLimits::default())
+        .expect("read multi-block stored PNG header");
+    assert_eq!(info.srgb, Some(rune_codecs::png::SrgbIntent::Perceptual));
     let decoded = rune_image::png_rgba8(&big_png).expect("decode multi-block stored PNG");
     assert_eq!(decoded.dimensions(), (w, h));
     assert_eq!(decoded.into_raw(), big);
+}
+
+#[cfg(feature = "png")]
+#[test]
+fn encode_png_emits_perceptual_srgb_and_roundtrips() {
+    let rgba = [255u8, 0, 128, 255, 10, 20, 30, 0];
+    let encoded = encode_png(2, 1, &rgba).expect("encode 2x1 PNG");
+    let decoded = rune_codecs::png::decode_rgba8(&encoded, rune_codecs::DecodeLimits::default())
+        .expect("decode 2x1 PNG");
+    assert_eq!((decoded.info.width, decoded.info.height), (2, 1));
+    assert_eq!(decoded.info.srgb, Some(rune_codecs::png::SrgbIntent::Perceptual));
+    assert_eq!(decoded.pixels, rgba);
 }
 
 #[test]
@@ -351,6 +446,75 @@ fn supported_overlay_reflects_desktop_platforms_and_backing_capabilities() {
     // Window-backed X11 overlays require the x11 feature on desktop Unix.
     let expected_window = cfg!(any(target_os = "macos", target_os = "windows"))
         || (cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))
-            && cfg!(x11));
+            && cfg!(feature = "x11"));
     assert_eq!(supported_overlay_backing(false, false, false), expected_window);
+}
+
+#[test]
+fn drag_item_url_and_url_with_title_validate_and_track_non_empty() {
+    let link = DragItem::new().url("  https://example.com/docs?q=1  ");
+    assert!(!link.is_empty());
+    assert_eq!(link.url_str(), Some("https://example.com/docs?q=1"));
+    assert_eq!(link.url_title(), None);
+
+    let titled = DragItem::new().url_with_title("https://example.com", "  Rune\nDocs\0 ");
+    assert!(!titled.is_empty());
+    assert_eq!(titled.url_str(), Some("https://example.com"));
+    assert_eq!(titled.url_title(), Some("Rune Docs"));
+
+    // Replacing with url() clears the prior title.
+    let replaced = titled.url("https://example.org");
+    assert_eq!(replaced.url_str(), Some("https://example.org"));
+    assert_eq!(replaced.url_title(), None);
+
+    // Invalid, local file://, and script URLs are ignored.
+    let bad = DragItem::new()
+        .url("file:///etc/passwd")
+        .url("javascript:alert(1)")
+        .url("https://example.com/\r\nevil")
+        .url_with_title("not-a-url", "Ignored");
+    assert!(bad.is_empty());
+    assert_eq!(bad.url_str(), None);
+    assert_eq!(bad.url_title(), None);
+}
+
+#[test]
+fn promise_name_guards_unicode_whitespace_superscripts_and_post_truncation_reserved() {
+    use super::promise::sanitize_promise_name as sanitize;
+
+    // Trailing Unicode whitespace before the extension dot still matches reserved stems.
+    assert_eq!(sanitize("con\u{00A0}.txt"), "_con\u{00A0}.txt");
+    assert_eq!(sanitize("PRN\u{3000}.pdf"), "_PRN\u{3000}.pdf");
+    assert_eq!(sanitize("aux\u{2003}.log"), "_aux\u{2003}.log");
+
+    // Latin-1 superscript COM1..COM3 and LPT1..LPT3 device names are matched case-insensitively.
+    for raw in [
+        "COM\u{00B9}",
+        "com\u{00B2}",
+        "Com\u{00B3}",
+        "LPT\u{00B9}",
+        "lpt\u{00B2}",
+        "Lpt\u{00B3}",
+        "com\u{00B9}.txt",
+        "LPT\u{00B3}\u{00A0}.log",
+    ] {
+        assert_eq!(sanitize(raw), format!("_{raw}"));
+    }
+    assert_eq!(sanitize("CON\u{00B9}"), "CON\u{00B9}");
+    assert_eq!(sanitize("COM\u{00B0}"), "COM\u{00B0}");
+    assert_eq!(sanitize("COM\u{2074}"), "COM\u{2074}");
+    assert_eq!(sanitize("COM0"), "COM0");
+
+    // Names that become reserved only after truncation and trailing whitespace trimming are guarded.
+    assert_eq!(sanitize(&format!("CON{}a", " ".repeat(252))), "_CON");
+    assert_eq!(sanitize(&format!("CON{}a", "\u{3000}".repeat(84))), "_CON");
+
+    let clean_ext = sanitize(&format!("CON{}x.txt", " ".repeat(249)));
+    assert_eq!(clean_ext, format!("_CON{}.txt", " ".repeat(247)));
+    assert_eq!(clean_ext.len(), 255);
+
+    let clean_sup = sanitize(&format!("com\u{00B2}{}x.txt", " ".repeat(247)));
+    assert_eq!(clean_sup, format!("_com\u{00B2}{}.txt", " ".repeat(245)));
+    assert_eq!(clean_sup.len(), 255);
+    assert!(clean_sup.encode_utf16().count() <= 255);
 }

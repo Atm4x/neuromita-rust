@@ -5,67 +5,22 @@
 
 #![allow(unsafe_code)]
 
-/// Default symmetric on/off blink duration in milliseconds where the platform exposes no rate.
-pub(crate) const DEFAULT_BLINK_MS: f64 = 500.0;
+pub(crate) use rune_core::runtime_pods::caret_blink::CaretBlinkTiming;
+#[allow(unused_imports)]
+pub(crate) use rune_core::runtime_pods::caret_blink::{DEFAULT_BLINK_MS, MAX_BLINK_MS, MIN_BLINK_MS};
+
 /// Default AppKit on/off blink duration in milliseconds when `NSUserDefaults` omits the keys.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const MACOS_DEFAULT_BLINK_MS: f64 = 560.0;
 /// Default Windows on/off blink duration in milliseconds when `GetCaretBlinkTime` fails (returns 0).
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) const WINDOWS_DEFAULT_BLINK_MS: f64 = 530.0;
-/// Minimum allowed on/off phase in milliseconds to prevent spin from malformed OS settings.
-pub(crate) const MIN_BLINK_MS: f64 = 50.0;
-/// Maximum allowed on/off phase in milliseconds.
-pub(crate) const MAX_BLINK_MS: f64 = 60_000.0;
 /// Bounds for a Linux full-cycle `cursor-blink-time` / `CursorBlinkRate` value in milliseconds
 /// (half on, half off).
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MIN_LINUX_CYCLE_MS: u32 = 100;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MAX_LINUX_CYCLE_MS: u32 = 120_000;
-
-/// System caret blink durations in seconds: visible (`on`) followed by hidden (`off`).
-/// `None` where `Option<CaretBlinkTiming>` is stored means the user disabled blinking (steady caret).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct CaretBlinkTiming {
-    pub(crate) on: f64,
-    pub(crate) off: f64,
-}
-
-impl CaretBlinkTiming {
-    /// Fallback timing (0.5 s on, 0.5 s off) for web, headless, and platforms without a system rate.
-    pub(crate) const DEFAULT: Self = Self {
-        on: DEFAULT_BLINK_MS / 1000.0,
-        off: DEFAULT_BLINK_MS / 1000.0,
-    };
-
-    /// Builds a timing from millisecond on/off periods, returning `None` when either side is
-    /// non-positive or non-finite (steady caret), and clamping positive values to
-    /// `MIN_BLINK_MS..=MAX_BLINK_MS`.
-    #[inline]
-    pub(crate) fn from_millis(on_ms: f64, off_ms: f64) -> Option<Self> {
-        if !on_ms.is_finite() || !off_ms.is_finite() || on_ms <= 0.0 || off_ms <= 0.0 {
-            return None;
-        }
-        Some(Self {
-            on: on_ms.clamp(MIN_BLINK_MS, MAX_BLINK_MS) / 1000.0,
-            off: off_ms.clamp(MIN_BLINK_MS, MAX_BLINK_MS) / 1000.0,
-        })
-    }
-
-    /// Builds a timing from second on/off periods, returning `None` when either side is
-    /// non-positive or non-finite, and clamping positive values to the safe millisecond range.
-    #[inline]
-    pub(crate) fn from_secs(on: f64, off: f64) -> Option<Self> {
-        Self::from_millis(on * 1000.0, off * 1000.0)
-    }
-
-    /// Returns the `(on, off)` durations in seconds.
-    #[inline]
-    pub(crate) const fn as_secs_pair(self) -> (f64, f64) {
-        (self.on, self.off)
-    }
-}
 
 /// Decodes Windows' `GetCaretBlinkTime()` return value (milliseconds):
 /// - `u32::MAX` (`INFINITE`) means the user disabled caret blinking -> `None` (steady caret).
@@ -160,32 +115,26 @@ pub(crate) struct LinuxBlinkRaw {
 #[cfg(target_os = "windows")]
 pub(crate) fn current() -> Option<CaretBlinkTiming> {
     // SAFETY: `GetCaretBlinkTime` takes no arguments and reads the system caret blink rate.
-    let ms = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
+    let ms = unsafe { rune_win32::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
     windows_caret_blink(ms)
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn current() -> Option<CaretBlinkTiming> {
-    use objc2::{msg_send, runtime::AnyObject};
-    use objc2_foundation::{NSString, NSUserDefaults};
-    // SAFETY: `NSUserDefaults::standardUserDefaults()` returns the process-global shared defaults;
-    // `objectForKey:` returns a borrowed pointer (nil if absent) and `doubleForKey:` returns `f64`.
-    unsafe {
-        let defaults = NSUserDefaults::standardUserDefaults();
+    use rune_objc::foundation::NSUserDefaults;
+    use rune_objc::{NSString, autoreleasepool};
+    autoreleasepool(|| {
+        let defaults = NSUserDefaults::standard_user_defaults();
         let read = |name: &str| -> Option<f64> {
             let key = NSString::from_str(name);
-            let obj: *mut AnyObject = msg_send![&*defaults, objectForKey: &*key];
-            if obj.is_null() {
-                return None;
-            }
-            let ms: f64 = msg_send![&*defaults, doubleForKey: &*key];
-            Some(ms)
+            defaults.object_for_key(&key)?;
+            Some(defaults.double_for_key(&key))
         };
         macos_caret_blink(
             read("NSTextInsertionPointBlinkPeriodOn"),
             read("NSTextInsertionPointBlinkPeriodOff"),
         )
-    }
+    })
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -247,14 +196,14 @@ unsafe fn gnome_cursor_blink() -> LinuxBlinkRaw {
     // SAFETY: `g_settings_get_boolean` matches GIO's C ABI and `settings` is valid for the closure.
     let enabled = unsafe {
         super::preferences::with_gsettings(c"org.gnome.desktop.interface", c"cursor-blink", |gio, settings, key| {
-            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(b"g_settings_get_boolean\0").ok()?;
+            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(c"g_settings_get_boolean").ok()?;
             Some(get(settings, key) != 0)
         })
     };
     // SAFETY: `g_settings_get_int` matches GIO's C ABI and `settings` is valid for the closure.
     let cycle_ms = unsafe {
         super::preferences::with_gsettings(c"org.gnome.desktop.interface", c"cursor-blink-time", |gio, settings, key| {
-            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(b"g_settings_get_int\0").ok()?;
+            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(c"g_settings_get_int").ok()?;
             let ms = get(settings, key);
             Some(if ms <= 0 { 0 } else { clamp_linux_cycle_ms(ms as u32) })
         })

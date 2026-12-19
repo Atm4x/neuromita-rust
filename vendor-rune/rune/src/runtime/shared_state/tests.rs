@@ -3,6 +3,9 @@
 //! restores the window even when the closure panics.
 
 use super::*;
+use crate::SharedWindowSpec;
+use crate::app::shared_runtime::shared_runtime_for_spec;
+use crate::runtime::Env;
 
 fn view(_: &u32, _: &mut crate::Cx<u32>) -> crate::El {
     crate::el().size(10.0, 10.0)
@@ -48,6 +51,7 @@ fn with_runtime_temporarily_restores_state_and_tree_through_a_panic() {
 
 /// A lend must not build a `RuntimeCore`, whose headless resets restart a recording's clock:
 /// a lent-and-restored window leaves a running fake recording where its frames had it.
+#[cfg(feature = "media")]
 #[test]
 fn with_runtime_temporarily_does_not_reset_the_headless_recorder_clock() {
     crate::FakeMicrophone::silence().install();

@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    io::Write,
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
@@ -12,18 +11,18 @@ use thiserror::Error;
 use tokio::sync::watch;
 
 use super::{
-    GenerationPreset, ProviderTemplate,
+    credentials::CredentialEdit, GenerationPreset, ProviderTemplate,
     gemini::{GeminiTemplate, GenerationSettings},
 };
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(transparent)]
-pub struct PresetId(pub u32);
+pub use crate::generation_contract::PresetId;
 
 #[derive(Debug, Error)]
 pub enum PresetCatalogError {
+    #[error("preset conflict: expected {expected}, actual {actual}")]
+    Conflict { expected: u64, actual: u64 },
+    #[error("no generation preset selected")]
+    NoSelection,
     #[error("preset catalog is unavailable")]
     Unavailable,
     #[error("preset {0:?} does not exist")]
@@ -374,6 +373,27 @@ pub trait PresetCredentials: Send + Sync {
             "credential store is read-only".into(),
         ))
     }
+    /// Publish one complete batch. Success is a durability barrier for a later
+    /// catalog publication; failure may leave only unreferenced staged keys.
+    fn store_catalog_batch(
+        &self,
+        keys: &[(String, super::SecretKey)],
+    ) -> Result<(), PresetCatalogError> {
+        if keys.is_empty() {
+            Ok(())
+        } else {
+            Err(PresetCatalogError::Storage(
+                "credential store does not support catalog transactions".into(),
+            ))
+        }
+    }
+    /// Called by the exclusive catalog owner after durable publication.
+    fn retain_catalog_keys(&self, _live: &BTreeSet<&str>) -> Result<(), PresetCatalogError> {
+        Ok(())
+    }
+    fn discard_catalog_keys(&self, _keys: &BTreeSet<&str>) -> Result<(), PresetCatalogError> {
+        Ok(())
+    }
     fn get(&self, key: &str) -> Result<String, PresetCatalogError>;
     fn resolve(
         &self,
@@ -400,10 +420,14 @@ impl PresetCredentials for EnvironmentPresetCredentials {
     }
 }
 
+mod assignments;
+pub use assignments::PresetAssignments;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredPresets {
     schema_version: u32,
+    pub(crate) assignments: PresetAssignments,
     next_id: u32,
     entries: BTreeMap<PresetId, PresetRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -419,7 +443,8 @@ impl StoredPresets {
         })?;
         let order = entries.keys().copied().collect();
         let stored = Self {
-            schema_version: 1,
+            schema_version: 2,
+            assignments: Default::default(),
             next_id,
             entries,
             order,
@@ -515,12 +540,14 @@ impl StoredPresets {
     }
 
     pub(crate) fn validate_for_activation(&self) -> Result<(), PresetCatalogError> {
+        self.check_routes(&BTreeMap::new())?;
         self.validate()
     }
 
     fn empty(next_id: u32) -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
+            assignments: Default::default(),
             next_id,
             entries: BTreeMap::new(),
             order: Vec::new(),
@@ -528,7 +555,7 @@ impl StoredPresets {
     }
 
     fn validate(&self) -> Result<(), PresetCatalogError> {
-        if self.schema_version != 1 {
+        if self.schema_version != 2 {
             return Err(PresetCatalogError::Storage(
                 "unsupported preset catalog schema".into(),
             ));
@@ -559,6 +586,12 @@ impl StoredPresets {
 pub trait PresetRepository: Send + Sync {
     fn load(&self) -> Result<Option<StoredPresets>, PresetCatalogError>;
     fn save(&self, value: &StoredPresets) -> Result<(), PresetCatalogError>;
+    /// An error means publication did not occur. A successful but unconfirmed
+    /// publication must still be reflected in the live catalog.
+    fn save_report(&self, value: &StoredPresets) -> Result<crate::portable::PublicationDurability, PresetCatalogError> {
+        self.save(value)?;
+        Ok(crate::portable::PublicationDurability::PublishedDurabilityUnconfirmed("repository does not report durability".into()))
+    }
 }
 
 pub struct JsonPresetRepository {
@@ -593,33 +626,36 @@ impl PresetRepository for JsonPresetRepository {
     fn save(&self, value: &StoredPresets) -> Result<(), PresetCatalogError> {
         let bytes = serde_json::to_vec_pretty(value)
             .map_err(|error| PresetCatalogError::Storage(error.to_string()))?;
-        let temporary = self
-            .path
-            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> Result<(), std::io::Error> {
-            let mut file = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&temporary, &self.path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result.map_err(|error| PresetCatalogError::Storage(error.to_string()))
+        crate::portable::file_publication::atomic_replace(&self.path, &bytes)
+            .map_err(|error| PresetCatalogError::Storage(error.to_string()))
     }
+
+    fn save_report(&self, value: &StoredPresets) -> Result<crate::portable::PublicationDurability, PresetCatalogError> {
+        let bytes = serde_json::to_vec_pretty(value)
+            .map_err(|error| PresetCatalogError::Storage(error.to_string()))?;
+        crate::portable::file_publication::atomic_replace_report(&self.path, &bytes)
+            .map_err(|error| PresetCatalogError::Storage(error.to_string()))
+    }
+
 }
 
 #[derive(Debug, Clone)]
 pub struct PresetCatalogSnapshot {
+    pub assignments: PresetAssignments,
     pub revision: u64,
     pub entries: BTreeMap<PresetId, PresetRecord>,
     pub order: Vec<PresetId>,
 }
 
+pub(crate) struct PresetEditorRecord {
+    pub id: PresetId,
+    pub record: PresetRecord,
+    pub primary: Result<Option<super::SecretKey>, PresetCatalogError>,
+    pub reserve_keys: Vec<Option<super::SecretKey>>,
+}
+
 struct CatalogState {
+    profile_versions: [u64; crate::identity::CharacterId::ALL.len()],
     runtime: BTreeMap<PresetId, GenerationPreset>,
     stored: StoredPresets,
     revision: u64,
@@ -646,14 +682,16 @@ impl PresetCatalog {
             .next_back()
             .and_then(|id| id.0.checked_add(1))
             .unwrap_or(1);
-        let stored = StoredPresets::empty(next_id);
+        let stored = StoredPresets::initial(next_id, &entries);
         let (changes, _) = watch::channel(Arc::new(PresetCatalogSnapshot {
             revision: 0,
+            assignments: stored.assignments.clone(),
             entries: stored.entries.clone(),
             order: stored.effective_order(),
         }));
         Self {
             state: RwLock::new(CatalogState {
+                profile_versions: Default::default(),
                 runtime: entries,
                 stored,
                 revision: 0,
@@ -680,7 +718,8 @@ impl PresetCatalog {
             .map_or(0, |id| id.0.saturating_add(1));
         let stored = repository
             .load()?
-            .unwrap_or_else(|| StoredPresets::empty(min_next));
+            .unwrap_or_else(|| StoredPresets::initial(min_next, &runtime));
+        stored.check_routes(&runtime)?;
         stored.validate()?;
         if stored.entries.keys().any(|id| runtime.contains_key(id)) {
             return Err(PresetCatalogError::Storage(
@@ -694,11 +733,13 @@ impl PresetCatalog {
         }
         let (changes, _) = watch::channel(Arc::new(PresetCatalogSnapshot {
             revision: 0,
+            assignments: stored.assignments.clone(),
             entries: stored.entries.clone(),
             order: stored.effective_order(),
         }));
         Ok(Self {
             state: RwLock::new(CatalogState {
+                profile_versions: Default::default(),
                 runtime,
                 stored,
                 revision: 0,
@@ -718,6 +759,10 @@ impl PresetCatalog {
 
     pub fn get(&self, id: PresetId) -> Result<Option<GenerationPreset>, PresetCatalogError> {
         let state = self.state.read().expect("preset catalog poisoned");
+        self.materialize(&state, id)
+    }
+
+    fn materialize(&self, state: &CatalogState, id: PresetId) -> Result<Option<GenerationPreset>, PresetCatalogError> {
         if let Some(preset) = state.runtime.get(&id) {
             return Ok(Some(preset.clone()));
         }
@@ -735,7 +780,6 @@ impl PresetCatalog {
                 (id, record, counter)
             }).collect()
         };
-        drop(state);
         let mut seen = BTreeSet::new();
         let mut groups = Vec::new();
         let mut last_error = None;
@@ -773,7 +817,8 @@ impl PresetCatalog {
         if state.stored.effective_order() == next.effective_order() {
             return Ok(());
         }
-        self.persist(&next)?;
+        next.check_routes(&state.runtime)?;
+        self.persist(&state.stored, &next, None)?;
         self.publish(&mut state, next);
         Ok(())
     }
@@ -804,9 +849,16 @@ impl PresetCatalog {
         };
         order.swap(position, destination);
         let next = state.stored.clone().with_order(&order)?;
-        self.persist(&next)?;
+        next.check_routes(&state.runtime)?;
+        self.persist(&state.stored, &next, None)?;
         self.publish(&mut state, next);
         Ok(())
+    }
+
+    pub(crate) fn has_configured(&self) -> bool {
+        let state = self.state.read().expect("preset catalog poisoned");
+        !state.runtime.is_empty() || state.stored.entries.values()
+            .any(|record| !matches!(record.definition, PresetDefinition::Unconfigured))
     }
 
     pub fn configured(&self, id: PresetId) -> Result<bool, PresetCatalogError> {
@@ -826,23 +878,27 @@ impl PresetCatalog {
 
     pub fn editor_key(&self, id: PresetId) -> Result<Option<super::SecretKey>, PresetCatalogError> {
         let state = self.state.read().expect("preset catalog poisoned");
-        let record = state
-            .stored
-            .entries
-            .get(&id)
-            .ok_or(PresetCatalogError::NotFound(id))?;
+        let record = state.stored.entries.get(&id).ok_or(PresetCatalogError::NotFound(id))?;
+        self.record_key(record)
+    }
+
+    fn record_key(&self, record: &PresetRecord) -> Result<Option<super::SecretKey>, PresetCatalogError> {
         let reference = match &record.definition {
             PresetDefinition::Gemini(config) => Some(&config.credential),
             PresetDefinition::OpenAi(config) => config.credential.as_ref(),
             PresetDefinition::Unconfigured => None,
         };
-        reference
-            .map(|reference| {
-                self.credentials
-                    .resolve(reference)
-                    .map(super::SecretKey::new)
-            })
-            .transpose()
+        reference.map(|reference| self.credentials.resolve(reference).map(super::SecretKey::new)).transpose()
+    }
+
+    pub(crate) fn editor_snapshot(&self) -> (u64, PresetAssignments, Vec<PresetEditorRecord>) {
+        let state = self.state.read().expect("preset catalog poisoned");
+        let records = state.stored.ordered_records().into_iter().map(|(id, record)| {
+            let primary = self.record_key(&record);
+            let reserve_keys = record.resilience.reserve_keys.iter().map(|reference| self.resolve_editor_key(reference)).collect();
+            PresetEditorRecord { id, record, primary, reserve_keys }
+        }).collect();
+        (state.revision, state.stored.assignments.clone(), records)
     }
 
     pub fn contains(&self, id: PresetId) -> bool {
@@ -859,7 +915,8 @@ impl PresetCatalog {
         next.next_id = next_id;
         next.entries.insert(id, record);
         next.order = next.effective_order();
-        self.persist(&next)?;
+        next.check_routes(&state.runtime)?;
+        self.persist(&state.stored, &next, None)?;
         self.publish(&mut state, next);
         Ok(id)
     }
@@ -875,26 +932,27 @@ impl PresetCatalog {
         }
         let mut next = state.stored.clone();
         next.entries.insert(id, record);
-        self.persist(&next)?;
+        next.check_routes(&state.runtime)?;
+        self.persist(&state.stored, &next, None)?;
         self.publish(&mut state, next);
         Ok(())
     }
 
     pub fn delete(&self, id: PresetId) -> Result<(), PresetCatalogError> {
         let mut state = self.state.write().expect("preset catalog poisoned");
-        if state.runtime.contains_key(&id) {
-            return Err(PresetCatalogError::RuntimeOnly(id));
-        }
         let mut next = state.stored.clone();
-        if next.entries.remove(&id).is_none() {
-            return Err(PresetCatalogError::NotFound(id));
-        }
-        next.order.retain(|item| *item != id);
-        for record in next.entries.values_mut() { record.resilience.fallbacks.retain(|fallback| fallback.preset_id != id); }
-        self.persist(&next)?;
+        next.remove(id, &state.runtime)?;
+        self.persist(&state.stored, &next, None)?;
         self.publish(&mut state, next);
         self.rotations.lock().expect("preset rotations poisoned").remove(&id);
         Ok(())
+    }
+
+    pub(crate) fn replacement_for(
+        id: PresetId,
+        mut configured: impl Iterator<Item = PresetId>,
+    ) -> Option<PresetId> {
+        configured.find(|candidate| *candidate != id)
     }
 
     pub fn update_connection(
@@ -928,8 +986,9 @@ impl PresetCatalog {
             .entries
             .get(&id)
             .ok_or(PresetCatalogError::NotFound(id))?;
+        let mut credentials = CredentialEdit::new(self.credentials.as_ref());
         let resilience = if edit.connection.is_none() { Default::default() } else { match edit.resilience {
-            Some(policy) => current.resilience.apply(policy, self.credentials.as_ref())?,
+            Some(policy) => current.resilience.apply(policy, &mut credentials)?,
             None => current.resilience.clone(),
         } };
         let edit_name = edit.name;
@@ -952,7 +1011,7 @@ impl PresetCatalog {
                         }) {
                             Some(reference.clone())
                         } else {
-                            Some(self.credentials.store(&key)?)
+                            Some(credentials.stage(&key)?)
                         }
                     };
                 }
@@ -983,97 +1042,126 @@ impl PresetCatalog {
                         options.presence_penalty = advanced.presence_penalty;
                         options.frequency_penalty = advanced.frequency_penalty;
                     }
-                    let definition =
-                        PresetDefinition::OpenAi(super::openai::OpenAiPresetDefinition {
-                            protocol,
-                            endpoint: edit.endpoint,
-                            model: edit.model,
-                            credential: edit.credential,
-                            temperature: edit.temperature,
-                            max_output_tokens: edit.max_output_tokens,
-                            timeout_ms: edit.timeout_ms,
-                            options,
-                            transforms: edit.transforms.unwrap_or(transforms),
-                        });
-                    let record = PresetRecord { resilience,
-                        name: edit_name,
-                        definition,
+                    PresetDefinition::OpenAi(super::openai::OpenAiPresetDefinition {
+                        protocol,
+                        endpoint: edit.endpoint,
+                        model: edit.model,
+                        credential: edit.credential,
+                        temperature: edit.temperature,
+                        max_output_tokens: edit.max_output_tokens,
+                        timeout_ms: edit.timeout_ms,
+                        options,
+                        transforms: edit.transforms.unwrap_or(transforms),
+                    })
+                } else {
+                    if edit.routing.is_some() {
+                        return Err(PresetCatalogError::Invalid("routing belongs to OpenRouter".into()));
+                    }
+                    let (transforms, mut options) = match &current.definition {
+                        PresetDefinition::Gemini(config) => {
+                            (config.transforms.clone(), config.options.clone())
+                        }
+                        PresetDefinition::OpenAi(_) | PresetDefinition::Unconfigured => {
+                            (Vec::new(), super::gemini::GeminiRequestOptions::default())
+                        }
                     };
-                    record.validate()?;
-                    let mut next = state.stored.clone();
-                    next.entries.insert(id, record);
-                    self.persist(&next)?;
-                    self.publish(&mut state, next);
-                    return Ok(());
-                }
-
-                if edit.routing.is_some() {
-                    return Err(PresetCatalogError::Invalid("routing belongs to OpenRouter".into()));
-                }
-                let (transforms, mut options) = match &current.definition {
-                    PresetDefinition::Gemini(config) => {
-                        (config.transforms.clone(), config.options.clone())
+                    options.send_temperature = edit.send_temperature;
+                    options.send_max_output_tokens = edit.send_max_output_tokens;
+                    options.stream = edit.stream;
+                    options.max_retries = edit.max_retries;
+                    if let Some(parameters) = edit.parameters { options.parameters = Some(parameters); options.top_p = None; options.top_k = None; options.thinking = None; }
+                    if let Some(advanced) = edit.advanced {
+                        if advanced.presence_penalty.is_some() || advanced.frequency_penalty.is_some() {
+                            return Err(PresetCatalogError::Invalid("OpenAI penalties on Gemini transport".into()));
+                        }
+                        options.top_p = advanced.top_p;
+                        options.top_k = advanced.top_k;
+                        options.thinking = advanced.thinking;
                     }
-                    PresetDefinition::OpenAi(_) | PresetDefinition::Unconfigured => {
-                        (Vec::new(), super::gemini::GeminiRequestOptions::default())
-                    }
-                };
-                options.send_temperature = edit.send_temperature;
-                options.send_max_output_tokens = edit.send_max_output_tokens;
-                options.stream = edit.stream;
-                options.max_retries = edit.max_retries;
-                if let Some(parameters) = edit.parameters { options.parameters = Some(parameters); options.top_p = None; options.top_k = None; options.thinking = None; }
-                if let Some(advanced) = edit.advanced {
-                    if advanced.presence_penalty.is_some() || advanced.frequency_penalty.is_some() {
-                        return Err(PresetCatalogError::Invalid("OpenAI penalties on Gemini transport".into()));
-                    }
-                    options.top_p = advanced.top_p;
-                    options.top_k = advanced.top_k;
-                    options.thinking = advanced.thinking;
+                    PresetDefinition::Gemini(GeminiPresetDefinition {
+                        endpoint: edit.endpoint,
+                        model: edit.model,
+                        credential: edit.credential.ok_or_else(|| {
+                            PresetCatalogError::Invalid("Gemini requires a credential reference".into())
+                        })?,
+                        temperature: edit.temperature,
+                        max_output_tokens: edit.max_output_tokens,
+                        timeout_ms: edit.timeout_ms,
+                        transforms: edit.transforms.unwrap_or(transforms),
+                        options,
+                    })
                 }
-                PresetDefinition::Gemini(GeminiPresetDefinition {
-                    endpoint: edit.endpoint,
-                    model: edit.model,
-                    credential: edit.credential.ok_or_else(|| {
-                        PresetCatalogError::Invalid("Gemini requires a credential reference".into())
-                    })?,
-                    temperature: edit.temperature,
-                    max_output_tokens: edit.max_output_tokens,
-                    timeout_ms: edit.timeout_ms,
-                    transforms: edit.transforms.unwrap_or(transforms),
-                    options,
-                })
             }
         };
         let record = PresetRecord { resilience,
             name: edit_name,
             definition,
         };
-        record.validate()?;
         let mut next = state.stored.clone();
         next.entries.insert(id, record);
-        self.persist(&next)?;
+        next.check_routes(&state.runtime)?;
+        self.persist(&state.stored, &next, Some(&credentials))?;
         self.publish(&mut state, next);
         Ok(())
     }
 
     fn publish(&self, state: &mut CatalogState, stored: StoredPresets) {
         state.revision += 1;
+        for character in crate::identity::CharacterId::ALL {
+            if state.stored.assignments.profile(character) != stored.assignments.profile(character) {
+                state.profile_versions[character.index()] = state.revision;
+            }
+        }
         state.stored = stored;
         self.changes.send_replace(Arc::new(PresetCatalogSnapshot {
             revision: state.revision,
+            assignments: state.stored.assignments.clone(),
             entries: state.stored.entries.clone(),
             order: state.stored.effective_order(),
         }));
     }
 
-    fn persist(&self, value: &StoredPresets) -> Result<(), PresetCatalogError> {
+    fn persist(
+        &self,
+        previous: &StoredPresets,
+        value: &StoredPresets,
+        credentials: Option<&CredentialEdit<'_>>,
+    ) -> Result<(), PresetCatalogError> {
         value.validate()?;
+        let old_keys = previous.local_credentials();
+        let new_keys = value.local_credentials();
+        for name in new_keys.difference(&old_keys).filter(|name| super::credentials::managed_name(name)) {
+            if !credentials.is_some_and(|edit| edit.owns(name)) {
+                return Err(PresetCatalogError::MissingCredential(format!("local:{name}")));
+            }
+        }
+        if let Some(edit) = credentials {
+            edit.commit()?;
+        }
         if let Some(repo) = &self.repository {
-            repo.save(value)?;
+            let receipt = match repo.save_report(value) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    if let Some(edit) = credentials {
+                        edit.rollback_unpublished();
+                    }
+                    return Err(error);
+                }
+            };
+            match receipt {
+                crate::portable::PublicationDurability::Durable => {
+                    if let Err(error) = self.credentials.retain_catalog_keys(&new_keys) {
+                        tracing::warn!(%error, "preset published; managed credential retirement deferred");
+                    }
+                }
+                crate::portable::PublicationDurability::PublishedDurabilityUnconfirmed(reason) => {
+                    tracing::warn!(%reason, "preset published; durability unconfirmed, credential retirement deferred");
+                }
+            }
         }
         Ok(())
     }
+
 }
 
 #[cfg(test)]
@@ -1107,6 +1195,282 @@ mod tests {
                 timeout_ms: 4000,
             }),
         }
+    }
+
+    fn credential_edit(name: &str, secret: &str) -> PresetConnectionEdit {
+        PresetConnectionEdit {
+            resilience: None,
+            key: Some(super::super::SecretKey::new(secret)),
+            name: name.into(),
+            connection: Some(PresetGenerationEdit {
+                parameters: None, routing: None, transforms: None, advanced: None,
+                protocol: PresetProtocol::Gemini,
+                send_temperature: true, send_max_output_tokens: true,
+                endpoint: "http://127.0.0.1:8888/v1beta/".into(),
+                model: "model".into(), credential: None,
+                temperature: 0.7, max_output_tokens: 128, timeout_ms: 1000,
+                stream: false, max_retries: 0,
+            }),
+        }
+    }
+
+    fn primary_reference(record: &PresetRecord) -> super::super::CredentialReference {
+        match &record.definition {
+            PresetDefinition::Gemini(config) => config.credential.clone(),
+            _ => panic!("expected Gemini definition"),
+        }
+    }
+
+    struct CredentialFixture {
+        root: PathBuf,
+        repo: Arc<JsonPresetRepository>,
+        credentials: Arc<super::super::ApplicationPresetCredentials>,
+    }
+
+    impl CredentialFixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("credential-lifetime-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            let repo = Arc::new(JsonPresetRepository::new(root.join("presets.json")));
+            let credentials = Arc::new(super::super::ApplicationPresetCredentials::new(root.join("keys.json")));
+            Self { root, repo, credentials }
+        }
+        fn catalog(&self) -> PresetCatalog {
+            PresetCatalog::open(Default::default(), self.repo.clone(), self.credentials.clone()).unwrap()
+        }
+        fn keys(&self) -> BTreeMap<String, String> {
+            match std::fs::read(self.root.join("keys.json")) {
+                Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+                Err(error) => panic!("credential read: {error}"),
+            }
+        }
+    }
+
+    impl Drop for CredentialFixture {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
+    }
+
+    #[test]
+    fn rejected_preset_candidate_never_materializes_staged_keys() {
+        let fixture = CredentialFixture::new();
+        let catalog = fixture.catalog();
+        let id = catalog.create(example("main")).unwrap();
+        let before = catalog.observe().borrow().revision;
+        let mut edit = credential_edit("candidate", "new-primary-key");
+        edit.resilience = Some(super::super::PresetResilienceEdit {
+            reserve_keys: vec![super::super::ReserveKeyEdit::Replace(super::super::SecretKey::new("new-reserve-key"))],
+            distribute: false,
+            fallbacks: vec![super::super::FallbackPreset { preset_id: id }],
+        });
+        assert!(catalog.update_connection(id, edit).is_err());
+        assert!(!fixture.root.join("keys.json").exists());
+        assert_eq!(catalog.observe().borrow().revision, before);
+        assert_eq!(catalog.list()[0].1.name, "main");
+        let mut invalid = credential_edit("candidate", "new-primary-key");
+        invalid.connection.as_mut().unwrap().model = "bad/model".into();
+        assert!(catalog.update_connection(id, invalid).is_err());
+        assert!(fixture.keys().is_empty());
+    }
+
+    #[test]
+    fn profile_conflicts_are_per_character_and_reject_aba() {
+        use crate::identity::CharacterId::{Crazy, Kind};
+        use crate::settings::CharacterSettings;
+
+        let fixture = CredentialFixture::new();
+        let catalog = PresetCatalog::open(Default::default(), fixture.repo.clone(), fixture.credentials.clone()).unwrap();
+        let base = catalog.observe().borrow().revision;
+        let profile = CharacterSettings { prompt_set: Some("Custom".into()), ..Default::default() };
+        let saved = catalog.save_profile(Crazy, Some(base), profile.clone()).unwrap();
+        catalog.save_profile(Kind, Some(base), profile.clone()).unwrap();
+        catalog.save_profile(Crazy, Some(saved), CharacterSettings::default()).unwrap();
+        assert!(matches!(
+            catalog.save_profile(Crazy, Some(base), profile),
+            Err(PresetCatalogError::Conflict { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn confirmed_preset_delete_reassigns_and_then_allows_empty_catalog() {
+        use crate::presentation::PresetsPresenter;
+        use crate::settings::PresetSelection;
+
+        let fixture = CredentialFixture::new();
+        let repo = Arc::new(FaultRepository { inner: fixture.repo.clone(), fault: Default::default() });
+        let catalog = PresetCatalog::open(Default::default(), repo.clone(), fixture.credentials.clone()).unwrap();
+        let first = catalog.create(example("first")).unwrap();
+        let second = catalog.create(example("second")).unwrap();
+        let catalog = Arc::new(catalog);
+        let character = crate::identity::CharacterId::Crazy;
+        let mut profile = crate::settings::CharacterSettings::default();
+        profile.presets.reply = PresetSelection::Specific(first);
+        profile.presets.react = PresetSelection::Specific(second);
+        profile.prompt_set = Some("Custom".into());
+        catalog.select_active(None, Some(first)).unwrap();
+        catalog.save_profile(character, None, profile).unwrap();
+        let presets = PresetsPresenter::new(Arc::clone(&catalog));
+        assert!(presets.delete(first).is_err());
+        let plan = presets.snapshot().deletion(first).unwrap();
+        assert_eq!(plan.replacement, Some(second));
+        assert!(catalog.delete_confirmed(crate::settings::PresetDeletion { replacement: None, ..plan }).is_err());
+        assert!(catalog.delete_confirmed(crate::settings::PresetDeletion { catalog_revision: plan.catalog_revision + 1, ..plan }).is_err());
+        assert_eq!(catalog.observe().borrow().assignments.active, Some(first));
+        repo.fault.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(catalog.delete_confirmed(plan).is_err());
+        assert!(catalog.contains(first));
+        let restored = repo.load().unwrap().unwrap().assignments;
+        assert_eq!(restored.active, Some(first));
+        assert_eq!(restored.characters[&character].reply, PresetSelection::Specific(first));
+        repo.fault.store(0, std::sync::atomic::Ordering::SeqCst);
+        let plan = presets.snapshot().deletion(first).unwrap();
+        catalog.delete_confirmed(plan).unwrap();
+        let saved = repo.load().unwrap().unwrap().assignments;
+        assert_eq!(saved.active, Some(second));
+        let slots = saved.characters.get(&character).copied().unwrap_or_default();
+        assert_eq!(slots.reply, PresetSelection::Specific(second));
+        assert_eq!(slots.react, PresetSelection::Specific(second));
+        assert_eq!(slots.initiate, PresetSelection::Active);
+        assert!(!catalog.contains(first));
+        let reopened = PresetCatalog::open(Default::default(), repo.clone(), fixture.credentials.clone()).unwrap();
+        assert_eq!(reopened.observe().borrow().assignments, saved);
+        assert!(!reopened.contains(first));
+        assert!(reopened.delete(second).is_err());
+
+        let plan = presets.snapshot().deletion(second).unwrap();
+        assert_eq!(plan.replacement, None);
+        catalog.delete_confirmed(plan).unwrap();
+        let saved = repo.load().unwrap().unwrap().assignments;
+        assert_eq!(saved.active, None);
+        assert_eq!(saved.characters.get(&character).copied().unwrap_or_default(), Default::default());
+        assert!(!catalog.has_configured());
+        assert!(presets.snapshot().records.is_empty());
+        assert_eq!(saved.prompt_sets[&character], "Custom");
+    }
+
+    #[test]
+    fn managed_keys_are_retired_only_after_last_reference_and_requests_own_their_keys() {
+        let fixture = CredentialFixture::new();
+        let external = fixture.credentials.store(&super::super::SecretKey::new("independent-key")).unwrap();
+        let catalog = fixture.catalog();
+        let first = catalog.create(example("first")).unwrap();
+        let mut edit = credential_edit("first", "primary-v1");
+        edit.resilience = Some(super::super::PresetResilienceEdit {
+            reserve_keys: vec![super::super::ReserveKeyEdit::Replace(super::super::SecretKey::new("reserve-v1"))],
+            distribute: false,
+            fallbacks: Vec::new(),
+        });
+        catalog.update_connection(first, edit).unwrap();
+        let record = catalog.list()[0].1.clone();
+        let original = primary_reference(&record);
+        let reserve = record.resilience.reserve_keys[0].clone();
+        let request = catalog.get(first).unwrap().unwrap();
+        let second = catalog.create(record.clone()).unwrap();
+        catalog.update_connection(first, credential_edit("first", "primary-v2")).unwrap();
+        assert_eq!(fixture.credentials.resolve(&original).unwrap(), "primary-v1");
+        assert_eq!(fixture.credentials.resolve(&reserve).unwrap(), "reserve-v1");
+        catalog.delete(second).unwrap();
+        assert!(fixture.credentials.resolve(&original).is_err());
+        // The first preset's unchanged failover policy still references reserve-v1.
+        assert_eq!(fixture.credentials.resolve(&reserve).unwrap(), "reserve-v1");
+        assert!(catalog.create(record).is_err());
+        catalog.delete(first).unwrap();
+        assert!(fixture.credentials.resolve(&reserve).is_err());
+        assert_eq!(fixture.keys().len(), 1);
+        assert_eq!(fixture.credentials.resolve(&external).unwrap(), "independent-key");
+        assert!(request.diagnostic_redaction_values().iter().any(|key| key == "primary-v1"));
+        assert!(request.diagnostic_redaction_values().iter().any(|key| key == "reserve-v1"));
+    }
+
+    #[test]
+    fn next_durable_catalog_mutation_reclaims_interrupted_managed_batch() {
+        let fixture = CredentialFixture::new();
+        let catalog = fixture.catalog();
+        let id = catalog.create(example("main")).unwrap();
+        catalog.update_connection(id, credential_edit("main", "live-key")).unwrap();
+        let live = primary_reference(&catalog.list()[0].1);
+        let orphan = format!("preset_managed_{}", uuid::Uuid::new_v4().simple());
+        fixture.credentials.store_catalog_batch(&[(orphan.clone(), super::super::SecretKey::new("orphan-key"))]).unwrap();
+        drop(catalog);
+        let reopened = fixture.catalog();
+        assert_eq!(fixture.keys().len(), 2);
+        let mut foreign = example("foreign");
+        let PresetDefinition::Gemini(config) = &mut foreign.definition else { unreachable!() };
+        config.credential = super::super::CredentialReference::Local(orphan.clone());
+        assert!(reopened.create(foreign).is_err());
+        assert_eq!(fixture.keys().len(), 2);
+        reopened.create(example("another")).unwrap();
+        assert_eq!(fixture.credentials.resolve(&live).unwrap(), "live-key");
+        assert!(fixture.credentials.resolve(&super::super::CredentialReference::Local(orphan)).is_err());
+        assert_eq!(fixture.keys().len(), 1);
+    }
+
+    struct FaultRepository {
+        inner: Arc<JsonPresetRepository>,
+        fault: std::sync::atomic::AtomicU8,
+    }
+
+    impl PresetRepository for FaultRepository {
+        fn load(&self) -> Result<Option<StoredPresets>, PresetCatalogError> { self.inner.load() }
+        fn save(&self, value: &StoredPresets) -> Result<(), PresetCatalogError> { self.save_report(value).map(|_| ()) }
+        fn save_report(&self, value: &StoredPresets) -> Result<crate::portable::PublicationDurability, PresetCatalogError> {
+            use std::sync::atomic::Ordering;
+            let fault = self.fault.load(Ordering::SeqCst);
+            if fault == 1 { return Err(PresetCatalogError::Storage("fixture prepublication failure".into())) }
+            let report = self.inner.save_report(value)?;
+            if fault == 2 { Ok(crate::portable::PublicationDurability::PublishedDurabilityUnconfirmed("fixture postpublication failure".into())) } else { Ok(report) }
+        }
+    }
+
+    #[test]
+    fn credential_publication_order_survives_catalog_failure_and_unconfirmed_durability() {
+        use std::sync::atomic::Ordering;
+        let fixture = CredentialFixture::new();
+        let repo = Arc::new(FaultRepository { inner: fixture.repo.clone(), fault: Default::default() });
+        let catalog = PresetCatalog::open(Default::default(), repo.clone(), fixture.credentials.clone()).unwrap();
+        let id = catalog.create(example("main")).unwrap();
+        catalog.update_connection(id, credential_edit("first", "first-key")).unwrap();
+        let old = primary_reference(&catalog.list()[0].1);
+        let before = fixture.keys();
+        let revision = catalog.observe().borrow().revision;
+        repo.fault.store(1, Ordering::SeqCst);
+        assert!(catalog.update_connection(id, credential_edit("failed", "rejected-key")).is_err());
+        assert_eq!(fixture.keys(), before);
+        assert_eq!(catalog.observe().borrow().revision, revision);
+        repo.fault.store(2, Ordering::SeqCst);
+        catalog.update_connection(id, credential_edit("second", "second-key")).unwrap();
+        assert_eq!(catalog.editor_key(id).unwrap().unwrap().expose(), "second-key");
+        assert_eq!(fixture.repo.load().unwrap().unwrap().entries[&id].name, "second");
+        assert_eq!(fixture.credentials.resolve(&old).unwrap(), "first-key");
+        assert_eq!(fixture.keys().len(), 2);
+        repo.fault.store(0, Ordering::SeqCst);
+        catalog.update_connection(id, credential_edit("second", "second-key")).unwrap();
+        assert!(fixture.credentials.resolve(&old).is_err());
+        assert_eq!(fixture.keys().len(), 1);
+    }
+
+    #[test]
+    fn editor_snapshot_keeps_record_and_secret_on_the_same_revision_during_rotation() {
+        let fixture = CredentialFixture::new();
+        let catalog = Arc::new(fixture.catalog());
+        let id = catalog.create(example("main")).unwrap();
+        catalog.update_connection(id, credential_edit("key-0", "key-0")).unwrap();
+        std::thread::scope(|scope| {
+            let writer = Arc::clone(&catalog);
+            scope.spawn(move || {
+                for i in 1..=32 {
+                    let key = format!("key-{i}");
+                    writer.update_connection(id, credential_edit(&key, &key)).unwrap();
+                }
+            });
+            let presenter = crate::presentation::PresetsPresenter::new(catalog.clone());
+            for _ in 0..128 {
+                let view = presenter.snapshot();
+                let row = &view.records[0];
+                assert_eq!(row.name, row.api_key.as_ref().unwrap().expose());
+            }
+        });
+        assert_eq!(fixture.keys().len(), 1);
     }
 
     #[test]

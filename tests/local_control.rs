@@ -762,8 +762,22 @@ async fn diagnostics_report_actual_listener_clients_limits_and_sanitized_error_s
     .await;
     let server = fixture.app.server().clone();
     let mut client = fixture.connect().await;
+    server_state(&server, |s| s.connected_clients == 1).await;
+    let presenter = fixture.app.presenter().connections.clone();
+    let initial = presenter.snapshot();
+    assert!(Arc::ptr_eq(&initial, &server.snapshot()));
+    let mut observed = presenter.observe();
+    assert!(!observed.has_changed().unwrap());
     let second = fixture.connect().await;
     server_state(&server, |s| s.connected_clients == 2).await;
+    bounded(observed.changed()).await.unwrap();
+    let both = observed.borrow_and_update().clone();
+    assert_eq!(both.connected_clients, 2);
+    assert!(Arc::ptr_eq(&both, &presenter.snapshot()));
+    assert!(Arc::ptr_eq(&both, &server.snapshot()));
+    assert_eq!(initial.connected_clients, 1);
+    assert_eq!(initial.accepted_connections, 1);
+    assert!(!presenter.observe().has_changed().unwrap());
     {
         let cmd = command("server_status");
         client.send(cmd.clone()).await;
@@ -776,13 +790,16 @@ async fn diagnostics_report_actual_listener_clients_limits_and_sanitized_error_s
         assert_eq!(frame["accepted_connections"], 2);
         assert_eq!(
             frame["limits"],
-            json!({"max_clients":3,"receipt_capacity":2,"outbound_capacity":64,"max_command_bytes":65536})
+            json!({"max_clients":3,"receipt_capacity":2,"outbound_capacity":64,"max_command_bytes":65536,"partial_frame_timeout_ms":10000,"write_timeout_ms":10000})
         );
         assert_eq!(frame["has_error"], false);
         assert!(frame.get("last_error").is_none());
     }
     drop(second);
     server_state(&server, |s| s.connected_clients == 1).await;
+    bounded(observed.changed()).await.unwrap();
+    assert_eq!(observed.borrow_and_update().connected_clients, 1);
+    assert_eq!(both.connected_clients, 2);
     client.send(command("server_status")).await;
     let frame = client.next().await;
     assert_eq!(frame["connected_clients"], 1);
@@ -799,6 +816,14 @@ async fn diagnostics_report_actual_listener_clients_limits_and_sanitized_error_s
     assert_eq!(frame["has_error"], true);
     assert!(frame.get("last_error").is_none());
     assert_eq!(frame["accepted_connections"], 3);
+    let inspect = json!({"command":"presenter_inspect", "surface":"connections", "command_id":Uuid::new_v4()});
+    client.send(inspect.clone()).await;
+    let response = client.until(|row| row["command_id"] == inspect["command_id"]).await;
+    let current = presenter.snapshot();
+    assert!(Arc::ptr_eq(&current, &server.snapshot()));
+    assert_eq!(response["snapshot"]["connected_clients"], current.connected_clients);
+    assert_eq!(response["snapshot"]["accepted_connections"], current.accepted_connections);
+    assert_eq!(response["snapshot"]["has_error"], current.last_error.is_some());
     assert!(!frame.to_string().contains("unused-fixture-key"));
     assert!(frame.get("ready").is_none());
     fixture.shutdown().await;
@@ -900,7 +925,7 @@ async fn rejected_commands_are_atomic_and_connection_recovers() {
     let accepted = client.accepted(id).await;
     let call = fixture.call().await;
     assert_eq!(call.context.character_id, CharacterId::Kind);
-    assert!(call.context.history.events.iter().any(|event| matches!(&event.content, neuromita::timeline::EventContent::PlayerMessage { text } if &**text == "valid after errors")));
+    assert!(call.context.view.messages().iter().any(|event| event.kind == neuromita::timeline::domain::EventKind::PlayerMessage && event.content == "valid after errors"));
     call.finish("accepted");
     assert_eq!(
         client.terminal(uuid(&accepted["request_id"])).await["text"],
@@ -946,7 +971,7 @@ async fn fragmented_utf8_and_coalesced_lines_preserve_commands() {
     call.finish("first");
     client.terminal(request).await;
     let call = fixture.call().await;
-    assert!(call.context.history.events.iter().any(|event| matches!(&event.content, neuromita::timeline::EventContent::PlayerMessage { text } if &**text == "test")));
+    assert!(call.context.view.messages().iter().any(|event| event.kind == neuromita::timeline::domain::EventKind::PlayerMessage && event.content == "test"));
     call.finish("second");
     client.terminal(uuid(&second["request_id"])).await;
     fixture.shutdown().await;
@@ -1138,7 +1163,7 @@ async fn queue_full_rejection_does_not_reserve_a_command_id() {
     first_call.finish("first done");
     client.terminal(first_request).await;
     let second_call = fixture.call().await;
-    assert!(second_call.context.history.events.iter().any(|event| matches!(&event.content, neuromita::timeline::EventContent::PlayerMessage { text } if &**text == "queued")));
+    assert!(second_call.context.view.messages().iter().any(|event| event.kind == neuromita::timeline::domain::EventKind::PlayerMessage && event.content == "queued"));
     client.send(third_command.clone()).await;
     let accepted = client.accepted(third).await;
     assert_eq!(accepted["replayed"], false);
@@ -1146,7 +1171,7 @@ async fn queue_full_rejection_does_not_reserve_a_command_id() {
     second_call.finish("second done");
     client.terminal(second_request).await;
     let third_call = fixture.call().await;
-    assert!(third_call.context.history.events.iter().any(|event| matches!(&event.content, neuromita::timeline::EventContent::PlayerMessage { text } if &**text == "retry after queue full")));
+    assert!(third_call.context.view.messages().iter().any(|event| event.kind == neuromita::timeline::domain::EventKind::PlayerMessage && event.content == "retry after queue full"));
     third_call.finish("third done");
     let finished = client.terminal(third_request).await;
     client.send(third_command).await;
@@ -1253,6 +1278,64 @@ async fn invalid_frames_close_connections_and_shutdown_interrupts_partial_reads(
     assert!(TcpStream::connect(server.address()).await.is_err());
 }
 
+#[tokio::test]
+async fn partial_frame_deadline_releases_slot_without_expiring_idle_observer() {
+    let fixture = Fixture::start(|config| {
+        config.max_clients = positive(2);
+        config.partial_frame_timeout = Duration::from_millis(200);
+    })
+    .await;
+    let mut observer = fixture.connect().await;
+    let mut stalled = fixture.connect().await;
+    stalled.bytes(b"{\"command_id\":").await;
+    stalled.closed().await;
+    server_state(fixture.app.server(), |state| {
+        state.connected_clients == 1
+            && state
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("partial command deadline exceeded"))
+    })
+    .await;
+    let mut replacement = fixture.connect().await;
+    replacement.send(command("ping")).await;
+    replacement.until(|frame| frame["type"] == "pong").await;
+    SettingsApi::edit::<VoiceSettings>(|voice| voice.volume = Volume::new(37).unwrap()).unwrap();
+    observer
+        .until(|frame| frame["type"] == "settings" && frame["settings"]["voice"]["volume"] == 37)
+        .await;
+    fixture.shutdown().await;
+    observer.closed().await;
+    replacement.closed().await;
+}
+
+#[cfg(feature = "mcp")]
+async fn embedded_session(http: &reqwest::Client, endpoint: &str) -> reqwest::header::HeaderValue {
+    let response = http.post(endpoint)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"qa","version":"1"}
+        }})).send().await.unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let session = response.headers().get("mcp-session-id").unwrap().clone();
+    let initialized = response.text().await.unwrap();
+    assert!(initialized.contains("neuromita"), "{initialized}");
+    let client = http
+        .post(endpoint)
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", session.clone());
+    assert!(
+        client
+            .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    session
+}
+
 #[cfg(feature = "mcp")]
 #[tokio::test]
 async fn embedded_mcp_http_follows_settings_and_uses_the_same_core() {
@@ -1283,28 +1366,7 @@ async fn embedded_mcp_http_follows_settings_and_uses_the_same_core() {
     })
     .await;
     let http = reqwest::Client::new();
-    let response = http.post(&endpoint)
-        .header("Accept", "application/json, text/event-stream")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"qa","version":"1"}
-        }})).send().await.unwrap();
-    assert!(response.status().is_success(), "{}", response.status());
-    let session = response.headers().get("mcp-session-id").unwrap().clone();
-    let initialized = response.text().await.unwrap();
-    assert!(initialized.contains("neuromita"), "{initialized}");
-    let client = http
-        .post(&endpoint)
-        .header("Accept", "application/json, text/event-stream")
-        .header("mcp-session-id", session.clone());
-    assert!(
-        client
-            .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .is_success()
-    );
+    let session = embedded_session(&http, &endpoint).await;
     let result = http.post(&endpoint).header("Accept", "application/json, text/event-stream")
         .header("mcp-session-id", session)
         .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect_presenter","arguments":{"surface":"voice"}}}))
@@ -1347,6 +1409,129 @@ async fn embedded_mcp_http_follows_settings_and_uses_the_same_core() {
     })
     .await;
     assert!(TcpStream::connect(address).await.is_err());
+    fixture.shutdown().await;
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn embedded_mcp_header_deadline_reclaims_slots_and_preserves_active_sse() {
+    use neuromita::settings::McpSettings;
+    use tokio::io::AsyncReadExt;
+
+    let fixture = Fixture::start(|_| {}).await;
+    let mut status = fixture.app.mcp_status();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let endpoint = format!("http://{address}/qa-mcp");
+    fixture
+        .app
+        .presenter()
+        .settings
+        .set_mcp(McpSettings {
+            enabled: true,
+            endpoint: endpoint.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    bounded(async {
+        while !status.borrow_and_update().active {
+            status.changed().await.unwrap();
+        }
+    })
+    .await;
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let session = embedded_session(&http, &endpoint).await;
+    let mut sse = bounded(
+        http.get(&endpoint)
+            .header("Accept", "text/event-stream")
+            .header("mcp-session-id", session.clone())
+            .header("MCP-Protocol-Version", "2025-03-26")
+            .send(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sse.status(), reqwest::StatusCode::OK);
+    assert!(
+        sse.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let started = tokio::time::Instant::now();
+    let active_stream = async {
+        loop {
+            let chunk = sse
+                .chunk()
+                .await
+                .unwrap()
+                .expect("active SSE ended at the header deadline");
+            if started.elapsed() >= Duration::from_secs(10) {
+                assert!(!chunk.is_empty());
+                break;
+            }
+        }
+    };
+    let stalled_connections = async {
+        let mut stalled = Vec::new();
+        for _ in 0..31 {
+            let mut socket = bounded(TcpStream::connect(address)).await.unwrap();
+            socket
+                .write_all(b"GET /qa-mcp HTTP/1.1\r\nHost: local")
+                .await
+                .unwrap();
+            stalled.push(socket);
+        }
+        let request = http.get(format!("http://{address}/wrong-path")).send();
+        tokio::pin!(request);
+        assert!(
+            timeout(Duration::from_millis(100), &mut request)
+                .await
+                .is_err(),
+            "connection limit was not exercised"
+        );
+        let result = timeout(Duration::from_secs(18), &mut request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status(), reqwest::StatusCode::NOT_FOUND);
+        for mut socket in stalled {
+            let mut bytes = Vec::new();
+            match bounded(socket.read_to_end(&mut bytes)).await {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                Err(error) => panic!("stalled HTTP socket: {error}"),
+            }
+        }
+    };
+    timeout(Duration::from_secs(25), async {
+        tokio::join!(active_stream, stalled_connections);
+    })
+    .await
+    .unwrap();
+    let response = bounded(
+        http.post(&endpoint)
+            .header("Accept", "application/json, text/event-stream")
+            .header("mcp-session-id", session)
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}))
+            .send(),
+    )
+    .await
+    .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    assert!(
+        bounded(response.text())
+            .await
+            .unwrap()
+            .contains("inspect_presenter")
+    );
     fixture.shutdown().await;
 }
 
@@ -2796,7 +2981,7 @@ async fn local_control_presets_inspect_and_select_use_real_catalog_and_revision(
     assert_eq!(first["snapshot"]["active_preset_id"], 0);
     assert_eq!(first["snapshot"]["runtime_bootstrap_preset_id"], 0);
     assert!(first["snapshot"].get("credentials").is_none());
-    let revision = first["snapshot"]["settings_revision"].as_u64().unwrap();
+    let revision = first["snapshot"]["catalog_revision"].as_u64().unwrap();
 
     let mut invalid = command("set_active_preset");
     invalid["preset_id"] = json!(99999);
@@ -3704,7 +3889,12 @@ async fn presenter_speech_settings_share_gui_owner_and_preserve_selection_fields
     let mut asr =
         serde_json::to_value(fixture.app.presenter().settings.asr.preferences.get()).unwrap();
     asr["input_mode"] = json!("push_to_talk");
-    asr["recognizer_id"] = json!("try-to-overwrite");
+    let mut invalid_preferences = asr.clone();
+    invalid_preferences["recognizer_id"] = json!("try-to-overwrite");
+    let invalid = command_action(json!({"action":"speech_save_asr","preferences":invalid_preferences,"language":"ru"}));
+    client.send(invalid.clone()).await;
+    let rejected = client.error("unknown field").await;
+    assert_eq!(rejected["code"], "invalid_command", "{rejected}");
     let save =
         command_action(json!({"action":"speech_save_asr","preferences":asr,"language":"ru"}));
     client.send(save.clone()).await;
@@ -3713,12 +3903,25 @@ async fn presenter_speech_settings_share_gui_owner_and_preserve_selection_fields
         .await;
     assert_eq!(receipt["type"], "presenter_action", "{receipt}");
     let asr = fixture.app.presenter().settings.asr.preferences.get();
-    assert_eq!(asr.recognizer_id, "demo_asr");
+    assert_eq!(fixture.app.presenter().settings.asr.model.get(), Some(pinned.clone()));
     assert_eq!(asr.input_mode, "push_to_talk");
     assert_eq!(
         asr.model_languages.get("demo_asr").map(String::as_str),
         Some("ru")
     );
+
+    let presenter = fixture.app.presenter();
+    let mut stale_asr = asr.clone();
+    stale_asr.enabled = true;
+    stale_asr.model_languages.clear();
+    presenter.settings.asr.save_preferences(stale_asr.clone(), None, None).unwrap();
+    assert!(!presenter.settings.asr.preferences.get().enabled);
+    assert_eq!(presenter.settings.asr.preferences.get().model_languages.get("demo_asr").map(String::as_str), Some("ru"));
+    assert!(presenter.settings.asr.save_preferences(stale_asr, Some("x".repeat(33)), None).is_err());
+    let stale_voice_preferences = presenter.settings.tts.preferences.get();
+    presenter.settings.tts.save_character_voice(Some(CharacterId::Crazy), "new-voice".into()).unwrap();
+    presenter.settings.tts.save_preferences(stale_voice_preferences).unwrap();
+    assert_eq!(presenter.settings.tts.preferences.get().character_voice_ids.get(&CharacterId::Crazy).map(String::as_str), Some("new-voice"));
 
     let choose = command_action(
         json!({"action":"speech_select_model","service":"asr","model":{"model_id":"new_recognizer","implementation":"python"}}),
@@ -4696,7 +4899,7 @@ async fn conversation_refresh_reads_gui_snapshot_without_creating_another_owner(
         before["snapshot"]["settings_revision"],
         before_gui.settings.revision
     );
-    assert_eq!(before["snapshot"]["preset_id"], before_gui.preset.0);
+    assert_eq!(before["snapshot"]["preset_id"], serde_json::json!(before_gui.preset));
     assert_eq!(
         before["snapshot"]["chat_revision"],
         before_gui.requests.revision
@@ -4877,6 +5080,41 @@ async fn full_chat_trace_uses_presenter_and_denies_unprivileged_core_reads() {
         .unwrap()
         .expect("latest retained GUI trace");
     assert_eq!(published.0.0, request_id);
+    #[cfg(feature = "mcp")]
+    {
+        let http = reqwest::Client::new();
+        let mut status = fixture.app.mcp_status();
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/qa-mcp", reserved.local_addr().unwrap());
+        drop(reserved);
+        for allow_content in [false, true, false] {
+            status.borrow_and_update();
+            fixture.app.presenter().settings.set_mcp(neuromita::settings::McpSettings {
+                enabled: true, endpoint: endpoint.clone(), allow_content, ..Default::default()
+            }).unwrap();
+            bounded(async { status.changed().await.unwrap() }).await;
+            assert!(status.borrow().active);
+            let session = embedded_session(&http, &endpoint).await;
+            let response = http.post(&endpoint)
+                .header("Accept", "application/json, text/event-stream")
+                .header("mcp-session-id", session)
+                .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                    "name":"presenter_diagnostic_export","arguments":{"character":"Crazy"}
+                }})).send().await.unwrap().text().await.unwrap();
+            if allow_content {
+                assert!(response.contains(&request_id.to_string()));
+                let envelope: Value = serde_json::from_str(&response).unwrap_or_else(|_| {
+                    response.lines().filter_map(|line| line.strip_prefix("data:"))
+                        .find_map(|data| serde_json::from_str(data.trim()).ok()).unwrap()
+                });
+                let trace = &envelope["result"]["structuredContent"]["snapshot"]["trace"];
+                assert_eq!(trace, &serde_json::from_str::<Value>(&published.1).unwrap());
+                assert!(!response.contains("unused-fixture-key"));
+            } else {
+                assert!(response.contains("requires") && !response.contains("PRIVATE_FULL_TRACE"));
+            }
+        }
+    }
     let full: Value = serde_json::from_str(&published.1).unwrap();
     assert!(
         full.is_object(),
@@ -4991,4 +5229,32 @@ async fn conversation_attachment_fence_is_owned_by_presenter() {
     assert_eq!(fence.at, snapshot.at);
     assert_eq!(fence.selection, snapshot.selection);
     fixture.shutdown().await;
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn dropping_application_drains_embedded_mcp_before_releasing_runtime() {
+    let fixture = Fixture::start(|_| {}).await;
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let mut status = fixture.app.mcp_status();
+    fixture.app.presenter().settings.set_mcp(neuromita::settings::McpSettings {
+        enabled: true,
+        endpoint: format!("http://{address}/qa-mcp"),
+        ..Default::default()
+    }).unwrap();
+    bounded(async {
+        while !status.borrow_and_update().active {
+            status.changed().await.unwrap();
+        }
+    }).await;
+    let connection = TcpStream::connect(address).await.unwrap();
+    let Fixture { app, _serial, .. } = fixture;
+    drop(app);
+    bounded(ApplicationLifecycle::wait_stopped()).await;
+    assert!(!status.borrow().active);
+    assert!(TcpStream::connect(address).await.is_err());
+    drop(connection);
+    drop(_serial);
 }

@@ -7,15 +7,14 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::time::Duration;
 
-use accesskit::NodeId;
-use block2::RcBlock;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, ClassBuilder, ProtocolObject, Sel};
-use objc2::{MainThreadMarker, sel};
-use objc2_foundation::{
-    NSMutableArray, NSNotification, NSNotificationCenter, NSObjectProtocol, NSString,
+use rune_a11y::NodeId;
+use rune_core::fx::FxHashSet;
+use rune_objc::foundation::{
+    NSMutableArray, NSNotification, NSNotificationCenter, NSString, NSThread,
 };
-use rustc_hash::FxHashSet;
+use rune_objc::{
+    AnyObject, BOOL, ClassBuilder, NO, RcBlock, Retained, Sel, from_objc_bool, objc_bool, sel,
+};
 
 use crate::a11y::ios::{IosAdapter, IosNotification, IosTraits};
 use crate::machine::Attempt;
@@ -24,61 +23,42 @@ use crate::runtime::{HashMap, RuntimeCore, Waker};
 use crate::time::Instant;
 
 use super::display_link::WakeSlot;
+use super::host::objc::add_method;
 use super::lifecycle::{ObserverDispatch, classify_observer_dispatch};
 use super::machine::Event;
 use super::view::{retain_live_view, step_view_retained, with_inner_mut};
 
 mod element;
+mod text_input;
 
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {
-    static UIAccessibilityTraitNone: u64;
-    static UIAccessibilityTraitButton: u64;
-    static UIAccessibilityTraitLink: u64;
-    static UIAccessibilityTraitImage: u64;
-    static UIAccessibilityTraitSelected: u64;
-    static UIAccessibilityTraitStaticText: u64;
-    static UIAccessibilityTraitNotEnabled: u64;
-    static UIAccessibilityTraitUpdatesFrequently: u64;
-    static UIAccessibilityTraitSearchField: u64;
-    static UIAccessibilityTraitAdjustable: u64;
-    static UIAccessibilityTraitHeader: u64;
-    static UIAccessibilityTraitTabBar: u64;
-    static UIAccessibilityTraitAllowsDirectInteraction: u64;
-
     static UIAccessibilityScreenChangedNotification: u32;
     static UIAccessibilityLayoutChangedNotification: u32;
     static UIAccessibilityAnnouncementNotification: u32;
     static UIAccessibilityPageScrolledNotification: u32;
 
     fn UIAccessibilityPostNotification(notification: u32, argument: *const AnyObject);
-    static UIAccessibilityDarkerSystemColorsStatusDidChangeNotification: &'static NSString;
-    static UIAccessibilityReduceTransparencyStatusDidChangeNotification: &'static NSString;
+    static UIAccessibilityDarkerSystemColorsStatusDidChangeNotification: *const AnyObject;
+    static UIAccessibilityReduceTransparencyStatusDidChangeNotification: *const AnyObject;
+    static UIAccessibilityBoldTextStatusDidChangeNotification: *const AnyObject;
+    static UIAccessibilityButtonShapesEnabledStatusDidChangeNotification: *const AnyObject;
+    static UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification: *const AnyObject;
+    static UIAccessibilityInvertColorsStatusDidChangeNotification: *const AnyObject;
 
-    fn UIAccessibilityIsVoiceOverRunning() -> Bool;
-    fn UIAccessibilityIsSwitchControlRunning() -> Bool;
+    fn UIAccessibilityIsVoiceOverRunning() -> BOOL;
+    fn UIAccessibilityIsSwitchControlRunning() -> BOOL;
 }
 
 /// Registers UIKit `UIAccessibilityContainer` / `UIAccessibilityAction` overrides on `RuneView`.
 pub(super) unsafe fn register_view_methods(builder: &mut ClassBuilder) {
     // SAFETY: all selector signatures match UIKit's `UIAccessibility` Objective-C ABI contracts.
     unsafe {
-        builder.add_method(
-            sel!(isAccessibilityElement),
-            is_accessibility_element as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-        );
-        builder.add_method(
-            sel!(accessibilityElements),
-            accessibility_elements as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(accessibilityScroll:),
-            view_accessibility_scroll as extern "C" fn(*mut AnyObject, Sel, isize) -> Bool,
-        );
-        builder.add_method(
-            sel!(accessibilityPerformEscape),
-            view_accessibility_escape as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-        );
+        add_method!(builder, sel!(isAccessibilityElement), c"B@:", is_accessibility_element => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+        add_method!(builder, sel!(accessibilityElements), c"@@:", accessibility_elements => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+        add_method!(builder, sel!(accessibilityScroll:), c"B@:q", view_accessibility_scroll => extern "C-unwind" fn(*mut AnyObject, Sel, isize) -> BOOL);
+        add_method!(builder, sel!(accessibilityPerformEscape), c"B@:", view_accessibility_escape => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+        add_method!(builder, sel!(accessibilityPerformMagicTap), c"B@:", view_accessibility_magic_tap => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
     }
 }
 
@@ -114,7 +94,7 @@ impl PendingNotification {
                 unsafe {
                     UIAccessibilityPostNotification(
                         UIAccessibilityAnnouncementNotification,
-                        (&*ns as *const NSString).cast::<AnyObject>(),
+                        ns.as_objc_ptr(),
                     );
                 }
             }
@@ -124,7 +104,7 @@ impl PendingNotification {
             } => {
                 let arg = element
                     .as_ref()
-                    .map_or(ptr::null(), |obj| Retained::as_ptr(obj));
+                    .map_or(ptr::null(), |obj| obj.as_ptr().cast_const());
                 // SAFETY: UIKit main-thread notification with nil or a live retained element.
                 unsafe { UIAccessibilityPostNotification(notification, arg) };
             }
@@ -145,70 +125,9 @@ pub(super) unsafe fn post_notifications(notifications: Vec<PendingNotification>)
 pub(super) fn is_assistive_running() -> bool {
     // SAFETY: UIKit main-thread read-only queries.
     unsafe {
-        UIAccessibilityIsVoiceOverRunning().as_bool()
-            || UIAccessibilityIsSwitchControlRunning().as_bool()
+        from_objc_bool(UIAccessibilityIsVoiceOverRunning())
+            || from_objc_bool(UIAccessibilityIsSwitchControlRunning())
     }
-}
-
-unsafe fn uikit_traits(traits: IosTraits) -> u64 {
-    // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-    let mut out = unsafe { UIAccessibilityTraitNone };
-    if traits.contains(IosTraits::BUTTON) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitButton };
-    }
-    if traits.contains(IosTraits::LINK) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitLink };
-    }
-    if traits.contains(IosTraits::IMAGE) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitImage };
-    }
-    if traits.contains(IosTraits::SELECTED) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitSelected };
-    }
-    if traits.contains(IosTraits::STATIC_TEXT) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitStaticText };
-    }
-    if traits.contains(IosTraits::NOT_ENABLED) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitNotEnabled };
-    }
-    if traits.contains(IosTraits::UPDATES_FREQUENTLY) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitUpdatesFrequently };
-    }
-    if traits.contains(IosTraits::SEARCH_FIELD) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitSearchField };
-    }
-    if traits.contains(IosTraits::ADJUSTABLE) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitAdjustable };
-    }
-    if traits.contains(IosTraits::HEADER) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitHeader };
-    }
-    if traits.contains(IosTraits::TAB_BAR) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitTabBar };
-    }
-    if traits.contains(IosTraits::ALLOWS_DIRECT_INTERACTION) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitAllowsDirectInteraction };
-    }
-    out
-}
-
-fn new_mutable_array(capacity: usize) -> Option<Retained<AnyObject>> {
-    let arr = NSMutableArray::<AnyObject>::arrayWithCapacity(capacity);
-    Some(Retained::into_super(Retained::into_super(
-        Retained::into_super(arr),
-    )))
 }
 
 /// Schedules a delayed main-queue flush for scroll-throttled accessibility updates.
@@ -219,7 +138,7 @@ pub(super) fn schedule_a11y_wake_after(slot: Arc<WakeSlot>, attempt: Attempt, de
     main_queue::on_main_after(delay, move || {
         if let Some(view) = slot.upgrade() {
             // SAFETY: running on main queue with a strongly retained live `RuneView`.
-            unsafe { dispatch_a11y_wake(Retained::as_ptr(&view).cast_mut(), attempt) };
+            unsafe { dispatch_a11y_wake(view.as_ptr(), attempt) };
         }
     });
 }
@@ -232,6 +151,13 @@ pub(super) struct IosAccessibilityHost {
     elements_by_node: HashMap<u64, Retained<AnyObject>>,
     live_ids: FxHashSet<u64>,
     cached_array: Option<Retained<AnyObject>>,
+    /// AccessKit node currently holding UIKit VoiceOver focus in this `RuneView`, if any.
+    /// Used by `RuneView`'s `accessibilityPerformMagicTap` so direct view delivery still
+    /// targets VoiceOver-focused non-keyboard-focusable elements (e.g. static labels).
+    voiceover_focus: Option<NodeId>,
+    /// Suppresses duplicate container-chain dispatch when `RuneAccessibilityElement`'s
+    /// `accessibilityPerformMagicTap` just declined and UIKit walks up to `RuneView`.
+    magic_tap_declined_by_element: bool,
 }
 
 impl IosAccessibilityHost {
@@ -241,6 +167,8 @@ impl IosAccessibilityHost {
             elements_by_node: HashMap::default(),
             live_ids: FxHashSet::default(),
             cached_array: None,
+            voiceover_focus: None,
+            magic_tap_declined_by_element: false,
         }
     }
 
@@ -250,9 +178,31 @@ impl IosAccessibilityHost {
 
     pub(super) fn deactivate(&mut self) {
         self.adapter.deactivate();
+        for el in self.elements_by_node.values() {
+            // SAFETY: `el` is a live accessibility element being retired on the main thread.
+            unsafe { element::retire_element(el) };
+        }
         self.elements_by_node = HashMap::default();
         self.live_ids = FxHashSet::default();
         self.cached_array = None;
+        self.voiceover_focus = None;
+        self.magic_tap_declined_by_element = false;
+    }
+
+    pub(super) fn is_live_focused_editable_text(
+        &self,
+        node_id: NodeId,
+        element_ptr: *const AnyObject,
+    ) -> bool {
+        self.adapter.is_active()
+            && self
+                .elements_by_node
+                .get(&node_id.0)
+                .is_some_and(|el| ptr::eq(el.as_ptr().cast_const(), element_ptr))
+            && self
+                .adapter
+                .element_by_node(node_id)
+                .is_some_and(|el| el.editable && el.focused)
     }
 
     pub(super) fn request_settings_refresh(&self) {
@@ -341,27 +291,61 @@ impl IosAccessibilityHost {
 
     unsafe fn rebuild_cached_elements(&mut self, view: &AnyObject, slot: &Arc<WakeSlot>) {
         let descs = self.adapter.elements();
-        let arr = NSMutableArray::<AnyObject>::arrayWithCapacity(descs.len());
+        let arr = NSMutableArray::with_capacity(descs.len());
         self.live_ids.clear();
+        self.live_ids.reserve(descs.len());
+        self.elements_by_node
+            .reserve(descs.len().saturating_sub(self.elements_by_node.len()));
         for desc in descs {
             self.live_ids.insert(desc.node_id.0);
-            if !self.elements_by_node.contains_key(&desc.node_id.0)
+            let needs_alloc = match self.elements_by_node.get(&desc.node_id.0) {
+                // SAFETY: `el` is a live accessibility element owned by `elements_by_node`.
+                Some(el) if unsafe { element::matches_kind(el, desc) } => false,
+                Some(_) => {
+                    if let Some(old) = self.elements_by_node.remove(&desc.node_id.0) {
+                        // SAFETY: `old` is a live accessibility element being replaced on the main thread.
+                        unsafe { element::retire_element(&old) };
+                    }
+                    true
+                }
+                None => true,
+            };
+            if needs_alloc
                 // SAFETY: `view` is a live `RuneView` container on the main thread.
-                && let Some(fresh) = unsafe { element::allocate_element(view, slot, desc.node_id) }
+                && let Some(fresh) = unsafe {
+                    element::allocate_element(
+                        view,
+                        slot,
+                        desc.node_id,
+                        desc.traits.contains(IosTraits::TEXT_ENTRY),
+                    )
+                }
             {
                 self.elements_by_node.insert(desc.node_id.0, fresh);
             }
             if let Some(el) = self.elements_by_node.get(&desc.node_id.0) {
                 // SAFETY: `el` is a live `RuneAccessibilityElement` owned by `elements_by_node`.
                 unsafe { element::configure_element(el, slot, desc) };
-                arr.addObject(&**el);
+                arr.add_object(el);
             }
         }
         let live_ids = &self.live_ids;
-        self.elements_by_node.retain(|id, _| live_ids.contains(id));
-        self.cached_array = Some(Retained::into_super(Retained::into_super(
-            Retained::into_super(arr),
-        )));
+        self.elements_by_node.retain(|id, el| {
+            let keep = live_ids.contains(id);
+            if !keep {
+                // SAFETY: `el` is a live accessibility element being retired on the main thread.
+                unsafe { element::retire_element(el) };
+            }
+            keep
+        });
+        if self
+            .voiceover_focus
+            .is_some_and(|id| !live_ids.contains(&id.0))
+        {
+            self.voiceover_focus = None;
+        }
+        // SAFETY: `NSMutableArray` is a valid Objective-C object (`AnyObject`).
+        self.cached_array = Some(unsafe { arr.cast::<AnyObject>() });
     }
 
     fn translate_notifications(&self, items: &[IosNotification]) -> Vec<PendingNotification> {
@@ -399,11 +383,20 @@ impl IosAccessibilityHost {
     }
 }
 
-extern "C" fn is_accessibility_element(_this: *mut AnyObject, _cmd: Sel) -> Bool {
-    Bool::NO
+impl Drop for IosAccessibilityHost {
+    fn drop(&mut self) {
+        for el in self.elements_by_node.values() {
+            // SAFETY: `el` is a live accessibility element being retired on view teardown.
+            unsafe { element::retire_element(el) };
+        }
+    }
 }
 
-extern "C" fn accessibility_elements(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn is_accessibility_element(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
+    NO
+}
+
+extern "C-unwind" fn accessibility_elements(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     // SAFETY: UIKit calls `accessibilityElements` on a live `RuneView` on the main thread.
     let Some((array, pending)) = (unsafe {
         with_inner_mut(this, |view_ref, slot, inner| {
@@ -417,31 +410,43 @@ extern "C" fn accessibility_elements(this: *mut AnyObject, _cmd: Sel) -> *mut An
         // SAFETY: `ViewCell` borrow has ended on the main thread.
         unsafe { post_notifications(pending) };
     }
-    array.map_or(ptr::null_mut(), Retained::autorelease_return)
+    array.map_or(ptr::null_mut(), Retained::autorelease)
 }
 
-extern "C" fn view_accessibility_scroll(
+extern "C-unwind" fn view_accessibility_scroll(
     this: *mut AnyObject,
     _cmd: Sel,
     direction: isize,
-) -> Bool {
+) -> BOOL {
     if this.is_null() {
-        return Bool::NO;
+        return NO;
     }
     // SAFETY: UIKit invokes `accessibilityScroll:` on a live `RuneView` on the main thread.
-    let ok = unsafe { dispatch_a11y_scroll(this, None, direction) };
-    if ok { Bool::YES } else { Bool::NO }
+    objc_bool(unsafe { dispatch_a11y_scroll(this, None, direction) })
 }
 
-extern "C" fn view_accessibility_escape(this: *mut AnyObject, _cmd: Sel) -> Bool {
+extern "C-unwind" fn view_accessibility_escape(this: *mut AnyObject, _cmd: Sel) -> BOOL {
     // SAFETY: UIKit invokes `accessibilityPerformEscape` on a `RuneView`; `retain_live_view`
     // checks `WakeSlot::can_retain` so calling this mid-`dealloc` never resurrects `this`.
     let Some(view) = (unsafe { retain_live_view(this) }) else {
-        return Bool::NO;
+        return NO;
     };
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-    let ok = unsafe { dispatch_a11y_escape(&view) };
-    if ok { Bool::YES } else { Bool::NO }
+    objc_bool(unsafe { dispatch_a11y_escape(&view) })
+}
+
+extern "C-unwind" fn view_accessibility_magic_tap(this: *mut AnyObject, _cmd: Sel) -> BOOL {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: UIKit invokes `accessibilityPerformMagicTap` on a `RuneView`;
+        // `retain_live_view` checks `WakeSlot::can_retain` so calling this mid-`dealloc` never
+        // resurrects `this`.
+        let Some(view) = (unsafe { retain_live_view(this) }) else {
+            return NO;
+        };
+        // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+        objc_bool(unsafe { dispatch_a11y_magic_tap(&view, None) })
+    }))
+    .unwrap_or(NO)
 }
 
 unsafe fn dispatch_a11y_activate(view_ptr: *mut AnyObject, node_id: NodeId) -> bool {
@@ -500,10 +505,22 @@ unsafe fn dispatch_a11y_custom_action(
 
 unsafe fn dispatch_a11y_element_focused(view_ptr: *mut AnyObject, node_id: NodeId) {
     // SAFETY: caller guarantees `view_ptr` is a live `RuneView` on the main thread.
-    let _ = unsafe {
+    let _focused: Option<()> = unsafe {
         with_inner_mut(view_ptr, |_, _, inner| {
+            inner.a11y.voiceover_focus = Some(node_id);
             for req in inner.a11y.adapter.focus_actions(node_id) {
                 inner.a11y.adapter.queue_action(req);
+            }
+        })
+    };
+}
+
+unsafe fn dispatch_a11y_element_lost_focus(view_ptr: *mut AnyObject, node_id: NodeId) {
+    // SAFETY: caller guarantees `view_ptr` is a live `RuneView` on the main thread.
+    let _unfocused: Option<()> = unsafe {
+        with_inner_mut(view_ptr, |_, _, inner| {
+            if inner.a11y.voiceover_focus == Some(node_id) {
+                inner.a11y.voiceover_focus = None;
             }
         })
     };
@@ -533,7 +550,7 @@ unsafe fn dispatch_a11y_scroll(
 }
 
 unsafe fn dispatch_a11y_escape(view: &Retained<AnyObject>) -> bool {
-    let view_ptr = Retained::as_ptr(view).cast_mut();
+    let view_ptr = view.as_ptr();
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
     let (had_modal, sent) = unsafe {
         with_inner_mut(view_ptr, |_, _, inner| {
@@ -550,9 +567,63 @@ unsafe fn dispatch_a11y_escape(view: &Retained<AnyObject>) -> bool {
     had_modal || sent
 }
 
+unsafe fn mark_magic_tap_declined_by_element(view: &Retained<AnyObject>) {
+    let view_ptr = view.as_ptr();
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let clear_slot = unsafe {
+        with_inner_mut(view_ptr, |_, slot, inner| {
+            inner.a11y.magic_tap_declined_by_element = true;
+            Arc::clone(slot)
+        })
+    };
+    if let Some(slot) = clear_slot {
+        main_queue::on_main(move || {
+            if let Some(live) = slot.upgrade() {
+                let ptr = live.as_ptr();
+                // SAFETY: main-queue dispatch with a strongly retained live `RuneView`.
+                let _cleared: Option<()> = unsafe {
+                    with_inner_mut(ptr, |_, _, inner| {
+                        inner.a11y.magic_tap_declined_by_element = false;
+                    })
+                };
+            }
+        });
+    }
+}
+
+unsafe fn dispatch_a11y_magic_tap(
+    view: &Retained<AnyObject>,
+    target: Option<NodeId>,
+) -> bool {
+    let view_ptr = view.as_ptr();
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let handled = unsafe {
+        with_inner_mut(view_ptr, |_, _, inner| {
+            if target.is_none()
+                && std::mem::take(&mut inner.a11y.magic_tap_declined_by_element)
+            {
+                return false;
+            }
+            inner.a11y.magic_tap_declined_by_element = false;
+            let effective_target = target.or(inner.a11y.voiceover_focus);
+            inner.app.perform_magic_tap(effective_target)
+        })
+    }
+    .unwrap_or(false);
+    if target.is_some() && !handled {
+        // SAFETY: `ViewCell` borrow has ended; `view` is a strongly retained live `RuneView`.
+        unsafe { mark_magic_tap_declined_by_element(view) };
+    }
+    if handled {
+        // SAFETY: `ViewCell` borrow has ended; wake `RuneView` to commit the Magic Tap turn.
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+    handled
+}
+
 unsafe fn dispatch_a11y_status_changed(view: &Retained<AnyObject>) {
     let running = is_assistive_running();
-    let view_ptr = Retained::as_ptr(view).cast_mut();
+    let view_ptr = view.as_ptr();
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
     let _ = unsafe {
         with_inner_mut(view_ptr, |_, _, inner| {
@@ -570,7 +641,7 @@ unsafe fn dispatch_a11y_status_changed(view: &Retained<AnyObject>) {
 }
 
 unsafe fn dispatch_a11y_settings_changed(view: &Retained<AnyObject>) {
-    let view_ptr = Retained::as_ptr(view).cast_mut();
+    let view_ptr = view.as_ptr();
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
     let _ = unsafe {
         with_inner_mut(view_ptr, |_, _, inner| {
@@ -611,9 +682,9 @@ unsafe fn add_a11y_observer(
     ns_name: &NSString,
     slot: Arc<WakeSlot>,
     deliver: unsafe fn(&Retained<AnyObject>),
-) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+) -> Retained<AnyObject> {
     let block = RcBlock::new(move |_: NonNull<NSNotification>| {
-        match classify_observer_dispatch(MainThreadMarker::new().is_some(), slot.is_alive()) {
+        match classify_observer_dispatch(NSThread::is_main_thread(), slot.is_alive()) {
             ObserverDispatch::DeliverImmediate => {
                 if let Some(view) = slot.upgrade() {
                     // SAFETY: verified main-thread notification delivery with a live `RuneView`.
@@ -635,25 +706,26 @@ unsafe fn add_a11y_observer(
     // SAFETY: `block` captures only `Send + Sync` state (`Arc<WakeSlot>` and fn pointer) and hops
     // to the main queue when fired off-main; nil object/queue delivers synchronously and the
     // returned token is removed on `RuneView` teardown.
-    unsafe { center.addObserverForName_object_queue_usingBlock(Some(ns_name), None, None, &block) }
+    unsafe { center.add_observer_for_name(Some(ns_name), None, None, &block) }
 }
 
 /// Registers UIKit accessibility status and display-preference observers on `NSNotificationCenter`.
-pub(super) unsafe fn register_a11y_observers(
-    slot: Arc<WakeSlot>,
-) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
-    let center = NSNotificationCenter::defaultCenter();
+pub(super) unsafe fn register_a11y_observers(slot: Arc<WakeSlot>) -> Vec<Retained<AnyObject>> {
+    let center = NSNotificationCenter::default_center();
 
     let status_names = [
         "UIAccessibilityVoiceOverStatusDidChangeNotification",
         "UIAccessibilitySwitchControlStatusDidChangeNotification",
     ];
-    // SAFETY: immutable, non-null `NSNotificationName` (`NSString * const`) constants exported by
-    // UIKit since iOS 8.0 (Rune targets iOS 15.0+).
-    let setting_names: [&NSString; 2] = unsafe {
+    // SAFETY: immutable UIKit `NSNotificationName` globals (iOS 4..14; Rune targets 15+).
+    let setting_names: [*const AnyObject; 6] = unsafe {
         [
             UIAccessibilityDarkerSystemColorsStatusDidChangeNotification,
             UIAccessibilityReduceTransparencyStatusDidChangeNotification,
+            UIAccessibilityBoldTextStatusDidChangeNotification,
+            UIAccessibilityButtonShapesEnabledStatusDidChangeNotification,
+            UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification,
+            UIAccessibilityInvertColorsStatusDidChangeNotification,
         ]
     };
 
@@ -670,16 +742,19 @@ pub(super) unsafe fn register_a11y_observers(
             )
         });
     }
-    for ns_name in setting_names {
-        // SAFETY: `center` is a valid `NSNotificationCenter` and `slot` outlives observer block.
-        tokens.push(unsafe {
-            add_a11y_observer(
-                &center,
-                ns_name,
-                Arc::clone(&slot),
-                dispatch_a11y_settings_changed,
-            )
-        });
+    for raw_name in setting_names {
+        // SAFETY: `raw_name` is null or a live immutable UIKit `NSNotificationName` (`NSString *`).
+        if let Some(ns_name) = unsafe { NSString::retain_ptr(raw_name) } {
+            // SAFETY: `center` is a valid `NSNotificationCenter` and `slot` outlives observer block.
+            tokens.push(unsafe {
+                add_a11y_observer(
+                    &center,
+                    &ns_name,
+                    Arc::clone(&slot),
+                    dispatch_a11y_settings_changed,
+                )
+            });
+        }
     }
     tokens
 }

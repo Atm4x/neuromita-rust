@@ -1,7 +1,6 @@
 *.rs text eol=lf
 *.py text eol=lf
 *.toml text eol=lf
-*.slint text eol=lf
 localization/catalogs/*.json text eol=lf
 localization/sources.json text eol=lf
 Cargo.lock text eol=lf

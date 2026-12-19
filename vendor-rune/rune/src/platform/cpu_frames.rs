@@ -15,8 +15,11 @@
 //! 24.1 to 25.2, kept until the Vulkan surface is destroyed; `wsi_wl_surface_create_swapchain` in
 //! 26, kept until the swap chain is).
 
+use crate::render::cpu_boot::{ScrollBlit, UploadPlan};
 #[cfg(target_os = "linux")]
-use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use winit::platform::wayland::WindowExtWayland;
+#[cfg(all(target_os = "linux", feature = "x11"))]
+use winit::platform::x11::WindowExtX11;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use winit::window::Window;
 
@@ -26,7 +29,7 @@ pub(crate) mod fake;
 pub(crate) mod macos;
 #[cfg(target_os = "linux")]
 mod wayland;
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(target_os = "linux", feature = "x11"))]
 mod x11;
 
 /// The buffer a frame is painted into: B, G, R, A bytes, `stride` from one row to the next,
@@ -38,24 +41,87 @@ pub(crate) struct Canvas<'a> {
     pub(crate) kept: bool,
 }
 
+/// Validated scroll-copy presentation plan passed to a desktop CPU frame presenter.
+///
+/// The CPU buffer already holds the moved rows and repainted dirty strips (`CpuPainter::paint`
+/// moved them once; never re-move the CPU buffer). Presenters that maintain a separate retained
+/// surface can self-copy `blit` on that surface and upload only `uploads`, while presenters that
+/// copy directly from the CPU buffer (or track missed-slot damage) use `present_rects`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScrollPut<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) blit: ScrollBlit,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) uploads: &'a [[u32; 4]],
+    pub(crate) present_rects: &'a [[u32; 4]],
+}
+
 /// What of a painted frame goes to the screen.
 #[derive(Clone, Copy)]
 pub(crate) enum Put<'a> {
     /// Only these rectangles changed, `[x0, y0, x1, y1)`; none: nothing goes.
     Rects(&'a [[u32; 4]]),
+    /// Validated integer scroll-copy plan carrying the self-copy blit, dirty upload strips, and
+    /// conservative full changed footprint.
+    Scroll(ScrollPut<'a>),
     /// The whole frame.
     All,
+}
+
+impl<'a> Put<'a> {
+    /// Builds a [`Put`] from a validated [`UploadPlan`], falling back to [`Put::All`] when a
+    /// full present is owed (resize, exposure, or unretained buffer).
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn from_plan(plan: UploadPlan<'a>, owed: bool) -> Self {
+        if owed {
+            return Self::All;
+        }
+        match plan.blit {
+            Some(blit) => Self::Scroll(ScrollPut {
+                blit,
+                uploads: plan.uploads,
+                present_rects: plan.present_rects,
+            }),
+            None => Self::Rects(plan.present_rects),
+        }
+    }
+
+    /// Conservative changed rectangles covering the full moved footprint plus dirty strips, or
+    /// `None` when [`Put::All`] requests the entire frame.
+    pub(crate) fn present_rects(&self) -> Option<&'a [[u32; 4]]> {
+        match self {
+            Self::Rects(rects) => Some(rects),
+            Self::Scroll(scroll) => Some(scroll.present_rects),
+            Self::All => None,
+        }
+    }
+
+    /// Validated scroll-copy plan (`blit` + dirty `uploads`), when this frame scrolled cleanly
+    /// and a full present is not owed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn scroll_copy(&self) -> Option<(ScrollBlit, &'a [[u32; 4]])> {
+        match self {
+            Self::Scroll(scroll) => Some((scroll.blit, scroll.uploads)),
+            Self::Rects(_) | Self::All => None,
+        }
+    }
+
+    /// Whether this update carries zero changed rectangles.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self.present_rects(), Some([]))
+    }
 }
 
 /// A window's CPU frames on their way to the screen.
 // Without the `x11` feature a test build's only other variant is the small `Fake`; one `Frames`
 // per window, so the size difference costs nothing worth a box.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[cfg_attr(all(test, wayland_only), allow(clippy::large_enum_variant))]
+#[cfg_attr(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")), allow(clippy::large_enum_variant))]
 pub(crate) enum Frames {
     #[cfg(target_os = "linux")]
     Wayland(wayland::Frames),
-    #[cfg(all(target_os = "linux", x11))]
+    #[cfg(all(target_os = "linux", feature = "x11"))]
     X11(x11::Frames),
     #[cfg(target_os = "macos")]
     MacOs(macos::Frames),
@@ -96,18 +162,32 @@ impl Frames {
     /// alpha. Returns `None` when the display has no matching CPU buffer path.
     #[cfg(target_os = "linux")]
     pub(crate) fn new(window: &Window, size: (u32, u32), alpha: bool) -> Option<Frames> {
-        match (window.display_handle().ok()?.as_raw(), window.window_handle().ok()?.as_raw()) {
-            (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) => {
-                wayland::Frames::new(display.display.as_ptr().cast(), handle.surface.as_ptr().cast(), size, alpha).map(Frames::Wayland)
-            }
-            #[cfg(x11)]
-            (_, RawWindowHandle::Xlib(handle)) => {
-                x11::Frames::new(u32::try_from(handle.window).ok()?, u32::try_from(handle.visual_id).ok()?, alpha).map(Frames::X11)
-            }
-            #[cfg(x11)]
-            (_, RawWindowHandle::Xcb(handle)) => x11::Frames::new(handle.window.get(), handle.visual_id?.get(), alpha).map(Frames::X11),
-            _ => None,
+        if let (Some(display), Some(surface)) =
+            (window.wayland_display_ptr(), window.wayland_surface_ptr())
+        {
+            return wayland::Frames::new(
+                display.as_ptr().cast(),
+                surface.as_ptr().cast(),
+                size,
+                alpha,
+            )
+            .map(Frames::Wayland);
         }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        if let (Some(xwin), Some(visual)) = (window.x11_window_id(), window.x11_visual_id()) {
+            return x11::Frames::new(xwin, visual, alpha).map(Frames::X11);
+        }
+        None
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn new_wayland_for_test(
+        display: *mut std::ffi::c_void,
+        surface: *mut std::ffi::c_void,
+        size: (u32, u32),
+        alpha: bool,
+    ) -> Option<Frames> {
+        wayland::Frames::new(display, surface, size, alpha).map(Frames::Wayland)
     }
 
     /// macOS: attaches a dedicated `CALayer` sublayer to `window`'s content view for presenting
@@ -130,11 +210,25 @@ impl Frames {
         frames.set_scale(scale);
     }
 
+    /// Current backing scale configured on the macOS CPU `CALayer`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn scale(&self) -> f64 {
+        let Frames::MacOs(frames) = self;
+        frames.scale()
+    }
+
     /// Updates `CALayer.contentsGravity` on macOS CPU frames.
     #[cfg(target_os = "macos")]
     pub(crate) fn set_anchor(&mut self, anchor: crate::ResizeAnchor) {
         let Frames::MacOs(frames) = self;
         frames.set_anchor(anchor);
+    }
+
+    /// The macOS `CALayer` sublayer displaying CPU frames, kept above native material views.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_layer(&self) -> &rune_objc::Retained<rune_objc::AnyObject> {
+        let Frames::MacOs(frames) = self;
+        frames.layer()
     }
 
     /// Whether these buffers composite premultiplied alpha (`wl_shm::Format::Argb8888` on
@@ -144,7 +238,7 @@ impl Frames {
         match self {
             #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.has_alpha(),
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             Frames::X11(frames) => frames.has_alpha(),
             #[cfg(target_os = "macos")]
             Frames::MacOs(frames) => frames.has_alpha(),
@@ -159,7 +253,7 @@ impl Frames {
         match self {
             #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.begin(size),
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             Frames::X11(frames) => frames.begin(size),
             #[cfg(target_os = "macos")]
             Frames::MacOs(frames) => frames.begin(size),
@@ -168,12 +262,41 @@ impl Frames {
         }
     }
 
+    /// Current row stride in bytes of the buffer acquired by [`Self::begin`], or `0` if none.
+    pub(crate) fn stride(&self) -> usize {
+        match self {
+            #[cfg(target_os = "linux")]
+            Frames::Wayland(frames) => frames.stride(),
+            #[cfg(all(target_os = "linux", feature = "x11"))]
+            Frames::X11(frames) => frames.stride(),
+            #[cfg(target_os = "macos")]
+            Frames::MacOs(frames) => frames.stride(),
+            #[cfg(all(test, target_os = "linux"))]
+            Frames::Fake(frames) => frames.stride(),
+        }
+    }
+
+    /// Physical pixel dimensions of the last painted backing buffer, or `None` when unpainted,
+    /// forgotten, or awaiting reallocation after a resize.
+    pub(crate) fn painted_size(&self) -> Option<(u32, u32)> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Frames::Wayland(frames) => frames.painted_size(),
+            #[cfg(all(target_os = "linux", feature = "x11"))]
+            Frames::X11(frames) => frames.painted_size(),
+            #[cfg(target_os = "macos")]
+            Frames::MacOs(frames) => frames.painted_size(),
+            #[cfg(all(test, target_os = "linux"))]
+            Frames::Fake(frames) => frames.painted_size(),
+        }
+    }
+
     /// Sends what `put` says of the frame `begin`'s buffer now holds. True when something went.
     pub(crate) fn present(&mut self, put: Put<'_>) -> bool {
         match self {
             #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.present(put),
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             Frames::X11(frames) => frames.present(put),
             #[cfg(target_os = "macos")]
             Frames::MacOs(frames) => frames.present(put),
@@ -186,11 +309,11 @@ impl Frames {
     /// Expose; the server keeps nothing of a window that was covered or not yet mapped).
     /// `wait`: every request the display has had so far is answered first (a round trip).
     #[cfg(target_os = "linux")]
-    #[cfg_attr(not(x11), allow(unused_variables))]
+    #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), allow(unused_variables))]
     pub(crate) fn exposed(&mut self, wait: bool) -> bool {
         match self {
             Frames::Wayland(_) => false,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Frames::X11(frames) => frames.exposed(wait),
             #[cfg(test)]
             Frames::Fake(_) => false,
@@ -203,7 +326,7 @@ impl Frames {
     pub(crate) fn commit(&self) {
         match self {
             Frames::Wayland(frames) => frames.commit(),
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Frames::X11(_) => {}
             #[cfg(test)]
             Frames::Fake(_) => {}
@@ -216,7 +339,7 @@ impl Frames {
         match self {
             #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.forget(),
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             Frames::X11(frames) => frames.forget(),
             #[cfg(target_os = "macos")]
             Frames::MacOs(frames) => frames.forget(),
@@ -230,9 +353,9 @@ impl Frames {
     /// server has every frame sent so far, so what the driver's connection draws lands after
     /// them. Wayland: one connection, nothing to wait for.
     #[cfg(target_os = "linux")]
-    #[cfg_attr(not(x11), allow(unused_mut))]
+    #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), allow(unused_mut))]
     pub(crate) fn retire(mut self) -> Retired {
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Frames::X11(frames) = &mut self { frames.exposed(true); }
         Retired(self)
     }
@@ -243,7 +366,7 @@ impl Frames {
     fn explicit_sync(&self) -> bool {
         match self {
             Frames::Wayland(frames) => frames.explicit_sync(),
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Frames::X11(_) => false,
             #[cfg(all(test, target_os = "linux"))]
             Frames::Fake(frames) => frames.explicit_sync,
@@ -261,7 +384,7 @@ impl Frames {
         match self {
             #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.last(),
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             Frames::X11(frames) => frames.last(),
             #[cfg(target_os = "macos")]
             Frames::MacOs(frames) => frames.last(),
@@ -272,7 +395,7 @@ impl Frames {
 }
 
 /// The smallest rectangle around `rects`, cut to `size`; None when it's empty.
-#[cfg_attr(not(any(test, x11, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "macos")), allow(dead_code))]
 fn bounds(rects: &[[u32; 4]], size: (u32, u32)) -> Option<[u32; 4]> {
     let all = rects.iter().fold([u32::MAX, u32::MAX, 0, 0], |u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]);
     let cut = [all[0].min(size.0), all[1].min(size.1), all[2].min(size.0), all[3].min(size.1)];

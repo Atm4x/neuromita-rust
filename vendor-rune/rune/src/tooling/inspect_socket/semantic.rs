@@ -5,9 +5,9 @@
 
 use std::collections::VecDeque;
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, TreeId};
+use crate::a11y::{Action as Ak, ActionData, ActionRequest, TreeId};
 use rune_motion::NodeId;
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::a11y::actions::resolve_custom_action_ids;
 use crate::a11y::tree::element_id;
@@ -305,13 +305,13 @@ impl SemanticTracker {
             (Some(req_rev), Some(prev)) => {
                 let delta = diff_semantic_snapshots(&prev, &current);
                 let mut payload = semantic_delta_to_json(&delta);
-                if let Value::Object(ref mut m) = payload {
-                    m.insert("window".into(), json!(window));
-                    m.insert("frame".into(), json!(frame));
-                    m.insert("idle".into(), json!(idle));
-                    m.insert("full".into(), json!(false));
-                    m.insert("privacyMode".into(), json!(policy.mode_str()));
-                    m.insert("baseRevision".into(), json!(req_rev));
+                if payload.is_object() {
+                    payload["window"] = json!(window);
+                    payload["frame"] = json!(frame);
+                    payload["idle"] = json!(idle);
+                    payload["full"] = json!(false);
+                    payload["privacyMode"] = json!(policy.mode_str());
+                    payload["baseRevision"] = json!(req_rev);
                 }
                 payload
             }
@@ -373,7 +373,7 @@ impl SemanticTracker {
 }
 
 /// Dispatches a semantic accessibility action fenced strictly by `requested_revision` and clean
-/// runtime state (`!rt.stale()`).
+/// runtime state (`!rt.stale() && !rt.has_pending_input() && !rt.has_pending_clipboard()`).
 pub(crate) fn dispatch_semantic_action(
     rt: &mut RuntimeCore,
     tracker: &SemanticTracker,
@@ -389,7 +389,7 @@ pub(crate) fn dispatch_semantic_action(
             current: cur,
         });
     }
-    if rt.stale() {
+    if rt.stale() || rt.has_pending_input() || rt.has_pending_clipboard() {
         return Err(ActionDispatchError::StalePending { current });
     }
 

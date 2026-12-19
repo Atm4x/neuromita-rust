@@ -3,14 +3,13 @@
 
 use std::time::Duration;
 
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-use wayland_backend::client::{Backend, ObjectId};
-use wayland_client::protocol::wl_callback::{self, WlCallback};
-use wayland_client::protocol::wl_fixes::WlFixes;
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use winit::platform::wayland::WindowExtWayland;
+use rune_wayland::protocol::wl_callback::{self, WlCallback};
+use rune_wayland::protocol::wl_fixes::WlFixes;
+use rune_wayland::protocol::wl_registry::WlRegistry;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use winit::window::Window;
 
 use crate::machine::Seq;
@@ -22,7 +21,7 @@ use crate::platform::wayland::flash::{
 };
 use crate::time::Instant;
 
-use super::{Activator, BoundParts, QueueState, is_fatal_error, is_fatal_wayland_error};
+use super::{Activator, BoundParts, QueueState, forget_if_foreign, is_fatal_error, is_fatal_wayland_error};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RegistrySyncTag;
@@ -45,27 +44,10 @@ impl Dispatch<WlCallback, RegistrySyncTag> for QueueState {
     }
 }
 
-/// Extracts a guest `Connection` over winit's `wl_display` and a proxy for `window`'s `wl_surface`
-/// without performing any Wayland socket I/O. Returns `None` off Wayland.
-#[allow(unsafe_code)]
+/// Extracts `rune-window`'s primary `Connection` and `WlSurface` proxy without foreign
+/// displays or `RawWindowHandle` roundtrips. Returns `None` off Wayland.
 pub(super) fn wayland_connection_from_window(window: &Window) -> Option<(Connection, WlSurface)> {
-    let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) = (
-        window.display_handle().ok()?.as_raw(),
-        window.window_handle().ok()?.as_raw(),
-    ) else {
-        return None;
-    };
-    // SAFETY: winit owns this `wl_display` and keeps it alive for the event loop, which
-    // outlives every window; a foreign backend never closes it.
-    let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
-    let conn = Connection::from_backend(backend);
-    // SAFETY: the pointer is the live `wl_surface` proxy winit created for this window, and
-    // the activator / pending bind is dropped before the window.
-    let id = unsafe {
-        ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()).ok()?
-    };
-    let surface = WlSurface::from_id(&conn, id).ok()?;
-    Some((conn, surface))
+    Some((window.wayland_connection()?, window.wayland_surface()?))
 }
 
 /// Destroys a `wl_registry` proxy cleanly on `conn`, using `wl_fixes.destroy_registry` when the
@@ -141,7 +123,9 @@ impl RegistryWire for BindWire<'_> {
 }
 
 struct PendingBindInner {
+    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
+    owned: bool,
     registry: Option<WlRegistry>,
     sync: Option<WlCallback>,
     queue: EventQueue<QueueState>,
@@ -149,13 +133,21 @@ struct PendingBindInner {
     surface: WlSurface,
     seq: Seq,
     flash_machine: FlashState,
+    dead: bool,
 }
 
 impl PendingBindInner {
+    fn is_dead(&self) -> bool {
+        self.dead
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+    }
+
     fn destroy_proxies(mut self) {
         self.state.tearing_down = true;
-        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
-            crate::platform::wayland::forget_foreign_connection(&self.conn);
+        if self.is_dead() {
+            self.dead = true;
+            forget_if_foreign(&self.conn, self.owned);
             return;
         }
         let _drained_before = drain_queue(&mut self.queue, &mut self.state);
@@ -195,13 +187,22 @@ impl PendingBind {
     pub(super) fn start(
         conn: Connection,
         surface: WlSurface,
+        owned: bool,
         wait: Duration,
         now: Instant,
         latch: Latch,
     ) -> Option<Self> {
+        let liveness =
+            crate::platform::wayland::teardown::display_liveness(conn.backend().display_ptr() as usize);
         if wait.is_zero()
+            || !liveness.load(std::sync::atomic::Ordering::Acquire)
             || conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error)
         {
+            if !liveness.load(std::sync::atomic::Ordering::Acquire)
+                || crate::platform::wayland::foreign_connection_is_dead(&conn)
+            {
+                forget_if_foreign(&conn, owned);
+            }
             return None;
         }
         let mut seq = Seq::default();
@@ -233,11 +234,22 @@ impl PendingBind {
         let fatal = wire.fatal;
         drop(wire);
         if fatal || !started {
+            if !liveness.load(std::sync::atomic::Ordering::Acquire)
+                || crate::platform::wayland::foreign_connection_is_dead(&conn)
+            {
+                forget_if_foreign(&conn, owned);
+            }
             return None;
         }
         let (registry, sync) = match (registry, sync) {
             (Some(registry), Some(sync)) => (registry, sync),
             (registry, sync) => {
+                if !liveness.load(std::sync::atomic::Ordering::Acquire)
+                    || crate::platform::wayland::foreign_connection_is_dead(&conn)
+                {
+                    forget_if_foreign(&conn, owned);
+                    return None;
+                }
                 if let Some(cb) = sync
                     && cb.is_alive()
                 {
@@ -252,7 +264,9 @@ impl PendingBind {
         };
         Some(Self {
             inner: Some(PendingBindInner {
+                liveness,
                 conn,
+                owned,
                 registry: Some(registry),
                 sync: Some(sync),
                 queue,
@@ -260,6 +274,7 @@ impl PendingBind {
                 surface,
                 seq,
                 flash_machine,
+                dead: false,
             }),
         })
     }
@@ -272,6 +287,11 @@ impl PendingBind {
         let Some(mut inner) = self.inner.take() else {
             return BindPoll::Unavailable;
         };
+        if inner.is_dead() {
+            inner.dead = true;
+            inner.destroy_proxies();
+            return BindPoll::Unavailable;
+        }
         if !inner.flash_machine.is_pending() {
             let latch = inner.flash_machine.latch();
             inner.destroy_proxies();
@@ -280,6 +300,7 @@ impl PendingBind {
         if !drain_queue(&mut inner.queue, &mut inner.state)
             || inner.conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error)
         {
+            inner.dead = true;
             inner.destroy_proxies();
             return BindPoll::Unavailable;
         }
@@ -310,7 +331,9 @@ impl PendingBind {
                 FlashState::idle_for(inner.flash_machine.latch())
             };
             let mut activator = Activator::from_bound(BoundParts {
+                liveness: inner.liveness,
                 conn: inner.conn,
+                owned: inner.owned,
                 registry,
                 queue: inner.queue,
                 state: inner.state,
@@ -399,13 +422,13 @@ impl PendingBind {
     }
 
     pub(super) fn needs_wake_on_read(&self) -> bool {
-        self.inner.as_ref().is_some_and(|i| i.flash_machine.is_pending())
+        self.inner.as_ref().is_some_and(|i| !i.is_dead() && i.flash_machine.is_pending())
     }
 
     pub(super) fn has_pending_events(&self) -> bool {
-        self.inner
-            .as_ref()
-            .is_some_and(|i| i.flash_machine.is_pending() && i.queue.prepare_read().is_none())
+        self.inner.as_ref().is_some_and(|i| {
+            !i.is_dead() && i.flash_machine.is_pending() && i.queue.prepare_read().is_none()
+        })
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {

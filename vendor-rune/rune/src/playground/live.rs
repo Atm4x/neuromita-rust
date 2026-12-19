@@ -55,9 +55,14 @@ pub(super) trait SceneOps {
 static REPLAY_ONLY: &[(char, &str)] = &[('r', "Replay")];
 
 fn order_triggers(mut keys: Vec<(char, &'static str)>) -> Vec<(char, &'static str)> {
-    let replay = keys.iter().position(|(k, _)| *k == 'r').map_or(('r', "Replay"), |i| keys.remove(i));
-    keys.insert(0, replay);
-    keys
+    if let Some(i) = keys.iter().position(|(k, _)| *k == 'r') {
+        keys[..=i].rotate_right(1);
+        return keys;
+    }
+    let mut out = Vec::with_capacity(keys.len() + 1);
+    out.push(('r', "Replay"));
+    out.extend(keys);
+    out
 }
 
 /// Non-generic playground UI state, story metadata, navigation, chrome and own-state stages.
@@ -402,7 +407,7 @@ impl LiveCore {
         ops.clear_scene();
         self.generation += 1;
         self.pending_scene_setup = None;
-        let scene_clock = crate::SceneClock { now: self.now, dt: 1.0 / 60.0 };
+        let scene_clock = crate::SceneClock::from_parts(self.now, 1.0 / 60.0);
         if self.selected < self.scene_count {
             let setup = ops.build_scene(self.selected, self.variant_at(), scene_clock);
             if !setup.is_empty() { self.pending_scene_setup = Some(setup); }
@@ -411,12 +416,11 @@ impl LiveCore {
             let Some(own) = self.own_slot_mut(self.selected) else { return };
             if own.stage.is_some() { return; }
             let (stage, setup) = crate::with_scene_setup(|| {
-                crate::with_scene_clock(scene_clock, || own.story.init(ops.real(), variant))
+                crate::with_scene_clock(scene_clock, || own.story.init(ops.real(), variant, scene_clock.now))
             });
             own.stage = Some(stage);
             if !setup.is_empty() { self.pending_scene_setup = Some(setup); }
         }
-        self.trigger('r', ops);
     }
 
     /// Queues the open story's trigger on `key`, to run at the next poll from now.
@@ -484,15 +488,16 @@ impl<S: 'static> SceneOps for SceneSession<'_, S> {
         let (_, f) = self.stage.scenes[selected];
         let (init, fresh) = (self.stage.init, self.stage.fresh);
         let variant = self.stage.scene_variant(selected, variant);
-        let (state, setup) = crate::with_scene_setup(|| {
+        let replay = self.stage.triggers.iter().find(|(i, t)| *i == selected && t.key == 'r').map(|(_, t)| t);
+        let (scene, setup) = crate::with_scene_setup(|| {
             crate::with_scene_clock(clock, || {
                 let mut s = fresh.map_or_else(init, |fresh| fresh(self.real));
                 f(&mut s);
                 if let Some(variant) = variant { variant(&mut s); }
-                s
+                Staged::start(s, replay, clock.now)
             })
         });
-        self.stage.scene = Some(Box::new(Staged::new(state)));
+        self.stage.scene = Some(Box::new(scene));
         setup
     }
 
@@ -527,8 +532,8 @@ impl<S: 'static> std::ops::Deref for Live<S> {
 }
 
 impl<S: 'static> Live<S> {
-    pub(super) fn new(playground: Playground<S>, spec: &crate::AppSpec<S>, menu: bool) -> Self {
-        let Playground { pages, triggers, sides, stages, sizes, shortcut, bar, enabled: _, scenes: show, fresh, keep, variants, typing, dark: app_dark, folds, widths, group_order } = playground;
+    pub(crate) fn new(playground: Playground<S>, spec: &crate::AppSpec<S>, menu: bool) -> Self {
+        let (PlaygroundSpec { pages, triggers, sides, stages, sizes, bar, scenes: show, fresh, keep, variants, typing, dark: app_dark, folds, widths, group_order }, shortcut) = playground.0.into_parts::<PlaygroundSpec<S>>();
         let scene_names: Vec<&'static str> = spec.scenes.iter().map(|(name, _)| *name).collect();
         let mut live_pages = Vec::with_capacity(pages.len());
         let mut page_specs = Vec::with_capacity(pages.len());
@@ -699,4 +704,26 @@ impl<S: 'static> crate::runtime::driver::PlaygroundDriver for Live<S> {
     fn first_shown(&self) -> Option<usize> { self.core.first_shown() }
     fn first_match(&self) -> Option<usize> { self.core.first_match() }
     fn take_scene_setup(&mut self) -> Option<crate::SceneSetup> { self.core.pending_scene_setup.take() }
+}
+
+impl<S: 'static> crate::runtime::driver::PlaygroundLive<S> for Live<S> {
+    fn states_ref<'a>(&'a self, app: &'a S) -> StatesRef<'a> { Live::states_ref(self, app) }
+    fn view(&self, app: &S, view: fn(&S, &mut Cx<S>) -> El, cx: &mut Cx<S>, viewport: (f32, f32)) -> El {
+        Live::view(self, app, view, cx, viewport)
+    }
+    fn states<'a>(&'a mut self, app: &'a mut S) -> States<'a> { Live::states(self, app) }
+    fn key_state<'a>(&'a mut self, app: &'a mut S) -> Option<&'a mut S> { Live::key_state(self, app) }
+    fn stage_hears(&self, app: &S) -> bool { Live::stage_hears(self, app) }
+    fn driver(&self) -> &dyn crate::runtime::driver::PlaygroundDriver { Live::driver(self) }
+    fn driver_mut(&mut self) -> &mut dyn crate::runtime::driver::PlaygroundDriver { Live::driver_mut(self) }
+    fn apply(&mut self, clock: f64, real: &mut S) -> bool { Live::apply(self, clock, real) }
+    fn typing(&self, app: &S) -> bool { Live::typing(self, app) }
+    fn played(&self) -> u64 { self.core.played }
+    fn open_at(&mut self, name: Option<&str>, variant: Option<&str>) -> Result<(), String> {
+        self.core.open_at(name, variant)
+    }
+    fn require_trigger(&self, key: char) -> Request { self.core.require_trigger(key) }
+    fn stage_state(&self) -> Option<&dyn Any> { Live::stage_state(self) }
+    fn stage_env(&self, app: &S, env: crate::Env) -> Option<crate::Env> { Live::stage_env(self, app, env) }
+    fn as_any(&self) -> &dyn Any { self }
 }

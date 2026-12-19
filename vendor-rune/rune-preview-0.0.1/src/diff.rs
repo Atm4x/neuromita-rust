@@ -2,6 +2,7 @@
 
 //! Deterministic static HTML/CSS extraction and per-viewport diff stats.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::manifest::{MAX_SAMPLE_CHANGES, ViewportDiffStats};
@@ -204,11 +205,11 @@ pub fn compute_viewport_diff(input: ViewportDiffInput<'_>) -> ViewportDiffStats 
         )
     };
 
-    let base_text = extract_visible_text_tokens(base_html);
-    let head_text = extract_visible_text_tokens(input.head_html);
     let (text_added, text_removed, sample_changes) = if html_identical {
         (0, 0, Vec::new())
     } else {
+        let base_text = extract_visible_text_tokens(base_html);
+        let head_text = extract_visible_text_tokens(input.head_html);
         diff_text_samples(&base_text, &head_text)
     };
 
@@ -318,37 +319,71 @@ fn diff_text_samples(base: &[String], head: &[String]) -> (usize, usize, Vec<Str
     (added, removed, samples)
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (count, ch) in s.chars().enumerate() {
-        if count >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
+/// `s` cut to `max_chars` chars with a trailing `…`, borrowed when it already fits so the
+/// caller's `format!` is the only allocation.
+fn truncate_chars(s: &str, max_chars: usize) -> Cow<'_, str> {
+    if s.len() <= max_chars {
+        return Cow::Borrowed(s);
     }
-    out
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => {
+            let mut out = String::with_capacity(idx + '…'.len_utf8());
+            out.push_str(&s[..idx]);
+            out.push('…');
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(s),
+    }
 }
 
 fn flush_text_token(buf: &mut String, out: &mut Vec<String>) {
-    let collapsed: String = buf.split_whitespace().collect::<Vec<_>>().join(" ");
-    buf.clear();
-    if collapsed.is_empty() {
+    let mut words = buf.split_whitespace();
+    let Some(first) = words.next() else {
+        buf.clear();
         return;
+    };
+    let mut collapsed = String::with_capacity(buf.len());
+    collapsed.push_str(first);
+    for word in words {
+        collapsed.push(' ');
+        collapsed.push_str(word);
     }
-    let decoded = decode_basic_entities(&collapsed);
+    buf.clear();
+    let decoded = decode_basic_entities(collapsed);
     if !decoded.is_empty() {
         out.push(decoded);
     }
 }
 
-fn decode_basic_entities(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+fn decode_basic_entities(s: String) -> String {
+    if !s.contains('&') {
+        return s;
+    }
+    // One left-to-right pass into one buffer. Same result as the old chain of six `.replace()`
+    // passes: every entity starts with its only `&`, so two can never overlap, and no decoded
+    // char is part of an entity, so a decode can't make a new one (`&amp;lt;` stays `&lt;`).
+    const ENTITIES: [(&str, char); 6] = [
+        ("&quot;", '"'),
+        ("&#39;", '\''),
+        ("&apos;", '\''),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&amp;", '&'),
+    ];
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (len, ch) = ENTITIES
+            .iter()
+            .find(|(entity, _)| rest.starts_with(entity))
+            .map_or((1, '&'), |&(entity, ch)| (entity.len(), ch));
+        out.push(ch);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_body_inner(html: &str) -> Option<String> {

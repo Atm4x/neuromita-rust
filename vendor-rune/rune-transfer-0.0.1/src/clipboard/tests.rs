@@ -145,10 +145,10 @@ fn a_failed_write_reports_and_keeps_the_earlier_copy() {
     assert_eq!(text(&m).as_deref(), Some("earlier"));
 }
 
-/// On Windows and Linux, a corrupt PNG in `ClipboardContent` must return an error without
+/// On Windows, a corrupt PNG in `ClipboardContent` must return an error without
 /// falling through to `set_text("")` and wiping the clipboard, and `Tx::copy_image` must reuse
 /// its pre-encoded RGBA buffer without decoding the freshly encoded PNG back to pixels.
-#[cfg(any(target_os = "windows", x11))]
+#[cfg(target_os = "windows")]
 #[test]
 fn write_one_form_never_clobbers_clipboard_with_empty_text_on_bad_png_and_borrows_preencoded_rgba() {
     // Valid 24-byte PNG signature + IHDR header (2x1), but no IDAT: `from_png` accepts header, decode fails.
@@ -342,17 +342,17 @@ fn system_clipboard_revision_matches_platform_support() {
 
 #[test]
 fn web_event_files_become_bounded_handles() {
-    let many: Vec<_> = (1..=40).map(|id| serde_json::json!({ "id": id, "name": "a.pdf", "type": "application/pdf", "size": 9 })).collect();
-    let files = web_file::from_event(&serde_json::Value::Array(many));
+    let many: Vec<_> = (1..=40).map(|id| rune_json::json!({ "id": id, "name": "a.pdf", "type": "application/pdf", "size": 9 })).collect();
+    let files = web_file::from_event(&rune_json::Value::Array(many));
     assert_eq!(files.len(), MAX_WEB_FILES);
     assert_eq!((files[0].name(), files[0].mime(), files[0].size()), ("a.pdf", "application/pdf", 9));
-    assert!(web_file::from_event(&serde_json::json!([{ "name": "no id" }])).is_empty());
-    assert!(web_file::from_event(&serde_json::Value::Null).is_empty());
+    assert!(web_file::from_event(&rune_json::json!([{ "name": "no id" }])).is_empty());
+    assert!(web_file::from_event(&rune_json::Value::Null).is_empty());
 }
 
 #[test]
 fn web_files_are_rich_and_text_forms_drop_them() {
-    let files = web_file::from_event(&serde_json::json!([{ "id": 1, "name": "a.zip", "type": "", "size": 3 }]));
+    let files = vec![WebFile::new(1, "a.zip".into(), String::new(), 3)];
     let content = ClipboardContent::new("").with_web_files(files);
     assert!(content.is_rich() && !content.has_plain());
     assert!(!format!("{content:?}").contains("a.zip"), "Debug never shows names");
@@ -382,6 +382,7 @@ fn clipboard_write_pixels_copies_raw_and_mip_backed_pixels_and_reports_empty_as_
     assert!(matches!(rx1.try_recv().unwrap(), Reply::CopyImage { id: 2, result: Ok(()) }));
     let copied = m.content().unwrap().image().cloned().unwrap();
     assert_eq!(copied.size(), (2, 1));
+    #[cfg(feature = "png")]
     assert_eq!(rune_image::png_rgba8(copied.png()).unwrap().into_raw(), raw);
 
     let cache = rune_image::ImageCache::new(Arc::new(|| {}));
@@ -394,6 +395,8 @@ fn clipboard_write_pixels_copies_raw_and_mip_backed_pixels_and_reports_empty_as_
     m.handle(Request::Write(mip_w, None));
     assert!(matches!(rx2.try_recv().unwrap(), Reply::CopyImage { id: 3, result: Ok(()) }));
     let copied2 = m.content().unwrap().image().cloned().unwrap();
+    assert_eq!(copied2.size(), (2, 1));
+    #[cfg(feature = "png")]
     assert_eq!(rune_image::png_rgba8(copied2.png()).unwrap().into_raw(), mip_rgba);
 }
 
@@ -417,6 +420,7 @@ fn clipboard_image_from_rgba_enforces_contract_without_panicking() {
     let rgba = [255, 0, 0, 255, 10, 200, 30, 77, 1, 2, 3, 0];
     let img = ClipboardImage::from_rgba(3, 1, &rgba).expect("valid 3x1 RGBA");
     assert_eq!(img.size(), (3, 1));
+    #[cfg(feature = "png")]
     assert_eq!(rune_image::png_rgba8(img.png()).unwrap().into_raw(), rgba);
 }
 

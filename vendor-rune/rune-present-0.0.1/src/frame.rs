@@ -72,6 +72,8 @@ pub struct HitEntry {
     pub local_origin: Vec2,
     pub target_generation: TargetGeneration,
     pub layer_generation: TargetGeneration,
+    /// Zero-based index of this target inside its layer's ascending `hit_regions` list.
+    pub local_idx: u32,
     pub hit_test_invisible: bool,
 }
 
@@ -230,14 +232,14 @@ impl SampleWindow {
         let mut sorted = [0.0f64; STAT_WINDOW];
         sorted[..self.len].copy_from_slice(&self.buf[..self.len]);
         let slice = &mut sorted[..self.len];
-        slice.sort_by(f64::total_cmp);
         let q = if p.is_finite() {
             p.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let idx = (((self.len - 1) as f64) * q).round() as usize;
-        Some(slice[idx.min(self.len - 1)])
+        let idx = ((((self.len - 1) as f64) * q).round() as usize).min(self.len - 1);
+        rune_core::sort::small_sort_unstable_by(slice, |a, b| a.total_cmp(b).is_lt());
+        Some(slice[idx])
     }
 }
 
@@ -255,6 +257,7 @@ pub struct PresentCadenceStats {
     pub coalesced_property_updates: u64,
     pub fallback_layers: u64,
     pub scroll_clamps: u64,
+    pub history_evictions: u64,
     pub last_dirty_area: f32,
     pub last_sample_time_s: Option<f64>,
     cpu_ms: SampleWindow,
@@ -485,6 +488,8 @@ const _: () = {
     assert!(core::mem::size_of::<FrameId>() == 8);
     assert!(core::mem::size_of::<PresentRect>() == 16);
     assert!(core::mem::size_of::<PopulatedRange>() == 16);
-    assert!(core::mem::size_of::<HitEntry>() <= 64);
+    assert!(core::mem::size_of::<DamageRect>() == 20);
+    assert!(core::mem::size_of::<FrameTiming>() <= 40);
+    assert!(core::mem::size_of::<HitEntry>() <= 56);
     assert!(core::mem::size_of::<LayerSample>() <= 192);
 };

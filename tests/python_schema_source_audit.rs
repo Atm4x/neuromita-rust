@@ -1,4 +1,4 @@
-use neuromita::settings::{
+use neuromita::preset_transfer::{
     PythonPresetStage, PythonSchemaAuditError, PythonSchemaDirectoryReview, PythonSchemaFileKind,
 };
 use serde_json::json;

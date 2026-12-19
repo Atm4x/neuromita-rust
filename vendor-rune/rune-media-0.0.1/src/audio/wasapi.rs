@@ -20,6 +20,59 @@ pub(crate) const F32_BITS_PER_SAMPLE: u16 = 32;
 /// Expected byte width for a single `f32` sample.
 pub(crate) const F32_BYTES_PER_SAMPLE: usize = size_of::<f32>();
 
+/// `AUDCLNT_E_DEVICE_INVALIDATED` (`audioclient.h`).
+pub(crate) const AUDCLNT_E_DEVICE_INVALIDATED: i32 = 0x8889_0004_u32 as i32;
+/// `AUDCLNT_E_ENDPOINT_CREATE_FAILED` (`audioclient.h`).
+pub(crate) const AUDCLNT_E_ENDPOINT_CREATE_FAILED: i32 = 0x8889_000F_u32 as i32;
+/// `AUDCLNT_E_SERVICE_NOT_RUNNING` (`audioclient.h`).
+pub(crate) const AUDCLNT_E_SERVICE_NOT_RUNNING: i32 = 0x8889_0010_u32 as i32;
+/// `AUDCLNT_E_RESOURCES_INVALIDATED` (`audioclient.h`).
+pub(crate) const AUDCLNT_E_RESOURCES_INVALIDATED: i32 = 0x8889_0026_u32 as i32;
+/// `E_NOTFOUND` / `HRESULT_FROM_WIN32(ERROR_NOT_FOUND)` (`winerror.h`): no default endpoint.
+pub(crate) const E_NOTFOUND: i32 = 0x8007_0490_u32 as i32;
+
+/// Classification of a Windows WASAPI / MMDevice `HRESULT` for stream invalidation and recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WasapiErrorKind {
+    /// Active audio endpoint was removed, switched, or had its resources invalidated.
+    DeviceInvalidated,
+    /// Windows Audio service is stopped or restarting (`AUDCLNT_E_SERVICE_NOT_RUNNING`).
+    ServiceNotRunning,
+    /// Endpoint could not be created (`AUDCLNT_E_ENDPOINT_CREATE_FAILED`).
+    EndpointCreateFailed,
+    /// No default audio endpoint is currently available (`E_NOTFOUND`).
+    EndpointNotFound,
+    /// Other non-invalidation error.
+    Other,
+}
+
+impl WasapiErrorKind {
+    /// Returns `true` when the active WASAPI stream must be stopped, released, and rebound once a
+    /// healthy endpoint is available.
+    pub(crate) const fn requires_rebind(self) -> bool {
+        !matches!(self, Self::Other)
+    }
+}
+
+/// Classifies a raw Win32/WASAPI `HRESULT` (`code.0`) into its recovery category.
+pub(crate) const fn classify_wasapi_hresult(code: i32) -> WasapiErrorKind {
+    match code {
+        AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED => {
+            WasapiErrorKind::DeviceInvalidated
+        }
+        AUDCLNT_E_SERVICE_NOT_RUNNING => WasapiErrorKind::ServiceNotRunning,
+        AUDCLNT_E_ENDPOINT_CREATE_FAILED => WasapiErrorKind::EndpointCreateFailed,
+        E_NOTFOUND => WasapiErrorKind::EndpointNotFound,
+        _ => WasapiErrorKind::Other,
+    }
+}
+
+/// Returns `true` when raw `HRESULT` `code` indicates WASAPI endpoint invalidation, service loss,
+/// or a missing default endpoint requiring stream teardown and rebind.
+pub(crate) const fn is_wasapi_rebind_hresult(code: i32) -> bool {
+    classify_wasapi_hresult(code).requires_rebind()
+}
+
 /// Validated `WAVEFORMATEX` subset describing an interleaved PCM stream buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WasapiSampleFormat {
@@ -214,15 +267,17 @@ pub(crate) unsafe fn write_wasapi_f32_buffer(
 
 /// Shared Windows COM, Win32 event, and WASAPI buffer RAII guards used by both audio output
 /// (`audio::windows`) and audio input (`audio::input::windows`).
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod win {
-    use ::windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
-    use ::windows::Win32::Media::Audio::{
+    use crate::win_com::wasapi::{IAudioCaptureClient, IAudioRenderClient};
+    use crate::win_com::{ComResult, HResult, create_event, hr_message};
+    use std::ptr;
+    use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
+    use rune_win32::Win32::Media::Audio::{
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioRenderClient,
-        WAVEFORMATEX,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
     };
-    use ::windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use rune_win32::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
     /// Shared-mode WASAPI stream flags for event-driven auto-converted PCM streams.
     pub(crate) const SHARED_STREAM_FLAGS: u32 = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
@@ -250,22 +305,23 @@ mod win {
         }
     }
 
-    /// Per-thread COM MTA lifetime guard held by dedicated WASAPI worker threads.
+    /// Thread-affine (`!Send + !Sync`) COM MTA lifetime guard held by dedicated WASAPI workers.
     pub(crate) struct ComGuard {
         should_uninit: bool,
+        _not_send: core::marker::PhantomData<*const ()>,
     }
 
     impl ComGuard {
         pub(crate) fn init() -> Result<Self, String> {
-            // SAFETY: Initializes COM for this thread; balanced in `Drop` only when this call
-            // succeeded (not when already initialized in another apartment mode).
-            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            // SAFETY: Initializes COM for this thread; `PhantomData<*const ()>` keeps this guard
+            // `!Send` so `CoUninitialize` always runs on the same thread (never on `RPC_E_CHANGED_MODE`).
+            let hr = HResult(unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) });
             if hr.is_ok() {
-                Ok(Self { should_uninit: true })
-            } else if hr == RPC_E_CHANGED_MODE {
-                Ok(Self { should_uninit: false })
+                Ok(Self { should_uninit: true, _not_send: core::marker::PhantomData })
+            } else if hr.0 == RPC_E_CHANGED_MODE {
+                Ok(Self { should_uninit: false, _not_send: core::marker::PhantomData })
             } else {
-                Err(format!("COM initialization failed: {}", hr.message()))
+                Err(format!("COM initialization failed: {}", hr_message(hr)))
             }
         }
     }
@@ -282,6 +338,12 @@ mod win {
     /// RAII wrapper around a Win32 event `HANDLE` created by `CreateEventW`.
     pub(crate) struct OwnedEvent(pub(crate) HANDLE);
 
+    impl OwnedEvent {
+        pub(crate) fn create(manual_reset: bool, initial_state: bool) -> ComResult<Self> {
+            create_event(manual_reset, initial_state).map(Self)
+        }
+    }
+
     // SAFETY: Win32 event `HANDLE`s are kernel handles safe to signal or close from another thread.
     unsafe impl Send for OwnedEvent {}
     // SAFETY: Signaling an event via `SetEvent` is thread-safe in Win32.
@@ -290,7 +352,9 @@ mod win {
     impl Drop for OwnedEvent {
         fn drop(&mut self) {
             // SAFETY: `self.0` was created by `CreateEventW` and is closed exactly once here.
-            unsafe { CloseHandle(self.0).ok() };
+            unsafe {
+                CloseHandle(self.0);
+            }
         }
     }
 
@@ -307,7 +371,7 @@ mod win {
             Self { render, released: false }
         }
 
-        pub(crate) fn release(mut self, frames: u32, flags: u32) -> ::windows::core::Result<()> {
+        pub(crate) fn release(mut self, frames: u32, flags: u32) -> ComResult<()> {
             self.released = true;
             // SAFETY: Pairs with the `IAudioRenderClient::GetBuffer` call that created this guard.
             unsafe { self.render.ReleaseBuffer(frames, flags) }
@@ -338,7 +402,7 @@ mod win {
             Self { capture, frames, released: false }
         }
 
-        pub(crate) fn release(mut self) -> ::windows::core::Result<()> {
+        pub(crate) fn release(mut self) -> ComResult<()> {
             self.released = true;
             // SAFETY: Pairs with the `IAudioCaptureClient::GetBuffer` call that created this guard.
             unsafe { self.capture.ReleaseBuffer(self.frames) }
@@ -357,7 +421,7 @@ mod win {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 pub(crate) use win::{
     CaptureBufferGuard, ComGuard, OwnedEvent, RenderBufferGuard, SHARED_STREAM_FLAGS,
     wave_format_ex,

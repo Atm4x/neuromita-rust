@@ -6,15 +6,18 @@ use std::sync::Arc;
 use super::app::TypedWindowApp;
 use super::{Host, HostInit, HostWaker, SpecGeometry};
 use crate::SharedWindowSpec;
-use crate::app::Shared;
-use crate::runtime::{Env, HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
-use crate::tooling::Args;
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::app::{Args, Shared};
+use crate::runtime::{Env, SharedState};
 use crate::window::WindowHandle;
+use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
 
 pub(super) struct SharedFrameConfig<S: 'static> {
     pub(super) vsync: bool,
+    pub(super) present_mode: Option<rune_gpu::PresentMode>,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
+    pub(super) rest_after: std::time::Duration,
     pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) on_frame_presented: Option<crate::frame::presented::OnFramePresented>,
@@ -26,9 +29,24 @@ pub(super) fn take_shared_frame_config<S: 'static>(
     defaults: &SharedWindowDefaults,
     window_key: &str,
 ) -> SharedFrameConfig<S> {
-    let vsync = spec.vsync.unwrap_or(defaults.vsync);
+    let (vsync, present_mode) = match (spec.present_mode, spec.vsync) {
+        (Some(mode), _) => (
+            !matches!(
+                mode,
+                rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate
+            ),
+            Some(mode),
+        ),
+        (None, Some(vsync)) => (vsync, None),
+        (None, None) => (defaults.vsync, defaults.present_mode),
+    };
     let ambient_period = spec.ambient_period.unwrap_or(defaults.ambient_period);
     let unfocused_period = spec.unfocused_period.unwrap_or(defaults.unfocused_period);
+    let rest_after = spec
+        .options
+        .rest_after_override()
+        .or(spec.rest_after)
+        .unwrap_or(defaults.rest_after);
     let on_frame_drawn = spec
         .on_frame_drawn
         .take()
@@ -63,8 +81,10 @@ pub(super) fn take_shared_frame_config<S: 'static>(
     );
     SharedFrameConfig {
         vsync,
+        present_mode,
         ambient_period,
         unfocused_period,
+        rest_after,
         on_frame_drawn,
         on_frame_encoded,
         on_frame_presented,
@@ -80,10 +100,10 @@ impl Host {
         args: Args,
         cx: crate::window::Start<'_>,
     ) -> Self {
-        let defaults = shared_state.defaults();
+        let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
         let mut empty_overlays = Vec::new();
         let dynamic = cx.dynamic;
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_socket = cx.inspect_socket;
         let (prepared, native_handle, slot, gpu_pool, wayland) = HostWaker::prepare(
             &spec.key,
@@ -96,13 +116,15 @@ impl Host {
         let shared: Arc<Shared<S>> = Arc::default();
         shared.core.connect(prepared.waker.clone());
         let shared_core = shared.core.clone();
-        let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
-        let menus = crate::native_menu::MenuGuard::attach(&shared, false);
+        let shortcuts = ShortcutsGuard::attach(&shared, prepared.waker.clone(), false, wayland);
+        let menus = crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false);
 
         let SharedFrameConfig {
             vsync,
+            present_mode,
             ambient_period,
             unfocused_period,
+            rest_after,
             on_frame_drawn,
             on_frame_encoded,
             on_frame_presented,
@@ -143,16 +165,19 @@ impl Host {
             open_as,
             macos_window,
             windows_window,
+            linux_window,
             transient,
             chrome,
             titlebar,
             color_scheme,
+            inhibit_shortcuts,
             window_backdrop,
             resize_anchor,
             aspect_ratio,
             fit_content_height,
             open_inactive,
             keep_running,
+            prewarm_shaders,
             on_created,
             on_ready,
             ..
@@ -184,8 +209,10 @@ impl Host {
             },
             emoji_family: defaults.emoji_family.clone(),
             prewarm_effects: defaults.prewarm_effects,
+            prewarm_shaders: defaults.prewarm_shaders.clone(),
             gpu_loss_latch: defaults.gpu_loss_latch.clone(),
         };
+        let prewarm_shaders = prewarm_shaders.unwrap_or_else(|| defaults.prewarm_shaders.clone());
         let geometry = SpecGeometry {
             title: "",
             size,
@@ -204,6 +231,7 @@ impl Host {
             on_open_failed,
             on_close,
             on_rest: None,
+            on_memory_warning: None,
             on_active_trim,
             on_quit: None,
             on_quit_cleanup: None,
@@ -213,6 +241,7 @@ impl Host {
             on_clipboard_change: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_share: None,
             on_services: Default::default(),
             on_window_event,
             on_geometry: None,
@@ -239,16 +268,22 @@ impl Host {
                 centered,
                 macos_window,
                 windows_window,
+                linux_window,
                 exclude_from_capture: None,
                 keep_awake: false,
+                inhibit_shortcuts,
+                system_chrome: crate::SystemChrome::default(),
                 color_scheme,
                 window_backdrop,
                 resize_anchor,
                 aspect_ratio,
                 frame_latency: None,
+                rest_after,
                 wide_color: false,
                 wide_color_blend: crate::WideColorBlend::Linear,
+                wide_color_depth: crate::WideColorDepth::Float16,
                 vsync,
+                present_mode,
                 native_handle,
                 hooks,
                 on_frame_encoded,
@@ -262,18 +297,20 @@ impl Host {
                 args,
                 keep_running,
                 dynamic,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 inspect_socket,
                 release_gpu: false,
+                release_gpu_minimized: None,
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 cpu_first: crate::CpuFirst::Auto,
                 keyboard_dispatch: crate::KeyboardDispatch::Batched,
                 pointer_dispatch: crate::PointerDispatch::Batched,
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 resize_sync: crate::ResizeSync::Auto,
                 gpu_loss_policy: defaults.gpu_loss_policy,
                 gpu_loss_latch: defaults.gpu_loss_latch,
                 prewarm_effects: defaults.prewarm_effects,
+                prewarm_shaders,
                 open_at_start: true,
                 fit_height: fit_content_height,
                 float_on_open: false,
@@ -289,7 +326,7 @@ impl Host {
                 gpu_pool,
                 wayland,
                 keeps_loop: false,
-                incoming: crate::open_url::incoming::Listeners::default(),
+                incoming: IncomingListeners::default(),
             },
         )
     }

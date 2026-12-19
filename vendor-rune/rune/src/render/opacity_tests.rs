@@ -106,7 +106,7 @@ fn faded_wrapped_and_tiled_images_keep_exact_placement_in_end_layer_and_cpu_boot
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut cpu_px, w, h), 1).expect("cpu_boot paints");
 
-    let bgra = wgpu::TextureFormat::Bgra8Unorm;
+    let bgra = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut r_bgra = Renderer::new(&gpu.device, bgra);
     r_bgra.upload_images(&gpu.device, &gpu.queue, &mut rt_half.images);
     r_bgra.prepare(&gpu.device, &gpu.queue, &mut rt_half.text.atlas, &rt_half.instances, (w, h));
@@ -156,7 +156,9 @@ fn every_kind_declares_opacity_fields_and_end_layer_preserves_non_colour_payload
             radii: [4.0, 5.0, 6.0, 7.0],
             fill: [0.2, 0.4, 0.6, 0.8],
             border: [4172.0, 128.0, 64.0, 48.0],
-            params: [2.0, kind.as_f32(), 5.0, 3.0],
+            // Plain `Kind::Layer` uses `params[3] = 0.0`; `3.0` is `LAYER_AFFINE_PARAM`,
+            // whose `fill[0]` carries the hardware-bilinear flag rather than colour.
+            params: [2.0, kind.as_f32(), 5.0, if kind == Kind::Layer { 0.0 } else { 3.0 }],
             uv: [16.0, 24.0, 32.0, 40.0],
             clip: NO_CLIP,
             fade: [0; 4],
@@ -197,30 +199,33 @@ fn every_kind_declares_opacity_fields_and_end_layer_preserves_non_colour_payload
     }
 
     // Faded single video surface folds cleanly through `end_layer` without corrupting geometry.
-    let mut video_list = vec![Instance::begin_layer(
-        [0.0, 0.0, 160.0, 90.0],
-        [4.0, 6.0, 156.0, 84.0],
-        LayerSpec { opacity: 0.5, ..Default::default() },
-    )];
-    let mut surfaces = [crate::native_surface::SurfaceDraw {
-        surface: crate::NativeSurface::new(),
-        rect: [10.0, 12.0, 140.0, 70.0],
-        radii: [8.0; 4],
-        fit: crate::SurfaceFit::Fit,
-        place: crate::SurfacePlace::CENTRED,
-        filter: crate::ImageFilter::Linear,
-        clip: NO_CLIP,
-        fade: [0; 4],
-        opacity: 0.8,
-        before_instance: 1,
-    }];
-    let mut marks = Vec::new();
-    end_layer(&mut video_list, &mut surfaces, &mut marks, 0, 0);
-    assert!(video_list.is_empty(), "single-surface layer header must fold away");
-    assert!((surfaces[0].opacity - 0.4).abs() < 1e-6, "video surface opacity must multiply by 0.5");
-    assert_eq!(surfaces[0].before_instance, 0);
-    assert_eq!(surfaces[0].rect, [10.0, 12.0, 140.0, 70.0]);
-    assert_eq!(surfaces[0].clip, [4.0, 6.0, 156.0, 84.0]);
+    #[cfg(feature = "media")]
+    {
+        let mut video_list = vec![Instance::begin_layer(
+            [0.0, 0.0, 160.0, 90.0],
+            [4.0, 6.0, 156.0, 84.0],
+            LayerSpec { opacity: 0.5, ..Default::default() },
+        )];
+        let mut surfaces = [crate::native_surface::SurfaceDraw {
+            surface: crate::NativeSurface::new(),
+            rect: [10.0, 12.0, 140.0, 70.0],
+            radii: [8.0; 4],
+            fit: crate::SurfaceFit::Fit,
+            place: crate::SurfacePlace::CENTRED,
+            filter: crate::ImageFilter::Linear,
+            clip: NO_CLIP,
+            fade: [0; 4],
+            opacity: 0.8,
+            before_instance: 1,
+        }];
+        let mut marks = Vec::new();
+        end_layer(&mut video_list, &mut surfaces, &mut marks, 0, 0);
+        assert!(video_list.is_empty(), "single-surface layer header must fold away");
+        assert!((surfaces[0].opacity - 0.4).abs() < 1e-6, "video surface opacity must multiply by 0.5");
+        assert_eq!(surfaces[0].before_instance, 0);
+        assert_eq!(surfaces[0].rect, [10.0, 12.0, 140.0, 70.0]);
+        assert_eq!(surfaces[0].clip, [4.0, 6.0, 156.0, 84.0]);
+    }
 }
 
 #[test]
@@ -244,7 +249,7 @@ fn rgba16float_linear_pipeline_preserves_display_p3_channels_unclamped() {
     rt.set_srgb_blend(false);
     rt.frame(0.0);
 
-    let format = wgpu::TextureFormat::Rgba16Float;
+    let format = rune_gpu::TextureFormat::Rgba16Float;
     let mut renderer = Renderer::new(&gpu.device, format);
     assert!(!renderer.srgb_blend(), "Rgba16Float defaults to linear blending");
     let target = Offscreen::with_format(&gpu.device, w, h, format);
@@ -255,10 +260,10 @@ fn rgba16float_linear_pipeline_preserves_display_p3_channels_unclamped() {
     let sample = |x: u32, y: u32| -> [f32; 4] {
         let at = ((y * w + x) * 8) as usize;
         [
-            half::f16::from_le_bytes([bytes[at], bytes[at + 1]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 2], bytes[at + 3]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 4], bytes[at + 5]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 6], bytes[at + 7]]).to_f32(),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 4], bytes[at + 5]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 6], bytes[at + 7]])),
         ]
     };
 

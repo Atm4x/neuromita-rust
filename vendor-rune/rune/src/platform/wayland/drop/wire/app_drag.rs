@@ -5,13 +5,12 @@
 //! controller's active private MIME are accepted directly without `wl_data_offer.receive`, and
 //! any unexpected external `wl_data_source.send` immediately closes the pipe descriptor with EOF.
 
-use std::collections::HashMap;
-
-use wayland_backend::client::ObjectId;
-use wayland_client::protocol::wl_data_device_manager::DndAction;
-use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_core::fx::FxHashMap;
+use rune_wayland::backend::ObjectId;
+use rune_wayland::protocol::wl_data_device_manager::DndAction;
+use rune_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
 
 use super::super::app_drag::{
     self, AppDragStep, AppDragStepMap, Effect as AdEffect, Event as AdEvent, State as AdState,
@@ -20,7 +19,7 @@ use super::super::app_drag::{
 use super::super::machine::{Event, OfferId, OfferInfo, SelectedAction, SurfaceId, WindowToken};
 use super::super::watch::{wayland_ids, wayland_surface_id};
 use super::{CONTROLLERS, Controller, QueueState};
-use crate::app_drag::AppDragId;
+use rune_el::app_drag::AppDragId;
 use crate::platform::wayland::serial;
 
 /// User-data tag distinguishing a private `app_drag` `wl_data_source` from `drag_out` and
@@ -31,7 +30,7 @@ pub(super) struct AppDragSource(AppDragId);
 #[derive(Default)]
 pub(super) struct AppDragWire {
     state: AdState,
-    sources: HashMap<AppDragId, WlDataSource>,
+    sources: FxHashMap<AppDragId, WlDataSource>,
     steps: AppDragStepMap,
     /// Most recent `AppDragId` for which `start_drag` was attempted on this display so a cancelled
     /// or serial-less drag never retries on subsequent turns.
@@ -42,6 +41,11 @@ impl AppDragWire {
     #[inline]
     pub(super) fn is_active(&self) -> bool {
         self.state.is_active()
+    }
+
+    #[inline]
+    pub(super) fn has_pending_steps(&self) -> bool {
+        self.steps.has_pending_steps()
     }
 
     #[inline]
@@ -314,7 +318,7 @@ impl QueueState {
         }
     }
 
-    fn step_app_drag(&mut self, event: AdEvent) {
+    pub(super) fn step_app_drag(&mut self, event: AdEvent) {
         let effects = app_drag::step(&mut self.app_drag.state, event);
         for effect in effects {
             self.apply_app_drag_effect(effect);

@@ -7,11 +7,11 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 mod path_guard;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 mod worker;
 
@@ -20,14 +20,15 @@ pub(crate) use path_guard::{
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use path_guard::{
-    PrivateStagingDir, check_output_target, check_output_target_with_roots_for_test,
-    open_new_guarded_file, prepare_guarded_output_path,
+    PrivateStagingDir, check_output_target, open_new_guarded_file, prepare_guarded_output_path,
 };
+#[cfg(all(test, unix, not(target_arch = "wasm32")))]
+pub(crate) use path_guard::check_output_target_with_roots_for_test;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(any(target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(unused_imports))]
+#[cfg_attr(any(target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(unused_imports))]
 pub(crate) use path_guard::{check_output_target_for, write_guarded_file};
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_imports))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(unused_imports))]
 #[cfg_attr(target_os = "android", allow(unused_imports))]
 pub(crate) use worker::LiveRecorder;
 
@@ -72,13 +73,8 @@ pub(crate) enum RecordFormat {
 
 impl RecordFormat {
     pub(crate) fn from_extension(ext: &str) -> Option<Self> {
-        match ext.to_ascii_lowercase().as_str() {
-            "mp4" => Some(Self::Mp4),
-            "mov" => Some(Self::Mov),
-            "webm" => Some(Self::Webm),
-            "gif" => Some(Self::Gif),
-            _ => None,
-        }
+        // ASCII case-insensitive match without lower-casing a copy of `ext`.
+        [Self::Mp4, Self::Mov, Self::Webm, Self::Gif].into_iter().find(|f| ext.eq_ignore_ascii_case(f.as_str()))
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -119,42 +115,42 @@ pub(crate) fn ffmpeg_args_for_recording(
             let mut replaced = false;
             for arg in &mut args {
                 if arg == "-y" {
-                    *arg = "-n".to_owned();
+                    arg.clear();
+                    arg.push_str("-n");
                     replaced = true;
                 }
             }
             if !replaced {
-                args.insert(0, "-n".to_owned());
+                let mut prefixed = Vec::with_capacity(args.len() + 1);
+                prefixed.push("-n".to_owned());
+                prefixed.extend(args);
+                args = prefixed;
             }
             Ok(args)
         }
-        RecordFormat::Gif => {
-            let mut args: Vec<String> = [
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-n",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "-s",
-                &format!("{}x{}", size.0, size.1),
-                "-r",
-                &fps.to_string(),
-                "-i",
-                "-",
-                "-vf",
-                "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer",
-                "-loop",
-                "0",
-            ]
-            .map(String::from)
-            .into();
-            args.push(ffmpeg_local_output_arg(path));
-            Ok(args)
-        }
+        RecordFormat::Gif => Ok(vec![
+            "-hide_banner".to_owned(),
+            "-loglevel".to_owned(),
+            "error".to_owned(),
+            "-nostdin".to_owned(),
+            "-n".to_owned(),
+            "-f".to_owned(),
+            "rawvideo".to_owned(),
+            "-pix_fmt".to_owned(),
+            "rgba".to_owned(),
+            "-s".to_owned(),
+            format!("{}x{}", size.0, size.1),
+            "-r".to_owned(),
+            fps.to_string(),
+            "-i".to_owned(),
+            "-".to_owned(),
+            "-vf".to_owned(),
+            "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer"
+                .to_owned(),
+            "-loop".to_owned(),
+            "0".to_owned(),
+            ffmpeg_local_output_arg(path),
+        ]),
     }
 }
 
@@ -200,7 +196,7 @@ pub(crate) struct RecordStopSummary {
 impl RecordStopSummary {
     pub(crate) fn to_json(&self) -> Value {
         json!({
-            "window": self.window,
+            "window": &self.window,
             "path": self.path.to_string_lossy(),
             "format": self.format.as_str(),
             "width": self.width,
@@ -216,28 +212,32 @@ impl RecordStopSummary {
     }
 }
 
-/// Blits or clips an RGBA8 source frame into a tightly packed `(dst_w, dst_h)` buffer so a
-/// window resize mid-recording never panics or corrupts the `ffmpeg` rawvideo stream.
+/// Blits or clips an RGBA8 source frame into a caller-owned tightly packed `(dst_w, dst_h)`
+/// buffer so a window resize mid-recording never panics, corrupts the `ffmpeg` rawvideo stream,
+/// or reallocates a multi-megabyte buffer per frame.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn fit_rgba_frame(
+pub(crate) fn fit_rgba_frame_into(
     src: &[u8],
     src_size: (u32, u32),
     dst_size: (u32, u32),
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     let expected = (dst_size.0 as usize)
         .saturating_mul(dst_size.1 as usize)
         .saturating_mul(4);
+    out.clear();
     if src_size == dst_size && src.len() == expected {
-        return src.to_vec();
+        out.extend_from_slice(src);
+        return;
     }
-    let mut out = vec![0u8; expected];
+    out.resize(expected, 0);
     let copy_w = src_size.0.min(dst_size.0) as usize;
     let copy_h = src_size.1.min(dst_size.1) as usize;
     let src_stride = (src_size.0 as usize).saturating_mul(4);
     let dst_stride = (dst_size.0 as usize).saturating_mul(4);
     let row_bytes = copy_w.saturating_mul(4);
     if row_bytes == 0 || src_stride == 0 || dst_stride == 0 {
-        return out;
+        return;
     }
     for y in 0..copy_h {
         let s_off = y.saturating_mul(src_stride);
@@ -246,5 +246,15 @@ pub(crate) fn fit_rgba_frame(
             out[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fit_rgba_frame(
+    src: &[u8],
+    src_size: (u32, u32),
+    dst_size: (u32, u32),
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    fit_rgba_frame_into(src, src_size, dst_size, &mut out);
     out
 }

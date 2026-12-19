@@ -2,7 +2,7 @@
 //!
 //! Captures pointer button press/release, touch-down, and keyboard key press/release serials
 //! per `wl_seat` on a single separate non-watched Wayland `Connection` (so pointer motion never
-//! wakes `WaylandWatch` or `set_wake_on_wayland_read`).
+//! wakes `set_wake_on_wayland_read`).
 //!
 //! - Drag-out (`drag_source`) queries press-only serials matched to the origin `wl_surface`
 //!   via [`SerialState::latest_for_surface`] / [`wire::latest_press`].
@@ -16,7 +16,7 @@
 //!   event-loop turn, so pointer motion and `wl_keyboard.keymap` fds never accumulate for
 //!   layer-shell-only apps that rarely read a serial.
 
-use std::collections::HashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::platform::wayland::drop::machine::SurfaceId;
 
@@ -66,13 +66,15 @@ struct SeatSerials {
 }
 
 /// Pure per-display seat capability & serial state machine.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SerialState {
-    seats: HashMap<u32, SeatSerials>,
+    seats: FxHashMap<u32, SeatSerials>,
     next_order: u64,
 }
 
 /// Inputs driving [`SerialState`].
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SerialEvent {
     SeatAdded { seat: u32 },
@@ -95,6 +97,7 @@ pub(crate) enum SerialEvent {
 }
 
 /// Proxy lifecycle actions emitted by [`step`].
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SerialEffect {
     GetPointer { seat: u32 },
@@ -105,6 +108,7 @@ pub(crate) enum SerialEffect {
     ReleaseKeyboard { seat: u32 },
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl SerialState {
     fn bump_order(&mut self) -> u64 {
         self.next_order = self.next_order.wrapping_add(1);
@@ -222,6 +226,7 @@ impl SerialState {
 }
 
 /// Advances `state` by `event` and returns proxy creation/release effects.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEffect> {
     let mut effects = Vec::new();
     match event {

@@ -421,13 +421,22 @@ pub fn find_source_ranges(haystack: &str, query: &str, case_sensitive: bool) -> 
         return Vec::new();
     }
     if case_sensitive {
+        // `match_indices` yields the same non-overlapping, left-to-right matches.
+        return haystack.match_indices(query).map(|(s, m)| s..s + m.len()).collect();
+    }
+
+    if haystack.is_ascii() && query.is_ascii() {
+        let h = haystack.as_bytes();
+        let q = query.as_bytes();
         let mut out = Vec::new();
-        let mut start = 0;
-        while let Some(rel) = haystack[start..].find(query) {
-            let s = start + rel;
-            let e = s + query.len();
-            out.push(s..e);
-            start = e;
+        let mut i = 0;
+        while i + q.len() <= h.len() {
+            if h[i..i + q.len()].eq_ignore_ascii_case(q) {
+                out.push(i..i + q.len());
+                i += q.len();
+            } else {
+                i += 1;
+            }
         }
         return out;
     }

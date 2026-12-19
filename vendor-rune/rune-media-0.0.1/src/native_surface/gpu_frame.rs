@@ -7,6 +7,9 @@
 //! [`NativeSurface::push_gpu_frame_oriented`]). Existing platform-specific `push*` methods remain
 //! available for backwards compatibility.
 
+mod handle;
+mod import;
+
 use super::*;
 
 /// Compile-time capabilities and synchronization contract for [`GpuFrame`] on a target OS.
@@ -17,11 +20,12 @@ use super::*;
 ///
 /// | Target | Backing handle | Copies | `on_release` callback | GPU release fence | Producer acquire fence | Formats |
 /// |---|---|---|---|---|---|---|
-/// | macOS | `macos::PixelBuffer` (`IOSurface` / `CVPixelBuffer`) | None (sampled in place) | Fires once after GPU release, drop, error, `clear`, or skip | None | `MTLSharedEvent` + value (`ProducerFence::from_metal_shared_event`, `PixelBuffer::ready_after`) | BGRA, RGBA16F, NV12, P010 |
+/// | macOS / iOS | `macos::PixelBuffer` (`IOSurface` / `CVPixelBuffer`) | None (sampled in place) | Fires once after GPU release, drop, error, `clear`, or skip | None | `MTLSharedEvent` + value (`ProducerFence::from_metal_shared_event`, `PixelBuffer::ready_after`) | BGRA, RGBA16F, NV12, P010 |
 /// | Linux | `linux::Dmabuf` (Vulkan explicit DRM modifier) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | None | `sync_file` fd (`ProducerFence::from_sync_file`, `Dmabuf::acquire_fence`; GPU wait with `VK_KHR_external_semaphore_fd`, off-thread `poll` fallback) | ARGB8888, ABGR8888, XRGB8888, XBGR8888, ARGB2101010, XRGB2101010, ABGR2101010, XBGR2101010, ABGR16161616F, XBGR16161616F, NV12, P010 |
 /// | Windows | `windows::SharedTexture` (named, unnamed NT `OwnedHandle`, `ID3D11Texture2D`, `ID3D12Resource`, or `D3d11FrameBridge`) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | Named `ID3D12Fence` via `windows::SharedTexture::release_fence` (drawn frames only) | Named or NT-handle `ID3D12Fence` + value (`ProducerFence::from_d3d12_*`, `SharedTexture::acquire_fence`) | BGRA8, RGBA16F, NV12, P010 (including array slices) |
 /// | Android | `android::HardwareBuffer` (`AHardwareBuffer` via `VK_ANDROID_external_memory_android_hardware_buffer`) | None (direct-sampled in place, cached by AHB identity) for linear-filterable `SAMPLED_IMAGE` RGB formats including `RGBX8`; 1 GPU copy or cached-source `VkSamplerYcbcrConversion` blit into 3-slot pool for `TRANSFER_SRC`-only / YCbCr / vendor external formats | Fires once after sampling or copy/blit completes and `AHardwareBuffer_release`, error, drop, `clear`, or skip | None | `sync_file` fd (`ProducerFence::from_sync_file`, `HardwareBuffer::acquire_fence`; GPU wait with `VK_KHR_external_semaphore_fd`, off-thread `poll` fallback) | RGBA8, RGBX8, RGBA16F, R10G10B10A2, Y8Cb8Cr8_420, P010, and vendor external MediaCodec YUV |
-/// | Other (`ios`, `wasm32`, …) | Unsupported (`GpuFrameHandle` is uninhabited) | — | — | — | — | Use [`ByteFrame`] |
+/// | Web (`wasm32-unknown-unknown` + `web-video`) | `web::WebExternalImage` (`VideoFrame`, `ImageBitmap`, `HTMLCanvasElement`, `OffscreenCanvas`, `HTMLVideoElement`) | 1 GPU copy via `Queue::copy_external_image_to_texture` (zero WASM linear-memory copy; WebGL2 stages `VideoFrame`/`OffscreenCanvas` and flipped/premultiplied `ImageBitmap` through a reusable 2D canvas) | Fires once after `VideoFrame::close()` / JS handle drop, error, `clear`, or skip | None | None | RGBA8 (browser-managed color conversion) |
+/// | Other (WASI, `wasm32` without `web-video`, …) | Unsupported (`GpuFrameHandle` is uninhabited) | — | — | — | — | Use [`ByteFrame`] |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GpuFrameContract {
@@ -50,6 +54,9 @@ impl GpuFrameContract {
         oriented: true,
         producer_acquire_fence: true,
     };
+
+    /// Contract for iOS (`IOSurface` / `CVPixelBuffer` zero-copy import via Metal).
+    pub const IOS: Self = Self::MACOS;
 
     /// Contract for Linux (Vulkan `dmabuf` import with explicit DRM format modifiers).
     pub const LINUX: Self = Self {
@@ -81,7 +88,19 @@ impl GpuFrameContract {
         producer_acquire_fence: true,
     };
 
-    /// Contract for targets without external GPU frame import (`ios`, `wasm32`, …).
+    /// Contract for browser `wasm32` with `web-video` enabled (`VideoFrame`, `ImageBitmap`,
+    /// `HTMLCanvasElement`, `OffscreenCanvas`, `HTMLVideoElement` via
+    /// `Queue::copy_external_image_to_texture`).
+    pub const WEB: Self = Self {
+        supported: true,
+        zero_copy: false,
+        release_callback_on_skip: true,
+        gpu_release_fence: false,
+        oriented: true,
+        producer_acquire_fence: false,
+    };
+
+    /// Contract for targets without external GPU frame import (WASI, `wasm32` without `web-video`, …).
     pub const UNSUPPORTED: Self = Self {
         supported: false,
         zero_copy: false,
@@ -97,6 +116,10 @@ impl GpuFrameContract {
         {
             Self::MACOS
         }
+        #[cfg(target_os = "ios")]
+        {
+            Self::IOS
+        }
         #[cfg(target_os = "linux")]
         {
             Self::LINUX
@@ -109,11 +132,17 @@ impl GpuFrameContract {
         {
             Self::ANDROID
         }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+        {
+            Self::WEB
+        }
         #[cfg(not(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "windows",
-            target_os = "android"
+            target_os = "android",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
         )))]
         {
             Self::UNSUPPORTED
@@ -130,7 +159,7 @@ impl GpuFrameContract {
 #[non_exhaustive]
 pub enum GpuFrameHandle {
     /// Retained CoreVideo `CVPixelBuffer` (including zero-copy `IOSurface` wrappers) on macOS.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     PixelBuffer(macos::PixelBuffer),
     /// Finished frame in a Vulkan-imported Linux dmabuf with explicit DRM format modifier.
     #[cfg(target_os = "linux")]
@@ -141,65 +170,10 @@ pub enum GpuFrameHandle {
     /// Retained Android `AHardwareBuffer` imported via Vulkan external memory.
     #[cfg(target_os = "android")]
     HardwareBuffer(android::HardwareBuffer),
-}
-
-impl std::fmt::Debug for GpuFrameHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        )))]
-        {
-            let _ = f;
-            match *self {}
-        }
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        ))]
-        match self {
-            #[cfg(target_os = "macos")]
-            Self::PixelBuffer(_) => f.write_str("PixelBuffer(..)"),
-            #[cfg(target_os = "linux")]
-            Self::Dmabuf(dmabuf) => f.debug_tuple("Dmabuf").field(dmabuf).finish(),
-            #[cfg(target_os = "windows")]
-            Self::SharedTexture(shared) => f.debug_tuple("SharedTexture").field(shared).finish(),
-            #[cfg(target_os = "android")]
-            Self::HardwareBuffer(ahb) => f.debug_tuple("HardwareBuffer").field(ahb).finish(),
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl From<macos::PixelBuffer> for GpuFrameHandle {
-    fn from(buffer: macos::PixelBuffer) -> Self {
-        Self::PixelBuffer(buffer)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl From<linux::Dmabuf> for GpuFrameHandle {
-    fn from(dmabuf: linux::Dmabuf) -> Self {
-        Self::Dmabuf(dmabuf)
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl From<windows::SharedTexture> for GpuFrameHandle {
-    fn from(texture: windows::SharedTexture) -> Self {
-        Self::SharedTexture(texture)
-    }
-}
-
-#[cfg(target_os = "android")]
-impl From<android::HardwareBuffer> for GpuFrameHandle {
-    fn from(buffer: android::HardwareBuffer) -> Self {
-        Self::HardwareBuffer(buffer)
-    }
+    /// Browser external image (`VideoFrame`, `ImageBitmap`, `HTMLCanvasElement`,
+    /// `OffscreenCanvas`, or `HTMLVideoElement`) uploaded via `copyExternalImageToTexture`.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    WebExternalImage(web::WebExternalImage),
 }
 
 /// One completed frame from an external GPU producer (an `IOSurface` / `CVPixelBuffer` on macOS,
@@ -241,40 +215,6 @@ impl std::fmt::Debug for GpuFrame {
     }
 }
 
-impl From<GpuFrameHandle> for GpuFrame {
-    fn from(handle: GpuFrameHandle) -> Self {
-        Self::new(handle)
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl From<macos::PixelBuffer> for GpuFrame {
-    fn from(buffer: macos::PixelBuffer) -> Self {
-        Self::from_pixel_buffer(buffer)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl From<linux::Dmabuf> for GpuFrame {
-    fn from(dmabuf: linux::Dmabuf) -> Self {
-        Self::from_dmabuf(dmabuf)
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl From<windows::SharedTexture> for GpuFrame {
-    fn from(texture: windows::SharedTexture) -> Self {
-        Self::from_shared_texture(texture)
-    }
-}
-
-#[cfg(target_os = "android")]
-impl From<android::HardwareBuffer> for GpuFrame {
-    fn from(buffer: android::HardwareBuffer) -> Self {
-        Self::from_hardware_buffer(buffer)
-    }
-}
-
 impl GpuFrame {
     /// Returns the compile-time [`GpuFrameContract`] for the active build target.
     pub const fn contract() -> GpuFrameContract {
@@ -287,24 +227,24 @@ impl GpuFrame {
         Self { handle, fence: None, orient: Orient::UP, color: None, hdr_peak_nits: None, release: None }
     }
 
-    /// Wraps a retained macOS `CVPixelBuffer` (or `IOSurface`-backed `macos::PixelBuffer`).
-    #[cfg(target_os = "macos")]
+    /// Wraps a retained macOS or iOS `CVPixelBuffer` (or `IOSurface`-backed `macos::PixelBuffer`).
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn from_pixel_buffer(buffer: macos::PixelBuffer) -> Self {
         Self::new(GpuFrameHandle::PixelBuffer(buffer))
     }
 
-    /// Safe zero-copy constructor from an IOSurface-backed `CFRetained<CVPixelBuffer>` on macOS.
+    /// Safe zero-copy constructor from an IOSurface-backed `CFRetained<CVPixelBuffer>` on macOS or iOS.
     /// See [`macos::PixelBuffer::new`].
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn from_cv_pixel_buffer(
         buffer: macos::CFRetained<macos::CVPixelBuffer>,
     ) -> Result<Self, String> {
         macos::PixelBuffer::new(buffer).map(Self::from_pixel_buffer)
     }
 
-    /// Safe zero-copy constructor from a typed macOS [`macos::IOSurfaceRef`] tagged with `color`.
+    /// Safe zero-copy constructor from a typed macOS or iOS [`macos::IOSurfaceRef`] tagged with `color`.
     /// See [`macos::PixelBuffer::from_io_surface`].
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn from_io_surface(
         surface: &macos::IOSurfaceRef,
         color: ColorInfo,
@@ -318,7 +258,7 @@ impl GpuFrame {
     /// `raw` must be a live `IOSurfaceRef` containing complete BGRA, `64RGBAHalf`, `420v`,
     /// `420f`, `x420`, or `xf20` pixels. It must remain immutable through all GPU uses (until
     /// [`Self::on_release`] fires), including through aliases in other processes.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[allow(unsafe_code)]
     pub unsafe fn from_iosurface(
         raw: *mut std::ffi::c_void,
@@ -398,6 +338,51 @@ impl GpuFrame {
             .map(Self::from_shared_texture)
     }
 
+    /// Wraps a browser [`web::WebExternalImage`] (`VideoFrame`, `ImageBitmap`,
+    /// `HTMLCanvasElement`, `OffscreenCanvas`, or `HTMLVideoElement`) on `wasm32`.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_external_image(image: web::WebExternalImage) -> Self {
+        Self::new(GpuFrameHandle::WebExternalImage(image))
+    }
+
+    /// Wraps a WebCodecs `VideoFrame` with automatic `close()` on drop and safe dimension
+    /// validation (`1..=8192`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_video_frame(frame: web_sys::VideoFrame) -> Result<Self, String> {
+        web::WebExternalImage::from_video_frame(frame).map(Self::from_web_external_image)
+    }
+
+    /// Wraps a browser `ImageBitmap` with safe dimension validation (`1..=8192`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_image_bitmap(bitmap: web_sys::ImageBitmap) -> Result<Self, String> {
+        web::WebExternalImage::from_image_bitmap(bitmap).map(Self::from_web_external_image)
+    }
+
+    /// Wraps an on-screen `HTMLCanvasElement` with safe dimension validation (`1..=8192`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_html_canvas(canvas: web_sys::HtmlCanvasElement) -> Result<Self, String> {
+        web::WebExternalImage::from_html_canvas(canvas).map(Self::from_web_external_image)
+    }
+
+    /// Wraps an `OffscreenCanvas` with safe dimension validation (`1..=8192`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_offscreen_canvas(canvas: web_sys::OffscreenCanvas) -> Result<Self, String> {
+        web::WebExternalImage::from_offscreen_canvas(canvas).map(Self::from_web_external_image)
+    }
+
+    /// Wraps a decoded `HTMLVideoElement` with safe dimension validation (`1..=8192`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_html_video(video: web_sys::HtmlVideoElement) -> Result<Self, String> {
+        web::WebExternalImage::from_html_video(video).map(Self::from_web_external_image)
+    }
+
+    /// Classifies a JS `Object` (`VideoFrame`, `ImageBitmap`, `HTMLCanvasElement`,
+    /// `OffscreenCanvas`, or `HTMLVideoElement`) with safe dimension validation (`1..=8192`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_js_object(object: js_sys::Object) -> Result<Self, String> {
+        web::WebExternalImage::from_js_object(object).map(Self::from_web_external_image)
+    }
+
     /// Sets the quarter-turn rotation and/or flip applied while sampling. Validated when pushed;
     /// see [`Orient`].
     pub fn with_orient(mut self, orient: Orient) -> Self {
@@ -467,244 +452,13 @@ impl GpuFrame {
         self.fence.as_ref()
     }
 
-    /// True if a producer acquire fence is attached either via [`Self::with_producer_fence`] or
-    /// directly on the wrapped platform handle.
-    pub fn has_producer_fence(&self) -> bool {
-        if self.fence.is_some() {
-            return true;
-        }
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        )))]
-        match self.handle {}
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        ))]
-        match &self.handle {
-            #[cfg(target_os = "macos")]
-            GpuFrameHandle::PixelBuffer(buffer) => buffer.has_producer_fence(),
-            #[cfg(target_os = "linux")]
-            GpuFrameHandle::Dmabuf(dmabuf) => dmabuf.has_producer_fence(),
-            #[cfg(target_os = "windows")]
-            GpuFrameHandle::SharedTexture(texture) => texture.has_producer_fence(),
-            #[cfg(target_os = "android")]
-            GpuFrameHandle::HardwareBuffer(buffer) => buffer.has_producer_fence(),
-        }
-    }
-
     pub fn on_release(mut self, f: impl FnOnce() + Send + 'static) -> Self {
         release::replace(&mut self.release, f);
         self
     }
-
-    /// Buffer dimensions `[width, height]` in pixels before applying [`Self::orient`]. Returns
-    /// `None` on macOS if the underlying `CVPixelBuffer` fails format or dimension inspection
-    /// (which [`NativeSurface::push_gpu_frame`] will also reject).
-    pub fn size(&self) -> Option<[u32; 2]> {
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        )))]
-        match self.handle {}
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        ))]
-        match &self.handle {
-            #[cfg(target_os = "macos")]
-            GpuFrameHandle::PixelBuffer(buffer) => buffer.info().ok().map(|(size, _, _)| size),
-            #[cfg(target_os = "linux")]
-            GpuFrameHandle::Dmabuf(dmabuf) => Some(dmabuf.size()),
-            #[cfg(target_os = "windows")]
-            GpuFrameHandle::SharedTexture(texture) => Some(texture.size()),
-            #[cfg(target_os = "android")]
-            GpuFrameHandle::HardwareBuffer(buffer) => Some(buffer.size()),
-        }
-    }
-
-    /// Upright dimensions `[width, height]` in pixels after applying [`Self::orient`].
-    pub fn upright_size(&self) -> Option<[u32; 2]> {
-        self.size().map(|size| self.orient.upright(size))
-    }
-
-    /// Borrows the wrapped platform-native handle.
-    pub const fn handle(&self) -> &GpuFrameHandle {
-        &self.handle
-    }
-
-    /// Consumes this frame and returns the wrapped platform-native handle, transferring any
-    /// attached [`Self::with_producer_fence`] and [`Self::on_release`] callback onto the handle so
-    /// the callback does not fire prematurely. Metadata overrides (`orient`, `color`,
-    /// `hdr_peak_nits`) are discarded.
-    pub fn into_handle(self) -> GpuFrameHandle {
-        attach_sync(self.handle, self.fence, self.release)
-    }
-
-    pub(crate) fn into_frame(
-        self,
-        frame_id: u64,
-        orient: Orient,
-    ) -> Result<Frame, crate::frame::FrameError> {
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        )))]
-        {
-            let _ = (frame_id, orient);
-            match self.handle {}
-        }
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        ))]
-        {
-        let GpuFrame { handle, fence, orient: _, color, hdr_peak_nits, release } = self;
-        let handle = attach_sync(handle, fence, release);
-        if !orient.is_valid() {
-            return Err(crate::frame::FrameError::InvalidOrient(orient));
-        }
-        match handle {
-            #[cfg(target_os = "macos")]
-            GpuFrameHandle::PixelBuffer(buffer) => {
-                let (size, format, detected_color) =
-                    buffer.info().map_err(crate::frame::FrameError::HandleInspectionFailed)?;
-                let color = color.unwrap_or(detected_color);
-                let hdr_peak_nits =
-                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || buffer.hdr_peak_nits());
-                Ok(Frame::from_source(frame_id, Source::PixelBuffer(buffer), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
-            }
-            #[cfg(target_os = "linux")]
-            GpuFrameHandle::Dmabuf(mut dmabuf) => {
-                let size = dmabuf.size();
-                if size.contains(&0) || size.iter().any(|v| *v > crate::frame::MAX_FRAME_DIMENSION) {
-                    return Err(crate::frame::FrameError::InvalidCodedSize(size));
-                }
-                if let Some(color) = color {
-                    dmabuf = dmabuf.with_color(color);
-                }
-                let (format, color) = (dmabuf.format(), dmabuf.color());
-                let hdr_peak_nits =
-                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || dmabuf.hdr_peak_nits());
-                Ok(Frame::from_source(frame_id, Source::Dmabuf(dmabuf), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
-            }
-            #[cfg(target_os = "windows")]
-            GpuFrameHandle::SharedTexture(texture) => {
-                let size = texture.size();
-                if size.contains(&0) || size.iter().any(|v| *v > crate::frame::MAX_FRAME_DIMENSION) {
-                    return Err(crate::frame::FrameError::InvalidCodedSize(size));
-                }
-                let format = texture.format();
-                if format.biplanar_bpc().is_some() && (!size[0].is_multiple_of(2) || !size[1].is_multiple_of(2)) {
-                    return Err(crate::frame::FrameError::OddBiplanarDimensions { format, size });
-                }
-                let color = color.unwrap_or_else(|| texture.color());
-                let hdr_peak_nits = resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || {
-                    texture.hdr_peak_nits()
-                });
-                Ok(Frame::from_source(frame_id, Source::Shared(texture), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
-            }
-            #[cfg(target_os = "android")]
-            GpuFrameHandle::HardwareBuffer(mut buffer) => {
-                let size = buffer.size();
-                if size.contains(&0) || size.iter().any(|v| *v > crate::frame::MAX_FRAME_DIMENSION) {
-                    return Err(crate::frame::FrameError::InvalidCodedSize(size));
-                }
-                if let Some(color) = color {
-                    buffer = buffer.with_color(color);
-                }
-                let (format, color) = (buffer.format(), buffer.color());
-                let hdr_peak_nits =
-                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || buffer.hdr_peak_nits());
-                Ok(Frame::from_source(frame_id, Source::HardwareBuffer(buffer), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
-            }
-        }
-        }
-    }
 }
 
-fn attach_sync(
-    handle: GpuFrameHandle,
-    fence: Option<ProducerFence>,
-    release: Option<Arc<release::ReleaseGuard>>,
-) -> GpuFrameHandle {
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "windows",
-        target_os = "android"
-    )))]
-    {
-        drop(fence);
-        drop(release);
-        match handle {}
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "windows",
-        target_os = "android"
-    ))]
-    {
-        let handle = match fence {
-            None => handle,
-            Some(fence) => match handle {
-                #[cfg(target_os = "macos")]
-                GpuFrameHandle::PixelBuffer(b) => {
-                    GpuFrameHandle::PixelBuffer(b.with_producer_fence(fence))
-                }
-                #[cfg(target_os = "linux")]
-                GpuFrameHandle::Dmabuf(d) => GpuFrameHandle::Dmabuf(d.with_producer_fence(fence)),
-                #[cfg(target_os = "windows")]
-                GpuFrameHandle::SharedTexture(t) => {
-                    GpuFrameHandle::SharedTexture(t.with_producer_fence(fence))
-                }
-                #[cfg(target_os = "android")]
-                GpuFrameHandle::HardwareBuffer(b) => {
-                    GpuFrameHandle::HardwareBuffer(b.with_producer_fence(fence))
-                }
-            },
-        };
-        let Some(guard) = release else {
-            return handle;
-        };
-        match handle {
-            #[cfg(target_os = "macos")]
-            GpuFrameHandle::PixelBuffer(buffer) => {
-                GpuFrameHandle::PixelBuffer(buffer.on_release(move || drop(guard)))
-            }
-            #[cfg(target_os = "linux")]
-            GpuFrameHandle::Dmabuf(dmabuf) => {
-                GpuFrameHandle::Dmabuf(dmabuf.on_read(move |_result| drop(guard)))
-            }
-            #[cfg(target_os = "windows")]
-            GpuFrameHandle::SharedTexture(mut texture) => {
-                texture.set_release_guard(guard);
-                GpuFrameHandle::SharedTexture(texture)
-            }
-            #[cfg(target_os = "android")]
-            GpuFrameHandle::HardwareBuffer(buffer) => {
-                buffer.set_release_guard(guard);
-                GpuFrameHandle::HardwareBuffer(buffer)
-            }
-        }
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "android", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "windows", target_os = "android", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
 pub(super) fn resolve_hdr_peak_nits(
     transfer: Transfer,
     override_nits: Option<f32>,
@@ -735,29 +489,5 @@ impl NativeSurface {
     /// imports and releases frames on the active target OS.
     pub const fn gpu_frame_contract() -> GpuFrameContract {
         GpuFrameContract::current()
-    }
-
-    /// Shows a completed frame from an external GPU producer ([`GpuFrame`]), using its configured
-    /// [`GpuFrame::orient`], color metadata, HDR peak luminance, and release callback.
-    ///
-    /// Existing platform-specific methods (`push` / `push_oriented` on macOS, `push_dmabuf` /
-    /// `push_dmabuf_oriented` on Linux, `push_shared` / `push_shared_oriented` on Windows) remain
-    /// available and share the same validation and import paths.
-    pub fn push_gpu_frame(&self, frame: GpuFrame, frame_id: u64) -> Result<(), String> {
-        let orient = frame.orient;
-        self.push_gpu_frame_oriented(frame, frame_id, orient)
-    }
-
-    /// Like [`Self::push_gpu_frame`], overriding the frame's orientation with `orient`.
-    /// Placement uses `orient.upright(size)`; see [`Orient`].
-    pub fn push_gpu_frame_oriented(
-        &self,
-        frame: GpuFrame,
-        frame_id: u64,
-        orient: Orient,
-    ) -> Result<(), String> {
-        let frame = frame.into_frame(frame_id, orient).map_err(String::from)?;
-        self.replace(frame);
-        Ok(())
     }
 }

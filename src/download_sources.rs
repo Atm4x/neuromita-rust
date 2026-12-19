@@ -76,14 +76,14 @@ impl DownloadSources {
         }
     }
 
-    pub fn open(root: &Path) -> Result<Self, crate::settings::SettingsError> {
-        use crate::settings::{SettingsError, storage};
+    pub fn open(root: &Path) -> io::Result<Self> {
+        use crate::portable::file_publication;
 
         let path = root.join(FILE_NAME);
         let error = |message: &dyn std::fmt::Display| {
-            SettingsError::Storage(format!("{}: {message}", path.display()))
+            io::Error::new(io::ErrorKind::InvalidData, format!("{}: {message}", path.display()))
         };
-        let _lock = storage::writer_lock(&path)?;
+        let _lock = file_publication::writer_lock(&path)?;
         let original = match fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -112,7 +112,7 @@ impl DownloadSources {
         if original.is_none() || changed {
             let mut bytes = serde_json::to_vec_pretty(&sources).map_err(|e| error(&e))?;
             bytes.push(b'\n');
-            storage::atomic_replace(&path, &bytes)?;
+            file_publication::atomic_replace(&path, &bytes)?;
         }
         Ok(sources)
     }

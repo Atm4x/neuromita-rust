@@ -95,6 +95,35 @@ impl Default for EventId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GameId {
+    SeaBattle,
+    Chess,
+}
+
+impl GameId {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SeaBattle => "seabattle",
+            Self::Chess => "chess",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "seabattle" => Some(Self::SeaBattle),
+            "chess" => Some(Self::Chess),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for GameId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Stable identifier of one character instance inside a session.
 ///
 /// The same template can back several actors, so mutable state belongs to the
@@ -117,5 +146,35 @@ impl Default for ActorId {
 impl fmt::Display for ActorId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SessionId(pub Uuid);
+
+impl SessionId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for SessionId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BranchId(pub Uuid);
+
+impl BranchId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for BranchId {
+    fn default() -> Self {
+        Self::new()
     }
 }

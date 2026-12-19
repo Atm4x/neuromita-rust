@@ -13,7 +13,7 @@
 edition = "2024"
 name = "rune-paint"
 version = "0.0.1"
-build = "build.rs"
+build = false
 autolib = false
 autobins = false
 autoexamples = false
@@ -23,16 +23,16 @@ description = "Resolved 128-byte device-pixel paint ABI, WGSL-derived shader con
 readme = false
 license = "MIT"
 
+[features]
+test-hooks = []
+
 [lib]
 name = "rune_paint"
 path = "src/lib.rs"
 
 [dependencies.bytemuck]
 version = "1.25"
-features = ["derive"]
-
-[dependencies.half]
-version = "2"
+features = ["min_const_generics"]
 
 [dependencies.rune-core]
 path = '..\rune-core'
@@ -76,3 +76,8 @@ wrong_self_convention = "allow"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(rune_wasm_split)"]

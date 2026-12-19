@@ -1089,7 +1089,7 @@ mod live_http_tests {
         identity::{ActorId, CharacterId},
         interaction::TurnIntent,
         timeline::{
-            ContextAnchor, HistoryView,
+            ContextAnchor,
             domain::{ActorKey, BranchId, EventDraft, EventKind, SessionId, TimelineStore},
             selection::{TimelineSelection, TimelineTurn},
             view::TimelineMessageQueries,
@@ -1130,13 +1130,6 @@ mod live_http_tests {
             memories: Vec::new(),
             memory_islands: Vec::new(),
             reminders: Vec::new(),
-            history: HistoryView {
-                at: ContextAnchor {
-                    branch_id: branch.0,
-                    through,
-                },
-                events: vec![],
-            },
             view,
             current_input: Arc::from(""),
             focus: GenerationFocus {

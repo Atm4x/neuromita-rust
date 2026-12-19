@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 use serde_json::{Map, Value};
 
-use crate::identity::{CharacterId, EventId, RequestId};
+use crate::{identity::{CharacterId, EventId, RequestId}, timeline::EventSet};
 
 use super::{
     TimelineMessagePart, character_view,
@@ -56,9 +56,9 @@ fn projected_text(content: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn record(fact: &TimelineFact, learned_at: u64, observer: Option<CharacterId>) -> Option<ProjectedMessage> {
+fn message_role(fact: &TimelineFact, observer: Option<CharacterId>) -> Option<MessageRole> {
     let draft = &fact.draft;
-    let role = match draft.kind {
+    Some(match draft.kind {
         EventKind::PlayerMessage | EventKind::CharacterObservation => MessageRole::User,
         EventKind::CharacterMessage => {
             if observer.is_none() || draft.actor.as_deref().and_then(CharacterId::parse) == observer
@@ -70,55 +70,96 @@ fn record(fact: &TimelineFact, learned_at: u64, observer: Option<CharacterId>) -
         }
         EventKind::SessionNote | EventKind::ReminderToolResult => MessageRole::System,
         _ => return None,
-    };
-    let mut fields = draft
-        .payload
-        .get("message")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(content) = draft.payload.get("content") {
-        fields.insert("content".into(), content.clone());
-    }
-    let message_id = draft
-        .payload
-        .get("message_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .unwrap_or_default();
-    let message_id = if message_id.is_empty() {
-        draft.id.0.to_string()
-    } else {
-        message_id.to_owned()
-    };
-    let speaker = if draft.kind == EventKind::CharacterObservation {
-        Some("World".to_string())
-    } else {
-        draft.actor.clone()
-    };
-    let content = fields
-        .get("content")
-        .map(projected_text)
-        .unwrap_or_default();
-    Some(ProjectedMessage {
-        event_id: draft.id,
-        request_id: draft
-            .payload
-            .get("request_id")
-            .and_then(Value::as_str)
-            .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            .map(RequestId),
-        kind: draft.kind,
-        message_id,
-        external_message_id: draft.external_message_id.clone(),
-        sequence: fact.sequence,
-        learned_at,
-        occurred_at_unix_ms: draft.occurred_at_unix_ms,
-        role,
-        speaker,
-        content,
-        fields,
     })
+}
+
+trait MessagePayload: Sized {
+    const MATERIALIZED: bool;
+    fn record(fact: &TimelineFact, learned_at: u64, role: MessageRole) -> Self;
+    fn revise(&mut self, changes: &Map<String, Value>);
+}
+
+impl MessagePayload for () {
+    const MATERIALIZED: bool = false;
+    fn record(_: &TimelineFact, _: u64, _: MessageRole) -> Self {}
+    fn revise(&mut self, _: &Map<String, Value>) {}
+}
+
+impl<P: MessagePayload + Clone> MessagePayload for Arc<P> {
+    const MATERIALIZED: bool = P::MATERIALIZED;
+
+    fn record(fact: &TimelineFact, learned_at: u64, role: MessageRole) -> Self {
+        Arc::new(P::record(fact, learned_at, role))
+    }
+
+    fn revise(&mut self, changes: &Map<String, Value>) {
+        Arc::make_mut(self).revise(changes);
+    }
+}
+
+impl MessagePayload for ProjectedMessage {
+    const MATERIALIZED: bool = true;
+
+    fn record(fact: &TimelineFact, learned_at: u64, role: MessageRole) -> Self {
+        let draft = &fact.draft;
+        let mut fields = draft
+            .payload
+            .get("message")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(content) = draft.payload.get("content") {
+            fields.insert("content".into(), content.clone());
+        }
+        let message_id = draft
+            .payload
+            .get("message_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .unwrap_or_default();
+        let message_id = if message_id.is_empty() {
+            draft.id.0.to_string()
+        } else {
+            message_id.to_owned()
+        };
+        let speaker = if draft.kind == EventKind::CharacterObservation {
+            Some("World".to_string())
+        } else {
+            draft.actor.clone()
+        };
+        let content = fields
+            .get("content")
+            .map(projected_text)
+            .unwrap_or_default();
+        ProjectedMessage {
+            event_id: draft.id,
+            request_id: draft
+                .payload
+                .get("request_id")
+                .and_then(Value::as_str)
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .map(RequestId),
+            kind: draft.kind,
+            message_id,
+            external_message_id: draft.external_message_id.clone(),
+            sequence: fact.sequence,
+            learned_at,
+            occurred_at_unix_ms: draft.occurred_at_unix_ms,
+            role,
+            speaker,
+            content,
+            fields,
+        }
+    }
+
+    fn revise(&mut self, changes: &Map<String, Value>) {
+        self.fields.extend(changes.clone());
+        self.content = self
+            .fields
+            .get("content")
+            .map(projected_text)
+            .unwrap_or_default();
+    }
 }
 
 /// A deterministic fold of only the knowledge available to one character.
@@ -126,22 +167,62 @@ fn record(fact: &TimelineFact, learned_at: u64, observer: Option<CharacterId>) -
 #[derive(Debug, Clone)]
 pub struct CharacterMessageProjection {
     character: CharacterId,
-    fold: MessageFold,
+    fold: MessageFold<ProjectedMessage>,
 }
 
-#[derive(Debug, Clone, Default)]
-struct MessageFold {
+#[derive(Debug, Clone)]
+struct MessageFold<P, S = HashSet<EventId>> {
     seen: HashSet<EventId>,
-    known: HashMap<EventId, ProjectedMessage>,
-    visible: HashMap<EventId, ProjectedMessage>,
+    known: HashMap<EventId, P>,
+    visible: S,
     hidden: HashSet<EventId>,
     revisions: HashMap<EventId, Map<String, Value>>,
 }
 
-impl MessageFold {
-    fn observe(&mut self, fact: &TimelineFact, learned_at: u64, observer: Option<CharacterId>) {
+impl<P, S: Default> Default for MessageFold<P, S> {
+    fn default() -> Self {
+        Self {
+            seen: HashSet::new(),
+            known: HashMap::new(),
+            visible: S::default(),
+            hidden: HashSet::new(),
+            revisions: HashMap::new(),
+        }
+    }
+}
+
+trait Visibility: Default {
+    fn clear(&mut self);
+    fn contains(&self, id: &EventId) -> bool;
+    fn insert(&mut self, id: EventId) -> bool;
+    fn remove(&mut self, id: &EventId) -> bool;
+}
+impl Visibility for HashSet<EventId> {
+    fn clear(&mut self) { HashSet::clear(self); }
+    fn contains(&self, id: &EventId) -> bool { HashSet::contains(self,id) }
+    fn insert(&mut self, id: EventId) -> bool { HashSet::insert(self,id) }
+    fn remove(&mut self, id: &EventId) -> bool { HashSet::remove(self,id) }
+}
+impl Visibility for EventSet {
+    fn clear(&mut self) { EventSet::clear(self); }
+    fn contains(&self, id: &EventId) -> bool { EventSet::contains(self,id) }
+    fn insert(&mut self, id: EventId) -> bool { EventSet::insert(self,id) }
+    fn remove(&mut self, id: &EventId) -> bool { EventSet::remove(self,id) }
+}
+
+impl<P: MessagePayload, S: Visibility> MessageFold<P,S> {
+    fn observe(&mut self, fact: &TimelineFact, learned_at: u64, observer: Option<CharacterId>) -> bool {
+        self.observe_changes(fact,learned_at,observer,|_,_,_| {})
+    }
+
+    // Each visible row removal is emitted before its payload changes; insertion
+    // is emitted after reconciliation. Context reset is observer-only and its
+    // identity projection consumes the set itself, not these notifications.
+    fn observe_changes(&mut self, fact: &TimelineFact, learned_at: u64, observer: Option<CharacterId>, mut changed: impl FnMut(EventId, &P, bool)) -> bool {
         let draft = &fact.draft;
-        let direct = observer.is_none_or(|character| draft.observers.contains(&character) && learned_at == fact.sequence);
+        let direct = observer.is_none_or(|character| {
+            draft.observers.contains(&character) && learned_at == fact.sequence
+        });
         if observer.is_some() && direct && draft.kind == EventKind::CharacterContextReset {
             self.seen.clear();
             self.known.clear();
@@ -150,29 +231,26 @@ impl MessageFold {
             self.revisions.clear();
         }
         if !self.seen.insert(draft.id) {
-            return;
+            return false;
         }
-        if let Some(mut entry) = record(fact, learned_at, observer) {
+        if let Some(role) = message_role(fact, observer) {
+            let mut entry = P::record(fact, learned_at, role);
             if let Some(changes) = self.revisions.get(&draft.id) {
-                for (field, value) in changes {
-                    entry.fields.insert(field.clone(), value.clone());
-                }
-                entry.content = entry
-                    .fields
-                    .get("content")
-                    .map(projected_text)
-                    .unwrap_or_default();
+                entry.revise(changes);
             }
-            self.known.insert(draft.id, entry.clone());
-            if !self.hidden.contains(&draft.id) {
-                self.visible.insert(draft.id, entry);
+            self.known.insert(draft.id, entry);
+            if !self.hidden.contains(&draft.id) && self.visible.insert(draft.id) {
+                changed(draft.id, &self.known[&draft.id], true);
             }
+            return true;
         } else if direct && draft.kind == EventKind::MessageHidden {
             if let Some(ids) = draft.payload.get("event_ids").and_then(Value::as_array) {
                 for id in ids {
                     if let Some(id) = id.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) {
                         self.hidden.insert(EventId(id));
-                        self.visible.remove(&EventId(id));
+                        if self.visible.remove(&EventId(id)) {
+                            changed(EventId(id), &self.known[&EventId(id)], false);
+                        }
                     }
                 }
             }
@@ -188,7 +266,9 @@ impl MessageFold {
                 .and_then(|id| uuid::Uuid::parse_str(id).ok())
         {
             let target = EventId(target);
-            if draft.kind == EventKind::MessageRevised
+            let mut revised = false;
+            if P::MATERIALIZED
+                && draft.kind == EventKind::MessageRevised
                 && let Some(changes) = draft.payload.get("message").and_then(Value::as_object)
             {
                 self.revisions
@@ -196,25 +276,25 @@ impl MessageFold {
                     .or_default()
                     .extend(changes.clone());
                 if let Some(original) = self.known.get_mut(&target) {
-                    for (field, value) in changes {
-                        original.fields.insert(field.clone(), value.clone());
-                    }
-                    original.content = original
-                        .fields
-                        .get("content")
-                        .map(projected_text)
-                        .unwrap_or_default();
+                    if self.visible.contains(&target) { changed(target, original, false); }
+                    original.revise(changes);
+                    revised = true;
                 }
             }
             self.hidden.remove(&target);
             if let Some(original) = self.known.get(&target) {
-                self.visible.insert(target, original.clone());
+                if self.visible.insert(target) || revised {
+                    changed(target, original, true);
+                }
             }
         }
+        false
     }
+}
 
+impl MessageFold<ProjectedMessage> {
     fn ordered(&self) -> Vec<&ProjectedMessage> {
-        let mut messages: Vec<_> = self.visible.values().collect();
+        let mut messages: Vec<_> = self.visible.iter().map(|id| &self.known[id]).collect();
         messages.sort_by_key(|item| (item.learned_at, item.sequence));
         messages
     }
@@ -222,32 +302,117 @@ impl MessageFold {
     fn messages(&self) -> Vec<ProjectedMessage> {
         self.ordered().into_iter().cloned().collect()
     }
+
+    fn into_messages(self) -> Vec<ProjectedMessage> {
+        let Self { known, visible, .. } = self;
+        let mut messages: Vec<_> = known
+            .into_iter()
+            .filter_map(|(id, message)| visible.contains(&id).then_some(message))
+            .collect();
+        messages.sort_by_key(|item| (item.learned_at, item.sequence));
+        messages
+    }
 }
 
 impl CharacterMessageProjection {
     pub fn new(character: CharacterId) -> Self {
-        Self { character, fold: MessageFold::default() }
+        Self {
+            character,
+            fold: MessageFold::default(),
+        }
     }
 
     pub fn observe(&mut self, item: &KnownEvent) {
-        self.fold.observe(&item.fact, item.learned_at, Some(self.character));
+        self.fold
+            .observe(&item.fact, item.learned_at, Some(self.character));
     }
 
-    pub fn observer(&self) -> CharacterId { self.character }
+    pub fn observer(&self) -> CharacterId {
+        self.character
+    }
 
-    pub fn count(&self) -> usize { self.fold.visible.len() }
+    pub fn count(&self) -> usize {
+        self.fold.visible.len()
+    }
 
     pub fn contains(&self, message_id: &str) -> bool {
-        self.fold.visible.values().any(|message| message.message_id == message_id)
+        self.fold
+            .visible
+            .iter()
+            .any(|id| self.fold.known[id].message_id == message_id)
     }
 
-    pub fn messages(&self) -> Vec<ProjectedMessage> { self.fold.messages() }
+    pub fn message_by_event(&self, id: EventId) -> Option<&ProjectedMessage> {
+        self.fold.visible.contains(&id).then(|| &self.fold.known[&id])
+    }
+
+    pub fn messages(&self) -> Vec<ProjectedMessage> {
+        self.fold.messages()
+    }
 
     pub fn page(&self, limit: usize, offset: usize) -> Vec<ProjectedMessage> {
         let entries = self.fold.ordered();
         let end = entries.len().saturating_sub(offset);
         let start = end.saturating_sub(limit);
-        entries[start..end].iter().map(|item| (*item).clone()).collect()
+        entries[start..end]
+            .iter()
+            .map(|item| (*item).clone())
+            .collect()
+    }
+}
+
+/// Incremental identity-only view of the same observer message fold. Callers
+/// must admit knowledge in exactly the canonical learned order.
+#[derive(Default)]
+pub(crate) struct MessageIdentityProjection {
+    fold: MessageFold<(),EventSet>,
+}
+
+impl MessageIdentityProjection {
+    pub(crate) fn observe(&mut self, character: CharacterId, item: &KnownEvent) {
+        self.fold.observe(&item.fact, item.learned_at, Some(character));
+    }
+
+    pub(crate) fn visible(&self) -> &EventSet {
+        &self.fold.visible
+    }
+}
+
+/// Identity-only view of the same observer message fold. No body or field copies.
+pub(crate) fn character_visible_message_ids(
+    character: CharacterId,
+    known: &[KnownEvent],
+) -> EventSet {
+    let mut projection = MessageIdentityProjection::default();
+    for item in known {
+        projection.observe(character, item);
+    }
+    projection.fold.visible
+}
+
+/// The incremental launcher uses the same visibility/revision fold. Published
+/// rows share immutable payloads; a revision copy-on-writes only its target.
+#[derive(Default)]
+pub(crate) struct LauncherMessageProjection {
+    fold: MessageFold<Arc<ProjectedMessage>>,
+    chronological: crate::timeline::MessageHistory,
+}
+
+impl LauncherMessageProjection {
+    pub(crate) fn observe(&mut self, fact: &TimelineFact, changed: impl FnMut(EventId, &Arc<ProjectedMessage>, bool)) {
+        let mut changed=changed;
+        let chronological=&mut self.chronological;
+        self.fold.observe_changes(fact,fact.sequence,None,|event,message,added| {
+            if added { chronological.insert_visible(Arc::clone(message)); }
+            else { chronological.remove_visible(message); }
+            changed(event,message,added);
+        });
+    }
+
+    pub(crate) fn is_visible(&self, event: &EventId) -> bool { self.fold.visible.contains(event) }
+
+    pub(crate) fn messages(&self) -> crate::timeline::MessageHistory {
+        self.chronological.clone()
     }
 }
 
@@ -256,8 +421,10 @@ impl CharacterMessageProjection {
 /// affect character context only, not the user's record of the conversation.
 pub(crate) fn launcher_messages(facts: &[TimelineFact]) -> Vec<ProjectedMessage> {
     let mut fold = MessageFold::default();
-    for fact in facts { fold.observe(fact, fact.sequence, None); }
-    fold.messages()
+    for fact in facts {
+        fold.observe(fact, fact.sequence, None);
+    }
+    fold.into_messages()
 }
 
 pub fn character_messages(facts: &[TimelineFact], character: CharacterId) -> Vec<ProjectedMessage> {
@@ -265,7 +432,7 @@ pub fn character_messages(facts: &[TimelineFact], character: CharacterId) -> Vec
     for item in character_view(facts, character) {
         projection.observe(&item);
     }
-    projection.messages()
+    projection.fold.into_messages()
 }
 
 #[cfg(test)]

@@ -1,14 +1,17 @@
 //! Linux's primary selection on the OS: native `zwp_primary_selection_v1` on Wayland when the
 //! compositor advertises it (GNOME/Mutter, Flatpak, KDE, Sway, Hyprland), falling back to a
-//! dedicated worker (`rune-primary`) over arboard (wl-clipboard-rs without the `x11` feature,
-//! `clipboard::wayland`) on X11 or Wayland compositors without
+//! dedicated worker (`rune-primary`) over Wayland data-control (`clipboard::wayland`) or
+//! `arboard` on X11 when the compositor lacks
 //! `zwp_primary_selection_device_manager_v1` (data-control). Kept separate from the clipboard
 //! worker so primary reads never wait behind clipboard reads and secret holds never see it.
 //! What goes on it and where middle-click pastes live in `runtime/input/primary_selection.rs`.
+use std::sync::OnceLock;
+
+use rune_transfer::clipboard::retire::{ControlMsg, RetireContext, RetireOutcome, RetireSlot};
+
 use super::*;
 use crate::platform::wayland::primary_selection::wire::{ClaimDispatch, ReadDispatch};
 
-use std::sync::Mutex;
 type Board = rune_transfer::clipboard::native::PrimaryBoard;
 fn open() -> Option<Board> { Board::open() }
 fn write(board: &mut Board, text: String) { board.write(text); }
@@ -22,100 +25,72 @@ enum Request {
     Shutdown,
 }
 
-struct PrimaryWorker {
-    id: u64,
-    sender: mpsc::Sender<Request>,
-    handle: std::thread::JoinHandle<()>,
-    completed: mpsc::Receiver<()>,
+fn classify_request(req: &Request) -> ControlMsg {
+    match req {
+        Request::Wake => ControlMsg::Wake,
+        Request::Shutdown => ControlMsg::Shutdown,
+        Request::Write(_) | Request::Read { .. } => ControlMsg::Work,
+    }
 }
 
-struct PrimarySlot {
-    worker: Option<PrimaryWorker>,
-    next_id: u64,
+fn worker() -> &'static RetireSlot<Request> {
+    static WORKER: OnceLock<RetireSlot<Request>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        RetireSlot::new(
+            "rune-primary",
+            cfg!(test).then_some(
+                "unit test reached the OS primary selection; install a test clipboard (`rt.use_clipboard` or `Client::use_memory`)",
+            ),
+            run,
+        )
+    })
 }
-
-static WORKER: Mutex<PrimarySlot> = Mutex::new(PrimarySlot { worker: None, next_id: 1 });
 
 fn send(request: Request) {
-    if cfg!(test) {
-        panic!("unit test reached the OS primary selection; install a test clipboard (`rt.use_clipboard` or `Client::use_memory`)");
-    }
-    let mut slot = lock(&WORKER);
-    if slot.worker.is_none() {
-        let id = slot.next_id;
-        slot.next_id = slot.next_id.wrapping_add(1).max(1);
-        let (sender, requests) = mpsc::channel();
-        let (done, completed) = mpsc::channel();
-        if let Ok(handle) = std::thread::Builder::new().name("rune-primary".into()).spawn(move || {
-            run(id, requests);
-            done.send(()).ok();
-        }) {
-            slot.worker = Some(PrimaryWorker { id, sender, handle, completed });
+    if let Err(Request::Read { target, reply, wake }) = worker().send(request) {
+        let answer = Purpose::Paste(Some(target), Forms::Text).reply(None);
+        if let Some(answer) = answer && reply.send(answer).is_ok() {
+            wake();
         }
-    }
-    if let Some(worker) = &slot.worker {
-        worker.sender.send(request).ok();
     }
 }
 
 pub(super) fn wake() {
-    let slot = lock(&WORKER);
-    if let Some(worker) = &slot.worker {
-        worker.sender.send(Request::Wake).ok();
-    }
+    worker().send_if_running(Request::Wake);
 }
 
 pub(super) fn shutdown() {
-    let worker = lock(&WORKER).worker.take();
-    if let Some(worker) = worker {
-        worker.sender.send(Request::Shutdown).ok();
-        if worker.completed.recv_timeout(Duration::from_millis(250)).is_ok() {
-            worker.handle.join().ok();
-        }
-    }
+    worker().shutdown(Request::Shutdown);
 }
 
-fn try_retire(id: u64, requests: &mpsc::Receiver<Request>, idle_since: Instant) -> Option<Option<Request>> {
-    let mut slot = lock(&WORKER);
-    loop {
-        match requests.try_recv() {
-            Ok(Request::Wake) => continue,
-            Ok(Request::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return Some(None),
-            Ok(req) => return Some(Some(req)),
-            Err(mpsc::TryRecvError::Empty) => break,
-        }
-    }
-    if slot.worker.as_ref().is_none_or(|w| w.id != id) {
-        return Some(None);
-    }
-    let due = rune_transfer::clipboard::keep_alive().and_then(|d| idle_since.checked_add(d))?;
-    if crate::time::now() < due {
-        return None;
-    }
-    let retired = slot.worker.take();
-    drop(slot);
-    drop(retired);
-    Some(None)
-}
-
-fn run(id: u64, requests: mpsc::Receiver<Request>) {
+fn run(requests: mpsc::Receiver<Request>, ctx: RetireContext<Request>) {
     let mut board: Option<Board> = None;
-    #[cfg_attr(wayland_only, allow(unused_mut))]
-    let mut owns_primary = false;
-    let mut idle_since = crate::time::now();
+    let mut was_owning = false;
+    let mut idle_since: Instant = crate::time::now();
     let mut pending: Option<Request> = None;
     loop {
+        let owns_primary = board.as_ref().is_some_and(Board::holds_selection);
+        if was_owning && !owns_primary {
+            idle_since = crate::time::now();
+        }
+        was_owning = owns_primary;
         let request = if let Some(req) = pending.take() {
             req
         } else {
+            let keep_alive = rune_transfer::clipboard::keep_alive();
             let retire_at = (!owns_primary)
-                .then(|| rune_transfer::clipboard::keep_alive().and_then(|d| idle_since.checked_add(d)))
+                .then(|| keep_alive.and_then(|d| idle_since.checked_add(d)))
                 .flatten();
             if let Some(at) = retire_at && crate::time::now() >= at {
-                match try_retire(id, &requests, idle_since) {
-                    Some(None) => break,
-                    Some(Some(req)) => { pending = Some(req); continue; }
-                    None => continue,
+                match ctx.try_retire(
+                    &requests,
+                    idle_since,
+                    |_| rune_transfer::clipboard::keep_alive(),
+                    classify_request,
+                ) {
+                    RetireOutcome::Exit => break,
+                    RetireOutcome::Request(req) => { pending = Some(req); continue; }
+                    RetireOutcome::Stay => continue,
                 }
             }
             let received = match retire_at {
@@ -130,18 +105,19 @@ fn run(id: u64, requests: mpsc::Receiver<Request>) {
         };
         if matches!(request, Request::Shutdown) { break; }
         if matches!(request, Request::Wake) { continue; }
-        if board.is_none() { board = open(); }
+        if board.as_ref().is_none_or(|b| !b.is_alive()) {
+            board = open();
+            if let Some(cb) = board.as_mut() {
+                let wake_tx = ctx.wake_sender();
+                cb.set_ownership_wake(std::sync::Arc::new(move || { wake_tx.send(Request::Wake).ok(); }));
+            }
+        }
         let Some(cb) = board.as_mut() else {
             idle_since = crate::time::now();
             continue;
         };
         match request {
-            Request::Write(text) => {
-                write(cb, text);
-                // On X11, `arboard::Clipboard` owns the selection while alive; keep it.
-                #[cfg(not(wayland_only))]
-                { owns_primary = true; }
-            }
+            Request::Write(text) => write(cb, text),
             Request::Read { target, reply, wake } => {
                 let text = read(cb);
                 let answer = Purpose::Paste(Some(target), Forms::Text).reply(text.map(|t| ClipboardContent::from(Zeroizing::new(t))));
@@ -168,7 +144,7 @@ impl Client {
                 // arboard takes the text up front: the host builds it on its next turn.
                 ClaimDispatch::Fallback => {
                     primary.wanted = true;
-                    (self.wake)();
+                    self.fire_wake();
                 }
             }
         }
@@ -180,8 +156,8 @@ impl Client {
             }
         }
         if let Some(target) = primary.paste.take() {
-            let reply_tx = self.sender.clone();
-            let wake_reply = self.wake.clone();
+            let reply_tx = self.inner().sender.clone();
+            let wake_reply = self.wake_clone();
             let deliver = Box::new(move |target: String, text: String, wake_needed: bool| {
                 if text.is_empty() { return; }
                 let answer = Purpose::Paste(Some(target), Forms::Text)
@@ -190,10 +166,10 @@ impl Client {
                     wake_reply();
                 }
             });
-            match crate::platform::wayland::primary_selection::wire::try_read(target, self.wake.clone(), deliver) {
+            match crate::platform::wayland::primary_selection::wire::try_read(target, self.wake_clone(), deliver) {
                 ReadDispatch::Handled => {}
                 ReadDispatch::Fallback(target) => {
-                    send(Request::Read { target, reply: self.sender.clone(), wake: self.wake.clone() });
+                    send(Request::Read { target, reply: self.inner().sender.clone(), wake: self.wake_clone() });
                 }
             }
         }

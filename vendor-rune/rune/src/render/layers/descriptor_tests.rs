@@ -465,16 +465,26 @@ mod gpu_tests {
         assert!(renderer.layers.descriptor_writes() >= w_after_cancel + 2, "canceled unflushed frame must not suppress next frame's upload");
         assert_eq!(px_green, expected_a_green);
 
-        // Sub-case B: Dropped unsubmitted encoder (`Staging::lost()` increments).
+        // Sub-case B: Dropped unsubmitted encoder (`Staging::lost()` increments on staged uploads;
+        // unified-memory direct writes advance `Staging::stats().direct` instead).
+        let stats_before = renderer.uploads.staging(&gpu.device, &gpu.queue).stats();
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene_b, size);
         let mut enc_dropped = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc_dropped, &target.view, [0.0; 4]);
+        let stats_after = renderer.uploads.staging(&gpu.device, &gpu.queue).stats();
         let lost_before = renderer.uploads.staging(&gpu.device, &gpu.queue).lost();
         drop(enc_dropped);
-        assert!(
-            renderer.uploads.staging(&gpu.device, &gpu.queue).lost() > lost_before,
-            "dropped unsubmitted encoder must increment staging.lost()"
-        );
+        if stats_after.flushes > stats_before.flushes {
+            assert!(
+                renderer.uploads.staging(&gpu.device, &gpu.queue).lost() > lost_before,
+                "dropped unsubmitted encoder must increment staging.lost()"
+            );
+        } else {
+            assert!(
+                stats_after.direct > stats_before.direct,
+                "direct upload path must advance staging.stats().direct"
+            );
+        }
         let w_after_drop = renderer.layers.descriptor_writes();
         let px_b = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &scene_b, size);
         assert!(renderer.layers.descriptor_writes() >= w_after_drop + 2, "dropped encoder must force descriptor resend");
@@ -509,11 +519,21 @@ mod gpu_tests {
         );
         assert_eq!(px_live, expected_a_red, "Frame 2 must render exact red pixels, never uninitialized black");
 
-        // Dropping `enc_held` later increments `staging.lost()` and Frame 3 recovers cleanly.
+        // Dropping `enc_held` increments `staging.lost()` on staged backends so Frame 3 re-uploads
+        // descriptors; on UMA direct-write (`lost` unchanged), confirmed descriptors stay valid.
+        let lost_before_c = fresh.uploads.staging(&gpu.device, &gpu.queue).lost();
         drop(enc_held);
         let w_post_held = fresh.layers.descriptor_writes();
         let px_post = render_and_poll(&gpu, &mut fresh, &mut fresh_atlas, &target, &scene_a_red, size);
-        assert!(fresh.layers.descriptor_writes() >= w_post_held + 2, "late drop of held encoder must invalidate");
+        if fresh.uploads.staging(&gpu.device, &gpu.queue).lost() > lost_before_c {
+            assert!(fresh.layers.descriptor_writes() >= w_post_held + 2, "late drop of held encoder must invalidate");
+        } else {
+            assert_eq!(
+                fresh.layers.descriptor_writes(),
+                w_post_held,
+                "UMA direct-write keeps confirmed descriptors when dropping an unsubmitted encoder"
+            );
+        }
         assert_eq!(px_post, expected_a_red);
 
         // Sub-case D: Late submission of a held conflicting encoder B AFTER A completes on the same
@@ -565,7 +585,7 @@ mod gpu_tests {
         assert_eq!(px_a2, expected_late_a);
 
         gpu.queue.submit([enc_b.finish()]);
-        rune_staging::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely())
+        rune_staging::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely())
             .expect("poll GPU after late submit");
         assert_eq!(late.uploads.staging(&gpu.device, &gpu.queue).lost(), 0, "submitted late encoder must not bump lost()");
 
@@ -596,7 +616,7 @@ mod gpu_tests {
         let px_ta1 = render_and_poll(&gpu, &mut trim_late, &mut trim_atlas, &target, &scene_late_a, size);
         assert_eq!(px_ta1, expected_late_a);
         gpu.queue.submit([enc_trim_b.finish()]);
-        rune_staging::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely())
+        rune_staging::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely())
             .expect("poll GPU after trim+late B submit");
         assert_eq!(trim_late.uploads.staging(&gpu.device, &gpu.queue).lost(), 0);
 

@@ -14,23 +14,25 @@ use super::FileDialogError;
     feature = "native-file-dialog",
     not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
 ))]
-use super::{native, native_files, native_save};
+use super::{native, native_files, native_folders, native_save};
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-use super::portal_show_outcome;
+use super::{portal_show_outcome, portal_show_standalone_outcome};
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-use super::macos_show_outcome;
+use super::{macos_show_outcome, macos_show_standalone_outcome};
 #[cfg(all(feature = "native-file-dialog", target_os = "windows"))]
 use super::windows_show_outcome;
 
 /// One window's native file dialog: shows what its runtime asks for, and queues the answer
 /// after `wake` brings the host back to poll it. The dialog's future owns copies of the
 /// options and the window's handle, never the app's state or the runtime.
+#[derive(Default)]
 pub(crate) struct Presenter {
     #[allow(clippy::type_complexity)]
     showing: Option<(u64, Pin<Box<dyn Future<Output = DialogOutcome>>>)>,
     #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-    sheet_parent: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
-    wake: std::task::Waker,
+    sheet_parent: Option<rune_objc::Retained<rune_objc::app_kit::NSWindow>>,
+    wake: Option<Waker>,
+    task_wake: Option<std::task::Waker>,
     /// When `true` (active `--inspect-socket` on a real window), native OS file dialogs are
     /// suppressed so requests stay pending in `RuntimeCore` for `tree` (`fileDialog`) and
     /// synthetic `file-dialog` / `file-dialog-cancel` input events, matching headless runs.
@@ -44,21 +46,44 @@ impl std::task::Wake for Wake {
 }
 
 impl Presenter {
+    /// Registers the desktop file-dialog hook table and `shell_presenters` factory.
+    #[inline]
+    pub(crate) fn register_host() {
+        register_file_dialog();
+    }
+
     pub(crate) fn new(wake: Waker) -> Self {
         Self {
             showing: None,
             #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
             sheet_parent: None,
-            wake: Arc::new(Wake(wake)).into(),
+            wake: Some(wake),
+            task_wake: None,
             virtual_dialogs: false,
         }
+    }
+
+    pub(crate) fn connect(&mut self, wake: Waker) {
+        self.wake = Some(wake);
+        self.task_wake = None;
+    }
+
+    fn task_waker(&mut self) -> &std::task::Waker {
+        let wake = &self.wake;
+        self.task_wake.get_or_insert_with(|| {
+            let w = wake.clone().unwrap_or_else(|| Arc::new(|| {}));
+            Arc::new(Wake(w)).into()
+        })
     }
 
     /// Whether real-window native file dialogs should stay virtual so requests remain pending in
     /// `RuntimeCore` for `tree.fileDialog` and synthetic `--inspect-socket` input events.
     /// Gated by `dev_tooling_enabled()` just like `--inspect-socket`.
     pub(crate) const fn virtual_dialogs_for(dev_tooling: bool, inspect_socket_active: bool) -> bool {
-        dev_tooling && inspect_socket_active
+        crate::overlay::runtime_hooks::shell_presenters::virtual_file_dialogs_for(
+            dev_tooling,
+            inspect_socket_active,
+        )
     }
 
     pub(crate) fn with_virtual_dialogs(mut self, enabled: bool) -> Self {
@@ -66,15 +91,38 @@ impl Presenter {
         self
     }
 
+    pub(crate) fn set_virtual_dialogs(&mut self, enabled: bool) {
+        self.virtual_dialogs = enabled;
+    }
+
     #[inline]
     pub(crate) const fn virtual_dialogs(&self) -> bool {
         self.virtual_dialogs
     }
 
+    /// True while a native dialog future is in flight on this presenter, or while a virtual
+    /// (`--inspect-socket`) dialog is pending on `rt`.
+    #[inline]
+    pub(crate) fn is_active(&self, rt: &crate::runtime::RuntimeCore) -> bool {
+        self.showing.is_some() || (self.virtual_dialogs && rt.file_dialog().is_some())
+    }
+
     /// Queues the answer of a dialog that closed. True when one did.
+    #[inline]
     pub(crate) fn answer_core(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        let Some(h) = file_dialog_hooks() else {
+            return false;
+        };
+        (h.answer)(self, rt)
+    }
+
+    fn answer_core_impl(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        if self.showing.is_none() {
+            return false;
+        }
+        let waker = self.task_waker().clone();
         let Some((id, future)) = &mut self.showing else { return false };
-        let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&self.wake)) else {
+        let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&waker)) else {
             return false;
         };
         let id = *id;
@@ -90,7 +138,20 @@ impl Presenter {
     /// Shows the runtime's dialog over `window`, starting it before this returns, so nothing
     /// blocks the event loop. A dialog asked for while the window is hidden waits for it to
     /// show. True when an answer was queued.
+    #[inline]
     pub(crate) fn open_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        window: Option<&winit::window::Window>,
+    ) -> bool {
+        let Some(h) = file_dialog_hooks() else {
+            return false;
+        };
+        (h.open)(self, rt, window)
+    }
+
+    #[cfg_attr(all(feature = "native-file-dialog", target_os = "macos"), allow(unsafe_code))]
+    fn open_core_impl(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
         window: Option<&winit::window::Window>,
@@ -106,13 +167,34 @@ impl Presenter {
             {
                 sheet_parent = crate::platform::macos::ns_window(window);
             }
-            show_over(kind, multiple, options, window)
+            show_over_impl(kind, multiple, options, window)
         });
         #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
         if self.showing.is_some() {
             self.sheet_parent = sheet_parent;
         }
         answered
+    }
+
+    /// Shows the runtime's dialog standalone (unparented) so floating desktop overlays can
+    /// present native file pickers without attaching to or revealing the app's main window.
+    /// True when an answer was queued immediately.
+    #[inline]
+    pub(crate) fn open_standalone_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+    ) -> bool {
+        let Some(h) = file_dialog_hooks() else {
+            return false;
+        };
+        (h.open_standalone)(self, rt)
+    }
+
+    fn open_standalone_core_impl(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+    ) -> bool {
+        self.open_core_with(rt, show_standalone_impl)
     }
 
     pub(crate) fn open_core_with<F>(
@@ -123,6 +205,7 @@ impl Presenter {
     where
         F: FnOnce(FileDialogKind, bool, FileDialogOptions) -> Pin<Box<dyn Future<Output = DialogOutcome>>>,
     {
+        register_file_dialog();
         if self.virtual_dialogs || self.showing.is_some() {
             return false;
         }
@@ -132,34 +215,70 @@ impl Presenter {
         }
         let Some((id, kind, multiple, options)) = rt.take_file_dialog() else { return false };
         self.showing = Some((id, show(kind, multiple, options)));
-        self.answer_core(rt)
+        self.answer_core_impl(rt)
     }
 
     /// The window is going away (hidden, closed or quitting): any attached sheet is ended and
     /// the open or waiting dialog is answered `Ok(None)` while its state is alive.
+    #[inline]
     pub(crate) fn cancel_core(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
         app: &mut dyn crate::runtime::AppDriver,
     ) {
-        self.stop();
+        let Some(h) = file_dialog_hooks() else {
+            return;
+        };
+        (h.cancel)(self, rt, app);
+    }
+
+    fn cancel_core_impl(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        app: &mut dyn crate::runtime::AppDriver,
+    ) {
+        self.stop_impl();
         rt.cancel_file_dialogs(app);
     }
 
     /// Dismisses any in-flight native file dialog future (and macOS sheet) after the runtime's
     /// pending dialog has already been resolved synthetically (for example via `--inspect-socket`).
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(crate) fn dismiss(&mut self) {
         self.stop();
     }
 
     fn stop(&mut self) {
+        #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
+        let has_active = self.showing.is_some() || self.sheet_parent.is_some();
+        #[cfg(not(all(feature = "native-file-dialog", target_os = "macos")))]
+        let has_active = self.showing.is_some();
+        if !has_active {
+            return;
+        }
+        if let Some(h) = file_dialog_hooks() {
+            (h.stop)(self);
+        }
+    }
+
+    #[cfg_attr(all(feature = "native-file-dialog", target_os = "macos"), allow(unsafe_code))]
+    fn stop_impl(&mut self) {
         self.showing = None;
         #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-        if let Some(window) = self.sheet_parent.take()
-            && let Some(sheet) = window.attachedSheet()
-        {
-            window.endSheet(&sheet);
+        if let Some(window) = self.sheet_parent.take() {
+            // SAFETY: `window` is a live `NSWindow` on the main thread; `attachedSheet` returns
+            // nil or a live sheet window, which is retained before calling `endSheet:`.
+            let sheet = unsafe {
+                let raw: *mut rune_objc::app_kit::NSWindow =
+                    rune_objc::msg_send![window.as_objc_ptr(), attachedSheet];
+                rune_objc::Retained::retain_raw(raw)
+            };
+            if let Some(sheet) = sheet {
+                // SAFETY: `sheet` is currently attached to `window` on the main thread.
+                unsafe {
+                    let (): () = rune_objc::msg_send![window.as_objc_ptr(), endSheet: sheet.as_ptr()];
+                }
+            }
         }
     }
 }
@@ -168,7 +287,165 @@ impl Drop for Presenter {
     fn drop(&mut self) { self.stop(); }
 }
 
-fn show_over(
+impl crate::overlay::runtime_hooks::shell_presenters::FileDialogPresenter for Presenter {
+    #[inline]
+    fn connect(&mut self, wake: Waker) {
+        Self::connect(self, wake);
+    }
+
+    #[inline]
+    fn set_virtual_dialogs(&mut self, enabled: bool) {
+        Self::set_virtual_dialogs(self, enabled);
+    }
+
+    #[inline]
+    fn is_active(&self, rt: &crate::runtime::RuntimeCore) -> bool {
+        Self::is_active(self, rt)
+    }
+
+    #[inline]
+    fn answer_core(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        Self::answer_core(self, rt)
+    }
+
+    #[inline]
+    fn open_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        window: Option<&winit::window::Window>,
+    ) -> bool {
+        Self::open_core(self, rt, window)
+    }
+
+    #[inline]
+    fn open_standalone_core(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        Self::open_standalone_core(self, rt)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn open_core_with_boxed<'a>(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        show: crate::overlay::runtime_hooks::shell_presenters::FileDialogShowFn<'a>,
+    ) -> bool {
+        Self::open_core_with(self, rt, show)
+    }
+
+    #[inline]
+    fn cancel_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        app: &mut dyn crate::runtime::AppDriver,
+    ) {
+        Self::cancel_core(self, rt, app);
+    }
+
+    #[cfg(any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test
+    ))]
+    #[inline]
+    fn dismiss(&mut self) {
+        Self::dismiss(self);
+    }
+}
+
+#[allow(clippy::type_complexity)]
+struct FileDialogHooks {
+    answer: fn(&mut Presenter, &mut crate::runtime::RuntimeCore) -> bool,
+    open: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, Option<&winit::window::Window>) -> bool,
+    open_standalone: fn(&mut Presenter, &mut crate::runtime::RuntimeCore) -> bool,
+    cancel: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver),
+    stop: fn(&mut Presenter),
+}
+
+static FILE_DIALOG_HOOK: crate::runtime::hooks::HookSlot<FileDialogHooks> =
+    crate::runtime::hooks::HookSlot::new();
+
+#[inline]
+fn register_file_dialog() {
+    if FILE_DIALOG_HOOK.get().is_some() {
+        return;
+    }
+    register_file_dialog_cold();
+}
+
+fn new_presenter_impl(
+    wake: Waker,
+    virtual_dialogs: bool,
+) -> Box<dyn crate::overlay::runtime_hooks::shell_presenters::FileDialogPresenter> {
+    Box::new(Presenter::new(wake).with_virtual_dialogs(virtual_dialogs))
+}
+
+#[cold]
+#[inline(never)]
+fn register_file_dialog_cold() {
+    crate::overlay::runtime_hooks::shell_presenters::register_file_dialog_host(new_presenter_impl);
+    FILE_DIALOG_HOOK.register(FileDialogHooks {
+        answer: Presenter::answer_core_impl,
+        open: Presenter::open_core_impl,
+        open_standalone: Presenter::open_standalone_core_impl,
+        cancel: Presenter::cancel_core_impl,
+        stop: Presenter::stop_impl,
+    });
+}
+
+#[inline(always)]
+fn file_dialog_hooks() -> Option<&'static FileDialogHooks> {
+    if let Some(h) = FILE_DIALOG_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::file_dialog_used() {
+        register_file_dialog_cold();
+        return FILE_DIALOG_HOOK.get();
+    }
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn file_dialog_hook_registered() -> bool {
+    FILE_DIALOG_HOOK.get().is_some() || crate::el::used::file_dialog_used()
+}
+
+/// Focused X11 window id kept lightweight outside `portal.rs` (zero D-Bus/portal code rooted) so
+/// direct `FileDialogs::native()` calls and background-window dialogs observe the true focused
+/// parent window even before `FILE_DIALOG_HOOK` registers.
+#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+static FOCUSED_X11_PARENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+pub(super) fn focused_x11_parent() -> u32 {
+    FOCUSED_X11_PARENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+pub(crate) fn window_focus(window: &winit::window::Window, focused: bool) {
+    use std::sync::atomic::Ordering;
+    use winit::platform::x11::WindowExtX11;
+
+    crate::platform::wayland::foreign::wire::window_focus(window, focused);
+    let id = window.x11_window_id().unwrap_or(0);
+    if id == 0 {
+        return;
+    }
+    if focused {
+        FOCUSED_X11_PARENT.store(id, Ordering::Relaxed);
+    } else {
+        FOCUSED_X11_PARENT
+            .compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .ok();
+    }
+}
+
+#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+pub(crate) fn window_hidden(window: &winit::window::Window) {
+    crate::platform::wayland::foreign::wire::window_hidden(window);
+}
+
+fn show_over_impl(
     kind: FileDialogKind,
     multiple: bool,
     options: FileDialogOptions,
@@ -197,6 +474,8 @@ fn show_over(
         let _ = window;
         if multiple && kind == FileDialogKind::Open {
             Box::pin(async move { native_files(options).await.map(DialogAnswer::Many) })
+        } else if multiple && kind == FileDialogKind::Folder {
+            Box::pin(async move { native_folders(options).await.map(DialogAnswer::Many) })
         } else if kind == FileDialogKind::Save {
             Box::pin(async move { native_save(options).await.map(DialogAnswer::Saved) })
         } else {
@@ -212,327 +491,41 @@ fn show_over(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    use crate::file_dialog::{FileDialogError, FileDialogKind, FileDialogOptions, PhotoPickerError, PhotoPickerOptions};
-    use crate::tooling::inspect_socket::protocol::{Method, ParseOutcome, parse_line};
-    use crate::tooling::{InspectDismiss, dispatch_inspect_events, tree_json_core};
-    use crate::{Cx, El, Env, Runtime};
-
-    use super::{DialogAnswer, DialogOutcome, Presenter};
-
-    fn noop_presenter(virtual_dialogs: bool) -> Presenter {
-        Presenter::new(Arc::new(|| {})).with_virtual_dialogs(virtual_dialogs)
-    }
-
-    fn dispatch_inspect_raw<S: 'static>(
-        rt: &mut Runtime<S>,
-        presenter: &mut Presenter,
-        raw: &str,
-    ) -> (Result<usize, String>, Vec<InspectDismiss>) {
-        let ParseOutcome::Request(req) = parse_line(raw) else {
-            panic!("expected valid input request for {raw}");
-        };
-        let Method::Input { events, .. } = req.method else {
-            panic!("expected Method::Input for {raw}");
-        };
-        let (mut last_down, mut drag_target, mut dismissed) = ((0.0, 0.0), None, Vec::new());
-        let (core, mut app) = rt.split_mut();
-        let res = dispatch_inspect_events(
-            core,
-            &mut app,
-            &events,
-            "main",
-            &mut last_down,
-            &mut drag_target,
-            |_| Err(crate::MenuError::NotRunning),
-            |d| {
-                if d == InspectDismiss::FileDialog {
-                    presenter.dismiss();
-                }
-                dismissed.push(d);
-            },
-        );
-        (res, dismissed)
-    }
-
-    #[test]
-    fn virtual_dialogs_for_gates_on_dev_tooling_and_inspect_socket() {
-        assert!(!Presenter::virtual_dialogs_for(false, false));
-        assert!(!Presenter::virtual_dialogs_for(false, true));
-        assert!(!Presenter::virtual_dialogs_for(true, false));
-        assert!(Presenter::virtual_dialogs_for(true, true));
-        assert!(!Presenter::new(Arc::new(|| {})).virtual_dialogs());
-        assert!(noop_presenter(true).virtual_dialogs());
-    }
-
-    #[test]
-    fn virtual_presenter_keeps_file_dialogs_pending_and_resolves_via_inspect_input() {
-        #[derive(Default)]
-        struct State {
-            single: Option<Result<Option<PathBuf>, String>>,
-            many: Option<Result<Option<Vec<PathBuf>>, String>>,
-            saved: Option<Result<Option<PathBuf>, String>>,
-            folder: Option<Result<Option<PathBuf>, String>>,
-            photos: Option<Result<Option<Vec<PathBuf>>, PhotoPickerError>>,
+fn show_standalone_impl(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+) -> Pin<Box<dyn Future<Output = DialogOutcome>>> {
+    #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
+    return macos_show_standalone_outcome(kind, multiple, options);
+    #[cfg(all(feature = "native-file-dialog", target_os = "windows"))]
+    return Box::pin(windows_show_outcome(kind, multiple, options, None));
+    #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+    return Box::pin(portal_show_standalone_outcome(kind, multiple, options));
+    #[cfg(all(
+        feature = "native-file-dialog",
+        not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
+    ))]
+    return {
+        if multiple && kind == FileDialogKind::Open {
+            Box::pin(async move { native_files(options).await.map(DialogAnswer::Many) })
+        } else if multiple && kind == FileDialogKind::Folder {
+            Box::pin(async move { native_folders(options).await.map(DialogAnswer::Many) })
+        } else if kind == FileDialogKind::Save {
+            Box::pin(async move { native_save(options).await.map(DialogAnswer::Saved) })
+        } else {
+            Box::pin(async move { native(kind, options).await.map(DialogAnswer::Single) })
         }
-        fn view(_: &State, _: &mut Cx<State>) -> El {
-            crate::el().key("root").size(200.0, 100.0)
-        }
-
-        let mut rt = Runtime::new(
-            State::default(),
-            view,
-            (200.0, 100.0),
-            Env { scale: 1.0, system_dark: false },
-        );
-        rt.frame(1.0 / 60.0);
-
-        let mut presenter = noop_presenter(true);
-        let mut native_calls = 0usize;
-
-        // 1. `open_file` stays pending without invoking native OS dialogs and resolves via `file-dialog`.
-        rt.update(|_, tx| {
-            let opts = FileDialogOptions { title: "Open Doc".into(), ..Default::default() };
-            tx.open_file(opts, |s: &mut State, res, _| {
-                s.single = Some(res.map_err(|e| e.to_string()));
-            });
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(!presenter.open_core_with(rt.core_mut(), |_, _, _| {
-            native_calls += 1;
-            Box::pin(std::future::ready(DialogOutcome::Err(FileDialogError(
-                "no XDG desktop portal FileChooser is available".into(),
-            ))))
-        }));
-        assert_eq!(native_calls, 0, "virtual presenter must never invoke native OS file dialogs");
-        let tree = tree_json_core(rt.core(), rt.core().clock);
-        assert_eq!(tree["fileDialog"]["kind"], "open");
-        assert_eq!(tree["fileDialog"]["title"], "Open Doc");
-
-        let (res, dismissed) = dispatch_inspect_raw(
-            &mut rt,
-            &mut presenter,
-            r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"type":"file-dialog","path":"/abs/doc.md"}}"#,
-        );
-        assert_eq!(res.expect("resolve open_file"), 1);
-        assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
-        assert!(tree_json_core(rt.core(), rt.core().clock).get("fileDialog").is_none());
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.single, Some(Ok(Some(PathBuf::from("/abs/doc.md")))));
-
-        // 2. `open_files` stays pending and resolves via `paths`.
-        rt.update(|_, tx| {
-            let opts = FileDialogOptions { title: "Import".into(), ..Default::default() };
-            tx.open_files(opts, |s: &mut State, res, _| {
-                s.many = Some(res.map_err(|e| e.to_string()));
-            });
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(!presenter.open_core_with(rt.core_mut(), |_, _, _| {
-            native_calls += 1;
-            Box::pin(std::future::pending::<DialogOutcome>())
-        }));
-        assert_eq!(native_calls, 0);
-        let tree = tree_json_core(rt.core(), rt.core().clock);
-        assert_eq!(tree["fileDialog"]["kind"], "open");
-        assert_eq!(tree["fileDialog"]["multiple"], true);
-
-        let (res, _) = dispatch_inspect_raw(
-            &mut rt,
-            &mut presenter,
-            r#"{"jsonrpc":"2.0","id":2,"method":"input","params":{"type":"file-dialog","paths":["/abs/a.csv","/abs/b.csv"]}}"#,
-        );
-        assert_eq!(res.expect("resolve open_files"), 1);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(
-            rt.state.many,
-            Some(Ok(Some(vec![PathBuf::from("/abs/a.csv"), PathBuf::from("/abs/b.csv")])))
-        );
-
-        // 3. `save_file` stays pending and cancels cleanly via `file-dialog-cancel`.
-        rt.update(|_, tx| {
-            tx.save_file(FileDialogOptions::default(), |s: &mut State, res, _| {
-                s.saved = Some(res.map_err(|e| e.to_string()));
-            });
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(!presenter.open_core_with(rt.core_mut(), |_, _, _| {
-            native_calls += 1;
-            Box::pin(std::future::pending::<DialogOutcome>())
-        }));
-        assert_eq!(native_calls, 0);
-        assert_eq!(tree_json_core(rt.core(), rt.core().clock)["fileDialog"]["kind"], "save");
-
-        let (res, _) = dispatch_inspect_raw(
-            &mut rt,
-            &mut presenter,
-            r#"{"jsonrpc":"2.0","id":3,"method":"input","params":{"type":"file-dialog-cancel"}}"#,
-        );
-        assert_eq!(res.expect("cancel save_file"), 1);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.saved, Some(Ok(None)));
-
-        // 4. `open_folder` stays pending and resolves via `file-dialog`.
-        rt.update(|_, tx| {
-            tx.open_folder(FileDialogOptions::default(), |s: &mut State, res, _| {
-                s.folder = Some(res.map_err(|e| e.to_string()));
-            });
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(!presenter.open_core_with(rt.core_mut(), |_, _, _| {
-            native_calls += 1;
-            Box::pin(std::future::pending::<DialogOutcome>())
-        }));
-        assert_eq!(native_calls, 0);
-        assert_eq!(tree_json_core(rt.core(), rt.core().clock)["fileDialog"]["kind"], "folder");
-
-        let (res, _) = dispatch_inspect_raw(
-            &mut rt,
-            &mut presenter,
-            r#"{"jsonrpc":"2.0","id":4,"method":"input","params":{"type":"file-dialog","path":"/abs/dir"}}"#,
-        );
-        assert_eq!(res.expect("resolve open_folder"), 1);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.folder, Some(Ok(Some(PathBuf::from("/abs/dir")))));
-
-        // 5. `pick_photos` also stays pending (matching headless) rather than immediately Unsupported.
-        rt.update(|_, tx| {
-            tx.pick_photos(PhotoPickerOptions::default(), |s: &mut State, res, _| {
-                s.photos = Some(res.map(|opt| {
-                    opt.map(|hs| hs.into_iter().filter_map(|h| h.path().map(PathBuf::from)).collect())
-                }));
-            });
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(!presenter.open_core_with(rt.core_mut(), |_, _, _| {
-            native_calls += 1;
-            Box::pin(std::future::pending::<DialogOutcome>())
-        }));
-        assert_eq!(native_calls, 0);
-        assert_eq!(tree_json_core(rt.core(), rt.core().clock)["fileDialog"]["kind"], "photos");
-        let (res, _) = dispatch_inspect_raw(
-            &mut rt,
-            &mut presenter,
-            r#"{"jsonrpc":"2.0","id":5,"method":"input","params":{"type":"file-dialog-cancel"}}"#,
-        );
-        assert_eq!(res.expect("cancel pick_photos"), 1);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.photos, Some(Ok(None)));
-
-        // 6. Window hide/close teardown (`cancel_core`) still cancels a pending virtual dialog.
-        rt.state.single = None;
-        rt.update(|_, tx| {
-            tx.open_file(FileDialogOptions::default(), |s: &mut State, res, _| {
-                s.single = Some(res.map_err(|e| e.to_string()));
-            });
-        });
-        rt.frame(1.0 / 60.0);
-        {
-            let (core, mut app) = rt.split_mut();
-            presenter.cancel_core(core, &mut app);
-        }
-        assert!(tree_json_core(rt.core(), rt.core().clock).get("fileDialog").is_none());
-        assert_eq!(rt.state.single, Some(Ok(None)));
-    }
-
-    #[test]
-    fn normal_presenter_invokes_native_dialog_and_propagates_outcomes_unchanged() {
-        #[derive(Default)]
-        struct State {
-            single: Option<Result<Option<PathBuf>, String>>,
-            photos: Option<PhotoPickerError>,
-        }
-        fn view(_: &State, _: &mut Cx<State>) -> El {
-            crate::el().key("root").size(200.0, 100.0)
-        }
-
-        let mut rt = Runtime::new(
-            State::default(),
-            view,
-            (200.0, 100.0),
-            Env { scale: 1.0, system_dark: false },
-        );
-        rt.frame(1.0 / 60.0);
-
-        let mut presenter = noop_presenter(false);
-        let mut seen = Vec::new();
-
-        // 1. Normal window invokes the native dialog future and delivers its answer.
-        rt.update(|_, tx| {
-            let opts = FileDialogOptions { title: "Native Open".into(), ..Default::default() };
-            tx.open_file(opts, |s: &mut State, res, _| {
-                s.single = Some(res.map_err(|e| e.to_string()));
-            });
-        });
-        rt.frame(1.0 / 60.0);
-        let answered = presenter.open_core_with(rt.core_mut(), |kind, multiple, opts| {
-            seen.push((kind, multiple, opts.title));
-            Box::pin(std::future::ready(DialogOutcome::Ok(DialogAnswer::Single(Some(PathBuf::from("/native/picked.rs"))))))
-        });
-        assert!(answered, "immediate native outcome must signal redraw");
-        assert_eq!(seen, vec![(FileDialogKind::Open, false, "Native Open".to_owned())]);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.single, Some(Ok(Some(PathBuf::from("/native/picked.rs")))));
-
-        // 2. Normal window still propagates immediate portal errors unchanged.
-        rt.state.single = None;
-        rt.update(|_, tx| {
-            tx.open_file(FileDialogOptions::default(), |s: &mut State, res, _| {
-                s.single = Some(res.map_err(|e| e.to_string()));
-            });
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(presenter.open_core_with(rt.core_mut(), |_, _, _| {
-            Box::pin(std::future::ready(DialogOutcome::Err(FileDialogError(
-                "no XDG desktop portal FileChooser is available".into(),
-            ))))
-        }));
-        rt.frame(1.0 / 60.0);
-        assert_eq!(
-            rt.state.single,
-            Some(Err("no XDG desktop portal FileChooser is available".into()))
-        );
-
-        // 3. Normal window keeps an in-flight native dialog guarded until dismissed or cancelled.
-        rt.state.single = None;
-        rt.update(|_, tx| {
-            tx.open_file(FileDialogOptions::default(), |s: &mut State, res, _| {
-                s.single = Some(res.map_err(|e| e.to_string()));
-            });
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(!presenter.open_core_with(rt.core_mut(), |_, _, _| Box::pin(std::future::pending::<DialogOutcome>())));
-        assert!(presenter.showing.is_some());
-        // While showing, a second open call is a no-op.
-        let mut second_calls = 0usize;
-        assert!(!presenter.open_core_with(rt.core_mut(), |_, _, _| {
-            second_calls += 1;
-            Box::pin(std::future::pending::<DialogOutcome>())
-        }));
-        assert_eq!(second_calls, 0);
-        presenter.dismiss();
-        assert!(presenter.showing.is_none());
-        {
-            let (core, mut app) = rt.split_mut();
-            presenter.cancel_core(core, &mut app);
-        }
-        assert_eq!(rt.state.single, Some(Ok(None)));
-
-        // 4. Normal desktop window still answers `pick_photos` with `Unsupported`.
-        rt.update(|_, tx| {
-            tx.pick_photos(PhotoPickerOptions::default(), |s: &mut State, res, _| {
-                s.photos = res.err();
-            });
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(presenter.open_core_with(rt.core_mut(), |_, _, _| {
-            panic!("photo picker must answer Unsupported without calling native file dialog");
-        }));
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.photos, Some(PhotoPickerError::Unsupported));
+    };
+    #[cfg(not(feature = "native-file-dialog"))]
+    {
+        let _ = (kind, multiple, options);
+        Box::pin(std::future::ready(Err(FileDialogError(
+            "file dialogs need Rune's native-file-dialog feature".into(),
+        ))))
     }
 }
+
+#[cfg(test)]
+#[path = "presenter_tests.rs"]
+mod tests;

@@ -8,104 +8,34 @@
 
 #![cfg_attr(target_os = "windows", allow(unsafe_code))]
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-use std::sync::Mutex;
-#[cfg(target_os = "windows")]
-use std::sync::OnceLock;
-
 #[cfg(target_os = "windows")]
 use std::ffi::CStr;
 #[cfg(target_os = "windows")]
 use std::ptr;
+#[cfg(target_os = "windows")]
+use std::sync::OnceLock;
 
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{CloseHandle, FreeLibrary, GENERIC_ALL, HMODULE, LUID};
+use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, HMODULE, LUID};
 #[cfg(target_os = "windows")]
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
-    D3D_FEATURE_LEVEL_11_1,
-};
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
+
 #[cfg(target_os = "windows")]
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
-    ID3D11Device, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4,
-    ID3D11Fence, ID3D11Multithread, ID3D11Texture2D,
-};
-#[cfg(target_os = "windows")]
-use windows::Win32::Graphics::Direct3D12::{
+use crate::win_com::{
+    ComInterface, D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
     D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_UNKNOWN, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, ID3D12Device, ID3D12Fence,
-    ID3D12Resource,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT, DXGI_SAMPLE_DESC, DxWrapper, Guid, HResult,
+    ID3D11Device, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4,
+    ID3D11Fence, ID3D11Multithread, ID3D11Texture2D, ID3D12Device, ID3D12Fence, ID3D12Resource,
+    IDXGIAdapter, IDXGIFactory2, IDXGIFactory4, hr_message,
 };
 #[cfg(target_os = "windows")]
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-#[cfg(target_os = "windows")]
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIFactory2, IDXGIFactory4};
-#[cfg(target_os = "windows")]
-use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
-#[cfg(target_os = "windows")]
-use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR};
-
-/// Validates a bare Windows System32 DLL filename (non-empty, no path separators, drive prefixes,
-/// or embedded NULs) and returns its ASCII-lowercased cache key.
-pub(crate) fn system_dll_cache_key(name: &str) -> Option<String> {
-    if name.is_empty() || name.contains(['\\', '/', ':', '\0']) {
-        return None;
-    }
-    Some(name.to_ascii_lowercase())
-}
-
-/// Process-wide cache of System32 `HMODULE`s keyed by ASCII-lowercased DLL filename.
-///
-/// Both `load` and `free` run outside the internal mutex so a Windows PEB loader lock inside
-/// `LoadLibraryExW`/`FreeLibrary` can never invert lock order with this cache. If two threads race
-/// to load the same DLL, the losing thread frees its duplicate handle outside the lock so the
-/// process holds one loader reference per cached DLL. Failed loads are not cached.
-pub(crate) struct SystemDllCache {
-    modules: Mutex<HashMap<String, usize>>,
-}
-
-impl SystemDllCache {
-    pub(crate) fn new() -> Self {
-        Self { modules: Mutex::new(HashMap::new()) }
-    }
-
-    pub(crate) fn get_or_load(
-        &self,
-        name: &str,
-        load: impl FnOnce(&str) -> Option<usize>,
-        free: impl FnOnce(usize),
-    ) -> Option<usize> {
-        let key = system_dll_cache_key(name)?;
-        if let Some(&handle) = self.modules.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return Some(handle);
-        }
-        let loaded = load(name).filter(|&h| h != 0)?;
-        let (winner, duplicate) = {
-            let mut map = self.modules.lock().unwrap_or_else(|e| e.into_inner());
-            match map.entry(key) {
-                Entry::Vacant(slot) => {
-                    slot.insert(loaded);
-                    (loaded, None)
-                }
-                Entry::Occupied(slot) => (*slot.get(), Some(loaded)),
-            }
-        };
-        if let Some(dup) = duplicate {
-            free(dup);
-        }
-        Some(winner)
-    }
-}
-
-#[cfg(target_os = "windows")]
-static SYSTEM_DLLS: OnceLock<SystemDllCache> = OnceLock::new();
+pub use crate::win_com::load_system_dll;
 
 #[cfg(target_os = "windows")]
 type CreateDeviceFn = unsafe extern "system" fn(
@@ -119,11 +49,11 @@ type CreateDeviceFn = unsafe extern "system" fn(
     *mut *mut core::ffi::c_void,
     *mut D3D_FEATURE_LEVEL,
     *mut *mut core::ffi::c_void,
-) -> HRESULT;
+) -> HResult;
 
 #[cfg(target_os = "windows")]
 type CreateFactoryFn =
-    unsafe extern "system" fn(*const GUID, *mut *mut core::ffi::c_void) -> HRESULT;
+    unsafe extern "system" fn(*const Guid, *mut *mut core::ffi::c_void) -> HResult;
 
 /// A D3D11 device created on the exact DXGI adapter of a D3D12 device, with the interfaces needed
 /// for cross-API shared textures, shared fences, and HWND swap chains.
@@ -158,35 +88,6 @@ pub struct SharedRenderTarget {
     pub format: DXGI_FORMAT,
 }
 
-/// Loads a Windows system DLL from System32 only, never from the application directory or CWD,
-/// caching successful `HMODULE` handles process-wide by ASCII-lowercased filename.
-///
-/// Rejects empty names or names containing path separators, drive prefixes, or embedded NULs.
-/// Returned handles stay loaded for the process's lifetime; callers must not call `FreeLibrary`
-/// on them.
-#[cfg(target_os = "windows")]
-pub fn load_system_dll(name: &str) -> Option<HMODULE> {
-    let cache = SYSTEM_DLLS.get_or_init(SystemDllCache::new);
-    let raw = cache.get_or_load(
-        name,
-        |dll| {
-            // SAFETY: `HSTRING` is NUL-terminated and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts the
-            // search path to System32.
-            unsafe { LoadLibraryExW(&HSTRING::from(dll), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
-                .ok()
-                .map(|h| h.0 as usize)
-        },
-        |dup| {
-            // SAFETY: `dup` is a redundant `HMODULE` reference from a racing `LoadLibraryExW`
-            // above; freeing it outside the cache mutex keeps one process-wide loader reference.
-            unsafe {
-                FreeLibrary(HMODULE(dup as *mut core::ffi::c_void)).ok();
-            }
-        },
-    )?;
-    Some(HMODULE(raw as *mut core::ffi::c_void))
-}
-
 /// Looks up `name` in `module` and casts it to function pointer type `F`.
 ///
 /// # Safety
@@ -194,7 +95,7 @@ pub fn load_system_dll(name: &str) -> Option<HMODULE> {
 #[cfg(target_os = "windows")]
 unsafe fn symbol<F: Copy>(module: HMODULE, name: &CStr) -> Option<F> {
     // SAFETY: `module` is a live DLL handle and `name` is NUL-terminated.
-    let f = unsafe { GetProcAddress(module, PCSTR(name.as_ptr().cast())) }?;
+    let f = unsafe { GetProcAddress(module, name.as_ptr().cast()) }?;
     debug_assert_eq!(size_of::<F>(), size_of_val(&f));
     // SAFETY: caller vouches for `F`.
     Some(unsafe { std::mem::transmute_copy(&f) })
@@ -219,15 +120,12 @@ fn d3d11_entry_points() -> Result<(CreateDeviceFn, CreateFactoryFn), &'static st
     })
 }
 
-/// Returns the raw `ID3D12Device` and its adapter `LUID` when `device` is backed by wgpu's
-/// D3D12 backend.
+/// Returns the raw `ID3D12Device` and its adapter `LUID` when `device` is backed by Rune's
+/// direct D3D12 backend.
 #[cfg(target_os = "windows")]
-pub fn d3d12_device_luid(device: &wgpu::Device) -> Option<(ID3D12Device, LUID)> {
-    // SAFETY: reads only the raw D3D12 device handle and queries its immutable adapter LUID.
-    let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }?;
-    let raw = hal.raw_device().clone();
-    // SAFETY: plain query on a live `ID3D12Device`.
-    let luid = unsafe { raw.GetAdapterLuid() };
+pub fn d3d12_device_luid(device: &crate::Device) -> Option<(ID3D12Device, LUID)> {
+    let raw = device.try_raw_d3d12_device()?.clone();
+    let luid = device.try_adapter_luid()?;
     Some((raw, luid))
 }
 
@@ -248,17 +146,17 @@ pub fn create_d3d11_device_for_luid(
         let mut raw_factory = ptr::null_mut();
         create_factory(&IDXGIFactory4::IID, &mut raw_factory)
             .ok()
-            .map_err(|e| format!("DXGI: {}", e.message()))?;
+            .map_err(|e| win_err("DXGI", &e))?;
         if raw_factory.is_null() {
             return Err("DXGI: CreateDXGIFactory1 returned null".into());
         }
         let factory = IDXGIFactory4::from_raw(raw_factory);
         let factory2 = factory
             .cast::<IDXGIFactory2>()
-            .map_err(|e| format!("IDXGIFactory2: {}", e.message()))?;
+            .map_err(|e| win_err("IDXGIFactory2", &e))?;
         let adapter: IDXGIAdapter = factory
             .EnumAdapterByLuid(luid)
-            .map_err(|e| format!("Rune's GPU: {}", e.message()))?;
+            .map_err(|e| win_err("Rune's GPU", &e))?;
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let (mut raw_device, mut raw_context) = (ptr::null_mut(), ptr::null_mut());
         let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT.0;
@@ -268,7 +166,7 @@ pub fn create_d3d11_device_for_luid(
         create(
             adapter.as_raw(),
             D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
+            ptr::null_mut(),
             flags,
             levels.as_ptr(),
             levels.len() as u32,
@@ -278,7 +176,7 @@ pub fn create_d3d11_device_for_luid(
             &mut raw_context,
         )
         .ok()
-        .map_err(|e| format!("no D3D11 device: {}", e.message()))?;
+        .map_err(|e| win_err("no D3D11 device", &e))?;
         if raw_device.is_null() || raw_context.is_null() {
             if !raw_device.is_null() {
                 drop(ID3D11Device::from_raw(raw_device));
@@ -319,14 +217,14 @@ pub fn create_shared_fence(
     unsafe {
         let fence12: ID3D12Fence = d3d12
             .CreateFence(0, D3D12_FENCE_FLAG_SHARED)
-            .map_err(|e| format!("fence: {}", e.message()))?;
+            .map_err(|e| win_err("fence", &e))?;
         let handle = d3d12
-            .CreateSharedHandle(&fence12, None, GENERIC_ALL.0, None)
-            .map_err(|e| format!("share fence: {}", e.message()))?;
+            .CreateSharedHandle(&fence12, None, GENERIC_ALL, None)
+            .map_err(|e| win_err("share fence", &e))?;
         let mut fence11: Option<ID3D11Fence> = None;
         let opened = d3d11.OpenSharedFence(handle, &mut fence11);
-        CloseHandle(handle).ok();
-        opened.map_err(|e| format!("open fence: {}", e.message()))?;
+        CloseHandle(handle);
+        opened.map_err(|e| win_err("open fence", &e))?;
         Ok(SharedFence { d3d12: fence12, d3d11: fence11.ok_or("open fence")? })
     }
 }
@@ -377,16 +275,23 @@ pub fn create_shared_render_target(
                 None,
                 &mut raw12,
             )
-            .map_err(|e| format!("shared render target: {}", e.message()))?;
+            .map_err(|e| win_err("shared render target", &e))?;
         let resource12 = raw12.ok_or("shared render target")?;
         let handle = d3d12
-            .CreateSharedHandle(&resource12, None, GENERIC_ALL.0, None)
-            .map_err(|e| format!("share render target: {}", e.message()))?;
-        let opened: windows::core::Result<ID3D11Texture2D> = d3d11.OpenSharedResource1(handle);
-        CloseHandle(handle).ok();
-        let texture11 = opened.map_err(|e| format!("open shared render target: {}", e.message()))?;
+            .CreateSharedHandle(&resource12, None, GENERIC_ALL, None)
+            .map_err(|e| win_err("share render target", &e))?;
+        let opened: crate::win_com::ComResult<ID3D11Texture2D> = d3d11.OpenSharedResource1(handle);
+        CloseHandle(handle);
+        let texture11 = opened.map_err(|e| win_err("open shared render target", &e))?;
         Ok(SharedRenderTarget { d3d12: resource12, d3d11: texture11, size, format })
     }
+}
+
+#[cfg(target_os = "windows")]
+#[cold]
+#[inline(never)]
+fn win_err(what: &str, e: &HResult) -> String {
+    format!("{what}: {}", hr_message(*e))
 }
 
 #[cfg(test)]

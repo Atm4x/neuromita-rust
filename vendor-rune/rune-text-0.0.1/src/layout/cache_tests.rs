@@ -1,24 +1,28 @@
 use crate::{TextStyle, TextSystem};
 
 #[test]
-fn rest_evicts_previous_commit_layouts_while_active_keeps_two_commit_grace() {
+fn rest_evicts_previous_commit_layouts_while_active_keeps_within_stale_budget() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
-    // Commit 0: shape 500 distinct paragraphs (large document).
-    for i in 0..500 {
-        let s = format!("Paragraph {i}: verifying active two-commit grace and rest-time eviction.");
+    // Commit 0: shape distinct paragraphs fitting inside PROB_STALE_BYTES on every target.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    let count = 70usize;
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    let count = 50usize;
+    for i in 0..count {
+        let s = format!("Paragraph {i}: verifying active stale LRU retention and rest eviction.");
         let _ = text.layout_rich(&s, &[], style, 1.0, Some(600.0));
     }
     text.end_commit();
-    assert_eq!(text.cached_layout_count(), 500);
+    assert_eq!(text.cached_layout_count(), count);
 
     // Commit 1: replace with one small label (start page).
     let _ = text.layout_rich("Open a Markdown file", &[], style, 1.0, Some(600.0));
     text.end_commit();
 
-    // While active (no rest), the two-commit grace keeps the previous view's 500 layouts warm.
-    assert_eq!(text.cached_layout_count(), 501, "two-commit grace stays active before rest");
+    // While active (no rest), entries within PROB_STALE_BYTES stay warm across tab switches.
+    assert_eq!(text.cached_layout_count(), count + 1, "previous view fits inside PROB_STALE_BYTES before rest");
 
     // Once the window rests, layouts unused by the last commit are evicted and tables shrink.
     text.rest();
@@ -72,19 +76,19 @@ fn primary_traks_and_axes_stay_bounded_and_trim_at_rest() {
         let _ = text.primary_trak(Family::Sans, w, false);
         let _ = text.primary_axes(Family::Sans, w, false);
     }
-    assert_eq!(text.primary_traks.len(), 12);
-    assert_eq!(text.primary_axes.len(), 12);
+    assert_eq!(text.font_state.primary_traks.len(), 12);
+    assert_eq!(text.font_state.primary_axes.len(), 12);
     text.rest();
-    assert_eq!(text.primary_traks.len(), 12);
-    assert_eq!(text.primary_axes.len(), 12);
+    assert_eq!(text.font_state.primary_traks.len(), 12);
+    assert_eq!(text.font_state.primary_axes.len(), 12);
 
     // Animated weight sweeps stay bounded at 256 entries.
     for i in 0..300 {
         let w = 300.0 + i as f32 * 1.1;
         let _ = text.primary_trak(Family::Sans, w, false);
         let _ = text.primary_axes(Family::Sans, w, false);
-        assert!(text.primary_traks.len() <= 256);
-        assert!(text.primary_axes.len() <= 256);
+        assert!(text.font_state.primary_traks.len() <= 256);
+        assert!(text.font_state.primary_axes.len() <= 256);
     }
 
     // Grow above 64 entries, then verify rest clears and shrinks both maps.
@@ -93,37 +97,42 @@ fn primary_traks_and_axes_stay_bounded_and_trim_at_rest() {
         let _ = text.primary_trak(Family::Sans, w, true);
         let _ = text.primary_axes(Family::Sans, w, true);
     }
-    assert!(text.primary_traks.len() > 64);
-    assert!(text.primary_axes.len() > 64);
+    assert!(text.font_state.primary_traks.len() > 64);
+    assert!(text.font_state.primary_axes.len() > 64);
     text.rest();
-    assert_eq!(text.primary_traks.len(), 0);
-    assert_eq!(text.primary_axes.len(), 0);
-    assert!(text.primary_traks.capacity() <= 64, "primary_traks shrank: {}", text.primary_traks.capacity());
-    assert!(text.primary_axes.capacity() <= 64, "primary_axes shrank: {}", text.primary_axes.capacity());
+    assert_eq!(text.font_state.primary_traks.len(), 0);
+    assert_eq!(text.font_state.primary_axes.len(), 0);
+    assert!(text.font_state.primary_traks.capacity() <= 64, "primary_traks shrank: {}", text.font_state.primary_traks.capacity());
+    assert!(text.font_state.primary_axes.capacity() <= 64, "primary_axes shrank: {}", text.font_state.primary_axes.capacity());
 }
 
 #[test]
 fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
-    let pad = "a".repeat(350);
-    // 120 entries * (361 * 40 + 1280) = 1,886,400 B (~1.80 MiB): exceeds 1.5 MiB while fitting
-    // comfortably inside the 2 MiB STALE_BYTES budget so dense inactive tabs return warm.
-    let entries: Vec<String> = (0..120).map(|i| format!("entry {i:04} {pad}")).collect();
+    let pad = "a".repeat(700);
+    // 22 entries exceed 256 KiB while fitting comfortably inside STALE_BYTES on every target
+    // so inactive tabs return warm.
+    let entries: Vec<String> = (0..22).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
     }
     let cost_before: usize = text.layouts.values().map(|e| e.cost as usize).sum();
-    assert!(cost_before > (3 << 19), "test corpus should exceed 1.5 MiB: {cost_before}");
+    assert!(cost_before > (1 << 18), "test corpus should exceed 256 KiB: {cost_before}");
     assert!(cost_before < super::STALE_BYTES, "test corpus should fit inside STALE_BYTES: {cost_before}");
     text.end_commit();
+    // Second commit hit promotes the viewed tab's working set into the protected SLRU segment.
+    for s in &entries {
+        text.layout_rich(s, &[], style, 1.0, None);
+    }
+    text.end_commit();
 
-    // Advance past the two-commit grace window while another tab is active.
+    // Advance past the two-commit probationary window while another tab is active.
     for _ in 0..5 {
         text.layout_rich("active tab header", &[], style, 1.0, None);
         text.end_commit();
     }
-    assert_eq!(text.cached_layout_count(), 121, "all 120 inactive-tab layouts stay cached past 2 commits");
+    assert_eq!(text.cached_layout_count(), 23, "all 22 promoted inactive-tab layouts stay cached past 2 commits");
 
     // Switching back to the inactive tab must hit every layout without reshaping.
     let shaped_before = text.shaped;
@@ -161,15 +170,17 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
     // Remove key 2.
     cache.remove(&2);
     assert_eq!(cache.total_bytes(), c1_big);
-    // Insert a stale entry and confirm `evict_to` skips when within budget and evicts when over.
+    // Insert a stale entry and confirm `evict_to` accounts for `map_bytes()` in its budget.
     let e3 = Entry::new(3, 0, 100, 3);
     let c3 = e3.cost as u64;
     cache.insert(3, e3);
-    evict_to(&mut cache, 5, (c1_big + c3) as usize);
-    assert_eq!(cache.len(), 2, "fits inside total byte budget");
+    let map_b = cache.map_bytes();
+    assert!(map_b > 0);
+    evict_to(&mut cache, 5, (c1_big + c3) as usize + map_b);
+    assert_eq!(cache.len(), 2, "fits inside total byte budget including map_bytes");
     assert_eq!(cache.total_bytes(), c1_big + c3);
-    evict_to(&mut cache, 5, c1_big as usize);
-    assert_eq!(cache.len(), 1, "oldest stale entry evicted once over budget");
+    evict_to(&mut cache, 5, (c1_big + c3) as usize);
+    assert_eq!(cache.len(), 1, "map_bytes counted in budget -> oldest stale entry evicted");
     assert!(cache.contains_key(&1));
     assert_eq!(cache.total_bytes(), c1_big);
     // Retain & clear keep total_bytes in sync.
@@ -199,15 +210,15 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
         text.end_commit();
     }
     assert_eq!(take_shapes_retains(), 0, "within STALE_BYTES -> shapes.retain skipped");
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
 
-    // Superseding a layout that was not used this commit shrinks `layouts` and runs `shapes.retain`.
+    // Superseding a single layout removes its `shapes` entry in O(1) without sweeping `shapes`.
     let gone_shape = crate::shape_key("steady label 1", &[], style, 1.0, false, &[]);
     text.supersede(gone_shape);
     text.end_commit();
-    assert_eq!(take_shapes_retains(), 1, "superseded layout removed -> shapes.retain runs");
-    assert!(!text.shapes.contains_key(&gone_shape));
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert_eq!(take_shapes_retains(), 0, "single superseded eviction amortises shapes.retain");
+    assert!(!text.shape_index.contains_key(&gone_shape));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
 
     // Superseding a shape that IS used this commit removes nothing -> `shapes.retain` skipped.
     let kept_shape = crate::shape_key("steady label 0", &[], style, 1.0, false, &[]);
@@ -215,26 +226,28 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
     text.supersede(kept_shape);
     text.end_commit();
     assert_eq!(take_shapes_retains(), 0, "used shape retained -> shapes.retain skipped");
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
 
     // Verify running `layouts.total_bytes()` matches exact sum of entry costs.
     let expected: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
     assert_eq!(text.layouts.total_bytes(), expected);
 
-    // `evict` overflowing `STALE_BYTES` removes old layouts and runs `shapes.retain`.
+    // `evict` overflowing `STALE_BYTES` on age == 1 removes >= `SHAPES_RETAIN_DEBT` layouts and runs `shapes.retain`.
     let pad = "x".repeat(4000);
-    for i in 0..80 {
+    let sample = text.layout_rich(&format!("bulk 000 {pad}"), &[], style, 1.0, None);
+    let entry_cost = super::layout_heap_bytes(&sample);
+    drop(sample);
+    let bulk_count = super::STALE_BYTES / entry_cost + super::SHAPES_RETAIN_DEBT + 16;
+    for i in 1..bulk_count {
         text.layout_rich(&format!("bulk {i:03} {pad}"), &[], style, 1.0, None);
     }
     text.end_commit();
-    // Advance two commits so the 80 bulk layouts become stale (> 16 MiB total).
-    text.layout_rich("tiny", &[], style, 1.0, None);
-    text.end_commit();
+    // Next commit puts the bulk layouts at age == 1 (> STALE_BYTES + SHAPES_RETAIN_DEBT), evicting immediately.
     take_shapes_retains();
     text.layout_rich("tiny", &[], style, 1.0, None);
     text.end_commit();
-    assert_eq!(take_shapes_retains(), 1, "stale eviction shrank layouts -> shapes.retain runs");
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert_eq!(take_shapes_retains(), 1, "stale eviction at age == 1 shrank layouts -> shapes.retain runs");
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
     let expected: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
     assert_eq!(text.layouts.total_bytes(), expected);
 }
@@ -250,73 +263,91 @@ fn layout_live_never_leaves_dangling_shape_after_inplace_rebreak() {
     // Commit 1: `layout_live` asks for unwrapped (`None`), which moves & removes the wrapped entry.
     let _live = text.layout_live(sample, style, 1.0);
     assert!(
-        text.shapes.values().all(|k| text.layouts.contains_key(k)),
+        text.shape_index.values().all(|k| text.layouts.contains_key(k)),
         "layout_live must not restore a moved-out layout key into shapes",
     );
     text.end_commit();
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
-}
-
-#[test]
-fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_commit() {
-    let mut text = TextSystem::default();
-    let style = TextStyle::new(14.0, 400.0);
-
-    // Commit 0: keep one mounted layout Rc alive and drop 300 others.
-    let held = text.layout_rich("Mounted memoized label from earlier commit", &[], style, 1.0, Some(400.0));
-    for i in 0..300 {
-        let s = format!("Stale paragraph {i} from an unmounted view");
-        drop(text.layout_rich(&s, &[], style, 1.0, Some(400.0)));
-    }
-    text.end_commit();
-    assert_eq!(text.cached_layout_count(), 301);
-
-    // Commit 1: small active view label (does not re-touch `held`).
-    drop(text.layout_rich("Current spinner caption", &[], style, 1.0, Some(400.0)));
-    text.end_commit();
-    assert_eq!(text.cached_layout_count(), 302);
-
-    // Soft active trim keeps both the held Rc layout and commit 1's label, dropping the 300 stale ones.
-    text.trim_unused();
-    assert_eq!(text.cached_layout_count(), 2, "trim_unused keeps held and last-commit layouts");
-    assert!(text.layouts.capacity() <= 128, "layouts bucket table shrank: {}", text.layouts.capacity());
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
-
-    // Dropping the external Rc lets the next trim_unused reclaim it too.
-    drop(held);
-    text.trim_unused();
-    assert_eq!(text.cached_layout_count(), 1);
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
 }
 
 #[test]
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
-    use super::{STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
+    use super::{Entry, STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES};
 
-    assert_eq!(STALE_BYTES, 2 << 20);
-    assert_eq!(STALE_PARAGRAPH_BYTES, 512 << 10);
-    assert_eq!(STALE_ELISION_BYTES, 512 << 10);
-    assert_eq!(STALE_RUN_BYTES, 512 << 10);
-    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 3584 << 10);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!(
+        (STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
+        (16 << 20, 256 << 10, 256 << 10),
+    );
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert_eq!(
+        (STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
+        (384 << 10, 96 << 10, 96 << 10),
+    );
 
     let mut text = TextSystem::default();
+    let mut scratch = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
-    let base = text.layout_rich("base", &[], style, 1.0, None);
-    // Insert > 2 MiB of elision entries (each drawn_len = 500 -> 500 * 40 + 1280 = 21,280 B; 100 = ~2.03 MiB).
-    for i in 0..100u64 {
+    let g = text.generation;
+
+    // Seed each cache above its stale cap (500 * 40 + 1280 = 21,280 B/entry) with independently
+    // owned `Rc`s (`strong_count == 1` after `scratch` drops) so none are excluded as pinned.
+    let layout_count = (STALE_BYTES / 21_280 + 64) as u64;
+    for i in 0..layout_count {
+        text.layouts.insert(
+            i + 1,
+            Entry::new(std::rc::Rc::new(crate::BrokenParagraph::default()), g, 500, 0).with_promoted(true),
+        );
+    }
+    for i in 0..30u64 {
+        let s = format!("a{i}\nb");
+        let mut para_spec = crate::TextInput::plain(&s, &[], style);
+        para_spec.by_paragraph = true;
+        let crate::TextLayout::Paragraphs(para) =
+            scratch.layout_text(&para_spec, true, 1.0, Some(200.0), crate::Alignment::Start, None)
+        else {
+            unreachable!("by_paragraph yields TextLayout::Paragraphs");
+        };
+        text.paragraphs
+            .insert(i + 1, Entry::new(para, g, 500, 0).with_promoted(true));
         text.insert_elision(
             i + 1,
             0,
             500,
-            super::CachedElision { layout: base.clone(), head: 4, tail: 0 },
+            super::CachedElision {
+                layout: std::rc::Rc::new(crate::BrokenParagraph::default()),
+                head: 4,
+                tail: 0,
+            },
         );
+        let run = scratch.run_layout(&crate::Run::new(format!("r{i}")), style, 1.0);
+        text.runs.insert(i + 1, Entry::new(run, g, 500, 0));
     }
+    drop(scratch);
+    assert!(text.layouts.values().all(|e| std::rc::Rc::strong_count(&e.value) == 1));
+    assert!(text.paragraphs.values().all(|e| std::rc::Rc::strong_count(&e.value) == 1));
+    assert!(text.elisions.values().all(|e| std::rc::Rc::strong_count(&e.value.layout) == 1));
+    assert!(text.runs.values().all(|e| std::rc::Rc::strong_count(&e.value) == 1));
     text.end_commit();
     text.end_commit();
     text.end_commit();
+
+    let shared_heap = text.layouts.heap_bytes() + text.paragraphs.heap_bytes();
     assert!(
-        text.elisions.total_bytes() <= STALE_ELISION_BYTES as u64,
-        "elisions exceeded STALE_ELISION_BYTES: {}",
-        text.elisions.total_bytes(),
+        shared_heap <= STALE_BYTES && shared_heap > STALE_BYTES * 9 / 10,
+        "shared layouts + paragraphs heap_bytes outside STALE_BYTES budget: {shared_heap}",
+    );
+    assert!(
+        text.elisions.heap_bytes() <= STALE_ELISION_BYTES
+            && text.elisions.heap_bytes() > STALE_ELISION_BYTES * 8 / 10,
+        "elisions heap_bytes outside stale budget: {}",
+        text.elisions.heap_bytes(),
+    );
+    assert!(
+        text.runs.heap_bytes() <= STALE_RUN_BYTES
+            && text.runs.heap_bytes() > STALE_RUN_BYTES * 8 / 10,
+        "runs heap_bytes outside stale budget: {}",
+        text.runs.heap_bytes(),
     );
 }
 
@@ -351,9 +382,9 @@ fn single_line_start_ltr_layout_reuses_rc_and_id_across_wider_widths_and_rebreak
 
     // Center alignment depends on max_width, so it must NOT reuse across widths.
     let mut ts_align = TextSystem::default();
-    let c1 = ts_align.layout_aligned(s, &[], style, 1.0, Some(400.0), parley::Alignment::Center);
+    let c1 = ts_align.layout_aligned(s, &[], style, 1.0, Some(400.0), crate::Alignment::Center);
     let r0 = ts_align.rebroken;
-    let c2 = ts_align.layout_aligned(s, &[], style, 1.0, Some(300.0), parley::Alignment::Center);
+    let c2 = ts_align.layout_aligned(s, &[], style, 1.0, Some(300.0), crate::Alignment::Center);
     assert!(!Rc::ptr_eq(&c1, &c2), "centered text must re-align when max_width changes");
     assert_eq!(ts_align.rebroken, r0 + 1);
 
@@ -385,8 +416,8 @@ fn layouts_gauge_tracks_active_and_rest_bytes_precisely() {
     let _ = text.layout_rich("second layout entry", &[], style, 1.0, None);
     text.end_commit();
 
-    let after_first = text.layouts.total_bytes() as usize;
-    assert!(after_first > 0);
+    let after_first = text.layouts.heap_bytes();
+    assert!(after_first > text.layouts.total_bytes() as usize, "gauge must include Cache::map bucket overhead");
     assert_eq!(text.layouts.gauge_bytes(), after_first);
     if procwatch::gauges_enabled() {
         assert!(super::LAYOUTS_GAUGE.get() >= after_first as i64);
@@ -394,11 +425,11 @@ fn layouts_gauge_tracks_active_and_rest_bytes_precisely() {
 
     let _ = text.layout_rich("latest commit only", &[], style, 1.0, None);
     text.end_commit();
-    let before_rest = text.layouts.total_bytes() as usize;
+    let before_rest = text.layouts.heap_bytes();
     assert_eq!(text.layouts.gauge_bytes(), before_rest);
 
     text.rest();
-    let after_rest = text.layouts.total_bytes() as usize;
+    let after_rest = text.layouts.heap_bytes();
     assert!(after_rest < before_rest);
     assert_eq!(text.layouts.gauge_bytes(), after_rest);
     if procwatch::gauges_enabled() {
@@ -430,7 +461,7 @@ fn family_stack_cache_reuses_across_misses_and_invalidates_on_change() {
     assert_eq!(text.family_stacks.builds, after_mono);
 
     // Mutating symbol_families invalidates and rebuilds on the next miss.
-    text.symbol_families.push("TestSymbolFallback");
+    text.font_state.symbol_families.push("TestSymbolFallback");
     let _ = text.layout_rich("cold sans four", &[], style, 1.0, None);
     assert_eq!(text.family_stacks.builds, after_mono + 1);
 
@@ -450,37 +481,36 @@ fn caches_gauge_tracks_glyph_tabular_and_animated_icons_and_trims_unused_anim_sl
     };
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
-    assert_eq!(text.glyph_cache.gauge_bytes(), 0);
     assert_eq!(text.tabular.gauge_bytes(), 0);
-    assert_eq!(text.color_icons.gauge_bytes(), 0);
-    assert_eq!(text.animated_icons.gauge_bytes(), 0);
+    assert_eq!(text.raster.color_icons.gauge_bytes(), 0);
+    assert_eq!(text.raster.animated_icons.gauge_bytes(), 0);
 
     let layout = text.layout_rich("cached glyph replay", &[], style, 1.0, None);
     let mut quads = Vec::new();
     text.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
-    assert!(text.glyph_cache.gauge_bytes() > 0);
+    assert!(layout.has_inline_mask_stamp());
     if procwatch::gauges_enabled() {
-        assert!(super::CACHES_GAUGE.get() >= text.glyph_cache.gauge_bytes() as i64);
+        assert!(super::LAYOUTS_GAUGE.get() >= layout.heap_bytes() as i64);
     }
 
     // Place an animated icon slot and verify rest() trims it once unused on the next frame.
     let _ = text.icon_kind(&ANIM_ICON);
     let _ = text.animated_icon_quad(&ANIM_ICON, (24, 24.0), [0.0, 0.0], crate::Facing::Upright, 0.0, 0.0, 1);
-    assert_eq!(text.animated_icons.slot_count(), 1);
-    let anim_before = text.animated_icons.gauge_bytes();
+    assert_eq!(text.raster.animated_icons.slot_count(), 1);
+    let anim_before = text.raster.animated_icons.gauge_bytes();
     if procwatch::gauges_enabled() {
         assert!(anim_before > 0);
     }
 
     // Active (used) slot survives soft trim_unused() (trim(true)).
     text.trim_unused();
-    assert_eq!(text.animated_icons.slot_count(), 1, "trim(true) retains active used slot");
+    assert_eq!(text.raster.animated_icons.slot_count(), 1, "trim(true) retains active used slot");
 
     text.begin_frame();
     text.rest();
-    assert_eq!(text.animated_icons.slot_count(), 0, "rest() drops unused animated icon slots");
+    assert_eq!(text.raster.animated_icons.slot_count(), 0, "rest() drops unused animated icon slots");
     if procwatch::gauges_enabled() {
-        assert!(text.animated_icons.gauge_bytes() < anim_before, "animated icon gauge shrinks after rest()");
+        assert!(text.raster.animated_icons.gauge_bytes() < anim_before, "animated icon gauge shrinks after rest()");
     }
     assert!(text.has_animated_icons(), "compiled plan stays cached for IconKind classification");
 }
@@ -493,12 +523,13 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
     text.set_glyph_inks(rune_core::color::Color::WHITE, &[]);
     let style = TextStyle::new(16.0, 400.0);
     let layout = text.layout_rich("Hello DirectWrite", &[], style, 1.0, None);
-    // Grab the font blob used by the layout so we can prove DirectWrite's Owner COM ref drops on rest.
+    // Grab the font blob used by the layout so we can prove DirectWrite's Owner COM ref stays warm
+    // across rest (<= 64 faces) and drops cleanly on release_hidden().
     let font_blob = layout
         .lines()
         .flat_map(|line| line.items())
         .find_map(|item| match item {
-            parley::PositionedLayoutItem::GlyphRun(run) => Some(run.run().font().data.clone()),
+            crate::PositionedItem::GlyphRun(run) => Some(run.run().font().blob.clone()),
             _ => None,
         })
         .expect("layout has a glyph run");
@@ -508,46 +539,55 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
     text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
     assert!(!quads.is_empty());
 
-    let (initial_faces, initial_sources) = text.windows.direct_write_cached_counts();
-    let initial_files = text.windows.direct_write_loader_file_count();
-    assert!(initial_faces > 0 && initial_sources > 0 && initial_files > 0);
+    let (initial_faces, initial_sources) = text.raster.windows.direct_write_cached_counts();
+    let initial_files = text.raster.windows.direct_write_loader_file_count();
+    assert!(initial_faces > 0 && initial_faces <= 64 && initial_sources > 0 && initial_files > 0);
     assert!(
         font_blob.strong_count() > baseline_refs,
         "DirectWrite loader holds an Owner reference to the font blob while active",
     );
 
-    // Soft trim_unused() keeps active COM handles and loader warm during sustained drawing.
+    // Active trim_unused() and idle rest() both preserve <= 64 warm COM faces and the loader.
     text.trim_unused();
-    assert_eq!(text.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
-    assert_eq!(text.windows.direct_write_loader_file_count(), initial_files);
+    assert_eq!(text.raster.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
+    assert_eq!(text.raster.windows.direct_write_loader_file_count(), initial_files);
 
-    // Across 3 rest -> redraw cycles, retiring the loader drops GetFileCount() to 0 and releases
-    // DirectWrite's Owner blob references without leaking across cycles.
     for cycle in 0..3 {
         text.rest();
-        assert_eq!(text.windows.direct_write_cached_counts(), (0, 0), "cycle {cycle}: caches cleared");
-        assert_eq!(text.windows.direct_write_loader_file_count(), 0, "cycle {cycle}: loader retired");
+        assert_eq!(
+            text.raster.windows.direct_write_cached_counts(),
+            (initial_faces, initial_sources),
+            "cycle {cycle}: rest preserves warm <= 64 DirectWrite faces/sources",
+        );
+        assert_eq!(text.raster.windows.direct_write_loader_file_count(), initial_files);
+        assert!(font_blob.strong_count() > baseline_refs);
+
+        // release_hidden() unconditionally retires the loader and releases Owner blob references.
+        text.release_hidden();
+        assert_eq!(text.raster.windows.direct_write_cached_counts(), (0, 0), "cycle {cycle}: caches cleared");
+        assert_eq!(text.raster.windows.direct_write_loader_file_count(), 0, "cycle {cycle}: loader retired");
         assert_eq!(
             font_blob.strong_count(),
             baseline_refs,
-            "cycle {cycle}: DirectWrite Owner blob reference must drop on rest",
+            "cycle {cycle}: DirectWrite Owner blob reference must drop on release_hidden",
         );
 
-        text.release_masks();
+        text.set_glyph_inks(rune_core::color::Color::WHITE, &[]);
         quads.clear();
         text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
         assert!(!quads.is_empty());
-        assert_eq!(text.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
+        assert_eq!(text.raster.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
         assert_eq!(
-            text.windows.direct_write_loader_file_count(),
+            text.raster.windows.direct_write_loader_file_count(),
             initial_files,
-            "cycle {cycle}: GetFileCount() must not grow across rest -> redraw cycles",
+            "cycle {cycle}: GetFileCount() must not grow across release_hidden -> redraw cycles",
         );
         assert!(font_blob.strong_count() > baseline_refs);
     }
 
-    text.rest();
-    assert_eq!(text.windows.direct_write_loader_file_count(), 0);
+    text.release_hidden();
+    assert_eq!(text.raster.windows.direct_write_cached_counts(), (0, 0));
+    assert_eq!(text.raster.windows.direct_write_loader_file_count(), 0);
     assert_eq!(font_blob.strong_count(), baseline_refs);
 }
 
@@ -573,7 +613,7 @@ fn touch_kept_layouts_preserves_held_entries_across_end_commit_and_rest() {
     // Idle rest() keeps `kept` and commit 1's layout while evicting the 40 unheld commit-0 layouts.
     text.rest();
     assert_eq!(text.cached_layout_count(), 2, "rest keeps held touched layout and last-commit layout");
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
 
     // Dropping the mounted node's Rc before resizing lets commit 2 re-break `kept` in place with 0 reshapes.
     let shaped_before = text.shaped;
@@ -629,10 +669,10 @@ fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_
     // (a) A >16 KiB multi-paragraph document of short lines never shapes >16 KiB at once -> 0 resets.
     super::take_layout_cx_resets();
     let doc: String = (0..400).map(|i| format!("Short editor line {i:03} with ordinary words.\n")).collect();
-    assert!(doc.len() > super::LAYOUT_CX_RESET_TEXT_BYTES);
+    assert!(doc.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES);
     let mut doc_spec = crate::TextInput::plain(&doc, &[], style);
     doc_spec.by_paragraph = true;
-    let _ = text.layout_text(&doc_spec, true, 1.0, Some(600.0), parley::Alignment::Start, None);
+    let _ = text.layout_text(&doc_spec, true, 1.0, Some(600.0), crate::Alignment::Start, None);
     for _ in 0..6 {
         text.end_commit();
     }
@@ -640,7 +680,7 @@ fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_
 
     // (b) Streaming consecutive >16 KiB shapes across commits must not churn layout_cx mid-stream.
     let mut stream = "lorem ipsum dolor sit amet ".repeat(650);
-    assert!(stream.len() > super::LAYOUT_CX_RESET_TEXT_BYTES);
+    assert!(stream.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES);
     for i in 0..6 {
         stream.push_str(&format!(" delta{i}"));
         let _ = text.layout_rich(&stream, &[], style, 1.0, Some(600.0));
@@ -663,6 +703,8 @@ fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_
     let _ = text.layout_rich(&huge, &[], style, 1.0, Some(600.0));
     text.end_commit();
     for _ in 0..4 {
+        // Keep the ~740 KiB cached entry live (> 384 KiB stale cap) via cache hit without shaping.
+        let _ = text.layout_rich(&huge, &[], style, 1.0, Some(600.0));
         text.end_commit();
     }
     assert_eq!(super::take_layout_cx_resets(), 1, "initial oversized shape resets once after 4 quiet commits");
@@ -677,7 +719,7 @@ fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_
 
     // (d) Uncached Keep::Owned >16 KiB shape + 4 quiet commits DOES reset layout_cx.
     let owned_spec = crate::TextInput::plain(&huge, &[], style);
-    let _ = text.layout_input(&owned_spec, 1.0, Some(500.0), parley::Alignment::Start, super::Keep::Owned);
+    let _ = text.layout_input(&owned_spec, 1.0, Some(500.0), crate::Alignment::Start, super::Keep::Owned);
     text.end_commit();
     for _ in 0..3 {
         text.end_commit();
@@ -712,10 +754,10 @@ fn same_commit_max_content_to_definite_rebreaks_in_place_without_cloning() {
     assert_eq!(text.shaped, 1, "must shape only once");
     assert_eq!(text.rebroken, 1, "must rebreak once in place");
     assert!(definite.len() > 1, "definite width must wrap into multiple lines");
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
     let expected_bytes: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
     assert_eq!(text.layouts.total_bytes(), expected_bytes);
-    assert_eq!(text.layouts.gauge_bytes(), expected_bytes as usize);
+    assert_eq!(text.layouts.gauge_bytes(), expected_bytes as usize + text.layouts.map_bytes());
 
     // Bit-exact match against a cold TextSystem laid out directly at Some(140.0).
     let mut cold = TextSystem::default();
@@ -852,4 +894,100 @@ fn single_line_wide_hit_clears_unconstrained_and_keep_prepared_preserves_flags()
     let entry_after = prep.layouts.values().next().expect("moved entry");
     assert_eq!(entry_after.prepared_pass(), pass, "in-place move must preserve prepared_pass");
     assert!(!entry_after.is_unconstrained());
+}
+
+#[test]
+fn layouts_gauge_accounts_for_map_capacity_slack_and_shrinks_on_rest() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Populate enough distinct entries to grow Cache::map capacity well past the 64-entry trim floor.
+    for i in 0..320 {
+        let s = format!("layout capacity slack entry #{i}");
+        let _ = text.layout_rich(&s, &[], style, 1.0, None);
+    }
+    text.end_commit();
+    let peak_cap = text.layouts.capacity();
+    let peak_map_bytes = text.layouts.map_bytes();
+    assert!(peak_cap >= 320);
+    assert_eq!(text.layouts.gauge_bytes(), text.layouts.total_bytes() as usize + peak_map_bytes);
+
+    // Next commit uses only one layout; rest() drops stale entries AND shrinks map capacity,
+    // reducing both map_bytes() and gauge_bytes().
+    let _ = text.layout_rich("single surviving layout", &[], style, 1.0, None);
+    text.end_commit();
+    text.rest();
+
+    assert_eq!(text.layouts.len(), 1);
+    assert!(text.layouts.capacity() < peak_cap, "rest() must shrink sparse Cache::map capacity");
+    assert!(text.layouts.map_bytes() < peak_map_bytes);
+    assert_eq!(
+        text.layouts.gauge_bytes(),
+        text.layouts.total_bytes() as usize + text.layouts.map_bytes(),
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn soft_trim_retires_direct_write_faces_above_soft_cap() {
+    let mut text = TextSystem::default();
+    text.set_font_smoothing(crate::FontSmoothing::DirectWrite);
+    text.set_glyph_inks(rune_core::color::Color::WHITE, &[]);
+    let style = TextStyle::new(16.0, 400.0);
+    let layout = text.layout_rich("DirectWrite soft cap", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+
+    let (faces_before, sources_before) = text.raster.windows.direct_write_cached_counts();
+    assert!(faces_before > 0 && faces_before <= 64 && sources_before > 0);
+
+    // Seed > 64 cached face entries so soft trim_unused() must retire the DirectWrite loader/faces.
+    text.raster.windows.direct_write_insert_dummy_faces_for_test(65);
+    assert!(text.raster.windows.direct_write_cached_counts().0 > 64);
+
+    text.trim_unused();
+    assert_eq!(text.raster.windows.direct_write_cached_counts(), (0, 0), "soft trim must retire >64 DirectWrite faces");
+    assert_eq!(text.raster.windows.direct_write_loader_file_count(), 0, "soft trim must retire DirectWrite loader");
+
+    // Subsequent rasterization lazily recreates the loader and renders cleanly.
+    text.release_masks();
+    quads.clear();
+    text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+    assert!(text.raster.windows.direct_write_cached_counts().0 > 0);
+}
+
+#[test]
+fn active_trim_unused_preserves_color_slots_and_sweeps_blob_cache_while_rest_evicts_unshown() {
+    let mut text = TextSystem::default();
+    let stale_px = rune_image::pixels::Pixels::new();
+    stale_px.set(1, 1, vec![1, 2, 3, 255]);
+    let shown_px = rune_image::pixels::Pixels::new();
+    shown_px.set(4, 4, vec![9; 64]);
+    text.raster.color_pixels = vec![stale_px, shown_px];
+    text.raster.color_used = vec![false, true];
+    let stale = crate::atlas::GlyphKey::new(1, 0, 1, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
+    let shown = crate::atlas::GlyphKey::new(1, 0, 2, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
+    text.raster.color_glyphs.insert(stale, crate::atlas::ColorGlyph { index: 1, used: false, left: 0, top: 0, w: 1024, h: 512 });
+    text.raster.color_glyphs.insert(shown, crate::atlas::ColorGlyph { index: 2, used: false, left: 0, top: 0, w: 4, h: 4 });
+    text.raster.color_bytes = 1024 * 512 * 4 + 64;
+
+    // Active trim_unused() runs blobs::trim_idle() safely while never renumbering live colour slots.
+    let epoch0 = text.raster.color_epoch;
+    text.trim_unused();
+    assert_eq!(text.raster.color_pixels.len(), 2);
+    assert_eq!(text.raster.color_epoch, epoch0);
+
+    // Idle rest() evicts the unshown burst while preserving the shown slot without epoch churn on repeat.
+    text.rest();
+    assert!(!text.raster.color_glyphs.contains_key(&stale));
+    assert_eq!(text.raster.color_glyphs[&shown].index, 1);
+    assert_eq!(text.raster.color_pixels.len(), 1);
+    assert_eq!(text.raster.color_bytes, 64);
+    assert_eq!(text.raster.color_epoch, epoch0.wrapping_add(1));
+
+    text.rest();
+    assert_eq!(text.raster.color_pixels.len(), 1);
+    assert_eq!(text.raster.color_epoch, epoch0.wrapping_add(1));
 }

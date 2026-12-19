@@ -69,7 +69,7 @@ fn photo_picker_options_defaults_builders_and_error_display() {
 
 #[test]
 fn size_of_el_and_tx_invariants() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(
         std::mem::size_of::<Tx>() <= 400,
         "Tx grew past 400 bytes: {}",
@@ -92,7 +92,7 @@ fn pick_photos_tree_json_and_handle_resolution() {
     assert!(!rt.file_dialog_multiple());
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "photos",
             "filter": "images",
             "representation": "compatible",
@@ -126,7 +126,7 @@ fn pick_photos_tree_json_and_handle_resolution() {
     assert!(rt.file_dialog_multiple());
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "photos",
             "filter": "images-and-videos",
             "representation": "current",
@@ -147,7 +147,7 @@ fn pick_photos_tree_json_and_handle_resolution() {
     });
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "photos",
             "filter": "videos",
             "representation": "compatible",
@@ -165,7 +165,7 @@ fn pick_photos_headless_script_file_dialog_paths_and_cancel() {
     let mut rt = new_rt();
 
     // Parse real JSON script events (`file-dialog` with `paths`, empty `paths`, and cancel).
-    let parsed = crate::tooling::try_parse_script(serde_json::json!([
+    let parsed = crate::tooling::try_parse_script(rune_json::json!([
         { "t": 0.1, "type": "file-dialog", "paths": ["/photos/a.jpg", "/photos/b.png", "/photos/c.jpg"] },
         { "t": 0.2, "type": "file-dialog", "paths": [] },
         { "t": 0.3, "type": "file-dialog-cancel" },
@@ -177,7 +177,7 @@ fn pick_photos_headless_script_file_dialog_paths_and_cancel() {
         let opts = PhotoPickerOptions::new().selection_limit(NonZeroUsize::new(3));
         tx.pick_photos(opts, |s: &mut PhotoState, res, _| s.results.push(res));
     });
-    assert_eq!(rt.file_dialog_json().unwrap()["kind"], serde_json::json!("photos"));
+    assert_eq!(rt.file_dialog_json().unwrap()["kind"], rune_json::json!("photos"));
     if let crate::tooling::Kind::FileDialogFiles(paths) = &parsed[0].kind {
         rt.resolve_file_dialog_files(Some(paths.clone())).unwrap();
     } else {
@@ -232,7 +232,7 @@ fn pick_photos_headless_script_file_dialog_paths_and_cancel() {
 
 #[test]
 fn pick_photos_unsupported_on_overlay_embedded_android_and_desktop_host() {
-    // 1. Native overlay answers PhotoPickerError::Unsupported immediately.
+    // 1. Native overlay standalone presenter answers PhotoPickerError::Unsupported immediately.
     let mut overlay = new_rt();
     overlay.host.native_overlay = true;
     overlay.update(|_, tx| {
@@ -240,6 +240,13 @@ fn pick_photos_unsupported_on_overlay_embedded_android_and_desktop_host() {
             s.results.push(res);
         });
     });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut presenter = crate::file_dialog::Presenter::default();
+        assert!(presenter.open_standalone_core(overlay.core_mut()));
+    }
+    #[cfg(target_arch = "wasm32")]
+    overlay.core_mut().refuse_file_dialog_unsupported("cannot open a file dialog while the overlay is hidden");
     assert!(overlay.file_dialog().is_none());
     overlay.frame(1.0 / 60.0);
     assert_eq!(overlay.state.results[0].as_ref().err(), Some(&PhotoPickerError::Unsupported));

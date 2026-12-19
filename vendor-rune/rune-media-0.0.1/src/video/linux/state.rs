@@ -7,6 +7,7 @@ use super::super::phases::{Effect, Event, Item, LOAD_PATIENCE, Stage, step};
 use super::super::{Control, Kind, MediaSource, MediaStream, Meta};
 use crate::native_surface::ByteFrame;
 use rune_core::time::Instant;
+use std::ffi::CStr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -20,6 +21,19 @@ pub(super) const GST_CLOCK_TIME_NONE: u64 = u64::MAX;
 /// progress if a stream stalls.
 const HEARTBEAT: Duration = Duration::from_millis(250);
 
+/// Grace duration a paused or muted-undrawn pipeline stays in `GST_STATE_PAUSED` before parking
+/// to `GST_STATE_NULL` (tearing down demux, multiqueue, and decoder threads while keeping `Meta`
+/// and the last presented frame).
+pub(super) const PARK_IDLE: Duration = Duration::from_secs(3);
+
+/// Duration without a UI `pull()` before a playing video treats itself as undrawn (off-tree,
+/// occluded, minimized, or DPMS-off).
+pub(super) const UNDRAWN_PAUSE: Duration = Duration::from_millis(250);
+
+/// Maximum time the post-preroll / post-restart `pts == 0` frame is held in `latest_frame` before
+/// releasing if the UI never consumes it.
+pub(super) const FIRST_FRAME_HOLD_MAX: Duration = Duration::from_millis(500);
+
 /// Hint appended to runtime errors when GStreamer shared libraries or core plugins are absent.
 pub(super) const MISSING_GSTREAMER_HINT: &str =
     "install GStreamer 1.0 runtime libraries (libgstreamer-1.0, libgstapp-1.0, libgstvideo-1.0) \
@@ -27,6 +41,8 @@ pub(super) const MISSING_GSTREAMER_HINT: &str =
 
 /// Formats a clear diagnostic when a required GStreamer shared library cannot be loaded via
 /// `dlopen` on a minimal Linux host.
+#[cold]
+#[inline(never)]
 pub(super) fn format_missing_library_error(library: &str, detail: &str) -> String {
     let detail = detail.trim();
     if detail.is_empty() {
@@ -39,11 +55,22 @@ pub(super) fn format_missing_library_error(library: &str, detail: &str) -> Strin
 }
 
 /// Formats a clear diagnostic when a required GStreamer plugin element factory is missing.
+#[cold]
+#[inline(never)]
 pub(super) fn format_missing_element_error(element: &str) -> String {
     format!("GStreamer element '{element}' is not installed; {MISSING_GSTREAMER_HINT}")
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Formats a GStreamer bus error message concisely without leaking raw multiline debug dumps.
+#[cold]
+#[inline(never)]
 pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
     let msg = message.trim();
     let base = if msg.is_empty() { "GStreamer playback error" } else { msg };
@@ -51,8 +78,7 @@ pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
         .map(str::trim)
         .filter(|d| !d.is_empty())
         .and_then(|d| {
-            let lower = d.to_ascii_lowercase();
-            if lower.contains("missing") && lower.contains("plugin") {
+            if contains_ascii_ignore_case(d, b"missing") && contains_ascii_ignore_case(d, b"plugin") {
                 Some("missing GStreamer codec plugin")
             } else {
                 None
@@ -62,6 +88,28 @@ pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
         Some(extra) => format!("{base} ({extra}; {MISSING_GSTREAMER_HINT})"),
         None => base.to_owned(),
     }
+}
+
+/// `playbin`/`playbin3` `flags` property string for a playback session.
+///
+/// Video-only and headless video pipelines omit `audio` and `soft-volume` so `playbin` never
+/// instantiates or probes a system audio sink (`pulsesink`/`alsasink`).
+pub(super) const fn playbin_flags(kind: Kind, headless: bool, video_only: bool) -> &'static CStr {
+    match (kind, headless, video_only) {
+        (Kind::Video, true, _) | (Kind::Video, false, true) => c"video",
+        (Kind::Video, false, false) => c"video+audio+soft-volume",
+        (Kind::Audio, true, _) => c"audio",
+        (Kind::Audio, false, _) => c"audio+soft-volume",
+    }
+}
+
+/// Whether a direct child element name of `playbin`/`playbin3` identifies its `playsink`
+/// child (which owns the audio sink that may block inside ALSA/PipeWire `prepare()`).
+pub(super) fn is_playsink_element_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("playsink") else {
+        return false;
+    };
+    rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Validated playback target passed to the GStreamer pipeline builder.
@@ -84,7 +132,7 @@ pub(super) fn validate_headers(headers: &[(String, String)]) -> Result<(), Strin
             return Err("invalid HTTP request header name".into());
         }
         if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
-            return Err(format!("invalid HTTP request header value for '{trimmed}'"));
+            return Err(invalid(format_args!("invalid HTTP request header value for '{trimmed}'")));
         }
     }
     Ok(())
@@ -133,25 +181,28 @@ pub(super) fn validate_url(url: &str) -> Result<String, String> {
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return Err("media URL is missing a scheme".into());
     };
-    let scheme_lower = scheme.to_ascii_lowercase();
-    match scheme_lower.as_str() {
-        "http" | "https" | "rtsp" | "rtsps" | "rtp" | "udp" => {
-            if rest.is_empty() {
-                return Err("media URL has an empty host".into());
-            }
+    if scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("rtsp")
+        || scheme.eq_ignore_ascii_case("rtsps")
+        || scheme.eq_ignore_ascii_case("rtp")
+        || scheme.eq_ignore_ascii_case("udp")
+    {
+        if rest.is_empty() {
+            return Err("media URL has an empty host".into());
+        }
+        Ok(trimmed.to_owned())
+    } else if scheme.eq_ignore_ascii_case("file") {
+        // Only local file URLs (`file:///...` or `file://localhost/...`) are permitted.
+        if rest.starts_with('/') {
             Ok(trimmed.to_owned())
+        } else if let Some(after) = rest.strip_prefix("localhost/") {
+            Ok(format!("file:///{after}"))
+        } else {
+            Err("unsupported file URL host (only local file:/// URLs are allowed)".into())
         }
-        "file" => {
-            // Only local file URLs (`file:///...` or `file://localhost/...`) are permitted.
-            if rest.starts_with('/') {
-                Ok(trimmed.to_owned())
-            } else if let Some(after) = rest.strip_prefix("localhost/") {
-                Ok(format!("file:///{after}"))
-            } else {
-                Err("unsupported file URL host (only local file:/// URLs are allowed)".into())
-            }
-        }
-        _ => Err(format!("unsupported media URL scheme '{scheme_lower}'")),
+    } else {
+        Err(invalid(format_args!("unsupported media URL scheme '{}'", scheme.to_ascii_lowercase())))
     }
 }
 
@@ -192,7 +243,7 @@ pub(super) fn path_to_file_uri(path: &Path) -> Result<String, String> {
         path.to_path_buf()
     } else {
         std::env::current_dir()
-            .map_err(|e| format!("could not resolve current directory: {e}"))?
+            .map_err(|e| invalid(format_args!("could not resolve current directory: {e}")))?
             .join(path)
     };
     let meta = std::fs::metadata(&abs).map_err(|e| {
@@ -203,7 +254,7 @@ pub(super) fn path_to_file_uri(path: &Path) -> Result<String, String> {
         }
     })?;
     if !meta.is_file() {
-        return Err(format!("not a file: {}", path.display()));
+        return Err(invalid(format_args!("not a file: {}", path.display())));
     }
     let canonical = std::fs::canonicalize(&abs).unwrap_or(abs);
     let Some(s) = canonical.to_str() else {
@@ -264,15 +315,40 @@ pub(super) fn normalize_duration_ns(dur_ns: Option<i64>) -> f64 {
     }
 }
 
+/// Cross-platform stand-in payload for [`DecodedFrame::Dmabuf`] so `LinuxMediaHost` turn tests
+/// exercise both delivery variants on non-Linux hosts.
+#[cfg(not(target_os = "linux"))]
+pub(super) struct StubDmabuf {
+    pub(super) size: [u32; 2],
+    pub(super) fourcc: u32,
+    pub(super) modifier: u64,
+}
+
+/// One decoded video frame ready to push into [`NativeSurface`](crate::NativeSurface).
+pub(super) enum DecodedFrame {
+    /// System-memory frame unpacked on CPU (`push_bytes`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Bytes(ByteFrame),
+    /// System-memory frame unpacked into reusable pooled plane buffers.
+    PooledBytes(super::pool::PooledByteFrame),
+    /// Zero-copy Linux dmabuf frame imported on the Vulkan GPU (`push_dmabuf`).
+    #[cfg(target_os = "linux")]
+    Dmabuf(crate::native_surface::linux::Dmabuf),
+    /// Cross-platform stand-in for a dmabuf frame on non-Linux test hosts.
+    #[cfg(not(target_os = "linux"))]
+    Dmabuf(StubDmabuf),
+}
+
 /// Abstract host for one Linux GStreamer playback session, implemented by the live GStreamer
 /// worker wrapper on Linux and by a mock host in cross-platform unit tests.
 pub(super) trait LinuxMediaHost {
     fn has_worker(&self) -> bool;
     fn start_worker(
         &mut self,
-        source: &ResolvedSource,
+        source: &MediaSource,
         headers: &[(String, String)],
         kind: Kind,
+        video_only: bool,
         muted: bool,
         volume: f32,
     ) -> Result<(), String>;
@@ -287,8 +363,258 @@ pub(super) trait LinuxMediaHost {
     fn current_time(&self) -> f64;
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
-    fn take_frame(&mut self) -> Option<(ByteFrame, f64)>;
-    fn push_frame(&mut self, frame: ByteFrame, frame_id: u64) -> Result<(), String>;
+    fn note_pulled(&mut self, now: Instant);
+    fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(DecodedFrame, f64, u64)>;
+    fn push_frame(&mut self, frame: DecodedFrame, frame_id: u64) -> Result<(), String>;
+}
+
+/// Whether a seek targets the start of the clip (`pts ~ 0`) whose first frame must be held in
+/// `latest_frame` until consumed by the UI.
+#[inline]
+pub(super) fn is_start_seek(at: f64, restart: bool) -> bool {
+    restart || sanitize_time(at) <= 0.001
+}
+
+/// Result of evaluating the `hold_first_frame` latch before advancing playback or pulling a newer
+/// sample from `appsink`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FirstFrameHold {
+    /// No `pts == 0` frame is currently being held; playback and pulls proceed normally.
+    Inactive,
+    /// The `pts == 0` frame is queued in `latest_frame`; wait up to the remaining timeout until
+    /// `take_frame()` consumes it.
+    Hold(Duration),
+    /// The safety timeout elapsed without UI consumption; clear the latch and continue.
+    Expired,
+}
+
+/// Evaluates whether the worker should hold the `pts == 0` first frame (while queued in
+/// `latest_frame` or pushed to `NativeSurface` awaiting its first GPU submit) instead of
+/// advancing to frame 1/2 before frame 0 is drawn.
+pub(super) fn check_first_frame_hold(
+    hold_first_frame: bool,
+    held_since: Option<Instant>,
+    awaiting_first_present: bool,
+    now: Instant,
+) -> FirstFrameHold {
+    if !hold_first_frame {
+        return FirstFrameHold::Inactive;
+    }
+    let Some(since) = held_since else {
+        return FirstFrameHold::Inactive;
+    };
+    if !awaiting_first_present {
+        return FirstFrameHold::Inactive;
+    }
+    let elapsed = now.saturating_duration_since(since);
+    if elapsed >= FIRST_FRAME_HOLD_MAX {
+        FirstFrameHold::Expired
+    } else {
+        FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - elapsed)
+    }
+}
+
+/// Pure-Rust latch tracking the `pts == 0` first-frame hold lifecycle across initial start,
+/// start/loop seeks, UI frame consumption (`take_frame`), GPU submit (`note_frame_submitted`),
+/// and bounded timeout expiry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FirstFrameLatch {
+    armed: bool,
+    held_since: Option<Instant>,
+    held_frame_id: Option<u64>,
+}
+
+impl FirstFrameLatch {
+    pub(super) const fn new(kind: Kind) -> Self {
+        Self { armed: matches!(kind, Kind::Video), held_since: None, held_frame_id: None }
+    }
+
+    pub(super) fn on_seek(&mut self, at: f64, restart: bool) {
+        self.armed = is_start_seek(at, restart);
+        self.held_since = None;
+        self.held_frame_id = None;
+    }
+
+    pub(super) fn arm(&mut self) {
+        self.armed = true;
+        self.held_since = None;
+        self.held_frame_id = None;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.armed = false;
+        self.held_since = None;
+        self.held_frame_id = None;
+    }
+
+    pub(super) const fn is_holding(&self) -> bool {
+        self.armed && self.held_since.is_some()
+    }
+
+    pub(super) fn on_frame_queued(&mut self, now: Instant) -> bool {
+        if !self.armed {
+            return false;
+        }
+        if self.held_since.is_none() {
+            self.held_since = Some(now);
+        }
+        true
+    }
+
+    pub(super) fn on_frame_taken(&mut self, frame_id: u64, now: Instant) {
+        if self.armed && self.held_since.is_some() {
+            self.held_frame_id = Some(frame_id);
+            self.held_since = Some(now);
+        }
+    }
+
+    pub(super) fn on_frame_submitted(&mut self, frame_id: u64) -> bool {
+        if self.armed && self.held_frame_id.is_some_and(|id| frame_id >= id) {
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) const fn is_awaiting_present(&self, has_latest_frame: bool) -> bool {
+        self.is_holding() && (has_latest_frame || self.held_frame_id.is_some())
+    }
+
+    pub(super) fn poll(&mut self, has_latest_frame: bool, now: Instant) -> FirstFrameHold {
+        let hold = check_first_frame_hold(
+            self.armed,
+            self.held_since,
+            has_latest_frame || self.held_frame_id.is_some(),
+            now,
+        );
+        if hold == FirstFrameHold::Expired {
+            self.clear();
+        }
+        hold
+    }
+}
+
+/// Pure-Rust decision for how the Linux GStreamer worker drives, suppresses, or parks its
+/// pipeline on each loop turn once initial preroll has completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkerDrive {
+    /// Playing video while drawn: unpack `appsink` samples and wake windows when needed.
+    PlayUnpack,
+    /// Playing unmuted audible video while undrawn: keep audio playing while pulling and dropping
+    /// `GstSampleRef` without `sample.unpack()` or `wake_windows()`.
+    PlayDropVideo,
+    /// Playing audio-only clip.
+    PlayAudio,
+    /// Transition an active `Playing` pipeline to `GST_STATE_PAUSED` (either because the user
+    /// paused or because a muted/silent video became undrawn) and start the `PARK_IDLE` timer.
+    PausePipeline { undrawn: bool },
+    /// Pipeline is `Paused` within the `PARK_IDLE` (3 s) grace window: sleep once for the
+    /// remaining duration on `cv.wait_timeout`. `undrawn` is true when a muted/silent playing
+    /// clip entered paused wait without going through `PausePipeline` (for example after
+    /// `hold_first_frame` expired while off-screen), so the worker marks `undrawn_suppressed`
+    /// before sleeping and wakes immediately on `note_pulled()`.
+    WaitBeforePark { remaining: Duration, undrawn: bool },
+    /// `PARK_IDLE` (3 s) elapsed while paused or muted-undrawn: drop the pipeline to
+    /// `GST_STATE_NULL` so GStreamer tears down demux, multiqueue, and decoder threads.
+    ParkToNull,
+    /// Pipeline is parked (`None` / `GST_STATE_NULL`): block indefinitely on `cv.wait` (0
+    /// wakeups/s) until resumed, seeked, or poked by `note_pulled()`.
+    WaitParkedForever,
+    /// Pipeline is parked (`None`) and must rebuild, re-preroll, and seek to its target position.
+    Unpark,
+}
+
+/// Snapshot of worker state passed to [`decide_worker_drive`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WorkerDriveInput {
+    pub(super) kind: Kind,
+    pub(super) want_playing: bool,
+    pub(super) has_pending_seek: bool,
+    pub(super) seeking: bool,
+    pub(super) eos: bool,
+    pub(super) want_muted: bool,
+    pub(super) has_audio: bool,
+    pub(super) is_parked: bool,
+    pub(super) applied_playing: bool,
+    pub(super) paused_since: Option<Instant>,
+    pub(super) last_pulled_at: Instant,
+    pub(super) now: Instant,
+}
+
+/// Pure decision function governing paused 3 s park-to-null, infinite parked wait, muted/silent
+/// undrawn auto-pause, unmuted undrawn unpack suppression, and unpark resume.
+pub(super) fn decide_worker_drive(input: WorkerDriveInput) -> WorkerDrive {
+    let undrawn = input.kind == Kind::Video
+        && input.now.saturating_duration_since(input.last_pulled_at) > UNDRAWN_PAUSE;
+    let audible = !input.want_muted && input.has_audio;
+
+    if input.has_pending_seek {
+        return if input.is_parked {
+            WorkerDrive::Unpark
+        } else if input.kind == Kind::Video {
+            WorkerDrive::PlayUnpack
+        } else {
+            WorkerDrive::PlayAudio
+        };
+    }
+
+    if input.seeking && !input.is_parked {
+        return if input.kind == Kind::Video {
+            WorkerDrive::PlayUnpack
+        } else {
+            WorkerDrive::PlayAudio
+        };
+    }
+
+    let should_play = input.want_playing && !input.eos && !(undrawn && !audible);
+    if should_play {
+        if input.is_parked {
+            return WorkerDrive::Unpark;
+        }
+        return match input.kind {
+            Kind::Audio => WorkerDrive::PlayAudio,
+            Kind::Video if undrawn => WorkerDrive::PlayDropVideo,
+            Kind::Video => WorkerDrive::PlayUnpack,
+        };
+    }
+
+    if input.is_parked {
+        return WorkerDrive::WaitParkedForever;
+    }
+
+    if input.applied_playing {
+        return WorkerDrive::PausePipeline { undrawn: input.want_playing && !input.eos };
+    }
+
+    let since = input.paused_since.unwrap_or(input.now);
+    let elapsed = input.now.saturating_duration_since(since);
+    if elapsed >= PARK_IDLE {
+        WorkerDrive::ParkToNull
+    } else {
+        WorkerDrive::WaitBeforePark {
+            remaining: PARK_IDLE - elapsed,
+            undrawn: input.want_playing && !input.eos,
+        }
+    }
+}
+
+/// Whether storing a newly unpacked video frame should call `wake_windows()`.
+///
+/// Suppresses redundant wakeups while an unconsumed `latest_frame` is already queued in
+/// `WorkerState` or while the video is undrawn (unless metadata changed or an active seek just
+/// completed).
+#[inline]
+pub(super) fn should_wake_on_video_frame(
+    had_queued_frame: bool,
+    undrawn: bool,
+    meta_changed: bool,
+    seek_cleared: bool,
+) -> bool {
+    if meta_changed || seek_cleared {
+        return true;
+    }
+    !undrawn && !had_queued_frame
 }
 
 /// Applies one batch of [`phases::Effect`]s to `host`, converting `SnapForStep` and `StepBy` into
@@ -300,8 +626,7 @@ fn carry_effects(
 ) {
     for effect in effects {
         match effect {
-            Effect::Placeholder
-            | Effect::AskPoster(..)
+            Effect::AskPoster(..)
             | Effect::ShowPoster
             | Effect::Orient
             | Effect::SetOutputDevice
@@ -348,19 +673,18 @@ pub(super) fn run_linux_turn(
     }
 
     if !c.stage.has_player() || !host.has_worker() {
-        let resolved = match resolve_source_for_open(source, headers) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                c.fail(err);
-                return false;
-            }
-        };
-        if let Err(err) = host.start_worker(&resolved, headers, c.kind, c.muted, c.volume) {
+        if let Err(err) =
+            host.start_worker(source, headers, c.kind, c.video_only, c.muted, c.volume)
+        {
             c.fail(err);
             return false;
         }
         let eff = step(c, Event::PlayerMade { created: now });
         carry_effects(c, host, eff);
+    }
+
+    if c.kind == Kind::Video && push_video && host.has_worker() {
+        host.note_pulled(now);
     }
 
     let item = host.item();
@@ -387,9 +711,8 @@ pub(super) fn run_linux_turn(
     if c.kind == Kind::Video
         && push_video
         && !host.seeking()
-        && let Some((frame, pts)) = host.take_frame()
+        && let Some((frame, pts, id)) = host.take_frame(&mut || c.next_frame_id())
     {
-        let id = c.next_frame_id();
         match host.push_frame(frame, id) {
             Ok(()) => {
                 let clean_pts = sanitize_time(pts);
@@ -441,4 +764,11 @@ pub(super) fn next_due(c: &Control, now: Instant) -> Option<Instant> {
         }
         _ => None,
     }
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

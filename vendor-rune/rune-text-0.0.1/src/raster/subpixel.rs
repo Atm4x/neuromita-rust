@@ -13,54 +13,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Horizontal subpixel layout of the target display for LCD subpixel text rendering
-/// ([`FontSmoothing::WindfoilRgb`](crate::FontSmoothing::WindfoilRgb),
-/// [`FontSmoothing::ClearType`](crate::FontSmoothing::ClearType)).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SubpixelOrder {
-    /// Standard horizontal RGB stripe (`R` left, `G` center, `B` right).
-    #[default]
-    Rgb,
-    /// Reversed horizontal BGR stripe (`B` left, `G` center, `R` right), common on 4K/TV/OLED/IPS
-    /// panels and 180°-rotated RGB monitors.
-    Bgr,
-    /// No horizontal RGB/BGR stripe (ClearType disabled, flat/non-stripe panel, or vertical
-    /// `vrgb`/`vbgr` orientation). LCD modes fall back to their grayscale twin
-    /// (`WindfoilChromium` / `DirectWrite`).
-    Flat,
-}
-
-impl SubpixelOrder {
-    /// Whether this order swaps the red and blue subpixel channels relative to RGB.
-    #[inline]
-    pub const fn is_bgr(self) -> bool {
-        matches!(self, Self::Bgr)
-    }
-
-    /// Whether horizontal 3x1 LCD subpixel rendering should be used on this panel.
-    #[inline]
-    pub const fn allows_lcd(self) -> bool {
-        !matches!(self, Self::Flat)
-    }
-
-    const fn to_tag(self) -> u8 {
-        match self {
-            Self::Rgb => 1,
-            Self::Bgr => 2,
-            Self::Flat => 3,
-        }
-    }
-
-    const fn from_tag(tag: u8) -> Option<Self> {
-        match tag {
-            1 => Some(Self::Rgb),
-            2 => Some(Self::Bgr),
-            3 => Some(Self::Flat),
-            _ => None,
-        }
-    }
-}
+pub use rune_text_types::raster::SubpixelOrder;
 
 /// Per-`TextSystem` subpixel order resolution state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -343,24 +296,25 @@ pub fn detect_windows_monitor(hmonitor: isize) -> Option<SubpixelOrder> {
 #[cfg(target_os = "windows")]
 mod windows_platform {
     use super::*;
-    use windows::Win32::Graphics::DirectWrite::{
-        DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory,
+    use crate::dwrite_com::{
+        DWRITE_FACTORY_TYPE_SHARED, IDWriteFactory, IDWriteRenderingParams, create_factory,
     };
-    use windows::Win32::Graphics::Gdi::HMONITOR;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_core::com::ComPtr;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         SPI_GETFONTSMOOTHING, SPI_GETFONTSMOOTHINGORIENTATION, SPI_GETFONTSMOOTHINGTYPE,
         SystemParametersInfoW,
     };
 
     pub(super) fn detect_default() -> SubpixelOrder {
-        // SAFETY: `DWriteCreateFactory` creates/fetches the shared COM factory; `CreateRenderingParams`
-        // and `GetPixelGeometry` are read-only COM methods on the returned reference-counted object.
-        let dwrite = unsafe {
-            DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)
-                .and_then(|factory| factory.CreateRenderingParams())
-                .map(|params| from_dwrite_pixel_geometry(params.GetPixelGeometry().0))
-                .ok()
-        };
+        let dwrite = create_factory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED).and_then(|factory| {
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: `factory` is a live `IDWriteFactory`; `CreateRenderingParams` writes an owned ref.
+            let hr = unsafe { (factory.vtbl().CreateRenderingParams)(factory.as_raw(), &mut raw) };
+            // SAFETY: `CreateRenderingParams` succeeded and transferred one owned reference.
+            let params = hr.is_ok().then(|| unsafe { ComPtr::<IDWriteRenderingParams>::from_raw(raw) }).flatten()?;
+            // SAFETY: `GetPixelGeometry` is a read-only COM method returning an `i32` enum.
+            Some(from_dwrite_pixel_geometry(unsafe { (params.vtbl().GetPixelGeometry)(params.as_raw()) }))
+        });
         if let Some(order) = dwrite {
             return order;
         }
@@ -371,14 +325,16 @@ mod windows_platform {
         if hmonitor == 0 {
             return None;
         }
-        let hm = HMONITOR(hmonitor as *mut std::ffi::c_void);
+        let hm = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(hmonitor as usize);
+        let factory = create_factory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)?;
+        let mut raw = std::ptr::null_mut();
         // SAFETY: `hm` is a non-null monitor handle supplied by `MonitorFromWindow`; DirectWrite
         // returns an error `HRESULT` if the handle is invalid instead of dereferencing it.
-        unsafe {
-            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-            let params = factory.CreateMonitorRenderingParams(hm).ok()?;
-            Some(from_dwrite_pixel_geometry(params.GetPixelGeometry().0))
-        }
+        let hr = unsafe { (factory.vtbl().CreateMonitorRenderingParams)(factory.as_raw(), hm, &mut raw) };
+        // SAFETY: `CreateMonitorRenderingParams` succeeded and transferred one owned reference.
+        let params = hr.is_ok().then(|| unsafe { ComPtr::<IDWriteRenderingParams>::from_raw(raw) }).flatten()?;
+        // SAFETY: `GetPixelGeometry` is a read-only COM method returning an `i32` enum.
+        Some(from_dwrite_pixel_geometry(unsafe { (params.vtbl().GetPixelGeometry)(params.as_raw()) }))
     }
 
     fn detect_spi() -> Option<SubpixelOrder> {
@@ -435,7 +391,7 @@ mod unix_platform {
         static FC: OnceLock<Option<FcLib>> = OnceLock::new();
         FC.get_or_init(|| {
             // SAFETY: sonames are static NUL-terminated C strings. The handle stays open for the
-            // lifetime of the process because fontconfig keeps internal global state and `fontique`
+            // lifetime of the process because fontconfig keeps internal global state and Rune's font collection
             // already loads the same shared library.
             let handle = unsafe {
                 let h = libc::dlopen(c"libfontconfig.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);

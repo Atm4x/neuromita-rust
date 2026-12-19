@@ -39,7 +39,7 @@ fn approx(a: f32, b: f32, eps: f32) -> bool {
 }
 
 fn project_y(u: f32, v: f32, ry: f32, d: f32, pivot: [f32; 2]) -> [f32; 2] {
-    let (sy, cy) = (f64::from(ry).sin(), f64::from(ry).cos());
+    let (sy, cy) = f64::from(ry).sin_cos();
     let w = 1.0 + (sy / f64::from(d)) * f64::from(u);
     [
         (f64::from(pivot[0]) + (f64::from(u) * cy) / w) as f32,
@@ -48,7 +48,7 @@ fn project_y(u: f32, v: f32, ry: f32, d: f32, pivot: [f32; 2]) -> [f32; 2] {
 }
 
 fn make_rotate_y_homography(ry: f32, d: f32, [px, py]: [f32; 2]) -> [f32; 9] {
-    let (sy, cy) = (f64::from(ry).sin(), f64::from(ry).cos());
+    let (sy, cy) = f64::from(ry).sin_cos();
     let k = sy / f64::from(d);
     let (px, py) = (f64::from(px), f64::from(py));
     let h22 = 1.0 - k * px;
@@ -67,9 +67,10 @@ fn make_rotate_y_homography(ry: f32, d: f32, [px, py]: [f32; 2]) -> [f32; 9] {
 
 #[test]
 fn size_invariants_preserved() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain strictly 192 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 192, "Node must remain strictly 192 bytes");
-    assert_eq!(std::mem::size_of::<Visual>(), 40, "Visual must remain strictly 40 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+    assert_eq!(std::mem::size_of::<Visual>(), 32, "Visual must remain strictly 32 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
 }
@@ -666,10 +667,9 @@ fn paint_keep_and_same_visual_track_rotate_y_and_perspective_without_mismatch() 
 #[test]
 fn perspective_layer_wgsl_validates_in_naga() {
     let src = crate::render::layers::affine::source();
-    let module = naga::front::wgsl::parse_str(&src).expect("parse perspective/affine WGSL");
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    );
-    validator.validate(&module).expect("validate perspective/affine WGSL");
+    rune_wgsl::parse_and_validate_with_caps(
+        &src,
+        rune_wgsl::WgslCapabilities::empty(),
+    )
+    .expect("validate perspective/affine WGSL");
 }

@@ -2,6 +2,7 @@ name: Git Bridge Export
 on:
   push:
     branches:
+      - main
       - codex/native-ai-hub-cutover-20261129
       - codex/rune-gui-cutover-20261130
       - codex/rune-install-navigation-fixes-20261202
@@ -37,6 +38,31 @@ jobs:
           retention-days: 3
           compression-level: 0
 
+      - name: Export pinned Rune history
+        shell: bash
+        run: |
+          set -euo pipefail
+          rune_rev="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["dependencies"]["rune"]["rev"])')"
+          [[ "$rune_rev" =~ ^[0-9a-f]{40}$ ]]
+          rune_repo="$RUNNER_TEMP/rune-export.git"
+          git init --bare "$rune_repo"
+          git -C "$rune_repo" fetch --no-tags https://github.com/anomalyco/rune.git "$rune_rev"
+          test "$(git -C "$rune_repo" rev-parse FETCH_HEAD)" = "$rune_rev"
+          git -C "$rune_repo" update-ref refs/heads/pinned "$rune_rev"
+          git -C "$rune_repo" bundle create "$GITHUB_WORKSPACE/rune.bundle" refs/heads/pinned
+          git -C "$rune_repo" bundle verify "$GITHUB_WORKSPACE/rune.bundle"
+          sha256sum rune.bundle > rune.bundle.sha256
+          printf '%s\n' "$rune_rev" > rune.revision
+      - uses: actions/upload-artifact@v4
+        with:
+          name: git-bridge-rune-pinned
+          path: |
+            rune.bundle
+            rune.bundle.sha256
+            rune.revision
+          retention-days: 3
+          compression-level: 0
+
 # Re-export merged user changes (1cebf90).
 
 # Export current standard-settings tree for Sandbox integration (2026-12-01).
@@ -50,3 +76,5 @@ jobs:
 # Export install/navigation fixes for integration into Rune cutover.
 
 # Re-export Rune install/navigation HEAD 17781f44 for local Git Bridge checkout (2026-12-02).
+
+# Re-export current branch HEAD for Git Bridge library refresh (2026-12-15).

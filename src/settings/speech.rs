@@ -22,7 +22,6 @@ pub struct TtsPreferences {
     pub telegram_service: String,
     pub telegram_wait_seconds: u16,
     pub telegram_interval_seconds: u16,
-    pub local_model_id: String,
     pub local_language: String,
     pub local_auto_load: bool,
     pub local_lazy_init: bool,
@@ -30,7 +29,7 @@ pub struct TtsPreferences {
     pub api_model: String,
     pub api_speed_percent: u16,
     pub default_voice_id: String,
-    pub character_voice_ids: BTreeMap<crate::character::CharacterId, String>,
+    pub character_voice_ids: BTreeMap<crate::identity::CharacterId, String>,
 }
 
 impl Default for TtsPreferences {
@@ -42,7 +41,6 @@ impl Default for TtsPreferences {
             telegram_service: "@silero_voice_bot".into(),
             telegram_wait_seconds: 12,
             telegram_interval_seconds: 2,
-            local_model_id: String::new(),
             local_language: "ru".into(),
             local_auto_load: false,
             local_lazy_init: true,
@@ -64,7 +62,6 @@ pub struct AsrPreferences {
     pub confirm_streamed_text: bool,
     #[serde(default)]
     pub enabled: bool,
-    pub recognizer_id: String,
     pub device_id: String,
     pub audio_backend: String,
     pub instant_send: bool,
@@ -96,7 +93,6 @@ impl Default for AsrPreferences {
             enabled: false,
             recognition_mode: AsrRecognitionMode::Batch,
             confirm_streamed_text: false,
-            recognizer_id: String::new(),
             device_id: String::new(),
             audio_backend: String::new(),
             instant_send: false,
@@ -116,81 +112,17 @@ impl Default for AsrPreferences {
     }
 }
 
-use crate::ai_runtime::model_identity::{AiModelIdentity, NativeModelSource};
-pub use crate::ai_runtime::model_identity::WorkerImplementation;
+pub use crate::ai_contract::model_identity::{AiModelIdentity as SpeechModelReference, WorkerImplementation};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SpeechModelReference {
-    pub model_id: String,
-    pub implementation: WorkerImplementation,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<NativeModelSource>,
-}
-
-impl From<SpeechModelReference> for AiModelIdentity {
-    fn from(model: SpeechModelReference) -> Self {
-        Self {
-            model_id: model.model_id,
-            implementation: model.implementation,
-            source: model.source,
-        }
-    }
-}
-
-impl SpeechModelReference {
-    pub fn python(model_id: impl Into<String>) -> Self {
-        Self {
-            model_id: model_id.into(),
-            implementation: WorkerImplementation::Python,
-            source: None,
-        }
-    }
-
-    pub fn rust(model_id: impl Into<String>, source_key: impl Into<String>) -> Self {
-        Self {
-            model_id: model_id.into(),
-            implementation: WorkerImplementation::Rust,
-            source: Some(NativeModelSource::from_key(source_key)),
-        }
-    }
-
-    pub fn source_key(&self) -> Option<&str> { self.source.as_ref().map(NativeModelSource::key) }
-
-    pub fn worker_id(&self) -> Option<&str> { self.source.as_ref().and_then(NativeModelSource::worker_id) }
-
-    pub fn variant_key(&self) -> String {
-        match self.implementation {
-            WorkerImplementation::Python => format!("python:{}", self.model_id),
-            WorkerImplementation::Rust => format!("rust:{}@{}", self.model_id, self.source_key().unwrap_or_default()),
-        }
-    }
-
-    fn validate(&self) -> Result<(), SettingsError> {
-        let id = self.model_id.as_str();
-        if id.is_empty()
-            || id.len() > 128
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            return Err(SettingsError::Validation("invalid model identity".into()));
-        }
-        if match self.implementation {
-            WorkerImplementation::Rust => self.source.as_ref().is_none_or(|source| !source.valid()),
-            WorkerImplementation::Python => self.source.is_some(),
-        } {
-            return Err(SettingsError::Validation("invalid model source".into()));
-        }
-        Ok(())
-    }
+fn validate_speech_model(model: &SpeechModelReference) -> Result<(), SettingsError> {
+    model.validate_speech_selection().map_err(|error| SettingsError::Validation(error.into()))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeechSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub voice_set: Option<crate::ai_runtime::voice_set::VoiceSetReference>,
+    pub voice_set: Option<crate::ai_contract::VoiceSetReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rvc_model: Option<super::InstalledWorkerReference>,
     #[serde(default)]
@@ -212,7 +144,7 @@ impl SpeechSettings {
     }
 
     pub fn set_rvc_enabled(&mut self, model: &SpeechModelReference, enabled: bool) -> Result<(), SettingsError> {
-        model.validate()?;
+        validate_speech_model(model)?;
         let worker = model.worker_id().ok_or_else(|| SettingsError::Validation("RVC requires a publisher TTS worker".into()))?;
         if enabled {
             self.tts_conversion.entry(worker.into()).or_default().insert(model.model_id.clone());
@@ -225,23 +157,15 @@ impl SpeechSettings {
 
     pub fn select_model(
         &mut self,
-        service: crate::ai_runtime::AiService,
+        service: crate::ai_contract::AiService,
         model: Option<SpeechModelReference>,
     ) -> Result<(), SettingsError> {
         if let Some(model) = &model {
-            model.validate()?;
+            validate_speech_model(model)?;
         }
-        let id = model
-            .as_ref()
-            .map(|model| model.model_id.clone())
-            .unwrap_or_default();
         match service {
-            crate::ai_runtime::AiService::Tts => {
-                self.tts.local_model_id = id;
-                self.tts_model = model;
-            }
-            crate::ai_runtime::AiService::Asr => {
-                self.asr.recognizer_id = id;
+            crate::ai_contract::AiService::Tts => self.tts_model = model,
+            crate::ai_contract::AiService::Asr => {
                 self.asr.enabled &= model.is_some();
                 self.asr_model = model;
             }
@@ -250,13 +174,21 @@ impl SpeechSettings {
         Ok(())
     }
 
-    /// A model card supplies this identity; implementation is the card's metadata.
-    pub fn model_for(&self, service: crate::ai_runtime::AiService) -> Option<SpeechModelReference> {
+    pub fn model_ref(&self, service: crate::ai_contract::AiService) -> Option<&SpeechModelReference> {
         match service {
-            crate::ai_runtime::AiService::Tts => self.tts_model.clone(),
-            crate::ai_runtime::AiService::Asr => self.asr_model.clone(),
+            crate::ai_contract::AiService::Tts => self.tts_model.as_ref(),
+            crate::ai_contract::AiService::Asr => self.asr_model.as_ref(),
             _ => None,
         }
+    }
+
+    /// A model card supplies this identity; implementation is the card's metadata.
+    pub fn model_for(&self, service: crate::ai_contract::AiService) -> Option<SpeechModelReference> {
+        self.model_ref(service).cloned()
+    }
+
+    pub fn selected_model_id(&self, service: crate::ai_contract::AiService) -> Option<&str> {
+        self.model_ref(service).map(|model| model.model_id.as_str())
     }
 }
 
@@ -272,8 +204,8 @@ impl SpeechSettings {
             ));
         }
         if self.tts_conversion.len() > 128 || self.tts_conversion.iter().any(|(worker, models)| {
-            !crate::ai_runtime::model_identity::valid_worker_id(worker) || models.is_empty() || models.len() > 256
-                || models.iter().any(|model| SpeechModelReference::rust(model, worker).validate().is_err())
+            !crate::ai_contract::model_identity::valid_worker_id(worker) || models.is_empty() || models.len() > 256
+                || models.iter().any(|model| validate_speech_model(&SpeechModelReference::rust(model, worker)).is_err())
         }) {
             return Err(SettingsError::Validation("invalid TTS conversion preferences".into()));
         }
@@ -287,22 +219,12 @@ impl SpeechSettings {
                 "invalid voice set or voice conversion selection".into(),
             ));
         }
-        for (model, id) in [
-            (&self.tts_model, &self.tts.local_model_id),
-            (&self.asr_model, &self.asr.recognizer_id),
-        ] {
-            if model.as_ref().is_some_and(|model| &model.model_id != id) {
-                return Err(SettingsError::Validation(
-                    "speech model identity conflicts with its preference ID".into(),
-                ));
-            }
-        }
         for service in [
-            crate::ai_runtime::AiService::Tts,
-            crate::ai_runtime::AiService::Asr,
+            crate::ai_contract::AiService::Tts,
+            crate::ai_contract::AiService::Asr,
         ] {
-            if let Some(model) = self.model_for(service) {
-                model.validate()?;
+            if let Some(model) = self.model_ref(service) {
+                validate_speech_model(model)?;
             }
         }
         let t = &self.tts;
@@ -312,7 +234,6 @@ impl SpeechSettings {
             || !(50..=200).contains(&t.api_speed_percent)
             || t.telegram_service.len() > 256
             || [
-                t.local_model_id.as_str(),
                 t.api_profile.as_str(),
                 t.api_model.as_str(),
             ]
@@ -320,7 +241,7 @@ impl SpeechSettings {
             .any(|value| value.len() > 128)
             || !matches!(t.local_language.as_str(), "ru" | "en" | "auto" | "")
             || t.default_voice_id.len() > 512
-            || t.character_voice_ids.len() > crate::character::CharacterId::ALL.len()
+            || t.character_voice_ids.len() > crate::identity::CharacterId::ALL.len()
             || t.character_voice_ids
                 .iter()
                 .any(|(_, value)| value.len() > 512)
@@ -370,7 +291,7 @@ impl SpeechSettings {
         }
         for (plugin, language) in &self.asr.model_languages {
             if let Some(capability) =
-                crate::ai_runtime::speech_languages::asr_language_capability(plugin)
+                crate::ai_contract::speech_languages::asr_language_capability(plugin)
                 && !capability
                     .choices
                     .iter()
@@ -382,8 +303,7 @@ impl SpeechSettings {
             }
         }
         let a = &self.asr;
-        if a.recognizer_id.len() > 128
-            || a.device_id.len() > 512
+        if a.device_id.len() > 512
             || a.audio_backend.len() > 64
             || a.send_delay_ms > 120_000
             || a.chunk_size == 0
@@ -412,7 +332,7 @@ impl SpeechSettings {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn typed_selection_updates_preferences_atomically_and_rejects_divergent_edits() {
+    async fn typed_selection_is_independent_of_preference_edits() {
         use crate::settings::{
             AppSettings, MemorySettingsRepository, SettingsConfig, SettingsLifecycle,
             SettingsSource,
@@ -426,22 +346,29 @@ mod tests {
         .await
         .unwrap();
         let owner = lifecycle.owner();
-        let presenter = SettingsPresenter::new(Arc::clone(&owner));
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
         let model = SpeechModelReference::rust("shared", "a".repeat(64));
         presenter.asr.model.set(Some(model.clone())).unwrap();
         let before = owner.snapshot_all().unwrap();
-        assert_eq!(before.values.speech.asr.recognizer_id, "shared");
+        assert_eq!(before.values.speech.selected_model_id(AiService::Asr), Some("shared"));
         assert_eq!(
             before.values.speech.model_for(AiService::Asr),
             Some(model.clone())
         );
-        let mut invalid = presenter.asr.preferences.get();
-        invalid.recognizer_id = "different".into();
-        assert!(presenter.asr.preferences.set(invalid).is_err());
-        assert_eq!(owner.snapshot_all().unwrap().revision, before.revision);
+        let mut preferences = presenter.asr.preferences.get();
+        preferences.send_delay_ms = 3500;
+        presenter.asr.save_preferences(preferences, Some("ru".into()), None).unwrap();
+        let after = owner.snapshot_all().unwrap();
+        assert_eq!(after.revision, before.revision + 1);
+        assert_eq!(after.values.speech.asr.model_languages.get("shared").map(String::as_str), Some("ru"));
+        assert_eq!(after.values.speech.asr.send_delay_ms, 3500);
+        let mut encoded = serde_json::to_value(&after.values.speech.asr).unwrap();
+        assert!(encoded.get("recognizer_id").is_none());
+        encoded["recognizer_id"] = serde_json::json!("different");
+        assert!(serde_json::from_value::<AsrPreferences>(encoded).is_err());
         assert_eq!(presenter.asr.model.get(), Some(model));
         presenter.asr.model.set(None).unwrap();
-        assert!(presenter.asr.preferences.get().recognizer_id.is_empty());
+        assert_eq!(owner.snapshot_all().unwrap().values.speech.selected_model_id(AiService::Asr), None);
         assert_eq!(presenter.asr.model.get(), None);
         assert_eq!(presenter.tts.model.get(), None);
     }
@@ -473,9 +400,7 @@ mod tests {
     #[test]
     fn same_named_implementations_are_distinct_models() {
         let mut saved = SpeechSettings::default();
-        saved.tts.local_model_id = "voice".into();
-        saved.asr.recognizer_id = "recognizer".into();
-        assert_eq!(saved.model_for(crate::ai_runtime::AiService::Tts), None);
+        assert_eq!(saved.model_for(crate::ai_contract::AiService::Tts), None);
         let python = SpeechModelReference::python("voice");
         let rust = SpeechModelReference::rust("voice", "a".repeat(64));
         assert_ne!(python, rust);
@@ -486,7 +411,7 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<SpeechSettings>(encoded)
                 .unwrap()
-                .model_for(crate::ai_runtime::AiService::Tts),
+                .model_for(crate::ai_contract::AiService::Tts),
             Some(rust)
         );
         let mut legacy = serde_json::to_value(SpeechSettings::default()).unwrap();

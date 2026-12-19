@@ -4,7 +4,7 @@
 use super::*;
 use crate::el::Elide;
 use crate::{Color, Cx, El, Env, Key, KeyEvent, Link, Mods, Span, TextStyle, col, rich};
-use unicode_segmentation::UnicodeSegmentation;
+use rune_text::segmenter::{grapheme_indices, graphemes};
 
 const PATH: &str = "~/Projects/rune/crates/rune-kit/src/components/settings/appearance_panel.rs";
 
@@ -43,7 +43,7 @@ fn drawn(rt: &Runtime<S>) -> (String, Option<Elision>) {
     let content = &n.text().unwrap().content;
     match n.elided {
         Some(e) => ([&content[..e.head], "…", &content[e.tail..]].concat(), Some(e)),
-        None => (content.clone(), None),
+        None => (content.to_string(), None),
     }
 }
 
@@ -60,7 +60,7 @@ fn middle_truncation_keeps_both_ends_and_refits_on_resize() {
     let e = e.expect("the path overflows 200 pt");
     assert!(fits(&rt), "{shown}");
     assert!(shown.starts_with("~/Projects") && shown.ends_with("panel.rs") && shown.contains('…'), "{shown}");
-    let (head, tail) = (PATH[..e.head].graphemes(true).count(), PATH[e.tail..].graphemes(true).count());
+    let (head, tail) = (graphemes(&PATH[..e.head]).count(), graphemes(&PATH[e.tail..]).count());
     assert!(head.abs_diff(tail) <= 1, "both ends keep half: {shown}");
     let el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t")).unwrap();
     assert_eq!(el.text.as_deref(), Some(PATH), "tools and accessibility read the whole path");
@@ -91,7 +91,7 @@ fn head_truncation_keeps_the_end() {
 fn cuts_fall_between_graphemes() {
     const MIXED: &str = "👩‍👩‍👧‍👦 cafe\u{301} שלום עולם 🇯🇵 नमस्ते e\u{301}e\u{301}e\u{301} 👩‍👩‍👧‍👦 done";
     let mut rt = runtime(MIXED, false, 60.0);
-    let bounds: Vec<usize> = MIXED.grapheme_indices(true).map(|(i, _)| i).chain([MIXED.len()]).collect();
+    let bounds: Vec<usize> = grapheme_indices(MIXED).map(|(i, _)| i).chain([MIXED.len()]).collect();
     let mut cuts = 0;
     for w in (60..400).step_by(7) {
         rt.set_viewport((w as f32, 40.0), 2.0);
@@ -167,7 +167,7 @@ fn trimming_spaces_keeps_graphemes_whole() {
     // A space that begins a grapheme (before a combining accent) or ends one (after a
     // prepended mark) stays with it rather than being trimmed off beside the ellipsis.
     const SPACED: &str = "ab\u{600} cd \u{301}ef gh \u{301}ij";
-    let bounds: Vec<usize> = SPACED.grapheme_indices(true).map(|(i, _)| i).chain([SPACED.len()]).collect();
+    let bounds: Vec<usize> = grapheme_indices(SPACED).map(|(i, _)| i).chain([SPACED.len()]).collect();
     for elide in [Elide::End, Elide::Middle, Elide::Head] {
         let mut rt = cut_at(SPACED, elide, None, 10.0);
         for w in 10..140 {
@@ -300,7 +300,7 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
     single.frame(0.0);
     let n = single.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
     assert!(n.elided.is_none(), "single grapheme is clipped rather than replaced by an ellipsis");
-    assert!(n.text_cut(scale), "clipped single grapheme still counts as truncated for tooltips");
+    assert!(n.text_cut(&single.tree.tables, scale), "clipped single grapheme still counts as truncated for tooltips");
     let (x0, x1) = (n.target[0] * scale, n.target[2] * scale);
     let glyphs: Vec<_> = single.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
     assert!(!glyphs.is_empty());
@@ -313,7 +313,7 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
 fn shrink_preserves_explicit_min_w_in_either_order_and_leaves_min_h_alone() {
     use crate::{el, row};
 
-    assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 64, "CompactStyle keeps its 64-byte size");
+    assert_eq!(std::mem::size_of::<rune_layout::CompactStyle>(), 48, "CompactStyle keeps its 48-byte size");
 
     fn row_widths(row_w: f32) -> [f32; 5] {
         let mut rt = Runtime::new(
@@ -424,7 +424,7 @@ fn single_line_truncation_preserves_explicit_min_w_in_either_order() {
 fn shrink_by_distributes_overflow_by_weighted_factor() {
     use crate::{el, row};
 
-    assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 64, "CompactStyle keeps its 64-byte size");
+    assert_eq!(std::mem::size_of::<rune_layout::CompactStyle>(), 48, "CompactStyle keeps its 48-byte size");
 
     let mut rt = Runtime::new(
         (),
@@ -698,7 +698,7 @@ fn truncate_middle_with_tail_longer_than_string_and_zero_tail() {
     single.frame(0.0);
     let wn = single.tree.nodes.iter().find(|n| n.key.as_deref() == Some("w")).unwrap();
     assert!(wn.elided.is_none());
-    assert!(wn.text_cut(2.0));
+    assert!(wn.text_cut(&single.tree.tables, 2.0));
 }
 
 #[test]
@@ -708,7 +708,7 @@ fn truncate_middle_with_utf8_cjk_emoji_and_copy_across_custom_ellipsis() {
     const MIXED: &str = "👩‍👩‍👧‍👦 cafe\u{301} 東京大阪 שלום 🇯🇵 नमस्ते_第3版.pdf";
     const ELL: &str = " ⋯ ";
     assert_eq!(ELL.len(), 5);
-    let bounds: Vec<usize> = MIXED.grapheme_indices(true).map(|(i, _)| i).chain([MIXED.len()]).collect();
+    let bounds: Vec<usize> = grapheme_indices(MIXED).map(|(i, _)| i).chain([MIXED.len()]).collect();
     let full_w = crate::text::advance(MIXED, style());
     let tail_w = crate::text::advance(&format!("{ELL}_第3版.pdf"), style());
     let mid_w = (tail_w + full_w) * 0.55;

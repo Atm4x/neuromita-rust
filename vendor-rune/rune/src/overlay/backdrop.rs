@@ -53,6 +53,9 @@ impl OverlayCore {
         #[cfg(target_os = "windows")]
         {
             if self.cpu.is_some() {
+                if let Some(native) = self.native.as_ref() {
+                    native.set_backdrop_active(false);
+                }
                 let inputs = cpu::cpu_backdrop_inputs(
                     self.window_backdrop,
                     crate::platform::win32::dark_mode::windows_build(),
@@ -66,14 +69,23 @@ impl OverlayCore {
                 return;
             }
             let Some(live) = self.surface.live() else {
+                if let Some(native) = self.native.as_ref() {
+                    native.set_backdrop_active(false);
+                }
                 rt.clear_window_backdrop();
                 return;
             };
             let Some(window) = live.backing.window() else {
+                if let Some(native) = self.native.as_ref() {
+                    native.set_backdrop_active(false);
+                }
                 rt.clear_window_backdrop();
                 return;
             };
             let Some(hwnd) = crate::platform::win32::hwnd(window) else {
+                if let Some(native) = self.native.as_ref() {
+                    native.set_backdrop_active(false);
+                }
                 rt.clear_window_backdrop();
                 return;
             };
@@ -98,6 +110,9 @@ impl OverlayCore {
                 Some(self.dark),
                 &mut crate::platform::win32::backdrop::RealBackdropSeam,
             );
+            if let Some(native) = self.native.as_ref() {
+                native.set_backdrop_active(outcome.active.is_active());
+            }
             rt.set_window_backdrop(outcome.active);
             rt.set_window_backdrop_supported_mask(supported);
             if rt.stale() {
@@ -117,7 +132,7 @@ impl OverlayCore {
             let is_wayland_live = match &live.backing {
                 Backing::Layer(layer) => layer.is_live(),
                 Backing::Window(window) => toplevel::is_toplevel(window),
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 Backing::Xwayland(_) => false,
             };
             if !is_wayland_live {
@@ -128,7 +143,7 @@ impl OverlayCore {
                 return;
             }
             let alpha_mode = Some(live.config.alpha_mode);
-            let translucent = live.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
+            let translucent = live.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque;
             // Bind the shared manager-only controller on translucent Wayland overlays before
             // Frame 1's view builds so `Cx::window_backdrop_supported(WindowBackdrop::Blur)`
             // and `El::system_material` blur mode are accurate on Frame 1. Never creates a
@@ -143,7 +158,7 @@ impl OverlayCore {
                     Backing::Window(window) => {
                         crate::platform::wayland::backdrop::SurfaceBlur::for_window(window)
                     }
-                    #[cfg(x11)]
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                     Backing::Xwayland(_) => None,
                 };
             }

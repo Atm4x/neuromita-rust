@@ -297,7 +297,7 @@ impl TimerFrame {
     pub(crate) fn is_idle(&self) -> bool { matches!(self, TimerFrame::Idle) }
 
     /// Only a timer or resting app wake asked for the frame that is next to draw.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub(crate) fn quiet(&self) -> bool {
         matches!(self, TimerFrame::QuietPending { .. } | TimerFrame::QuietLatched | TimerFrame::QuietApp)
     }
@@ -362,13 +362,12 @@ pub(crate) const OCCLUDED_MAX: Duration = Duration::from_secs(2);
 /// An unpaced surface's retry after a drawable timeout: about one frame.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const TIMEOUT_RETRY: Duration = Duration::from_millis(16);
-/// Motion's frame interval when no display link paces a surface.
-pub(crate) const TIMER_FRAME: Duration = Duration::from_micros(16_667);
+pub(crate) use rune_core::runtime_pods::pacing::TIMER_FRAME;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Missed {
-    pub(in crate::window) fn of(status: wgpu::CurrentSurfaceTexture) -> Result<wgpu::SurfaceTexture, Missed> {
-        use wgpu::CurrentSurfaceTexture as S;
+    pub(in crate::window) fn of(status: rune_gpu::CurrentSurfaceTexture) -> Result<rune_gpu::SurfaceTexture, Missed> {
+        use rune_gpu::CurrentSurfaceTexture as S;
         match status {
             S::Success(f) | S::Suboptimal(f) => Ok(f),
             S::Occluded => Err(Missed::Occluded),
@@ -416,8 +415,8 @@ pub(crate) enum TimeoutCause {
 /// wgpu would call occluded is never asked: each failed `get_current_texture` leaks a texture
 /// id in wgpu-core 30.0.1.
 #[cfg(all(not(target_arch = "wasm32"), any(test, not(target_os = "macos"))))]
-pub(crate) fn acquire(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
-    meter: &mut SurfaceMeter) -> Result<wgpu::SurfaceTexture, Missed> {
+pub(crate) fn acquire(surface: &rune_gpu::Surface, gpu: &Gpu, config: &rune_gpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
+    meter: &mut SurfaceMeter) -> Result<rune_gpu::SurfaceTexture, Missed> {
     acquire_checked(surface, gpu, config, configured, reconfigures, meter, true)
 }
 
@@ -425,16 +424,72 @@ pub(crate) fn acquire(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::Surface
 /// can distinguish expected Metal GPU-slot backpressure (`SlotBusy`) from `nextDrawable` nil.
 #[cfg(target_os = "macos")]
 pub(crate) fn acquire_with_cause(
-    surface: &wgpu::Surface,
+    surface: &rune_gpu::Surface,
     gpu: &Gpu,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     configured: bool,
     reconfigures: u32,
     meter: &mut SurfaceMeter,
     timeout_cause: &mut Option<TimeoutCause>,
-) -> Result<wgpu::SurfaceTexture, Missed> {
+) -> Result<rune_gpu::SurfaceTexture, Missed> {
     *timeout_cause = None;
     acquire_checked_inner(surface, gpu, config, configured, reconfigures, meter, true, Some(timeout_cause))
+}
+
+/// Bridge into the vendored `wgpu-hal` Vulkan one-shot acquire-timeout cap
+/// (`wgpu_hal::vulkan::Surface::set_next_acquire_timeout`), using the `without_patch` trait
+/// fallback so downstream workspaces without `[patch.crates-io]` fail closed instead of blocking.
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[allow(unsafe_code)]
+mod vulkan_acquire_timeout {
+    pub(super) fn set(surface: &rune_gpu::Surface<'_>, timeout: Option<std::time::Duration>) -> bool {
+        surface.set_next_acquire_timeout(timeout)
+    }
+}
+
+/// Like [`acquire_checked`], capping Vulkan's next `vkAcquireNextImageKHR` timeout to `timeout`
+/// so a covered Wayland `after_committed` draw fails fast with [`Missed::Timeout`] instead of
+/// stalling the UI thread for `wgpu`'s 1-second default when all swapchain images are held (and
+/// fails closed to `Missed::Timeout` if the timeout cap is unavailable).
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acquire_checked_capped(
+    surface: &rune_gpu::Surface<'_>,
+    gpu: &Gpu,
+    config: &rune_gpu::SurfaceConfiguration,
+    configured: bool,
+    reconfigures: u32,
+    meter: &mut SurfaceMeter,
+    _check_occlusion: bool,
+    timeout: std::time::Duration,
+) -> Result<rune_gpu::SurfaceTexture, Missed> {
+    struct ClearTimeout<'a, 'b>(&'a rune_gpu::Surface<'b>);
+    impl Drop for ClearTimeout<'_, '_> {
+        fn drop(&mut self) {
+            let _ = vulkan_acquire_timeout::set(self.0, None);
+        }
+    }
+    let _clear = ClearTimeout(surface);
+    acquire_checked_with_timeout_cause(
+        gpu.is_lost(),
+        config,
+        configured,
+        reconfigures,
+        meter,
+        false,
+        false,
+        None,
+        || {
+            if !vulkan_acquire_timeout::set(surface, Some(timeout)) {
+                return Err(Missed::Timeout);
+            }
+            let res = Missed::of(surface.get_current_texture());
+            let _ = vulkan_acquire_timeout::set(surface, None);
+            res
+        },
+        || TimeoutCause::Other,
+        || super::configure(surface, gpu, config),
+    )
 }
 
 /// `acquire`, skipping the occlusion check when the caller has just read the window hosting
@@ -443,8 +498,8 @@ pub(crate) fn acquire_with_cause(
 /// drawable (`Missed::Unconfigured`), so it is never asked.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
-    meter: &mut SurfaceMeter, check_occlusion: bool) -> Result<wgpu::SurfaceTexture, Missed> {
+pub(crate) fn acquire_checked(surface: &rune_gpu::Surface, gpu: &Gpu, config: &rune_gpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
+    meter: &mut SurfaceMeter, check_occlusion: bool) -> Result<rune_gpu::SurfaceTexture, Missed> {
     #[cfg(target_os = "macos")]
     return acquire_checked_inner(surface, gpu, config, configured, reconfigures, meter, check_occlusion, None);
     #[cfg(not(target_os = "macos"))]
@@ -466,19 +521,23 @@ pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu:
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn acquire_checked_inner(
-    surface: &wgpu::Surface,
+    surface: &rune_gpu::Surface,
     gpu: &Gpu,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     configured: bool,
     reconfigures: u32,
     meter: &mut SurfaceMeter,
     check_occlusion: bool,
     timeout_cause: Option<&mut Option<TimeoutCause>>,
-) -> Result<wgpu::SurfaceTexture, Missed> {
+) -> Result<rune_gpu::SurfaceTexture, Missed> {
     // Native Metal checks `occluded(&self.layer)` inside `MetalSurface::get_current_texture`
     // without touching wgpu-core's texture ID table, so a pre-check superlayer walk is redundant.
     let native_metal = crate::gpu::native(&gpu.queue);
-    let occluded = check_occlusion && !native_metal && crate::platform::macos::surface_occluded(surface);
+    #[cfg(test)]
+    let force_precheck = !rune_objc::foundation::NSThread::is_main_thread();
+    #[cfg(not(test))]
+    let force_precheck = false;
+    let occluded = check_occlusion && (!native_metal || force_precheck) && crate::platform::macos::surface_occluded(surface);
     let skip_occluded_failure = check_occlusion && native_metal;
     acquire_checked_with_timeout_cause(
         gpu.is_lost(),
@@ -508,7 +567,7 @@ fn acquire_checked_inner(
 #[allow(clippy::too_many_arguments)]
 fn acquire_checked_with<T>(
     gpu_lost: bool,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     configured: bool,
     reconfigures: u32,
     meter: &mut SurfaceMeter,
@@ -536,7 +595,7 @@ fn acquire_checked_with<T>(
 #[allow(clippy::too_many_arguments)]
 fn acquire_checked_with_timeout_cause<T>(
     gpu_lost: bool,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     configured: bool,
     mut reconfigures: u32,
     meter: &mut SurfaceMeter,
@@ -591,9 +650,21 @@ fn acquire_checked_with_timeout_cause<T>(
             // panicking in wgpu's default error handler.
             Err(Missed::Outdated) if reconfigures > 0 => {
                 if let Err(error) = reconfigure() {
-                    eprintln!("rune: a surface refused its configuration: {error}");
+                    let msg = format!("a surface refused its configuration: {error}");
+                    eprintln!("rune: {msg}");
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                        rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                        meter.name(),
+                        &msg,
+                    );
                     return Err(Missed::Unconfigured);
                 }
+                rune_core::diagnostic::reset_code_for_window(
+                    rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                    meter.name(),
+                );
                 meter.configured();
                 reconfigures -= 1;
                 #[cfg(feature = "frame-profile")]
@@ -602,11 +673,23 @@ fn acquire_checked_with_timeout_cause<T>(
             Err(Missed::Outdated) => {
                 return Err(match reconfigure() {
                     Ok(()) => {
+                        rune_core::diagnostic::reset_code_for_window(
+                            rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                            meter.name(),
+                        );
                         meter.configured();
                         Missed::Outdated
                     }
                     Err(error) => {
-                        eprintln!("rune: a surface refused its configuration: {error}");
+                        let msg = format!("a surface refused its configuration: {error}");
+                        eprintln!("rune: {msg}");
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                            meter.name(),
+                            &msg,
+                        );
                         Missed::Unconfigured
                     }
                 });
@@ -615,6 +698,15 @@ fn acquire_checked_with_timeout_cause<T>(
         }
     }
 }
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        target_os = "windows",
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    )
+))]
+pub(crate) use crate::window::host::draw::settle_pace::UnpacedPresent;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "pacing_tests.rs"]

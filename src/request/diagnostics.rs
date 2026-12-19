@@ -718,7 +718,7 @@ impl RequestTrace {
         self.context_summary = Some(ContextSummary {
             branch_id: context.anchor.branch_id,
             through: context.anchor.through,
-            history_events: context.history.events.len(),
+            history_events: context.view.context_entry_count(),
             memories: context.memories.len(),
             memory_islands: context.memory_islands.len(),
             accepted_replies: context.state.accepted_replies,
@@ -870,6 +870,24 @@ impl RequestTrace {
                 outcome,
                 RequestOutcome::TextGenerationFailed(GenerationError::Response(_))
             );
+        if let RequestOutcome::TextGenerationFailed(error) = outcome {
+            let reply = self.provider_response.as_ref();
+            let status = match error {
+                GenerationError::Http(code) => Some(*code),
+                _ => reply.and_then(|r| r.status),
+            };
+            let finish_reason = reply.and_then(|r| r.finish_reason.as_ref()).map(|r| {
+                match r.text.as_str() {
+                    reason @ ("stop" | "STOP" | "length" | "MAX_TOKENS" | "SAFETY"
+                    | "content_filter" | "RECITATION" | "completed" | "tool_calls") => reason,
+                    _ => "other",
+                }
+            });
+            tracing::warn!(target: "neuromita::diagnostics::generation",
+                request_id = %self.metadata.id.0, stage = ?FailureStage::from_generation(error, malformed),
+                http_status = status, finish_reason, complete = reply.map(|r| r.complete),
+                "text generation failed");
+        }
         self.outcome = Some(match outcome {
             RequestOutcome::Success(response) => DiagnosticOutcome::Success {
                 event_id: response.event_id.0,
@@ -1152,18 +1170,7 @@ fn ingress_text(context: &CharacterContext) -> Option<&str> {
         TurnIntent::Reply(id) | TurnIntent::React(id) => id,
         TurnIntent::Initiate => return None,
     };
-    context
-        .history
-        .events
-        .iter()
-        .find(|event| event.id == event_id)
-        .map(|event| match &event.content {
-            crate::timeline::EventContent::PlayerMessage { text }
-            | crate::timeline::EventContent::Observation { text }
-            | crate::timeline::EventContent::Reaction { text, .. }
-            | crate::timeline::EventContent::Initiation { text }
-            | crate::timeline::EventContent::CharacterReply { text, .. } => text.as_ref(),
-        })
+    context.view.message_by_event(event_id).map(|event| event.content.as_str())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

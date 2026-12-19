@@ -85,7 +85,8 @@ impl AccentCache {
     /// Returns the cached accent, initializing it once with `read` (falling back to
     /// [`SystemAccent::DEFAULT`] when `read` returns `None`). `read` runs without holding the lock.
     pub(super) fn get_or_init(&self, read: impl FnOnce() -> Option<SystemAccent>) -> SystemAccent {
-        if let Some(cached) = *self.current.lock().unwrap_or_else(|e| e.into_inner()) {
+        let cached = *self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cached {
             return cached;
         }
         let accent = read().unwrap_or(SystemAccent::DEFAULT);
@@ -135,44 +136,42 @@ impl AccentCache {
 #[cfg(all(target_os = "windows", test))]
 pub(super) use live::read;
 #[cfg(target_os = "windows")]
+pub(crate) use live::attach_ui_settings;
+#[cfg(target_os = "windows")]
 pub(super) use live::{current, follow, refresh, reread};
 
 #[cfg(target_os = "windows")]
 mod live {
-    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    use std::sync::{Arc, Mutex, Weak};
     use winit::window::Window;
 
     use super::{AccentCache, SystemAccent, try_windows_accent_from_rgba8_with_selection};
 
     static CACHE: AccentCache = AccentCache::new();
     static WINDOWS: Mutex<Vec<Weak<Window>>> = Mutex::new(Vec::new());
-    static WATCH_STARTED: OnceLock<()> = OnceLock::new();
-    /// Keeps the WinRT `UISettings` instance alive for the lifetime of the process so its
-    /// `ColorValuesChanged` subscription stays registered.
-    static UI_SETTINGS: OnceLock<windows::UI::ViewManagement::UISettings> = OnceLock::new();
 
     #[allow(unsafe_code)]
     fn read_highlight_colorref() -> u32 {
-        use windows_sys::Win32::Graphics::Gdi::GetSysColor;
+        use rune_win32::Win32::Graphics::Gdi::GetSysColor;
         // `COLOR_HIGHLIGHT` (13) is a read-only Win32 system colour index.
         // SAFETY: `GetSysColor` reads a standard static system colour table entry.
         unsafe { GetSysColor(13) }
     }
 
-    fn read_from(settings: &windows::UI::ViewManagement::UISettings) -> Option<SystemAccent> {
-        use windows::UI::ViewManagement::UIColorType;
-        let light = settings.GetColorValue(UIColorType::AccentDark1).ok()?;
-        let dark = settings.GetColorValue(UIColorType::AccentLight2).ok()?;
+    fn read_from(settings: &crate::platform::win32::win_com::ui_settings::UISettings) -> Option<SystemAccent> {
+        use crate::platform::win32::win_com::ui_settings::{UI_COLOR_TYPE_ACCENT_DARK1, UI_COLOR_TYPE_ACCENT_LIGHT2};
+        let light = settings.get_color_value(UI_COLOR_TYPE_ACCENT_DARK1).ok()?;
+        let dark = settings.get_color_value(UI_COLOR_TYPE_ACCENT_LIGHT2).ok()?;
         try_windows_accent_from_rgba8_with_selection(
-            Some([light.R, light.G, light.B, light.A]),
-            Some([dark.R, dark.G, dark.B, dark.A]),
+            Some([light.r, light.g, light.b, light.a]),
+            Some([dark.r, dark.g, dark.b, dark.a]),
             Some(read_highlight_colorref()),
         )
     }
 
     pub(in super::super) fn read() -> Option<SystemAccent> {
-        let settings = crate::platform::win32::winrt::new_ui_settings().ok()?;
-        read_from(&settings)
+        let settings = crate::platform::win32::winrt::shared_ui_settings()?;
+        read_from(settings)
     }
 
     pub(in super::super) fn current() -> SystemAccent {
@@ -208,39 +207,24 @@ mod live {
             windows.push(weak);
         }
         drop(windows);
-        // Subscribe off the UI thread so cold launch never waits on WinRT event registration.
-        WATCH_STARTED.get_or_init(|| {
-            std::thread::Builder::new()
-                .name("rune-accent".into())
-                .spawn(subscribe_ui_settings)
-                .ok();
-        });
+        crate::platform::win32::winrt::ensure_ui_settings_watch();
     }
 
-    fn subscribe_ui_settings() {
-        use windows::Foundation::TypedEventHandler;
-        use windows::UI::ViewManagement::UISettings;
-        use windows::core::IInspectable;
-
-        let Ok(settings) = crate::platform::win32::winrt::new_ui_settings() else {
-            return;
-        };
-        if let Some(accent) = read_from(&settings)
+    pub(crate) fn attach_ui_settings(settings: &crate::platform::win32::win_com::ui_settings::UISettings) {
+        if let Some(accent) = read_from(settings)
             && CACHE.store(accent)
         {
             redraw_windows();
         }
-        let handler = TypedEventHandler::<UISettings, IInspectable>::new(|sender, _| {
-            if let Some(s) = sender.as_ref()
-                && let Some(accent) = read_from(s)
-                && CACHE.store(accent)
-            {
-                redraw_windows();
-            }
-            Ok(())
-        });
-        if settings.ColorValuesChanged(&handler).is_ok() {
-            UI_SETTINGS.set(settings).ok();
-        }
+        settings
+            .color_values_changed(|sender| {
+                if let Some(s) = sender
+                    && let Some(accent) = read_from(s)
+                    && CACHE.store(accent)
+                {
+                    redraw_windows();
+                }
+            })
+            .ok();
     }
 }

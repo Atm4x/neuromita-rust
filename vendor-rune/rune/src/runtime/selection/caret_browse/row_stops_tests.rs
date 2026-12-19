@@ -3,8 +3,8 @@
 
 use std::collections::HashSet;
 
-use accesskit::Role;
-use serde_json::Value;
+use rune_a11y::Role;
+use rune_json::Value;
 
 use crate::runtime::ElementInfo;
 use crate::{
@@ -181,7 +181,7 @@ fn build_transcript(s: &Transcript, _: &mut Cx<Transcript>) -> El {
 
 #[test]
 fn sizes_and_false_does_not_allocate_focus_spec() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     let bare = col().caret_row_stops(false);
     assert!(bare.cold.focus.is_empty(), "caret_row_stops(false) on fresh El must not allocate FocusSpec");
@@ -640,7 +640,7 @@ fn accessibility_updates_text_selection_active_descendant_and_web_mirror() {
     };
 
     check_a11y_row(&rt, 0);
-    let web0: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("web focus r0")).unwrap();
+    let web0: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("web focus r0")).unwrap();
     assert_eq!(web0["f"], "Transcript");
     assert_eq!(web0["ro"], true);
     assert!(web0["t"].as_str().unwrap_or("").contains("message 000"), "web proxy announces row 0: {web0}");
@@ -662,7 +662,7 @@ fn accessibility_updates_text_selection_active_descendant_and_web_mirror() {
     rt.frame(0.0);
     assert!(rt.a11y_update().is_some());
     check_a11y_row(&rt, 1);
-    let web1: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("web focus r1")).unwrap();
+    let web1: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("web focus r1")).unwrap();
     assert!(web1["t"].as_str().unwrap_or("").contains("message 001"), "web proxy announces row 1: {web1}");
     assert_eq!(web1["sel"]["a"], 0);
     assert!(web1["sel"]["fp"].as_str().unwrap_or("").ends_with("/m1"));
@@ -673,7 +673,7 @@ fn accessibility_updates_text_selection_active_descendant_and_web_mirror() {
     rt.frame(0.0);
     assert!(rt.a11y_update().is_some());
     check_a11y_row(&rt, 8);
-    let web8: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("web focus r8")).unwrap();
+    let web8: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("web focus r8")).unwrap();
     assert!(web8["t"].as_str().unwrap_or("").contains("message 008"));
     assert!(web8["sel"]["fp"].as_str().unwrap_or("").ends_with("/m8"));
 

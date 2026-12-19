@@ -12,27 +12,7 @@ pub trait RerankProvider: Send + Sync {
     fn score<'a>(&'a self, query: &'a str, candidates: &'a [String]) -> RerankFuture<'a>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RerankPolicy {
-    pub alpha: f64,
-    pub limit: usize,
-}
-
-impl RerankPolicy {
-    pub fn validate(self) -> Result<Self, EmbeddingError> {
-        if !self.alpha.is_finite() || !(0.0..=1.0).contains(&self.alpha) {
-            return Err(EmbeddingError::Configuration(
-                "reranking alpha must be in [0,1]".into(),
-            ));
-        }
-        if !(1..=32).contains(&self.limit) {
-            return Err(EmbeddingError::Configuration(
-                "reranking limit must be within 1..=32".into(),
-            ));
-        }
-        Ok(self)
-    }
-}
+pub use crate::retrieval_contract::RerankPolicy;
 
 /// Rerank a candidate prefix without introducing or deleting any source identities.
 /// An unavailable or malformed model fails the retrieval explicitly.

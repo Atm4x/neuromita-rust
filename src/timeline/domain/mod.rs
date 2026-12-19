@@ -20,6 +20,7 @@ pub(crate) use replies::{accepted_reply_count, accepted_reply_request};
 mod store;
 mod world;
 
+pub use crate::identity::ActorId;
 pub use crate::memory::{
     CharacterMemories, MemoryChange, MemoryCommand, MemoryId, MemoryPriority, MemoryRecord,
 };
@@ -28,8 +29,7 @@ pub use content::{
     TimelineAssetRef, TimelineContentError, TimelineMessagePart, parse_message_content,
 };
 pub use messages::{CharacterMessageProjection, MessageRole, ProjectedMessage, character_messages};
-pub(crate) use messages::launcher_messages;
-pub use crate::identity::ActorId;
+pub(crate) use messages::{LauncherMessageProjection, MessageIdentityProjection, character_visible_message_ids, launcher_messages};
 pub use model::{
     ActorKey, ActorRole, AppendGuard, AppliedEffect, BranchId, BranchInfo, CausalLink,
     CausalRelation, CharacterBehavior, CharacterStateDelta, CharacterWorkingState, CharacterOwner,

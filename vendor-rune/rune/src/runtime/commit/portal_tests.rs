@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use accesskit::{Node as AkNode, NodeId as AkId, TreeUpdate};
-use serde_json::{Value, json};
+use rune_a11y::{Node as AkNode, NodeId as AkId, TreeUpdate};
+use rune_json::{Value, json};
 
 use crate::{
     Align, Color, Cx, El, Env, EscapeBand, Key, KeyEvent, Mods, OverlayTarget, Runtime, ScrollSpec,
@@ -88,7 +88,7 @@ fn paint_pos<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     } else {
         order
             .iter()
-            .position(|&i| i == idx)
+            .position(|&i| i as usize == idx)
             .unwrap_or_else(|| panic!("node {idx} ({key:?}) missing from layer_paint_order"))
     }
 }

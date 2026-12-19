@@ -12,23 +12,10 @@ use std::{
 };
 
 use serde_json::Value;
-use thiserror::Error;
 
-use crate::character::CharacterId;
+use crate::{identity::CharacterId, prompt_contract::validate_set_name};
 
-#[derive(Debug, Error)]
-pub enum PromptError {
-    #[error("prompt filesystem: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("prompt metadata: {0}")]
-    Metadata(#[from] serde_json::Error),
-    #[error("invalid prompt selection: {0}")]
-    InvalidSelection(String),
-    #[error("prompt set is missing: {0}")]
-    MissingSet(String),
-    #[error("prompt DSL: {0}")]
-    Dsl(String),
-}
+pub use crate::prompt_contract::PromptError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptSetInfo {
@@ -166,20 +153,6 @@ impl PromptCatalog {
         &self.root
     }
 
-    pub fn validate_set_name(name: &str) -> Result<(), PromptError> {
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.starts_with('.')
-            || name.contains('/')
-            || name.contains('\\')
-            || name.chars().any(char::is_control)
-        {
-            return Err(PromptError::InvalidSelection(name.to_owned()));
-        }
-        Ok(())
-    }
-
     pub fn list(&self, character: CharacterId) -> Result<Vec<PromptSetInfo>, PromptError> {
         let directory = self.root.join(character.to_string());
         let entries = match fs::read_dir(&directory) {
@@ -191,7 +164,7 @@ impl PromptCatalog {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if Self::validate_set_name(&name).is_err() || name == "System" || name == "__pycache__"
+            if validate_set_name(&name).is_err() || name == "System" || name == "__pycache__"
             {
                 continue;
             }
@@ -248,7 +221,7 @@ impl PromptCatalog {
     ) -> Result<String, PromptError> {
         let options = self.list(character)?;
         let name = if let Some(name) = selected {
-            Self::validate_set_name(name)?;
+            validate_set_name(name)?;
             name.to_owned()
         } else {
             options
@@ -355,7 +328,7 @@ impl PromptCatalog {
         character: CharacterId,
         set_name: &str,
     ) -> Result<Option<PostDslProgram>, PromptError> {
-        Self::validate_set_name(set_name)?;
+        validate_set_name(set_name)?;
         let dir = self.root.join(character.to_string()).join(set_name);
         let path = dir.join("PostScripts/main_rules.postscript");
         let script = match fs::read_to_string(path) {
@@ -519,7 +492,7 @@ fn capture_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::character::CharacterId;
+    use crate::{identity::CharacterId, prompt_contract::validate_set_name};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn root() -> PathBuf {
@@ -590,11 +563,12 @@ mod tests {
             .post_dsl()
             .unwrap()
             .apply(
-                crate::generation::StructuredResponse::spoken("old"),
+                vec![crate::generation_contract::ResponseSegment::spoken("old")],
+                None,
                 &BTreeMap::new(),
             )
             .unwrap();
-        assert_eq!(old.response.full_text().as_ref(), "archived");
+        assert_eq!(old.segments.iter().map(|s| s.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "), "archived");
         assert!(catalog.capture(CharacterId::Crazy, None).is_err());
         fs::remove_dir_all(root).unwrap();
     }
@@ -815,18 +789,19 @@ mod tests {
             "love_change".into(),
             Value::from(100),
         )]));
-        let first = defaults.apply(text.clone(), &BTreeMap::new()).unwrap();
-        assert_eq!(first.response.full_text().as_ref(), "hello");
+        let first = defaults.apply(text.segments.clone(), text.custom_fields.clone(), &BTreeMap::new()).unwrap();
+        assert_eq!(first.segments.iter().map(|s| s.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "), "hello");
         assert_eq!(first.variables["Love"], 12.0);
         let second = other
             .apply(
-                crate::generation::StructuredResponse::spoken("hello"),
+                vec![crate::generation_contract::ResponseSegment::spoken("hello")],
+                None,
                 &BTreeMap::new(),
             )
             .unwrap();
-        assert_eq!(second.response.full_text().as_ref(), "world");
+        assert_eq!(second.segments.iter().map(|s| s.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "), "world");
         fs::write(default_dir.join("config.json"), "{broken JSON").unwrap();
-        let captured = defaults.apply(text, &BTreeMap::new()).unwrap();
+        let captured = defaults.apply(text.segments, text.custom_fields, &BTreeMap::new()).unwrap();
         assert_eq!(captured.variables["Love"], 12.0);
         assert!(
             catalog

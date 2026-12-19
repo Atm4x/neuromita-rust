@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, watch};
 
 use super::{KnowledgeRetrieval, embedding::EmbeddingError, semantic_memory::DispatchAuthority};
 use crate::settings::NativeKnowledgeSelection;
@@ -10,6 +10,7 @@ use crate::settings::NativeKnowledgeSelection;
 pub(crate) struct KnowledgeRuntime {
     state: RwLock<KnowledgeRuntimeState>,
     authority: Option<Arc<DispatchAuthority>>,
+    failure_view: watch::Sender<Option<(NativeKnowledgeSelection, String)>>,
 }
 
 pub(crate) struct KnowledgeRuntimeState {
@@ -31,6 +32,7 @@ impl KnowledgeRuntime {
             }
             Err(error) => (None, Some(error.to_string())),
         };
+        let failure_view = watch::channel(selection.clone().zip(failure.clone())).0;
         Ok(Self {
             state: RwLock::new(KnowledgeRuntimeState {
                 current,
@@ -38,6 +40,7 @@ impl KnowledgeRuntime {
                 failure,
             }),
             authority: Some(authority),
+            failure_view,
         })
     }
 
@@ -50,6 +53,7 @@ impl KnowledgeRuntime {
                 failure: None,
             }),
             authority: None,
+            failure_view: watch::channel(None).0,
         }
     }
 
@@ -74,13 +78,20 @@ impl KnowledgeRuntime {
         .ok()
     }
 
-    pub(crate) fn native_failure(&self) -> Option<(NativeKnowledgeSelection, String)> {
-        let state = self.state.try_read().ok()?;
-        Some((state.selection.clone()?, state.failure.clone()?))
+    pub(crate) fn preview_cache(&self) -> Option<super::semantic_memory::EmbeddingCachePreview> {
+        self.try_read()?.preview_embedding_cache_clear()
     }
 
-    pub(crate) async fn transition(&self) -> RwLockWriteGuard<'_, KnowledgeRuntimeState> {
-        self.state.write().await
+    pub(crate) fn native_failure(&self) -> Option<(NativeKnowledgeSelection, String)> {
+        self.failure_view.borrow().clone()
+    }
+
+    pub(crate) fn observe_native_failure(&self) -> watch::Receiver<Option<(NativeKnowledgeSelection, String)>> {
+        self.failure_view.subscribe()
+    }
+
+    pub(crate) async fn transition(&self) -> KnowledgeTransition<'_> {
+        KnowledgeTransition { owner: self, state: self.state.write().await }
     }
 
     pub(crate) fn bind(
@@ -91,6 +102,28 @@ impl KnowledgeRuntime {
             retrieval.bind_dispatch_authority(authority.clone())?;
         }
         Ok(Arc::new(retrieval))
+    }
+}
+
+/// The write lease owns the transition; publish the committed failure view
+/// before releasing it, including on early return or cancellation.
+pub(crate) struct KnowledgeTransition<'a> {
+    owner: &'a KnowledgeRuntime,
+    state: RwLockWriteGuard<'a, KnowledgeRuntimeState>,
+}
+impl std::ops::Deref for KnowledgeTransition<'_> {
+    type Target = KnowledgeRuntimeState;
+    fn deref(&self) -> &Self::Target { &self.state }
+}
+impl std::ops::DerefMut for KnowledgeTransition<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.state }
+}
+impl Drop for KnowledgeTransition<'_> {
+    fn drop(&mut self) {
+        let next = self.state.selection.clone().zip(self.state.failure.clone());
+        self.owner.failure_view.send_if_modified(|old| {
+            if *old == next { false } else { *old = next; true }
+        });
     }
 }
 

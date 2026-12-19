@@ -1,23 +1,23 @@
 mod accepted_reply;
 mod handler;
-mod lexical_dedup;
-pub mod memory;
+pub use crate::memory;
 pub(crate) mod memory_access;
 mod model;
 mod portable_access;
-pub(crate) mod projection;
-pub mod state;
+pub use crate::character_state as state;
+pub use crate::character_state::CharacterState;
 mod variables_access;
 
 pub use accepted_reply::{AcceptedReplyDetails, AcceptedReplyEffect};
-pub(crate) use accepted_reply::project_accepted_replies;
+pub(crate) use accepted_reply::LauncherReplyEffects;
 pub use crate::identity::CharacterId;
 pub(crate) use handler::AcceptanceContext;
 pub(crate) use handler::CharacterRegistry;
-pub(crate) use handler::ReminderBridge;
+pub(crate) use handler::{ReminderBridge, GameStartGate, UnityConnectionPresence};
 pub use handler::{AcceptedResponse, CharacterError, CharacterHandle};
+pub(crate) use crate::timeline::CharacterConversationView;
 pub use model::{
-    CharacterContext, CharacterDefinition, CharacterState, CharacterView, GenerationFocus,
+    CharacterContext, CharacterDefinition, CharacterView, GenerationFocus,
     ReactionCause, character_catalog, character_definition,
 };
 

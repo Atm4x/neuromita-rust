@@ -144,8 +144,8 @@ impl Host {
             );
             let gpu_info = self.gpu.as_ref().map(|(gpu, _)| gpu.adapter.get_info());
             let device_type = gpu_info.as_ref().map(|info| info.device_type);
-            let swapchain = if gpu_info.as_ref().is_some_and(|info| info.backend != wgpu::Backend::Dx12) {
-                wgpu::Dx12SwapchainKind::DxgiFromHwnd
+            let swapchain = if gpu_info.as_ref().is_some_and(|info| info.backend != rune_gpu::Backend::Dx12) {
+                rune_gpu::Dx12SwapchainKind::DxgiFromHwnd
             } else {
                 crate::render::Gpu::dx12_swapchain_kind()
             };
@@ -212,8 +212,11 @@ impl Host {
         {
             let requested = self.window_backdrop;
             let transparent = self.options.transparent;
-            let borderless = self.options.borderless;
             let wayland = self.wayland;
+            // Synchronize the live floating/maximized/tiled CSD corner radius before building the
+            // backdrop region so a maximize -> restore transition never reuses a stale `0.0`
+            // radius prior to the next draw pass.
+            let csd_radius = self.win.as_ref().map_or(0.0, |w| self.sync_corner_radius_points(w));
             let Some(w) = self.win.as_mut() else {
                 let rt = self.app.rt_mut();
                 rt.clear_wayland_backdrop();
@@ -245,7 +248,7 @@ impl Host {
             let cpu_painter = false;
             let alpha_mode = w.surface.is_some().then_some(w.config.alpha_mode);
             let translucent_gpu = !cpu_painter
-                && matches!(alpha_mode, Some(m) if m != wgpu::CompositeAlphaMode::Opaque);
+                && matches!(alpha_mode, Some(m) if m != rune_gpu::CompositeAlphaMode::Opaque);
             let surface_can_translucent = if transparent {
                 translucent_gpu
             } else if !cpu_painter
@@ -282,11 +285,6 @@ impl Host {
                 return;
             };
             let scale = w.window.scale_factor() as f32;
-            let csd_radius = if !borderless && w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque {
-                winit::platform::wayland::WindowExtWayland::content_corner_radius(&*w.window)
-            } else {
-                0.0
-            };
             let region_spec = crate::platform::wayland::backdrop::region::RegionSpec::from_surface(
                 (w.config.width, w.config.height),
                 scale,
@@ -338,9 +336,9 @@ impl Host {
                 // SAFETY: `hwnd` came from a live winit window; `MonitorFromWindow` is a read-only
                 // Win32 query returning the nearest monitor handle (or null).
                 unsafe {
-                    windows_sys::Win32::Graphics::Gdi::MonitorFromWindow(
+                    rune_win32::Win32::Graphics::Gdi::MonitorFromWindow(
                         hwnd,
-                        windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                        rune_win32::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
                     ) as isize
                 }
             });
@@ -350,12 +348,12 @@ impl Host {
         };
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
         let detected = {
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             let x11_order = (!self.wayland)
                 .then(|| self.win.as_ref().and_then(|w| crate::platform::x11::window_ids(&w.window)))
                 .flatten()
                 .and_then(|(_, screen)| crate::platform::x11::query::subpixel_order(screen));
-            #[cfg(not(x11))]
+            #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
             let x11_order: Option<crate::text::SubpixelOrder> = None;
             x11_order.unwrap_or_else(crate::text::subpixel::system_order)
         };
@@ -364,6 +362,35 @@ impl Host {
             && let Some(w) = &self.win
         {
             w.request_redraw();
+        }
+    }
+
+    /// Synchronizes an opaque macOS `NSWindow.backgroundColor` with the runtime's root
+    /// `clear_color()` in the window's active color space (managed sRGB / extended sRGB, or device
+    /// RGB for `MacColorSpace::Unmanaged` SDR). Steady-state frames with an unchanged clear color
+    /// and color space perform zero Objective-C calls; transparent, panel, and native-material
+    /// windows reset the cache and preserve `NSColor::clearColor()`.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn sync_macos_window_background(&mut self) {
+        let Some(w) = self.win.as_mut() else {
+            return;
+        };
+        let rt = self.app.rt();
+        let input = crate::platform::macos::background::WindowBackgroundInput {
+            options_transparent: self.options.transparent,
+            runtime_transparent: rt.transparent(),
+            is_panel: w.is_panel(),
+            has_native_materials: w.native.materials.native() || rt.paint.native_materials(),
+            has_root: rt.tree.nodes.get(rt.tree.app_root()).is_some(),
+            clear_color: rt.clear_color(),
+            srgb_blend: rt.srgb_blend(),
+            color_space: self.macos_window.color_space,
+            wide_color: crate::window::is_wide_color_config(&w.config),
+        };
+        if let Some(bg) = w.native.background_color.next_opaque(input)
+            && !crate::platform::macos::background::apply_window_background(&w.window, bg)
+        {
+            w.native.background_color.reset();
         }
     }
 

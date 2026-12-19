@@ -7,15 +7,27 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
     RegisterClassW, SPI_SETWORKAREA, SetWindowLongPtrW, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 
 use crate::runtime::Waker;
+
+/// `"RuneDisplayWatch\0"` as UTF-16, widened at compile time instead of on each `new`.
+static CLASS_NAME: [u16; 17] = {
+    let ascii = b"RuneDisplayWatch\0";
+    let mut wide = [0u16; 17];
+    let mut i = 0;
+    while i < ascii.len() {
+        wide[i] = ascii[i] as u16;
+        i += 1;
+    }
+    wide
+};
 
 struct WatcherState {
     queued: Arc<AtomicBool>,
@@ -32,8 +44,8 @@ pub(super) struct Win32DisplayWatch {
 
 impl Win32DisplayWatch {
     pub(super) fn new(wake: Waker) -> Option<Self> {
-        let class: Vec<u16> = "RuneDisplayWatch\0".encode_utf16().collect();
-        // SAFETY: `class` is NUL-terminated and outlives both calls; the window stays hidden
+        let class = &CLASS_NAME;
+        // SAFETY: `class` is a NUL-terminated `static`, so it outlives both calls; the window stays hidden
         // on the UI thread and is destroyed in `Drop` before `state` is freed.
         let hwnd = unsafe {
             let instance = GetModuleHandleW(std::ptr::null());

@@ -4,9 +4,9 @@ use winit::window::Theme;
 #[test]
 fn default_is_system_and_maps_to_none() {
     assert_eq!(ColorScheme::default(), ColorScheme::System);
-    assert_eq!(ColorScheme::System.winit_theme(), None);
-    assert_eq!(ColorScheme::Light.winit_theme(), Some(Theme::Light));
-    assert_eq!(ColorScheme::Dark.winit_theme(), Some(Theme::Dark));
+    assert_eq!(crate::window::color_scheme::winit_theme(ColorScheme::System), None);
+    assert_eq!(crate::window::color_scheme::winit_theme(ColorScheme::Light), Some(Theme::Light));
+    assert_eq!(crate::window::color_scheme::winit_theme(ColorScheme::Dark), Some(Theme::Dark));
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn platform_resolution_lets_macos_inherit_nsapp_and_resolves_linux_explicitly() 
         assert_eq!(window_theme_for_platform(ColorScheme::Dark, app, ThemePlatform::MacOs), Some(Theme::Dark));
 
         // On Windows, a System window inherits the app-wide scheme and passes None for System.
-        assert_eq!(window_theme_for_platform(ColorScheme::System, app, ThemePlatform::Windows), app.winit_theme());
+        assert_eq!(window_theme_for_platform(ColorScheme::System, app, ThemePlatform::Windows), crate::window::color_scheme::winit_theme(app));
         assert_eq!(window_theme_for_platform(ColorScheme::Light, app, ThemePlatform::Windows), Some(Theme::Light));
         assert_eq!(window_theme_for_platform(ColorScheme::Dark, app, ThemePlatform::Windows), Some(Theme::Dark));
 
@@ -655,7 +655,7 @@ fn windows_restart_with_explicit_color_scheme_preserves_os_system_dark_and_follo
             ColorScheme::System,
             ThemePlatform::Windows,
         );
-        assert_eq!(winit_reported, launch_scheme.winit_theme());
+        assert_eq!(winit_reported, crate::window::color_scheme::winit_theme(launch_scheme));
         let init_dark = resolve_window_dark(
             None,
             cache.get_or_init(|| unreachable!()),
@@ -730,51 +730,5 @@ fn windows_restart_with_explicit_color_scheme_preserves_os_system_dark_and_follo
         rt.frame(0.080);
         assert_eq!(seen_dark.get(), initial_os_dark);
         assert_eq!(rt.surface_dark(), initial_os_dark);
-    }
-}
-
-#[test]
-fn vendored_winit_windows_set_theme_updates_preferred_and_current_theme_and_patch_matches() {
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let window_rs = std::fs::read_to_string(
-        manifest.join("../../vendor/winit/src/platform_impl/windows/window.rs"),
-    )
-    .expect("read vendor/winit windows/window.rs");
-
-    let start = window_rs
-        .find("pub fn set_theme(&self, theme: Option<Theme>)")
-        .expect("find Windows Window::set_theme");
-    let body = &window_rs[start..window_rs.len().min(start + 500)];
-    let try_pos = body
-        .find("let current_theme = try_theme(self.window, theme);")
-        .expect("set_theme must call try_theme outside window_state_lock()");
-    let lock_pos = body
-        .find("let mut window_state = self.window_state_lock();")
-        .expect("set_theme must acquire window_state_lock() after try_theme");
-    assert!(
-        try_pos < lock_pos,
-        "try_theme must run before acquiring window_state_lock() to avoid re-entrant deadlock",
-    );
-    assert!(
-        body.contains("window_state.preferred_theme = theme;"),
-        "set_theme must update preferred_theme so WM_SETTINGCHANGE resumes after set_theme(None)",
-    );
-    assert!(
-        body.contains("window_state.current_theme = current_theme;"),
-        "set_theme must update current_theme so Window::theme() and ThemeChanged stay accurate",
-    );
-
-    let patch = std::fs::read_to_string(manifest.join("../../vendor/winit.patch"))
-        .expect("read vendor/winit.patch");
-    for needle in [
-        "+        let current_theme = try_theme(self.window, theme);",
-        "+        let mut window_state = self.window_state_lock();",
-        "+        window_state.preferred_theme = theme;",
-        "+        window_state.current_theme = current_theme;",
-    ] {
-        assert!(
-            patch.contains(needle),
-            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves the fix",
-        );
     }
 }

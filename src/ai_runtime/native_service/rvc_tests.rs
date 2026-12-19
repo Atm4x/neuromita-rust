@@ -46,8 +46,14 @@ async fn receipt(root: &Path, family: &str, model: &str, service: &str) -> Strin
         fs::create_dir_all(&slot).unwrap();
         worker_store::write_descriptor(&slot, &package).unwrap();
     }
-    record
-        .publish(root, &CancellationToken::new())
+    let weights = WorkerWeightsPlan {
+        model_id: model.into(),
+        source_revision: package.source_revision.clone(),
+        launch_arguments: Vec::new(),
+        downloads: Vec::new(),
+    };
+    let (progress, _events) = tokio::sync::mpsc::unbounded_channel();
+    record.install(root, weights, &Default::default(), &CancellationToken::new(), &progress)
         .await
         .unwrap();
     family.to_owned()
@@ -140,6 +146,42 @@ async fn worker(
 }
 
 #[tokio::test]
+async fn explicit_worker_stop_rejects_replaced_session_generation() {
+    let root = FixtureRoot(std::env::temp_dir().join(format!("worker-stop-generation-{}", Uuid::new_v4())));
+    fs::create_dir_all(&root.0).unwrap();
+    let exe = root.0.join("worker");
+    assert!(std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2024", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/native_rvc_protocol_worker.rs"), "-o"])
+        .arg(&exe).status().unwrap().success());
+    let family = receipt(&root.0.join("AIData/WorkerPackages"), "silero-tts", "fixture", "tts").await;
+    let reference = InstalledWorkerReference { model_id: "fixture".into(), package_id: family.clone() };
+    let registry = ServiceWorkerRegistry::new();
+    let native = AiHubNativeService::with_registry(root.0.clone(), registry.clone());
+    let expected = ServiceModel { service: AiService::Tts, model: SpeechModelReference::rust("fixture", &family) };
+    let mut previous = None;
+    for _ in 0..2 {
+        let session = Arc::new(IndexedSpeechSession::new(
+            worker(&root.0, &exe, &family, "fixture", VendorWorkerContract::Silero).await,
+            NativeRevisionChoice { model_id: "fixture".into(), manifest_sha256: [0xa; 32], backend: NativeBackend::Cpu },
+            family.clone(), registry.claim(expected.clone()).unwrap(),
+        ));
+        let generation = session.snapshot(NativeSpeechKind::Tts).worker.unwrap().session_id;
+        native.state.lock().await.indexed_speech.insert(NativeSpeechKind::Tts, session.clone());
+        let foreign = previous.unwrap_or_else(Uuid::new_v4);
+        assert_ne!(generation, foreign);
+        assert!(native.stop_service_worker(AiService::Tts, &reference, foreign).await.is_err());
+        assert!(Arc::ptr_eq(native.state.lock().await.indexed_speech.get(&NativeSpeechKind::Tts).unwrap(), &session));
+        assert_eq!(session.snapshot(NativeSpeechKind::Tts).worker.unwrap().phase, NativePhase::Ready);
+        native.stop_service_worker(AiService::Tts, &reference, generation).await.unwrap();
+        assert!(native.state.lock().await.indexed_speech.get(&NativeSpeechKind::Tts).is_none());
+        assert!(native.stop_service_worker(AiService::Tts, &reference, generation).await.is_err());
+        drop(session);
+        previous = Some(generation);
+    }
+    native.shutdown().await;
+}
+
+#[tokio::test]
 async fn cancelled_update_waiting_for_inference_keeps_running_worker() {
     let root = FixtureRoot(std::env::temp_dir().join(format!("worker-update-cancel-{}", Uuid::new_v4())));
     fs::create_dir_all(&root.0).unwrap();
@@ -164,7 +206,7 @@ async fn cancelled_update_waiting_for_inference_keeps_running_worker() {
     // candidate as a post-preflight publication fixture, not a publisher ZIP.
     fs::create_dir_all(&candidate).unwrap();
     if !candidate.join("package.json").exists() { worker_store::write_descriptor(&candidate, &next).unwrap(); }
-    let expected = ServiceModel { service: AiService::Tts, model: SpeechModelReference::rust("fixture", &family).into() };
+    let expected = ServiceModel { service: AiService::Tts, model: SpeechModelReference::rust("fixture", &family) };
     let claim = registry.claim(expected.clone()).unwrap();
     let session = Arc::new(IndexedSpeechSession::new(
         worker(&root.0, &exe, &family, "fixture", VendorWorkerContract::Silero).await,
@@ -265,6 +307,11 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
             },
         })
         .unwrap();
+    let presenter = crate::presentation::RuntimeStatePresenter::new(std::sync::Weak::new())
+        .with_native_owner(Arc::downgrade(&native), std::sync::Weak::new());
+    let mut observation = presenter.observe();
+    assert_eq!(observation.sample().unwrap().service(AiService::VoiceConversion).phase,
+        super::super::runtime_status::RuntimePhase::Stopped);
     *native.rvc.lock().await = Some(RvcSession::new(
         worker(
             &root.0,
@@ -279,6 +326,14 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
         voice.clone(),
         rvc_claim,
     ));
+    let ready = tokio::time::timeout(Duration::from_secs(1), observation.changed()).await.unwrap();
+    assert_eq!(ready.service(AiService::VoiceConversion).phase,
+        super::super::runtime_status::RuntimePhase::ModelReady);
+    {
+        let _busy = native.rvc.lock().await;
+        assert_eq!(presenter.snapshot().service(AiService::VoiceConversion), ready.service(AiService::VoiceConversion));
+        assert_eq!(observation.sample(), None);
+    }
     let speak = |character| {
         router.synthesize(
             Arc::from("test"),
@@ -308,7 +363,7 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
         let claim = registry
             .claim(ServiceModel {
                 service: AiService::Tts,
-                model: model.clone().into(),
+                model: model.clone(),
             })
             .unwrap();
         let session = IndexedSpeechSession::new(
@@ -478,7 +533,7 @@ async fn manually_initialized_tts_is_retired_when_voice_is_disabled() {
     let native = AiHubNativeService::with_profile_settings(
         root.0.clone(), registry.clone(), InstallationOwner::new(root.0.join("AIData")), Some(owner.clone()),
     );
-    let claim = registry.claim(ServiceModel { service: AiService::Tts, model: model.into() }).unwrap();
+    let claim = registry.claim(ServiceModel { service: AiService::Tts, model }).unwrap();
     let session = IndexedSpeechSession::new(
         worker(&root.0, &exe, "f5-tts", "fixture", VendorWorkerContract::F5).await,
         NativeRevisionChoice {

@@ -1,12 +1,10 @@
 //! Parity and retry tests for bounded [`super::LiveSizeScratch`] indexed text / `aspect_fit`
 //! scans during in-place `live_size` and `live_text_reflow` passes.
 
-use std::sync::Arc;
-
 use crate::color::Color;
 use crate::el::{col, el, row, text};
 use crate::render::cpu_boot::{self, Scene as CpuScene, Target};
-use crate::{Align, Cx, El, Env, GrowthSpec, InlineBox, Live, Runtime, ScrollSpec, Side, TextStyle};
+use crate::{Align, Cx, El, Env, GrowthSpec, InlineBox, Live, LiveText, Runtime, ScrollSpec, Side, TextStyle};
 
 const BG: Color = Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 };
 const PANEL: Color = Color { r: 0.18, g: 0.2, b: 0.24, a: 1.0 };
@@ -59,8 +57,8 @@ fn assert_live_size_parity<S: 'static>(rt_idx: &Runtime<S>, rt_full: &Runtime<S>
     for i in 0..idx_present {
         let (a, b) = (&rt_idx.core().tree.nodes[i], &rt_full.core().tree.nodes[i]);
         assert_eq!(
-            (&a.key, a.local, a.target, a.inset, a.text_epoch()),
-            (&b.key, b.local, b.target, b.inset, b.text_epoch()),
+            (&a.key, a.local, a.target, rt_idx.core().tree.tables.node_inset(a), a.text_epoch()),
+            (&b.key, b.local, b.target, rt_full.core().tree.tables.node_inset(b), b.text_epoch()),
             "{label}: node {i} ({:?})",
             a.key
         );
@@ -227,7 +225,7 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     let present = &rt_idx.core().tree.nodes[..rt_idx.core().commit.memo.present_len];
     assert!(present.len() >= 3);
     let mut scratch = super::LiveSizeScratch::default();
-    scratch.snapshot(present, commit_gen);
+    scratch.snapshot(present, &rt_idx.core().tree.tables, commit_gen);
     assert!(scratch.can_use_indices(present, commit_gen));
     assert!(!scratch.can_use_indices(&present[..present.len() - 1], commit_gen));
     assert!(!scratch.can_use_indices(present, commit_gen.wrapping_add(1)));
@@ -236,7 +234,7 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     let head = &present[..present.len() - 1];
     let tail = &present[1..];
     assert_eq!(head.len(), tail.len());
-    scratch.snapshot(head, commit_gen);
+    scratch.snapshot(head, &rt_idx.core().tree.tables, commit_gen);
     assert!(scratch.can_use_indices(head, commit_gen));
     assert!(!scratch.can_use_indices(tail, commit_gen));
 
@@ -244,7 +242,7 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     let sub = &present[1..present.len() - 1];
     let alt = &present[2..];
     assert_eq!(sub.len(), alt.len());
-    scratch.snapshot_subtree(sub, 1, commit_gen);
+    scratch.snapshot_subtree(sub, &rt_idx.core().tree.tables, 1, commit_gen);
     assert!(scratch.can_use_subtree_indices(sub, 1, commit_gen));
     assert!(!scratch.can_use_subtree_indices(sub, 2, commit_gen));
     assert!(!scratch.can_use_subtree_indices(sub, 1, commit_gen.wrapping_add(1)));
@@ -272,7 +270,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
     rt_idx.frame(0.0);
     rt_full.frame(0.0);
     let epoch0 = rt_idx.text.text_epoch();
-    let ja = parley::fontique::Language::parse("ja").ok();
+    let ja = crate::text::Language::parse("ja").ok();
     assert!(rt_idx.core_mut().text.set_language(ja));
     assert!(rt_full.core_mut().text.set_language(ja));
     let epoch1 = rt_idx.text.text_epoch();
@@ -296,7 +294,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         }
     }
     let mut sc = super::LiveSizeScratch::default();
-    sc.snapshot(present, rt_idx.core().commit.commit_gen());
+    sc.snapshot(present, &rt_idx.core().tree.tables, rt_idx.core().commit.commit_gen());
     let both_idx = present.iter().position(|n| n.key.as_deref() == Some("text_and_fit")).unwrap();
     assert!(sc.aspect_fit_nodes.contains(&both_idx) && sc.text_nodes.contains(&both_idx));
 
@@ -385,7 +383,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
     assert_eq!(rt_idx.core().commit.layout.style(both_taffy_idx).flex_grow(), 0.0);
     assert_eq!(rt_full.core().commit.layout.style(both_taffy_full).flex_grow(), 0.0);
     let mut sc_merge = super::LiveSizeScratch::default();
-    sc_merge.snapshot(&rt_idx.core().tree.nodes[..present_len], rt_idx.core().commit.commit_gen());
+    sc_merge.snapshot(&rt_idx.core().tree.nodes[..present_len], &rt_idx.core().tree.tables, rt_idx.core().commit.commit_gen());
     {
         let core = rt_idx.core_mut();
         super::reset_aspect_fit_and_mark_text_dirty(
@@ -409,15 +407,32 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         "indexed reset_aspect_fit_and_mark_text_dirty must match full-tree reset style on shared node"
     );
 
-    // Phase C: mid-pass synchronous CJK fallback drag when system CJK fonts are installed.
-    let (mut rt_idx2, mut rt_full2) = paired_runtimes(|| S { w: Live::new(140.0) }, view, (520.0, 260.0));
-    rt_idx2.core_mut().text.set_async_fallback_waker(Some(Arc::new(|| {})));
-    rt_full2.core_mut().text.set_async_fallback_waker(Some(Arc::new(|| {})));
+    // Phase C: mid-pass synchronous CJK fallback drag without spawning a racing async worker.
+    struct SyncCjk {
+        w: Live<f32>,
+        prose: LiveText,
+    }
+    fn view_cjk(s: &SyncCjk, _: &mut Cx<SyncCjk>) -> El {
+        let main = col().key("main").grow(1.0).min_w(0.0).h_full().fill(BG).padding(8.0).gap(6.0)
+            .child(
+                row().key("fit_row").w_full().h(64.0).gap(6.0)
+                    .child(el().key("fit_only").aspect_fit(1.5).fill(ACCENT))
+                    .child(text("fit+text").key("text_and_fit").wrap().aspect_fit(2.0).fill(PANEL).color(WHITE)),
+            )
+            .child(text("Latin placeholder").key("prose_cjk").live_text_reflow(&s.prose).wrap().w_full().font(TextStyle::new(14.0, 400.0)).color(WHITE))
+            .child(text("Inline  target").key("inline_txt").w(180.0).wrap().color(WHITE).inline(7, InlineBox::new(18.0, 12.0), el().key("inline_box").fill(ACCENT)));
+        row().w_full().h_full().child(el().key("side").w(140.0).h_full().live_width(&s.w).fill(PANEL)).child(main)
+    }
+    let (mut rt_idx2, mut rt_full2) = paired_runtimes(
+        || SyncCjk { w: Live::new(140.0), prose: LiveText::new("Latin placeholder") },
+        view_cjk,
+        (520.0, 260.0),
+    );
     rt_idx2.frame(0.0);
     rt_full2.frame(0.0);
-    rt_idx2.core_mut().text.set_async_fallback_waker(None);
-    rt_full2.core_mut().text.set_async_fallback_waker(None);
     let commits2 = rt_idx2.stats.commits;
+    rt_idx2.state.prose.set_instant("Font epoch retry parity: 字体修复issue 中文测试 wrapping across pane drag widths.");
+    rt_full2.state.prose.set_instant("Font epoch retry parity: 字体修复issue 中文测试 wrapping across pane drag widths.");
     for w in [190.0_f32, 250.0, 310.0] {
         rt_idx2.state.w.set(w);
         rt_full2.state.w.set(w);

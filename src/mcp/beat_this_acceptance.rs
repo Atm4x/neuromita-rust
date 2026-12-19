@@ -392,6 +392,7 @@ async fn start_local_worker(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "imports local voice weights and runs the released RVC worker on a real selected Windows GPU"]
 async fn indexed_rvc_imports_weights_and_uses_selected_gpu_through_mcp() {
+    let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
     let inputs = PathBuf::from(
         std::env::var_os("NEUROMITA_TEST_RVC_ROOT").expect("legacy model installation root"),
     );
@@ -513,6 +514,7 @@ async fn indexed_rvc_imports_weights_and_uses_selected_gpu_through_mcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "installs OmniVoice using a local copy matching the published weight plan and runs CUDA inference"]
 async fn indexed_omnivoice_uses_publisher_verified_local_weights_through_mcp() {
+    let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
     let inputs = PathBuf::from(
         std::env::var_os("NEUROMITA_TEST_OMNIVOICE_ROOT").expect("OmniVoice cache directory"),
     );
@@ -565,6 +567,7 @@ async fn indexed_omnivoice_uses_publisher_verified_local_weights_through_mcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "imports the original Russian GigaAM checkpoint and tokenizer and transcribes on CUDA"]
 async fn indexed_local_gigaam_worker_through_mcp() {
+    let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
     let directory = PathBuf::from(
         std::env::var_os("NEUROMITA_TEST_GIGAAM_ROOT").expect("GigaAM model directory"),
     );
@@ -618,6 +621,7 @@ async fn indexed_local_gigaam_worker_through_mcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "imports original F5-TTS and converted Vocos weights and synthesizes speech on CUDA or TensorRT"]
 async fn indexed_local_f5_worker_through_mcp() {
+    let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
     let directory =
         PathBuf::from(std::env::var_os("NEUROMITA_TEST_F5_ROOT").expect("F5-TTS model directory"));
     let vocos =
@@ -732,6 +736,7 @@ async fn indexed_local_f5_worker_through_mcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "imports Fish Speech and Firefly weights and synthesizes on the selected physical GPU"]
 async fn indexed_local_fish_worker_through_mcp() {
+    let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
     let directory = PathBuf::from(
         std::env::var_os("NEUROMITA_TEST_FISH_ROOT").expect("original Fish Speech directory"),
     );
@@ -846,6 +851,7 @@ async fn indexed_local_fish_worker_through_mcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "downloads verified model weights and executes the official indexed Windows workers"]
 async fn indexed_worker_weights_install_and_start_through_mcp() {
+    let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
     let (root, app, mut mcp) = start_worker_acceptance(true).await;
     let whisper_cuda = std::env::var_os("NEUROMITA_TEST_INDEXED_WHISPER_CUDA").is_some();
     let semantic_cpu = std::env::var_os("NEUROMITA_TEST_INDEXED_SEMANTIC_CPU").is_some();
@@ -1061,6 +1067,7 @@ async fn indexed_worker_weights_install_and_start_through_mcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "downloads semantic worker and two verified model revisions for real Core recall"]
 async fn indexed_knowledge_workers_match_core_recall_after_restart_through_mcp() {
+    let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
     let (root, app, mut mcp) = start_worker_acceptance(true).await;
     let plan = package_plan(&mut mcp, "semantic").await;
     let archive = &plan["package"]["sha256"];
@@ -1182,6 +1189,7 @@ async fn indexed_knowledge_workers_match_core_recall_after_restart_through_mcp()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "reads the official package plan and requires a live CUDA adapter with PCI identity"]
 async fn indexed_worker_execution_choices_survive_core_restart_through_mcp() {
+    let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
     let (root, app, mut mcp) = start_worker_acceptance(false).await;
     let packages = mcp.call("presenter_worker_packages", json!({})).await;
     let package = &packages["snapshot"]["packages"]
@@ -1243,6 +1251,7 @@ async fn indexed_worker_execution_choices_survive_core_restart_through_mcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "downloads and verifies the official Vendor-for-burn Windows worker archives"]
 async fn indexed_vendor_worker_packages_install_through_mcp() {
+    let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
     let (root, app, mut mcp) = start_worker_acceptance(false).await;
     let inventory = mcp.call("presenter_worker_packages", json!({})).await;
     let packages = inventory["snapshot"]["packages"].as_array().unwrap();
@@ -1370,6 +1379,7 @@ async fn indexed_vendor_worker_packages_install_through_mcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "downloads and executes the official Windows Beat This! worker"]
 async fn beat_this_latest_release_installs_and_warms_up_through_mcp() {
+    let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
     let (root, app, mut mcp) = start_worker_acceptance(false).await;
     let inventory = mcp
         .call("presenter_native_inventory", json!({"refresh":true}))

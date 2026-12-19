@@ -1,4 +1,4 @@
-use super::{pack_cf_html, sanitize_html as clean, unpack_cf_html};
+use super::{MAX_RICH_BYTES, is_cf_html, pack_cf_html, sanitize_html as clean, unpack_cf_html};
 
 #[test]
 fn formatting_survives() {
@@ -125,4 +125,177 @@ fn cf_html_uses_utf8_byte_offsets_and_tolerates_minus_one_offsets() {
 
     let out_of_bounds = "Version:0.9\r\nStartHTML:0000000100\r\nEndHTML:0000099999\r\nStartFragment:0000000500\r\nEndFragment:0000099999\r\n<b>fallback</b>";
     assert_eq!(unpack_cf_html(out_of_bounds.as_bytes()).as_deref(), Some("<b>fallback</b>"));
+}
+
+#[test]
+fn pack_cf_html_avoids_double_wrapping_and_emits_exact_utf8_offsets() {
+    let fragment = "<b>Café 🦀</b>";
+    let packed = pack_cf_html(fragment);
+    assert!(is_cf_html(&packed));
+    assert!(!is_cf_html(fragment));
+
+    let parse_header = |key: &str| -> usize {
+        packed
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .expect(key)
+            .parse()
+            .expect("numeric CF_HTML offset")
+    };
+    let start_html = parse_header("StartHTML:");
+    let end_html = parse_header("EndHTML:");
+    let start_frag = parse_header("StartFragment:");
+    let end_frag = parse_header("EndFragment:");
+
+    assert_eq!(end_html, packed.len());
+    assert!(packed[start_html..end_html].starts_with("<html>\r\n<body>\r\n<!--StartFragment-->"));
+    assert!(packed[start_html..end_html].ends_with("<!--EndFragment-->\r\n</body>\r\n</html>"));
+    assert_eq!(&packed[start_frag..end_frag], fragment);
+
+    let repacked = pack_cf_html(&packed);
+    assert_eq!(repacked, packed);
+    assert_eq!(repacked.matches("Version:0.9\r\nStartHTML:").count(), 1);
+    assert_eq!(unpack_cf_html(repacked.as_bytes()).as_deref(), Some(fragment));
+
+    let v1 = packed.replacen("Version:0.9\r\n", "Version:1.0\r\n", 1);
+    assert!(is_cf_html(&v1));
+    assert_eq!(pack_cf_html(&v1), v1);
+}
+
+fn build_lf_cf_html(version: &str, extra_header: &str, fragment: &str) -> String {
+    const PREFIX: &str = "<html>\n<body>\n<!--StartFragment-->";
+    const SUFFIX: &str = "<!--EndFragment-->\n</body>\n</html>";
+    let start_html = version.len() + 9 + 21 + 19 + 25 + 23 + extra_header.len();
+    let start_frag = start_html + PREFIX.len();
+    let end_frag = start_frag + fragment.len();
+    let end_html = end_frag + SUFFIX.len();
+    let out = format!(
+        "Version:{version}\nStartHTML:{start_html:010}\nEndHTML:{end_html:010}\nStartFragment:{start_frag:010}\nEndFragment:{end_frag:010}\n{extra_header}{PREFIX}{fragment}{SUFFIX}"
+    );
+    assert_eq!(out.len(), end_html);
+    assert_eq!(&out[start_frag..end_frag], fragment);
+    out
+}
+
+#[test]
+fn is_cf_html_accepts_lf_headers_without_double_wrapping() {
+    let fragment = "<b>Café 🦀</b>";
+    for lf in [
+        build_lf_cf_html("0.9", "", fragment),
+        build_lf_cf_html("1.0", "", fragment),
+        build_lf_cf_html("0.9", "SourceURL:https://example.com/\n", fragment),
+    ] {
+        assert!(is_cf_html(&lf), "{lf}");
+        assert_eq!(pack_cf_html(&lf), lf);
+        assert_eq!(unpack_cf_html(lf.as_bytes()).as_deref(), Some(fragment));
+    }
+}
+
+#[test]
+fn is_cf_html_rejects_malformed_headers_and_wraps_them_cleanly() {
+    let valid_lf = build_lf_cf_html("0.9", "", "<b>Café</b>");
+    // Valid LF offsets: start_html=100, start_frag=134, "é" at 140..142, end_frag=146, end_html=180.
+    let stale_lf = pack_cf_html("<b>hi</b>").replace("\r\n", "\n");
+    let mid_utf8 = valid_lf.replacen("EndFragment:0000000146", "EndFragment:0000000141", 1);
+    let inside_header = valid_lf.replacen("StartHTML:0000000100", "StartHTML:0000000050", 1);
+    let frag_before_html = valid_lf.replacen("StartHTML:0000000100", "StartHTML:0000000135", 1);
+    let reversed_frag = valid_lf
+        .replacen("StartFragment:0000000134", "StartFragment:0000000140", 1)
+        .replacen("EndFragment:0000000146", "EndFragment:0000000134", 1);
+    let end_before_frag = valid_lf.replacen("EndHTML:0000000180", "EndHTML:0000000140", 1);
+    let past_eof = valid_lf.replacen("EndHTML:0000000180", "EndHTML:0000000181", 1);
+    let duplicate_key = valid_lf.replacen("StartHTML:0000000100\n", "StartHTML:0000000100\nStartHTML:0000000100\n", 1);
+    let signed_offset = valid_lf.replacen("StartHTML:0000000100", "StartHTML:+000000100", 1);
+    let bad_version = valid_lf.replacen("Version:0.9\n", "Version:2.0\n", 1);
+
+    let malformed_cases = [
+        "Version:0.9\r\nStartHTML:0000000035\r\n<b>missing fields</b>",
+        "Version:0.9\r\nStartHTML:notanumber\r\nEndHTML:0000000120\r\nStartFragment:0000000105\r\nEndFragment:0000000110\r\n<b>bad</b>",
+        "Version:0.9\r\nStartHTML:-1\r\nEndHTML:-1\r\nStartFragment:-1\r\nEndFragment:-1\r\n<b>neg</b>",
+        "Version:0.9\nStartHTML:0000000100\nEndHTML:0000099999\nStartFragment:0000000100\nEndFragment:0000000105\n<b>oob</b>",
+        &stale_lf,
+        &mid_utf8,
+        &inside_header,
+        &frag_before_html,
+        &reversed_frag,
+        &end_before_frag,
+        &past_eof,
+        &duplicate_key,
+        &signed_offset,
+        &bad_version,
+    ];
+
+    for bad in malformed_cases {
+        assert!(!is_cf_html(bad), "expected malformed CF_HTML to be rejected: {bad}");
+        let wrapped = pack_cf_html(bad);
+        assert_ne!(wrapped, bad, "malformed header must not pass through unchecked: {bad}");
+        assert!(is_cf_html(&wrapped), "re-wrapped payload must be valid CF_HTML");
+        assert_eq!(unpack_cf_html(wrapped.as_bytes()).as_deref(), Some(bad));
+    }
+}
+
+#[test]
+fn unpack_cf_html_preserves_multibyte_utf8_across_rich_limit_and_clamps_fragment() {
+    let empty_packed = pack_cf_html("");
+    let start_frag = empty_packed.find("<!--EndFragment-->").expect("fragment marker");
+    let pad = MAX_RICH_BYTES - start_frag - 2;
+    let mut fragment = String::with_capacity(MAX_RICH_BYTES);
+    for _ in 0..pad {
+        fragment.push('a');
+    }
+    fragment.push('🦀'); // 4 bytes straddling byte offset MAX_RICH_BYTES in the envelope
+    fragment.push_str("<b>tail</b>");
+    assert!(fragment.len() <= MAX_RICH_BYTES);
+
+    let packed = pack_cf_html(&fragment);
+    assert!(start_frag + fragment.len() > MAX_RICH_BYTES);
+    assert!(!packed.is_char_boundary(MAX_RICH_BYTES));
+    let unpacked = unpack_cf_html(packed.as_bytes()).expect("valid envelope within 2x limit");
+    assert_eq!(unpacked.len(), fragment.len());
+    assert!(unpacked == fragment, "unpacked fragment differed from original");
+    drop(packed);
+    drop(fragment);
+    drop(unpacked);
+
+    // Fragment exceeding MAX_RICH_BYTES inside a <= 2x envelope is clamped on a UTF-8 boundary.
+    let mut oversized = String::with_capacity(MAX_RICH_BYTES + 16);
+    for _ in 0..(MAX_RICH_BYTES - 1) {
+        oversized.push('b');
+    }
+    oversized.push('🦀');
+    oversized.push('z');
+    let packed_over = pack_cf_html(&oversized);
+    assert!(packed_over.len() <= MAX_RICH_BYTES * 2);
+    let clamped = unpack_cf_html(packed_over.as_bytes()).expect("oversized fragment clamps");
+    assert_eq!(clamped.len(), MAX_RICH_BYTES - 1);
+    drop(packed_over);
+    drop(oversized);
+    drop(clamped);
+
+    // Truncation at MAX_RICH_BYTES * 2 backs up across a split multibyte code point.
+    let max_env = MAX_RICH_BYTES * 2;
+    let mut huge = vec![b'c'; max_env + 8];
+    huge[max_env - 1..max_env + 3].copy_from_slice("🦀".as_bytes());
+    let huge_unpacked = unpack_cf_html(&huge).expect("envelope truncation backs up cleanly");
+    assert_eq!(huge_unpacked.len(), MAX_RICH_BYTES);
+    drop(huge_unpacked);
+
+    // Genuinely invalid UTF-8 is still rejected (both within and beyond MAX_RICH_BYTES * 2).
+    assert_eq!(unpack_cf_html(b"<b>bad\xFF</b>"), None);
+    assert_eq!(unpack_cf_html(b"<b>truncated\xF0\x9F"), None);
+    huge[12] = 0xFF;
+    assert_eq!(unpack_cf_html(&huge), None);
+    huge[12] = b'c';
+    huge[max_env - 1] = 0xC3;
+    huge[max_env] = b'x';
+    assert_eq!(unpack_cf_html(&huge), None);
+    // Multi-byte lead sequence whose first byte past the boundary is a continuation byte (0xA6)
+    // but whose remaining bytes are malformed, NUL-terminated, or hit EOF.
+    huge[max_env - 2..max_env + 2].copy_from_slice(&[0xF0, 0x9F, 0xA6, 0xFF]);
+    assert_eq!(unpack_cf_html(&huge), None);
+    huge[max_env - 2..max_env + 2].copy_from_slice(&[0xF0, 0x9F, 0xA6, 0x00]);
+    assert_eq!(unpack_cf_html(&huge), None);
+    assert_eq!(unpack_cf_html(&huge[..max_env + 1]), None);
+    huge[max_env - 2..max_env + 2].copy_from_slice(&[0xF0, 0x9F, 0xFF, 0x80]);
+    assert_eq!(unpack_cf_html(&huge), None);
 }

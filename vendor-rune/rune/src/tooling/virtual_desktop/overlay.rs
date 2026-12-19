@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::desktop::Slot;
 use crate::desktop::displays::VirtualDesktop;
@@ -50,7 +50,7 @@ impl DesktopOverlay {
         Ok(Self { overlay, renderer: None, virtual_t: 0.0 })
     }
 
-    fn target_format(&self) -> wgpu::TextureFormat {
+    fn target_format(&self) -> rune_gpu::TextureFormat {
         if self.overlay.rt().srgb_blend() {
             OFFSCREEN_FORMAT
         } else {
@@ -81,6 +81,12 @@ impl Member for DesktopOverlay {
     fn visible(&self) -> bool { self.overlay.drawing() }
     fn finished(&self) -> bool { self.overlay.finished() }
     fn enable_key_warnings(&mut self) { self.overlay.rt_mut().commit.enable_key_warnings(); }
+    fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        let rt = self.overlay.rt_mut();
+        if !rt.has_memory_clipboard() {
+            rt.use_clipboard(clipboard);
+        }
+    }
     fn click_through(&self) -> bool { self.overlay.click_through() }
     fn hit_local(&self, local: (f32, f32)) -> bool { self.overlay.hit_local(local) }
     fn can_key(&self) -> bool { self.overlay.can_key() }
@@ -89,7 +95,7 @@ impl Member for DesktopOverlay {
     fn radius(&self) -> f32 { 0.0 }
     fn shadow(&self) -> bool { false }
     fn srgb_blend(&self) -> bool { self.overlay.rt().srgb_blend() }
-    fn features(&self) -> wgpu::Features { self.overlay.compositor_features() }
+    fn features(&self) -> rune_gpu::Features { self.overlay.compositor_features() }
 
     fn start(&mut self, desktop: &VirtualDesktop) {
         let scale = self.overlay.rt().window_scale();
@@ -108,7 +114,10 @@ impl Member for DesktopOverlay {
         if self.overlay.drawing() {
             self.overlay.with_driver(&mut |rt, app| rt.open_popup_headless(app));
         } else {
-            self.overlay.with_driver(&mut |rt, app| rt.cancel_popups(app));
+            self.overlay.with_driver(&mut |rt, app| {
+                rt.cancel_popups(app);
+                rt.refuse_file_dialog_unsupported("cannot open a file dialog while the overlay is hidden");
+            });
         }
         Changes { front: ov.front, keys: ov.keys, release_keys: ov.release_keys }
     }
@@ -117,7 +126,7 @@ impl Member for DesktopOverlay {
 
     fn stale(&self) -> bool {
         let rt = self.overlay.rt();
-        rt.stale() || rt.text.families_behind()
+        rt.stale() || rt.text.families_behind() || self.overlay.has_waiting_after_committed()
     }
 
     fn advance(&mut self, dt: f64) {
@@ -207,6 +216,9 @@ impl Member for DesktopOverlay {
     fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> {
         self.overlay.rt_mut().resolve_file_dialog_files(paths)
     }
+    fn resolve_file_dialog_choice(&mut self, choice: Option<crate::FileDialogChoice>) -> Result<(), crate::FileDialogError> {
+        self.overlay.rt_mut().resolve_file_dialog_choice(choice)
+    }
 
     fn user_presence_open(&self) -> bool { self.overlay.rt().user_presence().is_some() }
 
@@ -245,7 +257,7 @@ impl Member for DesktopOverlay {
             });
         } else {
             let rt = self.overlay.rt_mut();
-            let clear = rt.clear_color();
+            let clear = rt.clear_color_for([px.0 as f32, px.1 as f32]);
             draw_ui_faded(renderer, gpu, &mut encoder, view, rt, px, clear, opacity);
         }
         let captures = self.overlay.rt_mut().take_frame_captures();
@@ -276,6 +288,7 @@ impl Member for DesktopOverlay {
         for id in rt.take_after_presented() {
             rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
         }
+        self.overlay.deliver_committed_headless();
         Ok(())
     }
 
@@ -295,7 +308,7 @@ impl Member for DesktopOverlay {
         trace.frame_timed_core(self.overlay.rt_mut(), t_ms, cpu_ms, FrameTiming::default());
     }
 
-    fn summary(&mut self, device: &wgpu::Device) -> Option<String> {
+    fn summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
         self.overlay.compositor_summary(device)
     }
 }

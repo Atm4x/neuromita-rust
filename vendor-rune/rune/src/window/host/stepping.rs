@@ -81,7 +81,7 @@ pub(in crate::window) fn take_clamped_frame_request(
     app_min: Option<(f32, f32)>,
 ) -> Option<(crate::window::frame::FrameRequest, (f32, f32))> {
     if let Some(limits) = rt.host.window_size_limits.take() {
-        limits.apply_to_options(options);
+        crate::window::spec::limits::apply_to_options(limits, options);
     }
     if let Some(ratio) = rt.host.window_aspect_ratio.take() {
         *aspect_ratio = ratio;
@@ -161,7 +161,7 @@ impl Host {
         }
         self.native_handle.native.ready.store(true, Ordering::Release);
         self.shared.set_window_error(None);
-        crate::tooling::perf_warn::launch::first_frame();
+        super::tooling_hooks::launch_first_frame();
         w.first_frame.notify();
         if w.first_frame.take_ready() { self.ready_owed(); }
         if reveal {
@@ -180,11 +180,15 @@ impl Host {
         self.run_on_ready();
     }
 
-    pub(in crate::window) fn run_on_ready(&mut self) {
+    /// Runs the app's `on_ready`; false when it panicked and the app recovered.
+    pub(in crate::window) fn run_on_ready(&mut self) -> bool {
+        let mut finished = true;
         if self.app.rt().panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.app.rt().panic_location_capture_enabled());
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.hooks.run_ready(&self.native_handle);
             })) {
+                finished = false;
                 let mut caught = Some(payload);
                 self.app.with_driver(&mut |core, driver| {
                     if let Some(payload) = caught.take() {
@@ -205,6 +209,7 @@ impl Host {
         }
         #[cfg(not(target_arch = "wasm32"))]
         crate::platform::ready_signal::ready();
+        finished
     }
 
     /// Wayland: lazily binds the shared per-display backdrop controller after the first frame (and
@@ -225,7 +230,7 @@ impl Host {
             w.native.wayland_backdrop.is_none()
                 && !cpu
                 && w.surface.is_some()
-                && (!transparent || w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque)
+                && (!transparent || w.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque)
         });
         if needs_attach && let Some(w) = self.win.as_mut() {
             w.native.wayland_backdrop =
@@ -258,7 +263,7 @@ impl Host {
             w.native.wayland_backdrop.is_none()
                 && !cpu
                 && w.surface.is_some()
-                && w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque
+                && w.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque
         });
         if !needs_attach {
             return false;
@@ -291,23 +296,33 @@ impl Host {
         }
     }
 
-    /// Wayland: lazily binds `zwp_primary_selection_device_manager_v1` on winit's `wl_display`
-    /// once after frame 1 (zero work before frame 1).
+    /// Wayland: marks the window's `wl_display` ready on the UI thread after frame 1 (zero work
+    /// before frame 1) and binds `zwp_primary_selection_device_manager_v1` / the shared focused
+    /// clipboard `wl_data_device` when selection or clipboard hooks are already registered.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn wayland_primary_selection_ready(&mut self) {
         if !self.wayland { return; }
-        if let Some(w) = &self.win {
+        let Some(w) = &self.win else { return };
+        if let Some(ptr) = winit::platform::wayland::WindowExtWayland::wayland_display_ptr(w.window.as_ref()) {
+            crate::platform::wayland::teardown::mark_display_ready(ptr.as_ptr().addr());
+        }
+        if crate::runtime::hooks::selection_registered() {
             crate::platform::wayland::primary_selection::wire::ensure_for_window(&w.window);
+        }
+        if crate::overlay::runtime_hooks::shell_presenters::clipboard_hook_registered() {
             crate::platform::wayland::drop::ensure_clipboard_for_window(&w.window);
         }
     }
 
     /// Wayland without data-control (GNOME): holds the display's `wl_data_device` for the clipboard
     /// (`clipboard::wayland`) from `announce_created`, before the first frame and focus, which
-    /// brings the selection. An `x11` build with `DISPLAY` keeps X11's clipboard.
+    /// brings the selection. Native Wayland windows bind this even when XWayland also sets
+    /// `DISPLAY` so GNOME Mutter uses the window's own `wl_data_device` instead of XWayland;
+    /// compositors with data-control return `None` from `hold_clipboard`, and X11 sessions
+    /// (`!self.wayland`) skip it immediately.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window) fn hold_wayland_clipboard(&mut self) {
-        if !self.wayland || (cfg!(x11) && std::env::var_os("DISPLAY").is_some()) { return; }
+        if !should_hold_wayland_clipboard(self.wayland) { return; }
         let Some(w) = self.win.as_mut().filter(|w| w.native.clipboard_hold.is_none()) else { return };
         let handle = self.native_handle.clone();
         w.native.clipboard_hold = crate::platform::wayland::drop::hold_clipboard(
@@ -447,20 +462,58 @@ impl Host {
         }
     }
 
-    /// Windows: the hooks a shown window takes once it's ready.
+    /// Windows: the hooks a shown window takes once it's ready. With startup spans on
+    /// (`rune::marks::spans_on`), each is timed (`startup.hook.<name>`) and noted: installed,
+    /// failed, or already there.
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn run_ready_hooks(&mut self) {
+        use crate::marks::{span_end, span_note, span_start};
+        const DROP_TARGET: (&str, &str) = (
+            "startup.hook.drop_target.begin",
+            "startup.hook.drop_target.end",
+        );
+        const DIRECT_MANIPULATION: (&str, &str) = (
+            "startup.hook.direct_manipulation.begin",
+            "startup.hook.direct_manipulation.end",
+        );
+        const SESSION_LOCK: (&str, &str) = (
+            "startup.hook.session_lock.begin",
+            "startup.hook.session_lock.end",
+        );
+        let installed = |ok: bool| if ok { "installed" } else { "failed" };
         // After the first frame: files can only be dragged onto a window a person has seen.
         if let Some(w) = &mut self.win {
             if w.native.drop_target.is_none() {
+                let begin = span_start();
                 w.native.drop_target = crate::platform::win32::drop_target::install(&w.window);
+                span_end(begin, DROP_TARGET);
+                if begin.is_some() {
+                    let ok = w.native.drop_target.is_some();
+                    span_note("startup.hook.drop_target", installed(ok));
+                }
+            } else {
+                span_note("startup.hook.drop_target", "present");
             }
             if w.native.direct_manipulation.is_none() {
+                let begin = span_start();
                 w.native.direct_manipulation = crate::platform::win32::direct_manipulation::install(&w.window);
+                span_end(begin, DIRECT_MANIPULATION);
+                if begin.is_some() {
+                    let ok = w.native.direct_manipulation.is_some();
+                    span_note("startup.hook.direct_manipulation", installed(ok));
+                }
+            } else {
+                span_note("startup.hook.direct_manipulation", "present");
             }
             // Win+L wipes a secret left on the clipboard.
-            crate::platform::win32::session_lock::install(&w.window);
+            let begin = span_start();
+            let session_lock = crate::platform::win32::session_lock::install(&w.window);
+            span_end(begin, SESSION_LOCK);
+            if begin.is_some() {
+                span_note("startup.hook.session_lock", session_lock.name());
+            }
         }
+        self.install_windows_input_pane();
     }
 
     pub(in crate::window) fn place(&mut self, event_loop: &ActiveEventLoop, request: crate::windows::PlaceRequest) {
@@ -474,6 +527,8 @@ impl Host {
     }
 
     pub(in crate::window) fn apply_placement(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease();
         let (Some(request), Some(w)) = (&self.placement, &self.win) else { return };
         if is_wayland(event_loop) { return; }
         #[cfg(target_os = "macos")]
@@ -540,8 +595,14 @@ impl Host {
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
-        if !painting && let Some(action) = self.app.rt_mut().take_titlebar_action() && let Some(w) = self.win.as_ref() {
-            w.run_titlebar_action(self.app.rt_mut(), action);
+        if !painting
+            && let Some(action) = self.app.rt_mut().take_titlebar_action()
+            && let Some(w) = self.win.as_mut()
+            && w.run_titlebar_action(self.app.rt_mut(), action)
+            && super::events::finish_host_titlebar_action(&mut *self.app, action)
+        {
+            let focused = w.window.has_focus();
+            w.apply_cursor_core(self.app.rt(), focused);
         }
         self.start_pending_drag_out();
         let Some((request, min)) = take_clamped_frame_request(
@@ -565,10 +626,8 @@ impl Host {
             self.logical_position = Some((f64::from(x), f64::from(y)));
             self.reopen.clear_position();
         }
-        if let Some(edge) = request.resize_drag
-            && self.win.as_ref().is_some_and(|w| w.drag_resize_window(edge))
-        {
-            self.app.rt_mut().cancel_pointer();
+        if let Some(edge) = request.resize_drag && let Some(w) = self.win.as_mut() && w.drag_resize_window(edge) {
+            super::events::finish_os_grab(&mut *self.app, w);
         }
         if !request.has_frame_change() {
             return false;
@@ -595,6 +654,7 @@ impl Host {
     /// surface size changed.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn sync_surface_size(&mut self) -> bool {
+        self.revoke_metal_pose_lease();
         let Some(w) = self.win.as_mut() else { return false };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let size = w.window.inner_size();
@@ -683,5 +743,55 @@ impl Host {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = moving;
+    }
+}
+
+/// Whether a window should attempt to bind the display's Wayland `wl_data_device` clipboard
+/// fallback for compositors without data-control (GNOME).
+///
+/// Native Wayland windows (`wayland == true`) always attempt it regardless of whether XWayland
+/// sets `DISPLAY`: `hold_clipboard` is a cached no-op when data-control is advertised, while X11
+/// sessions (`wayland == false`) skip it immediately.
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+const fn should_hold_wayland_clipboard(wayland: bool) -> bool {
+    wayland
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_hold_wayland_clipboard;
+
+    #[test]
+    fn hold_wayland_clipboard_gates_only_on_wayland_window() {
+        assert!(should_hold_wayland_clipboard(true));
+        assert!(!should_hold_wayland_clipboard(false));
+    }
+
+    /// Structural seam guard: native Wayland windows on compositors without data-control (GNOME)
+    /// must still bind `hold_clipboard` even when XWayland also sets `DISPLAY` in an `x11` build.
+    #[test]
+    fn hold_wayland_clipboard_does_not_skip_when_xwayland_sets_display() {
+        let stepping_rs = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/window/host/stepping.rs"
+        ))
+        .expect("read src/window/host/stepping.rs");
+        let body = stepping_rs
+            .split("fn hold_wayland_clipboard(")
+            .nth(1)
+            .and_then(|s| s.split("fn wayland_serial_ready(").next())
+            .expect("Host::hold_wayland_clipboard body");
+        assert!(
+            body.contains("should_hold_wayland_clipboard(self.wayland)"),
+            "hold_wayland_clipboard must gate via should_hold_wayland_clipboard(self.wayland)",
+        );
+        assert!(
+            !body.contains("DISPLAY"),
+            "hold_wayland_clipboard must not skip Wayland windows when XWayland sets DISPLAY",
+        );
+        assert!(
+            !body.contains("cfg!(x11)") && !body.contains("feature = \"x11\""),
+            "hold_wayland_clipboard must not gate Wayland windows on x11 cfg or feature",
+        );
     }
 }

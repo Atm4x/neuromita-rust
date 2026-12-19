@@ -1,6 +1,6 @@
 //! Browser file picker bridge for handle-based dialogs (`Tx::pick_file`, `Tx::pick_files`,
 //! `Tx::pick_save_file`). Path-based dialogs (`Tx::open_file`, `Tx::open_files`, `Tx::save_file`,
-//! `Tx::open_folder`) stay refused on web because browsers expose no local filesystem paths.
+//! `Tx::open_folder`, `Tx::open_folders`) stay refused on web because browsers expose no local filesystem paths.
 
 use wasm_bindgen::prelude::*;
 
@@ -34,12 +34,29 @@ pub(super) fn flush(rt: &mut RuntimeCore, bridge_handle: &JsValue) {
         return;
     }
     let Some((id, kind, multiple, options)) = rt.take_file_dialog() else { return };
-    let filters: Vec<_> = options
-        .filters
-        .iter()
-        .map(|(name, extensions)| serde_json::json!({ "name": name, "extensions": extensions }))
-        .collect();
-    let filters_json = serde_json::to_string(&filters).unwrap_or_else(|_| "[]".into());
+    let filters_json: std::borrow::Cow<'static, str> = if options.filters.is_empty() {
+        std::borrow::Cow::Borrowed("[]")
+    } else {
+        let mut buf = String::with_capacity(options.filters.len() * 48);
+        buf.push('[');
+        for (i, (name, extensions)) in options.filters.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            buf.push_str(r#"{"name":"#);
+            rune_json::write_escaped_str(&mut buf, name);
+            buf.push_str(r#","extensions":["#);
+            for (j, ext) in extensions.iter().enumerate() {
+                if j > 0 {
+                    buf.push(',');
+                }
+                rune_json::write_escaped_str(&mut buf, ext);
+            }
+            buf.push_str("]}");
+        }
+        buf.push(']');
+        std::borrow::Cow::Owned(buf)
+    };
     let kind_str = match kind {
         FileDialogKind::Open => "open",
         FileDialogKind::Save => "save",
@@ -57,7 +74,7 @@ pub(super) fn flush(rt: &mut RuntimeCore, bridge_handle: &JsValue) {
 }
 
 /// Delivers the browser picker's answer (`kind: "file_dialog"`) back to the runtime.
-pub(super) fn handle_event(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+pub(super) fn handle_event(rt: &mut RuntimeCore, event: &rune_json::Value) -> bool {
     let Some(id) = event["id"].as_u64() else { return false };
     if let Some(err) = event["error"].as_str() {
         rt.answer_file_dialog(id, Err(FileDialogError(err.to_owned())));

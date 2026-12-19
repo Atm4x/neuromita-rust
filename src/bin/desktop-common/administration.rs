@@ -1,28 +1,23 @@
-use super::runtime::{Command, ToolOption};
+use super::contracts::Command;
 use neuromita::{
-    presentation::{GuiPresenter, PresetSlot, PresetsView},
-    settings::{PersistenceState, PresetSelection, SettingsSnapshot},
+    presentation::{GuiPresenter, PresetSlot},
+    settings::PersistenceState,
 };
-use std::sync::Arc;
-
-pub struct AdministrationSnapshot {
-    pub settings: Arc<SettingsSnapshot>,
-    pub presets: PresetsView,
-    pub prompt_sets: Vec<neuromita::prompts::PromptSetInfo>,
-}
+#[cfg(not(feature = "rune-ui"))]
+pub use super::contracts::AdministrationSnapshot;
 
 pub async fn edit_preset(
     api: &GuiPresenter,
-    action: super::runtime::PresetEditorAction,
-) -> Result<super::runtime::PresetEditorOutcome, String> {
-    use super::runtime::{PresetEditorAction as Action, PresetEditorOutcome};
+    action: super::contracts::PresetEditorAction,
+) -> Result<super::contracts::PresetEditorOutcome, String> {
+    use super::contracts::{PresetEditorAction as Action, PresetEditorOutcome};
     let selected = match action {
         Action::Create => Some(api.presets.create_unconfigured().map_err(|e| e.to_string())?.0),
         Action::Save(id, revision, edit) => {
             api.presets.update_connection_checked(id, revision, edit).map_err(|e| e.to_string())?;
             Some(id)
         }
-        Action::Delete(id) => { execute(api, Command::DeletePreset(id))?; None }
+        Action::Delete(plan) => { api.settings.presets.delete_confirmed(plan).await?; None }
         Action::Move(id, step) => { execute(api, Command::MovePreset(id, step))?; None }
         Action::Activate(id) => {
             api.presets.require_configured(id).map_err(|e| e.to_string())?;
@@ -36,9 +31,9 @@ pub async fn edit_preset(
 pub async fn character_history_action(
     presenter: &neuromita::presentation::ConversationPresenter,
     character: neuromita::character::CharacterId,
-    action: super::runtime::CharacterHistoryAction,
-) -> Result<super::runtime::CharacterHistoryOutcome, String> {
-    use super::runtime::{CharacterHistoryAction as Action, CharacterHistoryOutcome as Outcome};
+    action: super::contracts::CharacterHistoryAction,
+) -> Result<super::contracts::CharacterHistoryOutcome, String> {
+    use super::contracts::{CharacterHistoryAction as Action, CharacterHistoryOutcome as Outcome};
     match action {
         Action::Preview(fence, operation) => presenter.preview_history_change(character, fence, operation).await.map(|p| Outcome::Preview(Box::new(p))).map_err(|e|e.to_string()),
         Action::Apply(plan) => {
@@ -56,11 +51,11 @@ pub async fn character_history_action(
 pub async fn character_memory(
     api: &GuiPresenter,
     character: neuromita::character::CharacterId,
-    action: super::runtime::CharacterMemoryAction,
+    action: super::contracts::CharacterMemoryAction,
     stop: &tokio_util::sync::CancellationToken,
-) -> Result<super::runtime::CharacterMemoryOutcome, String> {
-    use super::runtime::{CharacterMemoryAction as Action, CharacterMemoryOutcome as Outcome, MemoryMaintenancePlan as Plan, MemoryMaintenanceRequest as Request};
-    use neuromita::{api::MemoryTransferApi, presentation::MemoryListPage};
+) -> Result<super::contracts::CharacterMemoryOutcome, String> {
+    use super::contracts::{CharacterMemoryAction as Action, CharacterMemoryOutcome as Outcome, MemoryMaintenancePlan as Plan, MemoryMaintenanceRequest as Request};
+    use neuromita::presentation::MemoryListPage;
     let snapshot = match action {
         Action::Read => api.characters.memories(character).await.map_err(|e| e.to_string())?,
         Action::Edit(expected, command) => api.characters.edit_memories(character, *expected, vec![command]).await.map_err(|e|e.to_string())?.snapshot,
@@ -69,11 +64,11 @@ pub async fn character_memory(
             use neuromita::knowledge::memory_transfer::MAX_ARCHIVE_BYTES;
             let mut bytes = Vec::new();
             tokio::fs::File::open(path).await.map_err(|e|e.to_string())?.take((MAX_ARCHIVE_BYTES + 1) as u64).read_to_end(&mut bytes).await.map_err(|e|e.to_string())?;
-            return MemoryTransferApi::preview_import(character, &bytes).await.map(|p| Outcome::ImportPreview(Box::new(p))).map_err(|e|e.to_string());
+            return api.memory.preview_import(character, &bytes).await.map(|p| Outcome::ImportPreview(Box::new(p))).map_err(|e|e.to_string());
         }
-        Action::ApplyImport(plan) => MemoryTransferApi::apply_confirmed(character, *plan, true, stop).await.map_err(|e|e.to_string())?.snapshot,
+        Action::ApplyImport(plan) => api.memory.apply_import(character, *plan, true, stop).await.map_err(|e|e.to_string())?.snapshot,
         Action::Export(path) => {
-            let bytes = MemoryTransferApi::export(character).await.map_err(|e|e.to_string())?;
+            let bytes = api.memory.export(character).await.map_err(|e|e.to_string())?;
             return publish_export(path, bytes, neuromita::knowledge::memory_transfer::MAX_ARCHIVE_BYTES).await.map(Outcome::Exported);
         }
         Action::PreviewMaintenance(expected, request) => {
@@ -94,7 +89,7 @@ pub async fn character_memory(
                 let expected = plan.snapshot().clone();
                 api.characters.apply_memory_capacity(character, plan).await.map_err(|e|e.to_string())?.map_or(expected, |r|r.snapshot)
             }
-            Plan::Graph(plan) => neuromita::api::GraphMaintenanceApi::apply_confirmed(character, plan, true, stop).await.map_err(|e|e.to_string())?.snapshot,
+            Plan::Graph(plan) => api.memory.apply_graph(character, plan, true, stop).await.map_err(|e|e.to_string())?.snapshot,
         },
     };
     MemoryListPage::from_snapshot(snapshot, Default::default()).map(|page| Outcome::Page(Box::new(page))).map_err(|e| e.to_string())
@@ -104,40 +99,21 @@ pub(super) async fn publish_export(path: std::path::PathBuf, bytes: Vec<u8>, lim
     tokio::task::spawn_blocking(move || neuromita::export_publication::publish(&path, &bytes, limit)).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())
 }
 
+pub(super) fn save_character_profile(
+    api: &GuiPresenter,
+    character: neuromita::character::CharacterId,
+    revision: u64,
+    edited: neuromita::settings::CharacterSettings,
+) -> Result<u64, String> {
+    api.settings.characters.save_profile_at(character, revision, edited)
+        .map(|saved| saved.revision())
+        .map_err(|error| error.to_string())
+}
+
 pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
     match command {
         Command::SaveCharacterProfile(character, revision, edited) => {
-            if let Some(name) = edited.prompt_set.as_deref() {
-                api.prompts
-                    .as_ref()
-                    .ok_or("Prompt catalog is not configured")?
-                    .resolve_set(character, Some(name))
-                    .map_err(|error| error.to_string())?;
-            }
-            for selection in [
-                edited.presets.reply,
-                edited.presets.react,
-                edited.presets.initiate,
-            ] {
-                if let PresetSelection::Specific(id) = selection {
-                    api.presets.require(id).map_err(|error| error.to_string())?;
-                }
-            }
-            let expected = api
-                .settings
-                .characters
-                .profile(character)
-                .map_err(|error| error.to_string())?;
-            if expected.revision() != revision {
-                return Err(format!(
-                    "Character profile changed: expected revision {revision}, current {}",
-                    expected.revision()
-                ));
-            }
-            api.settings
-                .characters
-                .save_profile(&expected, edited)
-                .map_err(|error| error.to_string())?;
+            save_character_profile(api, character, revision, edited)?;
         }
         Command::RetryCharacterProfileSave(_character) => {
             if !matches!(
@@ -154,13 +130,6 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
         }
         Command::SelectPromptSet(character, name) => {
-            let catalog = api
-                .prompts
-                .as_ref()
-                .ok_or("Prompt catalog is not configured")?;
-            catalog
-                .resolve_set(character, Some(&name))
-                .map_err(|e| e.to_string())?;
             api.settings
                 .characters
                 .for_character(character)
@@ -184,13 +153,10 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
             api.settings
                 .presets
                 .active
-                .set(id)
+                .set(Some(id))
                 .map_err(|e| e.to_string())?;
         }
         Command::AssignAllPresets(character, selection) => {
-            if let PresetSelection::Specific(id) = selection {
-                api.presets.require(id).map_err(|e| e.to_string())?;
-            }
             api.settings
                 .characters
                 .for_character(character)
@@ -203,9 +169,6 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
         }
         Command::AssignPreset(character, operation, selection) => {
-            if let PresetSelection::Specific(id) = selection {
-                api.presets.require(id).map_err(|e| e.to_string())?;
-            }
             let settings = api.settings.characters.for_character(character);
             let target = match operation {
                 PresetSlot::Reply => &settings.reply,
@@ -214,52 +177,20 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
             };
             target.set(selection).map_err(|e| e.to_string())?;
         }
-        Command::SaveTts(mut value) => {
-            let current = api.settings.tts.preferences.get();
-            value.character_voice_ids = current.character_voice_ids;
-            value.default_voice_id = current.default_voice_id;
-            api.settings
-                .tts
-                .save_preferences(value)
-                .map_err(|e| e.to_string())?;
-        }
-        Command::SaveCharacterVoice(character, voice_id) => {
-            if voice_id.len() > 512 {
-                return Err("Invalid voice ID".into());
-            }
-            let mut value = api.settings.tts.preferences.get();
-            if let Some(id) = character {
-                value.character_voice_ids.insert(id, voice_id);
-            } else {
-                value.default_voice_id = voice_id;
-            }
-            api.settings
-                .tts
-                .preferences
-                .set(value)
-                .map_err(|e| e.to_string())?;
-        }
-        Command::SaveAsr(mut value, language) => {
-            let current = api.settings.asr.preferences.get();
+        Command::SaveTts(value) => api.settings.tts.save_preferences(value)
+            .map_err(|e| e.to_string())?,
+        Command::SaveCharacterVoice(character, voice_id) => api.settings.tts.save_character_voice(character, voice_id)
+            .map_err(|e| e.to_string())?,
+        Command::SaveAsr(value, language) => {
             #[cfg(not(feature = "rune-ui"))]
-            {
+            let value = {
+                let current = api.settings.asr.preferences.get();
+                let mut value = value;
                 value.recognition_mode = current.recognition_mode;
                 value.confirm_streamed_text = current.confirm_streamed_text;
-            }
-            value.enabled = current.enabled;
-            value.recognizer_id = current.recognizer_id;
-            value.model_languages = current.model_languages;
-            if let Some(language) = language
-                && !value.recognizer_id.is_empty()
-            {
                 value
-                    .model_languages
-                    .insert(value.recognizer_id.clone(), language);
-            }
-            api.settings
-                .asr
-                .preferences
-                .set(value)
+            };
+            api.settings.asr.save_preferences(value, language, None)
                 .map_err(|e| e.to_string())?;
         }
         Command::VoiceInLauncher(value) => api
@@ -291,53 +222,14 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
             .structured_display
             .set(mode)
             .map_err(|e| e.to_string())?,
-        Command::SetToolOption(option, enabled) => {
-            let mut settings = api.settings.tools.state.get();
-            match option {
-                ToolOption::Enabled => settings.enabled = enabled,
-                ToolOption::Calculator => settings.calculator = enabled,
-                ToolOption::MemorySearch => settings.memory_search = enabled,
-                ToolOption::WebSearch => settings.web.search_enabled = enabled,
-                ToolOption::WebReader => settings.web.reader_enabled = enabled,
-            }
-            settings.web.enabled = settings.web.search_enabled || settings.web.reader_enabled;
-            settings.validate().map_err(|error| error.to_string())?;
-            api.settings
-                .tools
-                .state
-                .set(settings)
-                .map_err(|e| e.to_string())?;
-        }
-        Command::SetMemoryDedupEnabled(enabled) => {
-            let mut state = api.settings.memory.state.get();
-            state.model_add_dedup_enabled = enabled;
-            api.settings
-                .memory
-                .state
-                .set(state)
-                .map_err(|error| error.to_string())?;
-        }
-        Command::SetMemoryDedupThreshold(value) => {
-            let mut state = api.settings.memory.state.get();
-            state.threshold_per_mille = value;
-            api.settings
-                .memory
-                .state
-                .set(state)
-                .map_err(|error| error.to_string())?;
-        }
-        Command::SetToolDepth(value) => {
-            if !(1..=5).contains(&value) {
-                return Err("Tool chain depth must be between 1 and 5".into());
-            }
-            let mut settings = api.settings.tools.state.get();
-            settings.max_depth = value;
-            api.settings
-                .tools
-                .state
-                .set(settings)
-                .map_err(|e| e.to_string())?;
-        }
+        Command::SetToolOption(option, enabled) => api.settings
+            .set_tool_option(option, enabled).map_err(|e| e.to_string())?,
+        Command::SetMemoryDedupEnabled(enabled) => api.settings
+            .set_memory_dedup_enabled(enabled).map_err(|e| e.to_string())?,
+        Command::SetMemoryDedupThreshold(value) => api.settings
+            .set_memory_dedup_threshold(value).map_err(|e| e.to_string())?,
+        Command::SetToolDepth(value) => api.settings
+            .set_tool_depth(value).map_err(|e| e.to_string())?,
         Command::VoiceName(value) => api
             .settings
             .voice

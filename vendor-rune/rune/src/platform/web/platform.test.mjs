@@ -172,14 +172,34 @@ test('viewport keeps GPU and CPU canvases at layout-viewport CSS bounds while re
     assert.equal(cpu.style.top, '0');
     assert.deepEqual(events.map(e => e.visual), [[24, 386, 699]]);
 
-    // Pinch-zoom shrinks visualViewport by 1/scale: do not report it as a keyboard inset.
+    // Pinch-zoom (scale > 1.01) appends `scale` as a 4th element so Rust distinguishes pure
+    // pinch-zoom from an open virtual keyboard under accessibility pinch-zoom.
     events.length = 0;
     visualViewport.scale = 2;
     visualViewport.dispatchEvent({ type: 'resize' });
-    assert.deepEqual(events.map(e => e.visual), [null]);
+    assert.deepEqual(events.map(e => e.visual), [[24, 386, 699, 2]]);
 
-    // Boundary check: scale <= 1.01 reports visual band; scale > 1.01 is ignored as pinch-zoom.
+    // Accessibility 2x pinch-zoom with an open 337px keyboard (height = 362 / 2 = 181) across pans.
     events.length = 0;
+    visualViewport.offsetTop = 0;
+    visualViewport.height = 181;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    visualViewport.offsetTop = 350;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.deepEqual(events.map(e => e.visual), [[0, 181, 699, 2], [350, 531, 699, 2]]);
+
+    // Bottom rubber-band overscroll under 2x pinch-zoom (top + vh > layoutH): keep `top + vh` unclamped
+    // so Rust computes exact `vh * scale = 349.5 * 2 = 699` instead of falsely seeing a keyboard.
+    events.length = 0;
+    visualViewport.offsetTop = 400;
+    visualViewport.height = 349.5;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.deepEqual(events.map(e => e.visual), [[400, 749.5, 699, 2]]);
+
+    // Boundary check: scale <= 1.01 reports 3-element unzoomed band; scale > 1.01 includes scale.
+    events.length = 0;
+    visualViewport.offsetTop = 24;
+    visualViewport.height = 362;
     visualViewport.scale = 1.01;
     visualViewport.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.map(e => e.visual), [[24, 386, 699]]);
@@ -187,7 +207,25 @@ test('viewport keeps GPU and CPU canvases at layout-viewport CSS bounds while re
     events.length = 0;
     visualViewport.scale = 1.02;
     visualViewport.dispatchEvent({ type: 'resize' });
-    assert.deepEqual(events.map(e => e.visual), [null]);
+    assert.deepEqual(events.map(e => e.visual), [[24, 386, 699, 1.02]]);
+
+    // Unzoomed stuck pan after flicking the keyboard down (offsetTop = 337, height = 699) emits
+    // unclamped [337, 1036, 699] so Rust distinguishes it from an open keyboard at [337, 699, 699],
+    // while negative top rubber-band overscroll preserves signed offsetTop [-40, 659, 699].
+    events.length = 0;
+    visualViewport.scale = 1;
+    visualViewport.offsetTop = 337;
+    visualViewport.height = 362;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    visualViewport.height = 699;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    visualViewport.offsetTop = -40;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.deepEqual(events.map(e => e.visual), [
+        [337, 699, 699],
+        [337, 1036, 699],
+        [-40, 659, 699],
+    ]);
 
     // Unzoomed retraction restores full layout height band.
     events.length = 0;
@@ -289,6 +327,9 @@ test('preferredLanguages reads navigator.languages with navigator.language fallb
 
         win.dispatchEvent({ type: 'languagechange' });
         assert.deepEqual(events.filter(e => e.kind === 'languages'), [{ kind: 'languages', languages: ['fr-FR', 'en-US'] }]);
+        const hcEvents = events.filter(e => e.kind === 'hour_cycle');
+        assert.equal(hcEvents.length, 1);
+        assert.match(hcEvents[0].hourCycle, /^h(11|12|23|24)$/);
 
         // After dispose, languagechange stops firing.
         events.length = 0;
@@ -296,6 +337,105 @@ test('preferredLanguages reads navigator.languages with navigator.language fallb
         win.dispatchEvent({ type: 'languagechange' });
         assert.equal(events.length, 0);
     } finally {
+        Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+    }
+});
+
+test('systemHourCycle reads Intl.DateTimeFormat resolvedOptions hourCycle and hour12 fallback', () => {
+    const origIntl = globalThis.Intl;
+    try {
+        for (const hc of ['h23', 'h24', 'h11', 'h12']) {
+            let receivedOpts = null;
+            globalThis.Intl = {
+                DateTimeFormat: function (_locales, opts) {
+                    receivedOpts = opts;
+                    return { resolvedOptions: () => ({ hourCycle: hc }) };
+                },
+            };
+            assert.equal(platform.systemHourCycle(), hc);
+            assert.deepEqual(receivedOpts, { hour: 'numeric' });
+        }
+        globalThis.Intl = {
+            DateTimeFormat: function () {
+                return { resolvedOptions: () => ({ hour12: true }) };
+            },
+        };
+        assert.equal(platform.systemHourCycle(), 'h12');
+        globalThis.Intl = {
+            DateTimeFormat: function () {
+                return { resolvedOptions: () => ({ hour12: false }) };
+            },
+        };
+        assert.equal(platform.systemHourCycle(), 'h23');
+    } finally {
+        globalThis.Intl = origIntl;
+    }
+});
+
+test('unseeded viewports each receive their first languagechange hour_cycle transition and dedupe repeats per runtime', async () => {
+    const origIntl = globalThis.Intl;
+    const origNav = globalThis.navigator;
+    let currentHourCycle = 'h12';
+    try {
+        globalThis.Intl = {
+            DateTimeFormat: function () {
+                return { resolvedOptions: () => ({ hourCycle: currentHourCycle }) };
+            },
+        };
+        Object.defineProperty(globalThis, 'navigator', {
+            value: { languages: ['en-US'], language: 'en-US' },
+            configurable: true,
+        });
+
+        // Pre-querying systemHourCycle() must not prevent unseeded viewports from receiving their
+        // first languagechange hour_cycle event.
+        assert.equal(platform.systemHourCycle(), 'h12');
+
+        const { doc, win, body } = installDom();
+        const canvasA = doc.createElement('canvas');
+        const canvasB = doc.createElement('canvas');
+        body.append(canvasA, canvasB);
+        const eventsA = [];
+        const eventsB = [];
+        const disposeA = platform.viewport(canvasA, msg => eventsA.push(JSON.parse(msg)), false);
+        const disposeB = platform.viewport(canvasB, msg => eventsB.push(JSON.parse(msg)), true);
+        await Promise.resolve();
+
+        assert.equal(eventsA.some(e => e.kind === 'hour_cycle'), false, 'mount leaves viewport A unseeded');
+        assert.equal(eventsB.some(e => e.kind === 'hour_cycle'), false, 'mount leaves viewport B unseeded');
+
+        // First languagechange delivers hour_cycle to both unseeded runtimes even if the value
+        // matches an earlier systemHourCycle() read.
+        eventsA.length = 0;
+        eventsB.length = 0;
+        win.dispatchEvent({ type: 'languagechange' });
+        assert.deepEqual(eventsA.filter(e => e.kind === 'hour_cycle'), [{ kind: 'hour_cycle', hourCycle: 'h12' }]);
+        assert.deepEqual(eventsB.filter(e => e.kind === 'hour_cycle'), [{ kind: 'hour_cycle', hourCycle: 'h12' }]);
+
+        // Repeated languagechange with the same hourCycle does not emit duplicate hour_cycle events.
+        eventsA.length = 0;
+        eventsB.length = 0;
+        win.dispatchEvent({ type: 'languagechange' });
+        assert.deepEqual(eventsA.filter(e => e.kind === 'hour_cycle'), []);
+        assert.deepEqual(eventsB.filter(e => e.kind === 'hour_cycle'), []);
+
+        // Transitioning to h23 delivers the update to every live viewport.
+        currentHourCycle = 'h23';
+        win.dispatchEvent({ type: 'languagechange' });
+        assert.deepEqual(eventsA.filter(e => e.kind === 'hour_cycle'), [{ kind: 'hour_cycle', hourCycle: 'h23' }]);
+        assert.deepEqual(eventsB.filter(e => e.kind === 'hour_cycle'), [{ kind: 'hour_cycle', hourCycle: 'h23' }]);
+
+        // Disposing viewport A stops its updates while viewport B still receives new transitions.
+        eventsA.length = 0;
+        eventsB.length = 0;
+        disposeA();
+        currentHourCycle = 'h11';
+        win.dispatchEvent({ type: 'languagechange' });
+        assert.deepEqual(eventsA, []);
+        assert.deepEqual(eventsB.filter(e => e.kind === 'hour_cycle'), [{ kind: 'hour_cycle', hourCycle: 'h11' }]);
+        disposeB();
+    } finally {
+        globalThis.Intl = origIntl;
         Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
     }
 });
@@ -991,10 +1131,12 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
         assert.equal(props.get('display'), 'block');
         assert.equal(props.get('width'), '100%');
         assert.equal(props.get('height'), '560px');
-        assert.equal(props.get('touch-action'), 'pinch-zoom');
+        assert.equal(props.get('touch-action'), 'none');
         assert.equal(props.get('outline'), 'none');
         assert.equal(props.get('user-select'), 'none');
         assert.equal(props.get('-webkit-user-select'), 'none');
+        assert.equal(props.get('-webkit-touch-callout'), 'none');
+        assert.equal(props.get('-webkit-tap-highlight-color'), 'transparent');
         assert.equal(canvas.getBoundingClientRect().height, 560);
         assert.equal(attributes.has('width'), false, 'probe must not leave width attribute behind');
         assert.equal(attributes.has('height'), false, 'probe must not leave height attribute behind');
@@ -1955,8 +2097,8 @@ test('watchDocumentFonts notifies on external CSS font loads, ignores Rune addFo
     }
 });
 
-test('viewport propagates 200% root font-size changes on resize, visualViewport, and visibility return at 320px narrow width', async () => {
-    const { doc, win, body, visualViewport, rootStyle } = installDom({ width: 320, height: 568, rootFontSize: '16px' });
+test('viewport propagates 200% root font-size changes on resize, ResizeObserver, and visibility return at 320px narrow width', async () => {
+    const { doc, win, body, visualViewport, observers, rootStyle } = installDom({ width: 320, height: 568, rootFontSize: '16px' });
     const canvas = doc.createElement('canvas');
     body.append(canvas);
     const events = [];
@@ -1971,13 +2113,20 @@ test('viewport propagates 200% root font-size changes on resize, visualViewport,
     win.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 2 }]);
 
-    // Pinch-zoom to 2x at 320px keeps visual band null (not a keyboard inset) and catches font-size changes.
+    // Pinch-zoom to 2x at 320px reports scale alongside visual band without redundant documentElement
+    // font-size reads on the visualViewport hot path; textScaleObserver observes the 10rem probe.
     events.length = 0;
     rootStyle.fontSize = '24px';
     visualViewport.scale = 2;
     visualViewport.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), []);
+    assert.deepEqual(events.filter(e => e.kind === 'viewport').map(e => e.visual), [[0, 568, 568, 2]]);
+
+    const textScaleProbe = body.children.find(el => el.style.cssText.includes('width:10rem'));
+    const textScaleObs = observers.find(o => o.targets.has(textScaleProbe));
+    assert.ok(textScaleObs, 'viewport must observe the 10rem text-scale probe');
+    textScaleObs.trigger();
     assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.5 }]);
-    assert.deepEqual(events.filter(e => e.kind === 'viewport').map(e => e.visual), [null]);
 
     // Returning from background tab catches root font-size changes made in browser settings.
     events.length = 0;
@@ -1988,4 +2137,1142 @@ test('viewport propagates 200% root font-size changes on resize, visualViewport,
     assert.equal(events.some(e => e.kind === 'visibility' && e.visible === true), true);
 
     dispose();
+});
+
+test('viewport routes pagehide/pageshow and freeze/resume into visibility and unregisters on dispose', async () => {
+    const { doc, win, body } = installDom({ width: 390, height: 844 });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    events.length = 0;
+
+    // iOS Safari pagehide / Page Lifecycle freeze emit hidden even if document.hidden is still false.
+    doc.hidden = false;
+    doc.hasFocus = () => true;
+    win.dispatchEvent({ type: 'pagehide', persisted: true });
+    doc.dispatchEvent({ type: 'freeze' });
+    assert.deepEqual(events, [
+        { kind: 'visibility', visible: false, focused: false },
+        { kind: 'visibility', visible: false, focused: false },
+    ]);
+
+    // pageshow and resume emit current visibility and refresh DPR/textScale.
+    events.length = 0;
+    win.dispatchEvent({ type: 'pageshow', persisted: true });
+    doc.dispatchEvent({ type: 'resume' });
+    assert.deepEqual(events, [
+        { kind: 'visibility', visible: true, focused: true },
+        { kind: 'visibility', visible: true, focused: true },
+    ]);
+
+    events.length = 0;
+    dispose();
+    win.dispatchEvent({ type: 'pagehide', persisted: true });
+    win.dispatchEvent({ type: 'pageshow', persisted: true });
+    doc.dispatchEvent({ type: 'freeze' });
+    doc.dispatchEvent({ type: 'resume' });
+    assert.deepEqual(events, []);
+});
+
+test('viewport caches 100lvh via ResizeObserver without reading largest.offsetHeight on visualViewport scroll', async () => {
+    const { doc, win, body, visualViewport, observers } = installDom({ width: 390, height: 844 });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+
+    const largest = body.children.find(el => el.style.cssText.includes('100lvh'));
+    assert.ok(largest, 'viewport must mount a 100lvh probe');
+    const largestObs = observers.find(o => o.targets.has(largest));
+    assert.ok(largestObs, 'viewport must observe the 100lvh probe with ResizeObserver');
+
+    let offsetHeightReads = 0;
+    let fakeHeight = 900;
+    Object.defineProperty(largest, 'offsetHeight', {
+        get() { offsetHeightReads++; return fakeHeight; },
+        configurable: true,
+    });
+
+    // ResizeObserver updates the cached 100lvh height from borderBoxSize with zero layout reads.
+    events.length = 0;
+    largestObs.cb([{ borderBoxSize: [{ blockSize: 912 }] }]);
+    assert.equal(offsetHeightReads, 0);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].kind, 'viewport');
+    assert.equal(events[0].h, 912);
+
+    // Rapid visualViewport scroll/resize events reuse the cached height without reading offsetHeight.
+    events.length = 0;
+    for (let i = 0; i < 5; i++) {
+        visualViewport.offsetTop = i * 10;
+        visualViewport.dispatchEvent({ type: 'scroll' });
+    }
+    assert.equal(offsetHeightReads, 0);
+    assert.equal(events.length, 5);
+    assert.ok(events.every(e => e.kind === 'viewport' && e.h === 912));
+
+    // window resize refreshes 100lvh immediately so split-screen / DevTools shrink never races ResizeObserver.
+    events.length = 0;
+    fakeHeight = 422;
+    win.dispatchEvent({ type: 'resize' });
+    assert.equal(offsetHeightReads, 1);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].kind, 'viewport');
+    assert.equal(events[0].h, 422);
+
+    // Subsequent visualViewport scroll events reuse the refreshed height with zero layout reads.
+    events.length = 0;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.equal(offsetHeightReads, 1);
+    assert.equal(events[0].h, 422);
+
+    dispose();
+    assert.equal(largestObs.disconnected, true);
+});
+
+test('installPageLifecycle attaches beforeunload only while confirmLeave is true and preserves bfcache on modern windows', () => {
+    const { win } = installDom();
+    win.onpagehide = null;
+    const handle = platform.installPageLifecycle(() => {}, () => {});
+
+    // Clean tab: neither beforeunload nor unload is attached, preserving full bfcache eligibility.
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('unload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 1);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 1);
+
+    // Repeating false does not attach beforeunload.
+    platform.setConfirmLeave(handle, false);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+
+    // Marking dirty attaches beforeunload once; dispatching prevents default and sets returnValue = "".
+    platform.setConfirmLeave(handle, true);
+    platform.setConfirmLeave(handle, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+    let prevented = false;
+    const ev = {
+        type: 'beforeunload',
+        returnValue: undefined,
+        preventDefault() { prevented = true; },
+    };
+    win.dispatchEvent(ev);
+    assert.equal(prevented, true);
+    assert.equal(ev.returnValue, '');
+
+    // Clearing dirty detaches beforeunload immediately.
+    platform.setConfirmLeave(handle, false);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    let preventedClean = false;
+    const cleanEv = {
+        type: 'beforeunload',
+        returnValue: undefined,
+        preventDefault() { preventedClean = true; },
+    };
+    win.dispatchEvent(cleanEv);
+    assert.equal(preventedClean, false);
+    assert.equal(cleanEv.returnValue, undefined);
+
+    // Re-arm and dispose: all listeners detach cleanly and later calls are ignored.
+    platform.setConfirmLeave(handle, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+    platform.disposePageLifecycle(handle);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
+
+    platform.setConfirmLeave(handle, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+});
+
+test('installPageLifecycle flushes once across pagehide + unload, re-arms on bfcache pageshow, and detaches on dispose', () => {
+    const { win } = installDom();
+    // Omit win.onpagehide to exercise the legacy unload fallback + double-fire guard.
+    let flushes = 0;
+    const pageShows = [];
+    const handle = platform.installPageLifecycle(() => { flushes += 1; }, persisted => pageShows.push(persisted));
+
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 1);
+    assert.equal(win.listeners.get('unload')?.length ?? 0, 1);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 1);
+
+    // pagehide flushes synchronously once; a trailing unload or second pagehide must not double-fire.
+    win.dispatchEvent({ type: 'pagehide', persisted: true });
+    win.dispatchEvent({ type: 'unload' });
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    assert.equal(flushes, 1);
+
+    // Non-bfcache pageshow (persisted: false) does not re-arm flush.
+    win.dispatchEvent({ type: 'pageshow', persisted: false });
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    assert.equal(flushes, 1);
+    assert.deepEqual(pageShows, [false]);
+
+    // bfcache restore (persisted: true) re-arms flush so the next pagehide fires again.
+    win.dispatchEvent({ type: 'pageshow', persisted: true });
+    assert.deepEqual(pageShows, [false, true]);
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    win.dispatchEvent({ type: 'unload' });
+    assert.equal(flushes, 2);
+
+    // Teardown removes every listener and suppresses any future events.
+    platform.disposePageLifecycle(handle);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('unload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
+    win.dispatchEvent({ type: 'pageshow', persisted: true });
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    win.dispatchEvent({ type: 'unload' });
+    assert.equal(flushes, 2);
+});
+
+test('installPageLifecycle coordinates beforeunload across multiple mounted islands on one window', () => {
+    const { win } = installDom();
+    win.onpagehide = null;
+    let flushesA = 0;
+    let flushesB = 0;
+    const a = platform.installPageLifecycle(() => { flushesA += 1; });
+    const b = platform.installPageLifecycle(() => { flushesB += 1; });
+
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    platform.setConfirmLeave(a, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+    platform.setConfirmLeave(b, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+
+    // Disposing A keeps beforeunload attached because B is still dirty.
+    platform.disposePageLifecycle(a);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 1);
+
+    // pagehide flushes only live island B.
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    assert.equal(flushesA, 0);
+    assert.equal(flushesB, 1);
+
+    // Disposing B detaches beforeunload and all shared window listeners.
+    platform.disposePageLifecycle(b);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
+});
+
+function installHistoryEnv(initialHref, { pushError = null, replaceError = null } = {}) {
+    const win = new FakeEventTarget();
+    const state = {
+        href: initialHref,
+        calls: [],
+    };
+    const loc = {
+        get href() { return state.href; },
+        get origin() { return new URL(state.href).origin; },
+    };
+    const hist = {
+        pushState(data, title, url) {
+            state.calls.push({ op: 'push', data, title, url });
+            if (pushError) throw pushError;
+            state.href = new URL(url, state.href).href;
+        },
+        replaceState(data, title, url) {
+            state.calls.push({ op: 'replace', data, title, url });
+            if (replaceError) throw replaceError;
+            state.href = new URL(url, state.href).href;
+        },
+    };
+    win.location = loc;
+    win.history = hist;
+    const doc = { get baseURI() { return state.href; } };
+    Object.defineProperty(globalThis, 'window', { value: win, configurable: true });
+    Object.defineProperty(globalThis, 'location', { value: loc, configurable: true });
+    Object.defineProperty(globalThis, 'history', { value: hist, configurable: true });
+    Object.defineProperty(globalThis, 'document', { value: doc, configurable: true });
+    return { win, state };
+}
+
+test('currentUrl reads startup deep link and watchLocation delivers Back/Forward popstate with hashchange deduplication and teardown cleanup', () => {
+    const { win, state } = installHistoryEnv('https://app.example/items/42?tab=details#top');
+    assert.equal(platform.currentUrl(), 'https://app.example/items/42?tab=details#top');
+
+    const delivered = [];
+    const dispose = platform.watchLocation(href => delivered.push(href));
+
+    // Duplicate event for the initial URL does not fire.
+    win.dispatchEvent({ type: 'popstate' });
+    assert.deepEqual(delivered, []);
+
+    // Back navigation fires popstate and then hashchange for the same URL: delivered once.
+    state.href = 'https://app.example/items/42?tab=details#summary';
+    win.dispatchEvent({ type: 'popstate' });
+    win.dispatchEvent({ type: 'hashchange' });
+    assert.deepEqual(delivered, ['https://app.example/items/42?tab=details#summary']);
+
+    // Hash-only navigation firing hashchange alone still delivers.
+    state.href = 'https://app.example/items/42?tab=details#comments';
+    win.dispatchEvent({ type: 'hashchange' });
+    assert.deepEqual(delivered, [
+        'https://app.example/items/42?tab=details#summary',
+        'https://app.example/items/42?tab=details#comments',
+    ]);
+
+    // Programmatic pushUrl / replaceUrl update history without firing watchLocation,
+    // and pressing Back afterward still delivers the previous URL.
+    const pushed = platform.pushUrl('/settings');
+    assert.equal(pushed, 'https://app.example/settings');
+    assert.equal(platform.currentUrl(), 'https://app.example/settings');
+    assert.equal(delivered.length, 2);
+
+    const replaced = platform.replaceUrl('?section=audio#vol');
+    assert.equal(replaced, 'https://app.example/settings?section=audio#vol');
+    assert.equal(platform.currentUrl(), 'https://app.example/settings?section=audio#vol');
+    assert.equal(delivered.length, 2);
+    assert.deepEqual(
+        state.calls.map(c => [c.op, c.url]),
+        [
+            ['push', 'https://app.example/settings'],
+            ['replace', 'https://app.example/settings?section=audio#vol'],
+        ],
+    );
+
+    // Back to previous URL after pushUrl/replaceUrl delivers once.
+    state.href = 'https://app.example/items/42?tab=details#comments';
+    win.dispatchEvent({ type: 'popstate' });
+    win.dispatchEvent({ type: 'hashchange' });
+    assert.equal(delivered.length, 3);
+    assert.equal(delivered[2], 'https://app.example/items/42?tab=details#comments');
+
+    // syncLocation keeps watcher in step when external/same_tab_router code calls history.pushState directly.
+    state.href = 'https://app.example/external';
+    assert.equal(platform.syncLocation(), 'https://app.example/external');
+    state.href = 'https://app.example/items/42?tab=details#comments';
+    win.dispatchEvent({ type: 'popstate' });
+    assert.equal(delivered.length, 4);
+
+    // Teardown removes both popstate and hashchange listeners and is idempotent.
+    dispose();
+    dispose();
+    assert.equal(win.listeners.get('popstate')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('hashchange')?.length ?? 0, 0);
+    state.href = 'https://app.example/after-dispose';
+    win.dispatchEvent({ type: 'popstate' });
+    win.dispatchEvent({ type: 'hashchange' });
+    assert.equal(delivered.length, 4);
+});
+
+test('pushUrl and replaceUrl reject cross-origin or non-HTTP URLs and catch browser SecurityError cleanly', () => {
+    const { state } = installHistoryEnv('https://app.example/home');
+
+    assert.throws(() => platform.pushUrl('https://evil.example/phish'), /origin/i);
+    assert.throws(() => platform.replaceUrl('http://app.example/downgrade'), /origin/i);
+    assert.throws(() => platform.pushUrl('javascript:alert(1)'), /scheme/i);
+    assert.throws(() => platform.replaceUrl('mailto:user@example.com'), /scheme/i);
+    assert.equal(state.calls.length, 0);
+    assert.equal(platform.currentUrl(), 'https://app.example/home');
+
+    // Browser SecurityError from history.pushState / replaceState is caught cleanly without updating watcher state.
+    const secErr = new DOMException('Blocked by sandboxed origin', 'SecurityError');
+    const sec = installHistoryEnv('https://app.example/home', { pushError: secErr, replaceError: secErr });
+    const seen = [];
+    const dispose = platform.watchLocation(href => seen.push(href));
+    assert.throws(() => platform.pushUrl('/blocked'), /sandboxed origin/);
+    assert.throws(() => platform.replaceUrl('/blocked'), /sandboxed origin/);
+    assert.equal(platform.currentUrl(), 'https://app.example/home');
+    sec.state.href = 'https://app.example/back';
+    sec.win.dispatchEvent({ type: 'popstate' });
+    assert.deepEqual(seen, ['https://app.example/back']);
+    dispose();
+});
+
+test('pngBytes downscales >4 MP images, retries once at 0.5x on oversize PNG, and zeroes canvas backing store in finally', async () => {
+    const origCreateBitmap = globalThis.createImageBitmap;
+    const origOffscreen = globalThis.OffscreenCanvas;
+    try {
+        const canvases = [];
+        const drawCalls = [];
+        let closedCount = 0;
+        let nextDim = [4032, 3024];
+        let mode = 'fit';
+        const smallPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 4, 3, 2, 1]);
+        const bigPng = new Uint8Array(2048);
+
+        Object.defineProperty(globalThis, 'createImageBitmap', {
+            value: async () => ({ width: nextDim[0], height: nextDim[1], close() { closedCount++; } }),
+            configurable: true,
+        });
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class TrackingOffscreenCanvas {
+                constructor(w, h) {
+                    this.width = w;
+                    this.height = h;
+                    this.initial = [w, h];
+                    this.encodeSizes = [];
+                    canvases.push(this);
+                }
+                getContext() {
+                    return {
+                        drawImage: (_bmp, x, y, dw, dh) => drawCalls.push([x, y, dw, dh]),
+                    };
+                }
+                async convertToBlob() {
+                    this.encodeSizes.push([this.width, this.height]);
+                    if (mode === 'throw') throw new Error('boom');
+                    if (mode === 'retry' && this.encodeSizes.length === 1) {
+                        return new Blob([bigPng], { type: 'image/png' });
+                    }
+                    if (mode === 'alwaysBig') {
+                        return new Blob([bigPng], { type: 'image/png' });
+                    }
+                    return new Blob([smallPng], { type: 'image/png' });
+                }
+            },
+            configurable: true,
+        });
+
+        const jpegBlob = new Blob([new Uint8Array([0xff, 0xd8, 0xff])], { type: 'image/jpeg' });
+
+        // 1. 12 MP photo downscales proportionally to <= 4_000_000 px and zeroes canvas in finally.
+        mode = 'fit';
+        const out1 = await platform.pngBytes(jpegBlob, 1024);
+        assert.deepEqual(out1, smallPng);
+        const c1 = canvases.at(-1);
+        assert.deepEqual(c1.initial, [2309, 1732]);
+        assert.ok(c1.initial[0] * c1.initial[1] <= 4_000_000);
+        assert.deepEqual(drawCalls.at(-1), [0, 0, 2309, 1732]);
+        assert.equal(c1.width, 0);
+        assert.equal(c1.height, 0);
+        assert.equal(closedCount, 1);
+
+        // 2. Oversize PNG on first attempt retries once at 0.5x scale (1154x866) and succeeds.
+        mode = 'retry';
+        const out2 = await platform.pngBytes(jpegBlob, 1024);
+        assert.deepEqual(out2, smallPng);
+        const c2 = canvases.at(-1);
+        assert.deepEqual(c2.encodeSizes, [[2309, 1732], [1154, 866]]);
+        assert.deepEqual(drawCalls.at(-1), [0, 0, 1154, 866]);
+        assert.equal(c2.width, 0);
+        assert.equal(c2.height, 0);
+        assert.equal(closedCount, 2);
+
+        // 3. Oversize PNG on both attempts returns undefined after exactly one 0.5x retry.
+        mode = 'alwaysBig';
+        const out3 = await platform.pngBytes(jpegBlob, 1024);
+        assert.equal(out3, undefined);
+        const c3 = canvases.at(-1);
+        assert.deepEqual(c3.encodeSizes, [[2309, 1732], [1154, 866]]);
+        assert.equal(c3.width, 0);
+        assert.equal(c3.height, 0);
+        assert.equal(closedCount, 3);
+
+        // 4. Error inside convertToBlob still zeroes canvas and closes bitmap in finally.
+        mode = 'throw';
+        const out4 = await platform.pngBytes(jpegBlob, 1024);
+        assert.equal(out4, undefined);
+        const c4 = canvases.at(-1);
+        assert.equal(c4.width, 0);
+        assert.equal(c4.height, 0);
+        assert.equal(closedCount, 4);
+
+        // 5. Fallback getImageData + encodePngAsync path retries at 0.5x when first attempt is too_large
+        // and zeroes canvas in finally.
+        nextDim = [16, 16];
+        const fallbackCanvases = [];
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class FallbackOffscreenCanvas {
+                constructor(w, h) {
+                    this.width = w;
+                    this.height = h;
+                    this.reads = [];
+                    fallbackCanvases.push(this);
+                }
+                getContext() {
+                    return {
+                        drawImage() {},
+                        getImageData: (_x, _y, w, h) => {
+                            this.reads.push([w, h]);
+                            // Incompressible pseudo-random RGBA: 16x16 (~1 KiB) exceeds max, 8x8 (~320 B) fits.
+                            const data = new Uint8Array(w * h * 4);
+                            let x = 0x9e3779b9;
+                            for (let i = 0; i < data.length; i++) {
+                                x ^= x << 13;
+                                x ^= x >>> 17;
+                                x ^= x << 5;
+                                data[i] = x & 0xff;
+                            }
+                            return { data };
+                        },
+                    };
+                }
+            },
+            configurable: true,
+        });
+        // Pick a budget between an 8x8 noisy PNG (~250 B) and a 16x16 noisy PNG (~850 B).
+        const outFallback = await platform.pngBytes(jpegBlob, 450);
+        assert.ok(outFallback instanceof Uint8Array);
+        const dec = await decodeTestPng(outFallback);
+        assert.equal(dec.width, 8);
+        assert.equal(dec.height, 8);
+        const cf = fallbackCanvases.at(-1);
+        assert.deepEqual(cf.reads, [[16, 16], [8, 8]]);
+        assert.equal(cf.width, 0);
+        assert.equal(cf.height, 0);
+        assert.equal(closedCount, 5);
+    } finally {
+        Object.defineProperty(globalThis, 'createImageBitmap', { value: origCreateBitmap, configurable: true });
+        Object.defineProperty(globalThis, 'OffscreenCanvas', { value: origOffscreen, configurable: true });
+    }
+});
+
+test('viewport emits clock_change on visibilitychange resume after timezone change or coarse wall-clock drift', async () => {
+    const { doc, win } = installDom({ width: 800, height: 600 });
+    let fakeWallMs = 1_768_435_200_000;
+    let fakeMonoMs = 1_000;
+    let fakeTzOffset = 0;
+
+    const origDateNow = Date.now;
+    const origGetTzOffset = Date.prototype.getTimezoneOffset;
+    const origPerfNow = performance.now.bind(performance);
+    Date.now = () => fakeWallMs;
+    Date.prototype.getTimezoneOffset = () => fakeTzOffset;
+    performance.now = () => fakeMonoMs;
+
+    try {
+        const events = [];
+        const dispose = platform.viewport(doc.createElement('canvas'), (raw) => events.push(JSON.parse(raw)), false);
+        await Promise.resolve();
+        events.length = 0;
+
+        // Hide tab at t=0.
+        doc.hidden = true;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        events.length = 0;
+
+        // Small sub-threshold jitter (100 ms) must not emit clock_change.
+        fakeWallMs += 500;
+        fakeMonoMs += 400;
+        doc.hidden = false;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        assert.equal(events.some((e) => e.kind === 'clock_change'), false);
+
+        // Background sleep: wall clock advances 120 s while monotonic performance.now() barely moves.
+        doc.hidden = true;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        events.length = 0;
+        fakeWallMs += 120_000;
+        fakeMonoMs += 50;
+        doc.hidden = false;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        assert.deepEqual(
+            events.filter((e) => e.kind === 'clock_change'),
+            [{ kind: 'clock_change', change: 'significant_time' }],
+        );
+
+        // Backward wall-clock jump reports system_clock.
+        doc.hidden = true;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        events.length = 0;
+        fakeWallMs -= 10_000;
+        fakeMonoMs += 100;
+        doc.hidden = false;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        assert.deepEqual(
+            events.filter((e) => e.kind === 'clock_change'),
+            [{ kind: 'clock_change', change: 'system_clock' }],
+        );
+
+        // Time zone offset shift reports time_zone.
+        doc.hidden = true;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        events.length = 0;
+        fakeTzOffset = -600;
+        doc.hidden = false;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        assert.deepEqual(
+            events.filter((e) => e.kind === 'clock_change'),
+            [{ kind: 'clock_change', change: 'time_zone' }],
+        );
+
+        dispose();
+    } finally {
+        Date.now = origDateNow;
+        Date.prototype.getTimezoneOffset = origGetTzOffset;
+        performance.now = origPerfNow;
+    }
+});
+
+test('writeStaticSnapshot, readStaticSnapshot, and clearStaticSnapshot round-trip via localStorage and handle errors', () => {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const store = new Map();
+    const fakeStorage = {
+        getItem(k) { return store.has(k) ? store.get(k) : null; },
+        setItem(k, v) { store.set(k, String(v)); },
+        removeItem(k) { store.delete(k); },
+    };
+    try {
+        Object.defineProperty(globalThis, 'localStorage', { value: fakeStorage, configurable: true, writable: true });
+        assert.equal(platform.readStaticSnapshot('rune:snap'), undefined);
+        platform.writeStaticSnapshot('rune:snap', '<style data-rune-static></style><main data-rune-static></main>');
+        assert.equal(
+            platform.readStaticSnapshot('rune:snap'),
+            '<style data-rune-static></style><main data-rune-static></main>',
+        );
+        platform.clearStaticSnapshot('rune:snap');
+        assert.equal(platform.readStaticSnapshot('rune:snap'), undefined);
+
+        // Unavailable storage throws on write and degrades cleanly on read/clear.
+        Object.defineProperty(globalThis, 'localStorage', { value: undefined, configurable: true, writable: true });
+        assert.throws(() => platform.writeStaticSnapshot('rune:snap', 'x'), /unavailable/i);
+        assert.equal(platform.readStaticSnapshot('rune:snap'), undefined);
+        platform.clearStaticSnapshot('rune:snap');
+
+        // QuotaExceededError propagates from writeStaticSnapshot so Rust returns Err.
+        Object.defineProperty(globalThis, 'localStorage', {
+            value: {
+                getItem() { throw new Error('blocked'); },
+                setItem() { throw new DOMException('Quota exceeded', 'QuotaExceededError'); },
+                removeItem() { throw new Error('blocked'); },
+            },
+            configurable: true,
+            writable: true,
+        });
+        assert.throws(() => platform.writeStaticSnapshot('rune:snap', 'x'), /Quota/i);
+        assert.equal(platform.readStaticSnapshot('rune:snap'), undefined);
+        platform.clearStaticSnapshot('rune:snap');
+    } finally {
+        if (saved) Object.defineProperty(globalThis, 'localStorage', saved);
+        else delete globalThis.localStorage;
+    }
+});
+test('viewport coalesces visualViewport resize and scroll bursts into one rAF pass without redundant style reads and cancels on dispose', async () => {
+    const { doc, win, body, documentElement, visualViewport, observers, rootStyle } = installDom({
+        width: 390,
+        height: 844,
+        rootFontSize: '16px',
+    });
+    const origRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const origCancelRaf = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    let nextRafId = 1;
+    const rafQueue = new Map();
+    const cancelledRafIds = [];
+    const flushRaf = () => {
+        const entries = [...rafQueue.entries()];
+        rafQueue.clear();
+        for (const [, cb] of entries) cb(16);
+    };
+    Object.defineProperty(globalThis, 'requestAnimationFrame', {
+        value: (cb) => {
+            const id = nextRafId++;
+            rafQueue.set(id, cb);
+            return id;
+        },
+        configurable: true,
+    });
+    Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+        value: (id) => {
+            cancelledRafIds.push(id);
+            rafQueue.delete(id);
+        },
+        configurable: true,
+    });
+
+    const insetStyle = { paddingTop: '47', paddingRight: '0', paddingBottom: '34', paddingLeft: '0' };
+    let rootFontReads = 0;
+    let probeStyleReads = 0;
+    Object.defineProperty(globalThis, 'getComputedStyle', {
+        value: (el) => {
+            if (el === documentElement) {
+                rootFontReads++;
+                return rootStyle;
+            }
+            probeStyleReads++;
+            return insetStyle;
+        },
+        configurable: true,
+    });
+
+    try {
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const events = [];
+        const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+        await Promise.resolve();
+        assert.equal(events.length, 1);
+        assert.equal(events[0].kind, 'init');
+        assert.deepEqual(events[0].insets, [47, 0, 34, 0]);
+
+        // Reset counters after startup snapshot: a burst of visualViewport resize + scroll events
+        // within one frame coalesces into a single rAF with zero getComputedStyle calls.
+        events.length = 0;
+        rootFontReads = 0;
+        probeStyleReads = 0;
+        visualViewport.height = 500;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        visualViewport.offsetTop = 10;
+        visualViewport.dispatchEvent({ type: 'scroll' });
+        visualViewport.height = 389;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        visualViewport.offsetTop = 24;
+        visualViewport.height = 362;
+        visualViewport.dispatchEvent({ type: 'scroll' });
+
+        assert.equal(events.length, 0, 'visualViewport burst must wait for the coalesced rAF');
+        assert.equal(rafQueue.size, 1, 'multiple resize+scroll events share one pending rAF');
+        assert.equal(rootFontReads, 0);
+        assert.equal(probeStyleReads, 0);
+
+        flushRaf();
+        assert.equal(events.length, 1, 'coalesced rAF emits one viewport snapshot');
+        assert.equal(events[0].kind, 'viewport');
+        assert.deepEqual(events[0].visual, [24, 386, 844]);
+        assert.deepEqual(events[0].insets, [47, 0, 34, 0]);
+        assert.equal(rootFontReads, 0, 'visualViewport hot path must not re-read documentElement.fontSize');
+        assert.equal(probeStyleReads, 0, 'visualViewport hot path must reuse cached safe-area insets');
+
+        // Visual-only closing burst restores the full [0, 844, 844] band in one rAF with zero style reads.
+        events.length = 0;
+        visualViewport.offsetTop = 12;
+        visualViewport.height = 620;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        visualViewport.dispatchEvent({ type: 'scroll' });
+        visualViewport.offsetTop = 0;
+        visualViewport.height = 844;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        visualViewport.dispatchEvent({ type: 'scroll' });
+        assert.equal(rafQueue.size, 1);
+        flushRaf();
+        assert.equal(events.length, 1);
+        assert.deepEqual(events[0].visual, [0, 844, 844]);
+        assert.equal(rootFontReads, 0);
+        assert.equal(probeStyleReads, 0);
+
+        // Safe-area ResizeObserver refreshes probe insets on demand.
+        const probe = body.children.find(el => el.style.cssText.includes('safe-area-inset-top'));
+        const insetsObs = observers.find(o => o.targets.has(probe));
+        assert.ok(insetsObs, 'viewport must observe the safe-area probe');
+        events.length = 0;
+        insetStyle.paddingBottom = '0';
+        insetsObs.trigger();
+        assert.equal(probeStyleReads, 1);
+        assert.equal(rootFontReads, 0);
+        assert.equal(events.length, 1);
+        assert.deepEqual(events[0].insets, [47, 0, 0, 0]);
+
+        // window.resize cancels any queued visualViewport rAF and flushes immediately with fresh
+        // insets and root font-size check (no duplicate event when rAF runs).
+        events.length = 0;
+        visualViewport.offsetTop = 0;
+        visualViewport.height = 844;
+        visualViewport.dispatchEvent({ type: 'scroll' });
+        assert.equal(rafQueue.size, 1);
+        const cancelledBeforeResize = cancelledRafIds.length;
+        insetStyle.paddingTop = '20';
+        win.dispatchEvent({ type: 'resize' });
+        assert.equal(rafQueue.size, 0, 'window.resize cancels pending visualViewport rAF');
+        assert.equal(cancelledRafIds.length, cancelledBeforeResize + 1);
+        assert.equal(events.length, 1);
+        assert.deepEqual(events[0].insets, [20, 0, 0, 0]);
+        flushRaf();
+        assert.equal(events.length, 1);
+
+        // dispose() cancels any pending visualViewport rAF and suppresses further callbacks.
+        events.length = 0;
+        visualViewport.height = 400;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        assert.equal(rafQueue.size, 1);
+        const cancelledBeforeDispose = cancelledRafIds.length;
+        dispose();
+        assert.equal(rafQueue.size, 0, 'dispose cancels pending visualViewport rAF');
+        assert.equal(cancelledRafIds.length, cancelledBeforeDispose + 1);
+        flushRaf();
+        assert.equal(events.length, 0);
+    } finally {
+        if (origRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', origRaf);
+        else delete globalThis.requestAnimationFrame;
+        if (origCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRaf);
+        else delete globalThis.cancelAnimationFrame;
+    }
+});
+
+test('viewport invalidates cached safe-area insets on rotation or width change before ResizeObserver fires', async () => {
+    const { doc, body, visualViewport, documentElement, rootStyle } = installDom({
+        width: 390,
+        height: 844,
+        rootFontSize: '16px',
+    });
+    const origRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const origCancelRaf = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    const origScreen = Object.getOwnPropertyDescriptor(globalThis, 'screen');
+    let nextRafId = 1;
+    const rafQueue = new Map();
+    const flushRaf = () => {
+        const entries = [...rafQueue.entries()];
+        rafQueue.clear();
+        for (const [, cb] of entries) cb(16);
+    };
+    const orientation = Object.assign(new FakeEventTarget(), { type: 'portrait-primary', angle: 0 });
+    Object.defineProperty(globalThis, 'screen', { value: { orientation }, configurable: true });
+    Object.defineProperty(globalThis, 'requestAnimationFrame', {
+        value: (cb) => {
+            const id = nextRafId++;
+            rafQueue.set(id, cb);
+            return id;
+        },
+        configurable: true,
+    });
+    Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+        value: (id) => { rafQueue.delete(id); },
+        configurable: true,
+    });
+
+    const insetStyle = { paddingTop: '47', paddingRight: '0', paddingBottom: '34', paddingLeft: '0' };
+    let probeStyleReads = 0;
+    Object.defineProperty(globalThis, 'getComputedStyle', {
+        value: (el) => {
+            if (el === documentElement) return rootStyle;
+            probeStyleReads++;
+            return insetStyle;
+        },
+        configurable: true,
+    });
+
+    try {
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const events = [];
+        const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+        await Promise.resolve();
+        assert.deepEqual(events[0].insets, [47, 0, 34, 0]);
+
+        // Ordinary portrait keyboard resize (same innerWidth 390) reuses cached insets (0 reads).
+        events.length = 0;
+        probeStyleReads = 0;
+        visualViewport.height = 500;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        flushRaf();
+        assert.equal(probeStyleReads, 0);
+        assert.deepEqual(events[0].insets, [47, 0, 34, 0]);
+
+        // Portrait -> landscape rotation where visualViewport fires BEFORE ResizeObserver and
+        // window.resize: width change invalidates cached insets on the very first landscape frame.
+        events.length = 0;
+        Object.defineProperty(globalThis, 'innerWidth', { value: 844, configurable: true });
+        Object.defineProperty(globalThis, 'innerHeight', { value: 390, configurable: true });
+        orientation.type = 'landscape-primary';
+        orientation.angle = 90;
+        insetStyle.paddingTop = '0';
+        insetStyle.paddingRight = '47';
+        insetStyle.paddingBottom = '21';
+        insetStyle.paddingLeft = '47';
+        visualViewport.height = 390;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        flushRaf();
+        assert.equal(probeStyleReads, 1, 'first landscape frame refreshes insets before ResizeObserver');
+        assert.deepEqual(events[0].insets, [0, 47, 21, 47]);
+
+        // Subsequent landscape keyboard animations keep 0 style reads while width stays 844.
+        events.length = 0;
+        visualViewport.height = 200;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        flushRaf();
+        assert.equal(probeStyleReads, 1);
+        assert.deepEqual(events[0].insets, [0, 47, 21, 47]);
+
+        // 180-degree landscape flip (same width 844, notch moves side): screen.orientation change
+        // invalidates cached insets immediately even when ResizeObserver has not fired yet.
+        events.length = 0;
+        orientation.type = 'landscape-secondary';
+        orientation.angle = 270;
+        insetStyle.paddingLeft = '0';
+        insetStyle.paddingRight = '47';
+        orientation.dispatchEvent({ type: 'change' });
+        assert.equal(probeStyleReads, 2);
+        assert.equal(events.length, 1);
+        assert.deepEqual(events[0].insets, [0, 47, 21, 0]);
+
+        dispose();
+        assert.equal(orientation.listeners.get('change')?.length ?? 0, 0, 'dispose detaches orientation listener');
+    } finally {
+        if (origRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', origRaf);
+        else delete globalThis.requestAnimationFrame;
+        if (origCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRaf);
+        else delete globalThis.cancelAnimationFrame;
+        if (origScreen) Object.defineProperty(globalThis, 'screen', origScreen);
+        else delete globalThis.screen;
+    }
+});
+
+test('disposeAllViewports detaches active viewport listeners idempotently', () => {
+    const { doc, win } = installDom({ width: 800, height: 600 });
+    const events = [];
+    const dispose = platform.viewport(
+        doc.createElement('canvas'),
+        (raw) => events.push(JSON.parse(raw)),
+        false,
+    );
+    platform.disposeAllViewports();
+    // Second call and calling the returned disposer must be safe no-ops.
+    platform.disposeAllViewports();
+    dispose();
+    win.dispatchEvent({ type: 'focus' });
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.equal(events.length, 0);
+});
+
+test('disposeAllClipboardWrites cancels deferred writeClipboardImage timers before extract runs', async () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const origClipItem = Object.getOwnPropertyDescriptor(globalThis, 'ClipboardItem');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const pendingTimers = new Map();
+    let nextTimerId = 1;
+    let cleared = 0;
+    let extractCalls = 0;
+    let checkCalls = 0;
+
+    globalThis.setTimeout = (fn) => {
+        const id = nextTimerId++;
+        pendingTimers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        if (pendingTimers.delete(id)) cleared += 1;
+    };
+    Object.defineProperty(globalThis, 'ClipboardItem', {
+        value: class FakeClipboardItem { constructor(items) { this.items = items; } },
+        configurable: true,
+        writable: true,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+        value: {
+            clipboard: {
+                write() { return new Promise(() => {}); },
+            },
+        },
+        configurable: true,
+        writable: true,
+    });
+
+    try {
+        void platform.writeClipboardImage(
+            () => { extractCalls += 1; return { png: new Uint8Array([1, 2, 3]) }; },
+            () => { checkCalls += 1; return true; },
+            1024,
+        );
+        assert.equal(pendingTimers.size, 1);
+
+        platform.disposeAllClipboardWrites();
+        assert.equal(cleared, 1, 'deferred clipboard encode timer must be cancelled');
+        assert.equal(pendingTimers.size, 0);
+        // Repeated disposal is idempotent.
+        platform.disposeAllClipboardWrites();
+        assert.equal(extractCalls, 0);
+        assert.equal(checkCalls, 0);
+    } finally {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+        else delete globalThis.navigator;
+        if (origClipItem) Object.defineProperty(globalThis, 'ClipboardItem', origClipItem);
+        else delete globalThis.ClipboardItem;
+    }
+});
+
+test('visualViewportScale reads live finite positive scale and defaults to 1', () => {
+    const { win } = installDom({ width: 800, height: 600 });
+    win.visualViewport = { scale: 2.25 };
+    assert.equal(platform.visualViewportScale(), 2.25);
+
+    win.visualViewport = { scale: 0 };
+    assert.equal(platform.visualViewportScale(), 1);
+
+    win.visualViewport = { scale: -1.5 };
+    assert.equal(platform.visualViewportScale(), 1);
+
+    win.visualViewport = { scale: Number.NaN };
+    assert.equal(platform.visualViewportScale(), 1);
+
+    win.visualViewport = null;
+    assert.equal(platform.visualViewportScale(), 1);
+});
+
+test('scheduleIdleTask pairs requestIdleCallback(timeout: 200) with a 250 ms backstop and cancels its twin', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const idleCallbacks = new Map();
+    const timers = new Map();
+    let nextIdleId = 1;
+    let nextTimerId = 1;
+    let clearedIdle = 0;
+    let clearedTimers = 0;
+    let seenIdleTimeout = null;
+    let seenTimerDelay = null;
+
+    globalThis.requestIdleCallback = (fn, opts) => {
+        seenIdleTimeout = opts?.timeout ?? null;
+        const id = nextIdleId++;
+        idleCallbacks.set(id, fn);
+        return id;
+    };
+    globalThis.cancelIdleCallback = (id) => {
+        if (idleCallbacks.delete(id)) clearedIdle += 1;
+    };
+    globalThis.setTimeout = (fn, delay) => {
+        seenTimerDelay = delay;
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        if (timers.delete(id)) clearedTimers += 1;
+    };
+
+    try {
+        // Case 1: requestIdleCallback fires first -> cancels backstop timer and runs cb once.
+        let calls = 0;
+        const cancel1 = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        assert.equal(seenIdleTimeout, 200);
+        assert.equal(seenTimerDelay, 250);
+        assert.equal(idleCallbacks.size, 1);
+        assert.equal(timers.size, 1);
+
+        const [[idleId1, idleFn]] = idleCallbacks.entries();
+        const [[, backstopFn]] = timers.entries();
+        idleCallbacks.delete(idleId1);
+        idleFn();
+        assert.equal(calls, 1);
+        assert.equal(clearedTimers, 1, 'requestIdleCallback firing must cancel its setTimeout backstop');
+        assert.equal(clearedIdle, 0, 'requestIdleCallback firing does not call cancelIdleCallback on itself');
+        assert.equal(timers.size, 0);
+        // Even if the twin fired anyway or cancel() is called after, cb never runs twice.
+        backstopFn();
+        cancel1();
+        assert.equal(calls, 1);
+
+        // Case 2: backstop setTimeout fires first -> cancels requestIdleCallback and runs cb once.
+        let calls2 = 0;
+        platform.scheduleIdleTask(() => { calls2 += 1; }, 200, 50);
+        const [[, idleFn2]] = idleCallbacks.entries();
+        const [[timerId2, backstopFn2]] = timers.entries();
+        timers.delete(timerId2);
+        backstopFn2();
+        assert.equal(calls2, 1);
+        assert.equal(clearedIdle, 1, 'setTimeout backstop firing must cancel its requestIdleCallback twin');
+        assert.equal(clearedTimers, 1, 'setTimeout backstop firing does not call clearTimeout on itself');
+        assert.equal(idleCallbacks.size, 0);
+        idleFn2();
+        assert.equal(calls2, 1);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+    }
+});
+
+test('scheduleIdleTask falls back to setTimeout(fallbackMs) when requestIdleCallback is absent (Safari)', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const timers = new Map();
+    let nextTimerId = 1;
+    let seenDelay = null;
+
+    delete globalThis.requestIdleCallback;
+    globalThis.setTimeout = (fn, delay) => {
+        seenDelay = delay;
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        timers.delete(id);
+    };
+
+    try {
+        let calls = 0;
+        const cancel = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        assert.equal(seenDelay, 50);
+        assert.equal(timers.size, 1);
+
+        const [fn] = timers.values();
+        fn();
+        assert.equal(calls, 1);
+        cancel();
+        fn();
+        assert.equal(calls, 1);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+    }
+});
+
+test('scheduleIdleTask cancel and disposeAllIdleTasks are idempotent and prevent invocation', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const idleCallbacks = new Map();
+    const timers = new Map();
+    let nextIdleId = 1;
+    let nextTimerId = 1;
+    let clearedIdle = 0;
+    let clearedTimers = 0;
+
+    globalThis.requestIdleCallback = (fn) => {
+        const id = nextIdleId++;
+        idleCallbacks.set(id, fn);
+        return id;
+    };
+    globalThis.cancelIdleCallback = (id) => {
+        if (idleCallbacks.delete(id)) clearedIdle += 1;
+    };
+    globalThis.setTimeout = (fn) => {
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        if (timers.delete(id)) clearedTimers += 1;
+    };
+
+    try {
+        let calls = 0;
+        const cancelA = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        const cancelB = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        assert.equal(idleCallbacks.size, 2);
+        assert.equal(timers.size, 2);
+
+        // Explicit cancel on task A is idempotent.
+        cancelA();
+        cancelA();
+        assert.equal(clearedIdle, 1);
+        assert.equal(clearedTimers, 1);
+        assert.equal(idleCallbacks.size, 1);
+        assert.equal(timers.size, 1);
+
+        // disposeAllIdleTasks cancels remaining task B and is idempotent.
+        platform.disposeAllIdleTasks();
+        platform.disposeAllIdleTasks();
+        cancelB();
+        assert.equal(clearedIdle, 2);
+        assert.equal(clearedTimers, 2);
+        assert.equal(idleCallbacks.size, 0);
+        assert.equal(timers.size, 0);
+        assert.equal(calls, 0);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+    }
 });

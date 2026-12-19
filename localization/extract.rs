@@ -23,7 +23,7 @@ fn visit(path: &Path, messages: &mut BTreeMap<String, String>) -> Result<(), Str
         }
     } else if matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("rs" | "slint")
+        Some("rs")
     ) {
         let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
         extract_text(&text, messages).map_err(|e| format!("{}: {e}", path.display()))?;

@@ -1,5 +1,5 @@
 use super::Painter;
-use super::super::bin::{EMPTY, Solid, TOP, clip_span, intersect, opaque_box};
+use super::super::bin::{EMPTY, Solid, TOP, clip_row_span, clip_span, intersect, opaque_box_for};
 use super::super::shade::Clip;
 
 #[derive(Clone, Copy)]
@@ -71,14 +71,25 @@ impl Ranges {
 }
 
 /// A run of rows ending before `y1` of one instance in one tile, and what holds on each of them: the
-/// pixels its interior paints in one colour (`[a, b)`), where its clip is whole, and the runs no
-/// later opaque box covers.
+/// pixels its interior paints in one colour (`[a, b)`), where its clip is constant across `x`, and
+/// the runs no later opaque box covers.
 #[derive(Clone, Copy)]
 pub(super) struct Segment {
     pub(super) y1: u32,
     pub(super) solid: (u32, u32),
     pub(super) whole: (f32, f32),
     pub(super) vis: Ranges,
+    /// When `true`, `clip.alpha([px, py])` equals `clip.vertical_alpha(py)` across `whole` and
+    /// `solid` (a vertical-only fade or fractional top/bottom clip edge); when `false`, it is `1.0`.
+    pub(super) faded: bool,
+}
+
+impl Segment {
+    /// Constant clip alpha across `self.whole` and `self.solid` on scanline `py`.
+    #[inline]
+    pub(super) fn row_alpha(&self, clip: &Clip, py: f32) -> f32 {
+        if self.faded { clip.vertical_alpha(py) } else { 1.0 }
+    }
 }
 
 /// Walks rows in `rows` paired with the [`Segment`] covering each row.
@@ -151,13 +162,16 @@ fn solid_breaks(s: &Solid, out: &mut Vec<u32>) {
     out.extend([row_from(y0 + s.inset), row_from(y0 + top), row_past(y1 - bottom), row_past(y1 - s.inset)]);
 }
 
-/// Where a clip's whole span changes.
+/// Where a clip's whole or row-constant span changes.
 fn clip_breaks(c: &Clip, out: &mut Vec<u32>) {
     let inset = c.inset();
     out.extend([row_from(c.rect[1] + inset[1]), row_past(c.rect[3] - inset[3])]);
     if let Some(radii) = c.radii {
         let (top, bottom) = Solid { edges: c.rect, radii, inset: 0.5 }.bands();
         out.extend([row_from(c.rect[1] + top), row_past(c.rect[3] - bottom)]);
+        if inset[1] > 0.5 || inset[3] > 0.5 {
+            out.extend([row_from(c.rect[1] + 0.5), row_past(c.rect[3] - 0.5)]);
+        }
     }
 }
 
@@ -187,7 +201,7 @@ impl Painter<'_, '_> {
             let r = [(b[0] as u32).max(tile[0]), (b[1] as u32).max(tile[1]), (b[2] as u32).min(tile[2]), (b[3] as u32).min(tile[3])];
             if r[2] <= r[0] || r[3] <= r[1] || (r[2] - r[0]) * (r[3] - r[1]) < MIN_OCCLUDER_PX { continue; }
             let i = &self.scene.instances[n as usize];
-            let Some(solid) = opaque_box(i) else { continue };
+            let Some(solid) = opaque_box_for(i, self.scene.cpu_effects) else { continue };
             let (ca, cb) = centres((solid.edges[0] + solid.inset, solid.edges[2] - solid.inset), r[0], r[2]);
             let (ya, yb) = centres((solid.edges[1] + solid.inset, solid.edges[3] - solid.inset), r[1], r[3]);
             if cb <= ca || yb <= ya || (cb - ca) * (yb - ya) < MIN_OCCLUDER_PX { continue; }
@@ -195,11 +209,11 @@ impl Painter<'_, '_> {
         }
         if self.occ.len() > MAX_TILE_OCCLUDERS {
             let area = |o: &Occluder| (o.r[2] - o.r[0]) * (o.r[3] - o.r[1]);
-            self.occ.select_nth_unstable_by(MAX_TILE_OCCLUDERS, |a, b| {
-                area(b).cmp(&area(a)).then_with(|| b.n.cmp(&a.n))
+            rune_core::sort::small_sort_unstable_by(self.occ, |a, b| {
+                (area(b), b.n) < (area(a), a.n)
             });
             self.occ.truncate(MAX_TILE_OCCLUDERS);
-            self.occ.sort_unstable_by_key(|o| o.n);
+            rune_core::sort::small_sort_unstable_by(self.occ, |a, b| a.n < b.n);
         }
         if !self.occ.is_empty() {
             self.occ_row_mask.resize(self.occ.len(), 0);
@@ -241,12 +255,18 @@ impl Painter<'_, '_> {
                 }
             }
         }
-        // Fast single-segment path when no later occluder overlaps and a hard/faded rectangular
-        // clip is vertically uniform across `r[1]..r[3]`.
-        if active.is_empty() && clip.radii.is_none() {
+        // Fast single-segment path when no later occluder overlaps and a non-rounded clip is
+        // either completely whole or completely inside a vertical fade band across `r[1]..r[3]`.
+        if active.is_empty()
+            && clip.radii.is_none()
+            && clip.rect[2] > clip.rect[0]
+            && clip.rect[3] > clip.rect[1]
+        {
             let (pa, pb) = (r[1] as f32 + 0.5, (r[3] - 1) as f32 + 0.5);
             let inset = clip.inset();
-            if pa >= clip.rect[1] + inset[1] && pb <= clip.rect[3] - inset[3] {
+            let is_whole = pa >= clip.rect[1] + inset[1] && pb <= clip.rect[3] - inset[3];
+            let is_faded = pb < clip.rect[1] + inset[1] || pa > clip.rect[3] - inset[3];
+            if is_whole || is_faded {
                 let whole = (clip.rect[0] + inset[0], clip.rect[2] - inset[2]);
                 let fast_solid = match solid {
                     None => Some((r[2], r[2])),
@@ -262,7 +282,13 @@ impl Painter<'_, '_> {
                     Some(_) => None,
                 };
                 if let Some(sol) = fast_solid {
-                    out.push(Segment { y1: r[3], solid: sol, whole, vis: Ranges::single(r[0], r[2]) });
+                    out.push(Segment {
+                        y1: r[3],
+                        solid: sol,
+                        whole,
+                        vis: Ranges::single(r[0], r[2]),
+                        faded: !is_whole,
+                    });
                     return out;
                 }
             }
@@ -279,12 +305,18 @@ impl Painter<'_, '_> {
             clip_breaks(&o.clip, &mut breaks);
         }
         breaks.retain(|&b| b >= r[1] && b <= r[3]);
-        breaks.sort_unstable();
+        rune_core::sort::sort_u32(&mut breaks);
         breaks.dedup();
         for w in breaks.windows(2) {
             let (ya, yb) = (w[0], w[1]);
             let (pa, pb) = (ya as f32 + 0.5, (yb - 1) as f32 + 0.5);
-            let whole = intersect(clip_span(clip, pa), clip_span(clip, pb));
+            let whole_full = intersect(clip_span(clip, pa), clip_span(clip, pb));
+            let (whole, faded) = if whole_full.0 <= whole_full.1 {
+                (whole_full, false)
+            } else {
+                let row_span = intersect(clip_row_span(clip, pa).0, clip_row_span(clip, pb).0);
+                (row_span, row_span.0 <= row_span.1)
+            };
             let inside = solid.map_or(EMPTY, |s| intersect(intersect(s.span(pa), s.span(pb)), whole));
             let mut vis = Ranges::single(r[0], r[2]);
             for &k in &self.active_occ {
@@ -295,7 +327,7 @@ impl Painter<'_, '_> {
                 if cb > ca { vis.cut(ca, cb); }
                 if vis.len == 0 { break; }
             }
-            out.push(Segment { y1: yb, solid: centres(inside, r[0], r[2]), whole, vis });
+            out.push(Segment { y1: yb, solid: centres(inside, r[0], r[2]), whole, vis, faded });
         }
         self.breaks = breaks;
         out

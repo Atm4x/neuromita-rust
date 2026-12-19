@@ -22,7 +22,7 @@ fn rect(bounds: [f32; 4], fill: [f32; 4], clip: [f32; 4]) -> Instance {
 }
 
 fn render_gpu_bgra(gpu: &Gpu, instances: &[Instance], size: (u32, u32), clear: [f32; 4]) -> Vec<u8> {
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(true);
     let mut atlas = Atlas::new();
@@ -68,6 +68,7 @@ fn many_backdrop_blurs_match_gpu() {
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let bins = Bins::of(&scene);
     assert_eq!(bins.blurs.len(), count, "CPU boot must blur every backdrop blur record");
@@ -107,6 +108,7 @@ fn translucent_backdrop_blur_matches_gpu() {
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints translucent backdrop blur");
@@ -185,6 +187,7 @@ fn scissor_clipped_layer_flattens_and_matches_gpu() {
         Instance::end_layer(),
     ];
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::layers::register_layer_effects();
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints flat scissor layers");
@@ -252,6 +255,7 @@ fn plus_lighter_overlapping_opaque_rects_match_gpu() {
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::layers::register_layer_effects();
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints PlusLighter layers");
@@ -427,41 +431,50 @@ fn move_tiles_matches_reference_across_shifts_strides_and_threads() {
     for (stride, extra_tail) in [(row_bytes, 0usize), (row_bytes + 48, 0usize), (row_bytes + 48, (row_bytes + 48) * 3 + 12)] {
         let buf_len = stride * (size.1 as usize - 1) + row_bytes + extra_tail;
         let initial: Vec<u8> = (0..buf_len).map(|i| ((i.wrapping_mul(131) ^ (i >> 5)) & 0xff) as u8).collect();
-        for dy in [-130i32, -64, -33, -12, -1, 1, 12, 33, 64, 130] {
+        let shifts = [
+            // Pure vertical shifts (single-row, sub-wave, multi-wave).
+            (0i32, -130i32), (0, -64), (0, -33), (0, -12), (0, -1),
+            (0, 1), (0, 12), (0, 33), (0, 64), (0, 130),
+            // Pure horizontal shifts (including |dx| > TILE_W to exercise multi-span overlap order).
+            (-140, 0), (-70, 0), (-33, 0), (-16, 0), (-1, 0),
+            (1, 0), (16, 0), (33, 0), (70, 0), (140, 0),
+            // Diagonal 2D shifts (both small sequential and large multi-wave).
+            (-24, -18), (24, -72), (-70, 72), (16, 20),
+        ];
+        for (dx, dy) in shifts {
             let mut clean = vec![false; (cols * tile_rows) as usize];
             for ty in 0..tile_rows {
-                let y0 = ty * TILE_H;
-                let y1 = ((ty + 1) * TILE_H).min(size.1);
-                let in_bounds = y0 as i32 - dy >= 0 && y1 as i32 - dy <= size.1 as i32;
-                if !in_bounds { continue; }
+                let (y0, y1) = (ty * TILE_H, ((ty + 1) * TILE_H).min(size.1));
+                if y0 as i32 - dy < 0 || y1 as i32 - dy > size.1 as i32 { continue; }
                 for tx in 0..cols {
-                    // Mix gaps (static sidebar at tx=0, dirty tile at tx=2 on odd rows) with contiguous runs.
-                    if tx > 0 && !(tx == 2 && ty % 2 == 1) {
+                    let (x0, x1) = (tx * TILE_W, ((tx + 1) * TILE_W).min(size.0));
+                    if x0 as i32 - dx < 0 || x1 as i32 - dx > size.0 as i32 { continue; }
+                    // Mix gaps (dirty tile at tx=2 on odd rows) with contiguous runs.
+                    if !(tx == 2 && ty % 2 == 1) && !(dx == 0 && tx == 0) {
                         clean[(ty * cols + tx) as usize] = true;
                     }
                 }
             }
             let mut expected = initial.clone();
             for ty in 0..tile_rows {
-                let y0 = ty * TILE_H;
-                let y1 = ((ty + 1) * TILE_H).min(size.1);
+                let (y0, y1) = (ty * TILE_H, ((ty + 1) * TILE_H).min(size.1));
                 for tx in 0..cols {
                     if !clean[(ty * cols + tx) as usize] { continue; }
-                    let x0 = (tx * TILE_W) as usize * 4;
-                    let x1 = ((tx + 1) * TILE_W).min(size.0) as usize * 4;
+                    let (dx0, dx1) = (tx * TILE_W, ((tx + 1) * TILE_W).min(size.0));
+                    let (sx0, sx1) = ((dx0 as i32 - dx) as usize * 4, (dx1 as i32 - dx) as usize * 4);
+                    let (bx0, bx1) = (dx0 as usize * 4, dx1 as usize * 4);
                     for y in y0..y1 {
-                        let src_y = (y as i32 - dy) as usize;
-                        let dst_y = y as usize;
-                        expected[dst_y * stride + x0..dst_y * stride + x1]
-                            .copy_from_slice(&initial[src_y * stride + x0..src_y * stride + x1]);
+                        let (src_y, dst_y) = ((y as i32 - dy) as usize, y as usize);
+                        expected[dst_y * stride + bx0..dst_y * stride + bx1]
+                            .copy_from_slice(&initial[src_y * stride + sx0..src_y * stride + sx1]);
                     }
                 }
             }
             for threads in [1usize, 4] {
                 let mut actual = initial.clone();
                 let mut target = Target::with_stride(&mut actual, size.0, size.1, stride);
-                super::painter::move_tiles(&super::raster::Spawn(threads), &mut target, size, cols, &clean, dy);
-                assert_eq!(actual, expected, "mismatch for stride={stride} tail={extra_tail} dy={dy} threads={threads}");
+                super::painter::move_tiles(&super::raster::Spawn(threads), &mut target, size, cols, &clean, dx, dy);
+                assert_eq!(actual, expected, "mismatch for stride={stride} tail={extra_tail} dx={dx} dy={dy} threads={threads}");
             }
         }
     }
@@ -577,7 +590,7 @@ fn scroll_upload_plan_reuses_shifted_pixels_and_matches_full_repaint() {
     let p2 = painter.paint(&Scene::new(&f2, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
     let rects_px_down = rect_area(&p2.rects);
     let plan2 = painter.upload_plan(&p2, size);
-    assert!(p2.scrolled.is_some_and(|(_, dy)| dy == -42), "expected dy=-42 scroll, got {:?}", p2.scrolled);
+    assert!(p2.scrolled.is_some_and(|(_, d)| d == (0, -42)), "expected (0, -42) scroll, got {:?}", p2.scrolled);
     assert!(plan2.blit.is_some(), "scroll down must produce a self-blit plan");
     let uploaded_down = apply_upload_plan(&mut surface, &cpu_buf, size, &plan2);
     assert_eq!(surface, full_repaint(&f2, size, clear), "scroll down must match full repaint byte for byte");
@@ -591,7 +604,7 @@ fn scroll_upload_plan_reuses_shifted_pixels_and_matches_full_repaint() {
     let p3 = painter.paint(&Scene::new(&f3, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
     let rects_px_up = rect_area(&p3.rects);
     let plan3 = painter.upload_plan(&p3, size);
-    assert!(p3.scrolled.is_some_and(|(_, dy)| dy == 57), "expected dy=+57 scroll, got {:?}", p3.scrolled);
+    assert!(p3.scrolled.is_some_and(|(_, d)| d == (0, 57)), "expected (0, +57) scroll, got {:?}", p3.scrolled);
     assert!(plan3.blit.is_some(), "scroll up must produce a self-blit plan");
     let uploaded_up = apply_upload_plan(&mut surface, &cpu_buf, size, &plan3);
     assert_eq!(surface, full_repaint(&f3, size, clear), "scroll up must match full repaint byte for byte");
@@ -669,7 +682,7 @@ fn scroll_upload_plan_handles_fractional_dpr_and_straddling_tiles() {
     let f1 = build(100.0);
     let p1 = painter.paint(&Scene::new(&f1, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
     apply_upload_plan(&mut blit_surface, &cpu_buf, size, &painter.upload_plan(&p1, size));
-    apply_upload_plan(&mut rects_surface, &cpu_buf, size, &super::UploadPlan { blit: None, uploads: &p1.rects });
+    apply_upload_plan(&mut rects_surface, &cpu_buf, size, &super::UploadPlan { blit: None, uploads: &p1.rects, present_rects: &p1.rects });
 
     // Scroll snapped to whole device pixels at DPR 2.625 (e.g. 10pt * 2.625 = 26.25 -> 26px).
     for scroll_y in [126.0f32, 100.0, 152.0] {
@@ -681,325 +694,160 @@ fn scroll_upload_plan_handles_fractional_dpr_and_straddling_tiles() {
         apply_upload_plan(&mut blit_surface, &cpu_buf, size, &plan);
         assert_eq!(blit_surface, expected, "scroll blit surface diverged at scroll_y={scroll_y}");
         // Fallback / Win32 path (no self-blit, upload painted.rects) must also match byte for byte.
-        apply_upload_plan(&mut rects_surface, &cpu_buf, size, &super::UploadPlan { blit: None, uploads: &p.rects });
+        apply_upload_plan(&mut rects_surface, &cpu_buf, size, &super::UploadPlan { blit: None, uploads: &p.rects, present_rects: &p.rects });
         assert_eq!(rects_surface, expected, "painted.rects fallback surface diverged at scroll_y={scroll_y}");
     }
 }
 
 #[test]
-fn needs_gpu_degradable_classification_covers_every_variant() {
-    use super::NeedsGpu;
+fn damage_hashes_rehash_and_scope_marks_match_across_nested_layers_and_flats() {
+    use super::bin::{BinsScratch, plan_layers};
+    use super::damage::{Flat, hashes, rehash};
+    use super::image_stamps::ImageStamps;
+    use super::raster::Spawn;
 
-    for reason in [
-        NeedsGpu::LinearBlend,
-        NeedsGpu::NativeSurface,
-        NeedsGpu::LayerBlur,
-        NeedsGpu::TurnedLayer,
-        NeedsGpu::BackdropBlur,
-        NeedsGpu::Effect,
-    ] {
-        assert!(reason.is_degradable(), "{reason:?} should be degradable");
-    }
-
-    for reason in [
-        NeedsGpu::SlugText,
-        NeedsGpu::OutlineGlyph,
-        NeedsGpu::UnknownKind,
-        NeedsGpu::Target,
-    ] {
-        assert!(!reason.is_degradable(), "{reason:?} must not be degradable");
-    }
-}
-
-#[test]
-fn degraded_mode_paints_all_degradable_needs_gpu_scenes_and_refuses_non_degradable() {
-    use super::NeedsGpu;
-    use crate::render::{KIND_EFFECT, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, shader_consts};
-    use crate::text::FontSmoothing;
-
-    let size = (96u32, 64u32);
-    let clear = [0.0, 0.0, 0.0, 1.0];
-    let atlas = Atlas::new();
-    let images = ImageAtlas::default();
-    let box_inst = rect([16.0, 16.0, 32.0, 24.0], [1.0, 0.0, 0.0, 1.0], NO_CLIP);
-
-    let paint_degraded = |instances: &[Instance], configure: &dyn Fn(Scene<'_>) -> Scene<'_>| -> Result<Vec<u8>, NeedsGpu> {
-        let mut painter = CpuPainter::new(1);
-        let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
-        let scene = configure(Scene::new(instances, &atlas, &images, size, clear));
-        painter.paint(&scene.degraded(true), &mut Target::new(&mut buf, size.0, size.1))?;
-        Ok(buf)
+    let size = (256u32, 128u32);
+    let build = |inner_red: f32, flat_w: f32| -> Vec<Instance> {
+        let mut cutout = Instance::begin_layer([128.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec::default());
+        cutout.radii = [160.0, 32.0, 6.0, 10.0];
+        let mut nested_cutout = Instance::begin_layer([16.0, 16.0, 32.0, 32.0], NO_CLIP, LayerSpec::default());
+        nested_cutout.radii = [32.0, 32.0, 4.0, 8.0];
+        let mut rounded_flat = rect([0.0, 64.0, flat_w, 64.0], [0.2, 0.4, 0.6, 0.8], NO_CLIP);
+        rounded_flat.radii = [12.0; 4];
+        vec![
+            rect([0.0, 0.0, 256.0, 128.0], [0.08, 0.09, 0.11, 1.0], NO_CLIP),
+            Instance::begin_layer([0.0, 0.0, 128.0, 128.0], NO_CLIP, LayerSpec::default())
+                .turned(std::f32::consts::FRAC_PI_2, [64.0, 64.0]),
+            Instance::begin_layer([8.0, 8.0, 64.0, 64.0], NO_CLIP, LayerSpec::default())
+                .turned(std::f32::consts::FRAC_PI_2, [40.0, 40.0]),
+            rect([12.0, 12.0, 24.0, 24.0], [inner_red, 0.3, 0.2, 1.0], NO_CLIP),
+            nested_cutout,
+            rect([18.0, 18.0, 20.0, 20.0], [0.1, 0.8, 0.4, 1.0], NO_CLIP),
+            Instance::end_layer(),
+            Instance::end_layer(),
+            Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec::default()),
+            rect([4.0, 4.0, 12.0, 12.0], [0.9, 0.9, 0.1, 1.0], NO_CLIP),
+            Instance::end_layer(),
+            Instance::begin_layer([0.0, 0.0, 32.0, 32.0], NO_CLIP, LayerSpec { opacity: 0.0, ..LayerSpec::default() }),
+            rect([2.0, 2.0, 8.0, 8.0], [1.0, 0.0, 1.0, 1.0], NO_CLIP),
+            Instance::end_layer(),
+            Instance::end_layer(),
+            cutout,
+            rect([132.0, 4.0, 56.0, 56.0], [0.3, 0.6, 0.9, 1.0], NO_CLIP),
+            Instance::end_layer(),
+            rounded_flat,
+            Instance::begin_layer([64.0, 0.0, 128.0, 64.0], NO_CLIP, LayerSpec { opacity: 0.5, ..LayerSpec::default() }),
+            rect([64.0, 0.0, 128.0, 64.0], [0.4, 0.2, 0.8, 1.0], NO_CLIP),
+            Instance::end_layer(),
+            rect([200.0, 100.0, 18.0, 14.0], [0.95, 0.5, 0.1, 1.0], NO_CLIP),
+            rect([220.0, 8.0, 12.0, 12.0], [0.2, 0.9, 0.9, 1.0], NO_CLIP),
+        ]
     };
 
-    // Baseline plain red box for pixel comparison (BGRA: B=0, G=0, R=255, A=255).
-    let pixel_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
-        let i = ((y * size.0 + x) * 4) as usize;
-        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
-    };
-
-    // 1. LayerBlur: exact refuses; degraded paints the layer's contents unblurred.
-    let layer_blur = vec![
-        Instance {
-            rect: [16.0, 16.0, 32.0, 24.0],
-            fill: [0.0, 0.0, 0.0, 1.0],
-            params: [0.0, KIND_LAYER, 8.0, 0.0],
-            clip: NO_CLIP,
-            ..rect([0.0; 4], [0.0; 4], NO_CLIP)
-        },
-        box_inst,
-        Instance { params: [0.0, KIND_LAYER_END, 0.0, 0.0], ..rect([0.0; 4], [0.0; 4], NO_CLIP) },
-    ];
-    let scene = Scene::new(&layer_blur, &atlas, &images, size, clear);
-    assert_eq!(scene.needs_gpu(), Some(NeedsGpu::LayerBlur));
-    assert_eq!(paint(&scene, &mut Target::new(&mut vec![0u8; (size.0 * size.1 * 4) as usize], size.0, size.1), 1).unwrap_err(), NeedsGpu::LayerBlur);
-    let px = paint_degraded(&layer_blur, &|s| s).expect("LayerBlur paints degraded");
-    assert_eq!(pixel_at(&px, 24, 24), [0, 0, 255, 255]);
-
-    // 2. TurnedLayer: exact refuses; degraded paints unrotated.
-    let turned_layer = vec![
-        Instance {
-            rect: [16.0, 16.0, 32.0, 24.0],
-            fill: [0.0, 0.0, 0.0, 1.0],
-            border: [0.0, 0.35, 0.0, 0.0],
-            params: [0.0, KIND_LAYER, 0.0, 0.0],
-            clip: NO_CLIP,
-            ..rect([0.0; 4], [0.0; 4], NO_CLIP)
-        },
-        box_inst,
-        Instance { params: [0.0, KIND_LAYER_END, 0.0, 0.0], ..rect([0.0; 4], [0.0; 4], NO_CLIP) },
-    ];
-    assert_eq!(Scene::new(&turned_layer, &atlas, &images, size, clear).needs_gpu(), Some(NeedsGpu::TurnedLayer));
-    let px = paint_degraded(&turned_layer, &|s| s).expect("TurnedLayer paints degraded");
-    assert_eq!(pixel_at(&px, 24, 24), [0, 0, 255, 255]);
-
-    // 3. Nested BackdropBlur inside a translucent Show::Render layer (plus a top-level BackdropBlur):
-    // nested blur is skipped unblurred without breaking the open layer stack, while the layer's
-    // own box still composites over the background.
-    let nested_backdrop = vec![
-        rect([0.0, 0.0, 96.0, 64.0], [0.0, 0.0, 1.0, 1.0], NO_CLIP),
-        Instance {
-            rect: [0.0, 0.0, 16.0, 16.0],
-            params: [6.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
-            clip: NO_CLIP,
-            ..rect([0.0; 4], [0.0; 4], NO_CLIP)
-        },
-        Instance {
-            rect: [16.0, 16.0, 32.0, 24.0],
-            fill: [0.0, 0.0, 0.0, 0.5],
-            params: [0.0, KIND_LAYER, 0.0, 0.0],
-            clip: NO_CLIP,
-            ..rect([0.0; 4], [0.0; 4], NO_CLIP)
-        },
-        Instance {
-            rect: [16.0, 16.0, 32.0, 24.0],
-            params: [10.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
-            clip: NO_CLIP,
-            ..rect([0.0; 4], [0.0; 4], NO_CLIP)
-        },
-        box_inst,
-        Instance { params: [0.0, KIND_LAYER_END, 0.0, 0.0], ..rect([0.0; 4], [0.0; 4], NO_CLIP) },
-    ];
-    assert_eq!(Scene::new(&nested_backdrop, &atlas, &images, size, clear).needs_gpu(), Some(NeedsGpu::BackdropBlur));
-    let px = paint_degraded(&nested_backdrop, &|s| s).expect("nested BackdropBlur paints degraded");
-    // 0.5-opacity red composited over opaque blue -> roughly [128, 0, 128, 255] in BGRA.
-    let c = pixel_at(&px, 24, 24);
-    assert!(c[2] > 100 && c[0] > 100, "nested layer content must still composite cleanly: {c:?}");
-
-    // 4. Effect with compositor(true): paints blank for effect slot, preserves other rects.
-    let effect = vec![
-        box_inst,
-        Instance { rect: [56.0, 16.0, 24.0, 24.0], params: [0.0, KIND_EFFECT, 0.0, 1.0], clip: NO_CLIP, ..rect([0.0; 4], [0.0; 4], NO_CLIP) },
-    ];
-    assert_eq!(Scene::new(&effect, &atlas, &images, size, clear).compositor(true).needs_gpu(), Some(NeedsGpu::Effect));
-    let px = paint_degraded(&effect, &|s| s.compositor(true)).expect("Effect paints degraded");
-    assert_eq!(pixel_at(&px, 24, 24), [0, 0, 255, 255]);
-    assert_eq!(pixel_at(&px, 64, 24), [0, 0, 0, 255]);
-
-    // 5. NativeSurface: paints blank for native surface, preserves other rects.
-    assert_eq!(Scene::new(&[box_inst], &atlas, &images, size, clear).native_surfaces(true).needs_gpu(), Some(NeedsGpu::NativeSurface));
-    let px = paint_degraded(&[box_inst], &|s| s.native_surfaces(true)).expect("NativeSurface paints degraded");
-    assert_eq!(pixel_at(&px, 24, 24), [0, 0, 255, 255]);
-
-    // 6. LinearBlend: paints in sRGB encoding.
-    assert_eq!(Scene::new(&[box_inst], &atlas, &images, size, clear).srgb_blend(false).needs_gpu(), Some(NeedsGpu::LinearBlend));
-    let px = paint_degraded(&[box_inst], &|s| s.srgb_blend(false)).expect("LinearBlend paints degraded");
-    assert_eq!(pixel_at(&px, 24, 24), [0, 0, 255, 255]);
-
-    // Non-degradable reasons MUST still fail in degraded mode, even when paired with a degradable one.
-    assert_eq!(paint_degraded(&layer_blur, &|s| s.font_smoothing(FontSmoothing::Slug)), Err(NeedsGpu::SlugText));
-
-    let slug_glyph = vec![
-        box_inst,
-        Instance {
-            rect: [20.0, 20.0, 10.0, 10.0],
-            radii: [0.0, 0.0, 0.0, 1.0],
-            border: [0.0, 0.0, 0.0, shader_consts::OUTLINE_MODE_SLUG as f32],
-            params: [0.0, KIND_GLYPH, 0.0, 1.0],
-            clip: NO_CLIP,
-            ..rect([0.0; 4], [0.0; 4], NO_CLIP)
-        },
-    ];
-    assert_eq!(paint_degraded(&slug_glyph, &|s| s.srgb_blend(false)), Err(NeedsGpu::OutlineGlyph));
-
-    let unknown = vec![Instance { params: [0.0, 99.0, 0.0, 1.0], ..box_inst }];
-    assert_eq!(paint_degraded(&unknown, &|s| s.srgb_blend(false)), Err(NeedsGpu::UnknownKind));
-
-    let mut painter = CpuPainter::new(1);
-    let mut small = vec![0u8; 4];
-    assert_eq!(
-        painter.paint(&Scene::new(&layer_blur, &atlas, &images, size, clear).degraded(true), &mut Target::new(&mut small, 1, 1)).unwrap_err(),
-        NeedsGpu::Target
-    );
-}
-
-#[test]
-fn transparent_cpu_painter_clears_to_zero_alpha_and_premultiplies_translucent_pixels() {
-    let size = (64u32, 32u32);
-    let atlas = Atlas::new();
-    let images = ImageAtlas::default();
-
-    // 1. Transparent window (clear_color == [0.0; 4]): untouched pixels are fully transparent
-    // [0, 0, 0, 0] BGRA, and a 50%-alpha red card is premultiplied BGRA (B=0, G=0, R≈128, A≈128).
-    let translucent_red = Color { r: 1.0, g: 0.0, b: 0.0, a: 0.5 }.premul_srgb(1.0);
-    let card = rect([16.0, 8.0, 32.0, 16.0], translucent_red, NO_CLIP);
-    let mut painter = CpuPainter::new(1);
-    let mut transparent_buf = vec![0xAAu8; (size.0 * size.1 * 4) as usize];
-    painter
-        .paint(
-            &Scene::new(&[card], &atlas, &images, size, [0.0; 4]).srgb_blend(true),
-            &mut Target::new(&mut transparent_buf, size.0, size.1),
-        )
-        .expect("transparent CPU paint");
-    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
-        let i = ((y * size.0 + x) * 4) as usize;
-        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
-    };
-    assert_eq!(px(&transparent_buf, 2, 2), [0, 0, 0, 0], "empty area must be clear zero alpha");
-    let inside = px(&transparent_buf, 24, 14);
-    assert_eq!(inside[0], 0);
-    assert_eq!(inside[1], 0);
-    assert!((inside[2] as i32 - 128).abs() <= 1, "premultiplied R: {inside:?}");
-    assert!((inside[3] as i32 - 128).abs() <= 1, "premultiplied A: {inside:?}");
-
-    // 2. Opaque fallback (e.g. X11 24-bit visual without ARGB, rt.transparent == false):
-    // clear_color carries the opaque theme background so untouched pixels have alpha 255 and
-    // show the theme background rather than transparent black.
-    let bg = [0.2, 0.4, 0.6, 1.0];
-    let mut opaque_buf = vec![0u8; (size.0 * size.1 * 4) as usize];
-    let mut opaque_painter = CpuPainter::new(1);
-    opaque_painter
-        .paint(
-            &Scene::new(&[card], &atlas, &images, size, bg).srgb_blend(true),
-            &mut Target::new(&mut opaque_buf, size.0, size.1),
-        )
-        .expect("opaque fallback CPU paint");
-    let corner = px(&opaque_buf, 2, 2);
-    assert_eq!(corner[3], 255, "opaque fallback must paint solid background alpha");
-    assert!(corner[0] > 140 && corner[1] > 90 && corner[2] > 40, "expected theme bg BGRA, got {corner:?}");
-}
-
-#[test]
-fn transparent_cpu_painter_matches_gpu_corpus_and_premultiplied_bgra_invariant() {
-    use crate::{Env, Pixels as ImagePixels, Runtime, col, el, row, text};
-
-    let (w, h) = (256u32, 160u32);
-    let mut img_bytes = vec![0u8; 16 * 16 * 4];
-    for y in 0..16u32 {
-        for x in 0..16u32 {
-            let i = ((y * 16 + x) * 4) as usize;
-            img_bytes[i] = (x * 16) as u8;
-            img_bytes[i + 1] = (y * 16) as u8;
-            img_bytes[i + 2] = 200;
-            img_bytes[i + 3] = 220;
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let base_insts = build(0.7, 192.0);
+    let empty_insts: [Instance; 0] = [];
+    let no_flat_insts = [rect([4.0, 4.0, 12.0, 12.0], [0.5, 0.5, 0.5, 1.0], NO_CLIP)];
+    let mut reused = Bins::default();
+    let mut b_scratch = BinsScratch::default();
+    for insts in [&base_insts[..], &empty_insts[..], &no_flat_insts[..], &base_insts[..]] {
+        let scene = Scene::new(insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]);
+        reused.refill(&scene, &mut b_scratch);
+        let (_, want_scope) = plan_layers(insts, size);
+        let marks = reused.scope.as_slice();
+        assert!(marks.windows(2).all(|w| w[0].0 < w[1].0), "scope marks must stay strictly ascending");
+        assert_eq!(marks.len(), want_scope.len());
+        for idx in 0..=(insts.len() as u32 + 2) {
+            assert_eq!(reused.scope.get(&idx), want_scope.get(&idx), "scope mismatch at {idx}");
         }
     }
-    let img = ImagePixels::new();
-    img.set(16, 16, img_bytes);
+    assert!(reused.layers.iter().any(|l| matches!(l.show, Show::InlineCutout(_))));
+    assert!(reused.layers.iter().any(|l| l.show == Show::Render && l.turn.is_some()));
 
-    fn corpus(img: &ImagePixels, _: &mut crate::Cx<ImagePixels>) -> crate::El {
-        col()
-            .w_full()
-            .h_full()
-            .padding(12.0)
-            .gap(8.0)
-            .child(
-                row()
-                    .gap(8.0)
-                    .child(
-                        el().size(64.0, 40.0)
-                            .radius(10.0)
-                            .fill(Color { r: 0.12, g: 0.16, b: 0.24, a: 0.85 })
-                            .border(2.0, Color { r: 0.35, g: 0.7, b: 1.0, a: 0.9 })
-                            .shadow(4.0, 8.0, Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }),
-                    )
-                    .child(
-                        el().size(64.0, 40.0)
-                            .radius(8.0)
-                            .linear_gradient(45.0, [(0.0, Color { r: 0.9, g: 0.2, b: 0.4, a: 0.8 }), (1.0, Color { r: 0.2, g: 0.5, b: 0.95, a: 0.7 })]),
-                    )
-                    .child(
-                        el().size(40.0, 40.0)
-                            .radius(6.0)
-                            .opacity(0.65)
-                            .fill(Color { r: 0.2, g: 0.8, b: 0.4, a: 0.9 })
-                            .child(el().size(16.0, 16.0).pixels(img)),
-                    ),
-            )
-            .child(
-                el().padding(8.0)
-                    .radius(8.0)
-                    .fill(Color { r: 0.08, g: 0.09, b: 0.12, a: 0.9 })
-                    .child(text("CPU Overlay 123").color(Color { r: 0.95, g: 0.97, b: 1.0, a: 1.0 })),
-            )
+    let base_scene = Scene::new(&base_insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]);
+    let (mut each1, mut out1, mut flats1, mut stamps1) =
+        (Vec::new(), Vec::new(), Vec::<(u32, Flat)>::new(), ImageStamps::default());
+    let (mut each4, mut out4, mut flats4, mut stamps4) =
+        (Vec::new(), Vec::new(), Vec::<(u32, Flat)>::new(), ImageStamps::default());
+    hashes(&base_scene, &reused, &mut each1, &mut out1, &mut flats1, &mut stamps1, &Spawn(1));
+    hashes(&base_scene, &reused, &mut each4, &mut out4, &mut flats4, &mut stamps4, &Spawn(4));
+    assert_eq!(out1, out4);
+    let mut r_scratch = Vec::new();
+    for (t, &want) in out1.iter().enumerate() {
+        assert_eq!(rehash(&base_scene, &reused, &each1, &mut r_scratch, t), want, "rehash tile {t}");
     }
 
-    let mut rt = Runtime::new(img, corpus, (w as f32, h as f32), Env::new(true, 1.0));
-    rt.core_mut().transparent = true;
-    super::attach_text(&mut rt.core_mut().text.atlas);
-    rt.frame(0.0);
+    // Mutating the rect inside the nested turned-in-turned scope invalidates the outer turned tile
+    // while leaving the disjoint bottom-right tile untouched.
+    let mut_insts = build(0.2, 192.0);
+    let mut_scene = Scene::new(&mut_insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]);
+    let mut_bins = Bins::of(&mut_scene);
+    let (mut meach, mut mout, mut mflats, mut mstamps) =
+        (Vec::new(), Vec::new(), Vec::new(), ImageStamps::default());
+    hashes(&mut_scene, &mut_bins, &mut meach, &mut mout, &mut mflats, &mut mstamps, &Spawn(1));
+    assert_ne!(mout[0], out1[0]);
+    assert_eq!(mout[out1.len() - 1], out1[out1.len() - 1]);
 
-    let mut painter = CpuPainter::new(1);
-    painter.fill_masks(&mut rt.core_mut().text.atlas);
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4])
-        .lcd(false)
-        .srgb_blend(true);
-    let mut cpu_px = vec![0x55u8; (w * h * 4) as usize];
-    painter
-        .paint(&scene, &mut Target::new(&mut cpu_px, w, h))
-        .expect("transparent corpus paints on CPU");
-
-    // 1. Untouched corner must be clear zero-alpha BGRA [0, 0, 0, 0].
-    assert_eq!(&cpu_px[0..4], &[0, 0, 0, 0], "untouched overlay pixel must clear to zero alpha");
-    // 2. Every pixel must satisfy the premultiplied BGRA invariant required by ULW_ALPHA.
-    let mut non_zero = 0usize;
-    for px in cpu_px.as_chunks::<4>().0 {
-        assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "premultiplied BGRA violated: {px:?}");
-        if px[3] > 0 { non_zero += 1; }
-    }
-    assert!(non_zero > 500, "corpus should draw visible translucent content");
-
-    // 3. Compare against Rune's GPU renderer on the exact same instances/atlas/images.
-    let Some(gpu) = Gpu::test_headless() else { return };
-
-    let format = wgpu::TextureFormat::Bgra8Unorm;
-    let mut renderer = Renderer::new(&gpu.device, format);
-    renderer.set_srgb_blend(true);
-    let rt_core = rt.core_mut();
-    let prev_lcd = rt_core.text.atlas.lcd;
-    rt_core.text.atlas.lcd = false;
-    renderer.upload_images(&gpu.device, &gpu.queue, &mut rt_core.images);
-    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt_core.text.atlas, &rt_core.instances, (w, h));
-    rt_core.text.atlas.lcd = prev_lcd;
-    let target = Offscreen::with_format(&gpu.device, w, h, format);
-    let mut enc = gpu.device.create_command_encoder(&Default::default());
-    renderer.draw(&mut enc, &target.view, [0.0; 4]);
-    target.copy(&mut enc);
-    renderer.submit(&gpu.queue, enc);
-    let gpu_px = target.read(&gpu.device);
-
-    let d = drift(
-        Pixels::bgra(&cpu_px, w, h, w as usize * 4),
-        Pixels::bgra(&gpu_px, w, h, w as usize * 4),
-    );
-    assert!(d.max <= 1, "transparent CPU overlay corpus drifted > 1/255 from GPU: {d:?}");
+    // Growing `rounded_flat` outward keeps tile (1, 2) (covered by its solid span) clean.
+    let grown_insts = build(0.7, 256.0);
+    let grown_scene = Scene::new(&grown_insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]);
+    let grown_bins = Bins::of(&grown_scene);
+    let (mut geach, mut gout, mut gflats, mut gstamps) =
+        (Vec::new(), Vec::new(), Vec::new(), ImageStamps::default());
+    hashes(&grown_scene, &grown_bins, &mut geach, &mut gout, &mut gflats, &mut gstamps, &Spawn(1));
+    assert_eq!(gout[2 * reused.cols as usize + 1], out1[2 * reused.cols as usize + 1]);
 }
+
+#[test]
+fn check_target_rejects_overflowing_strides_and_oversized_dimensions_without_panicking() {
+    use super::bin::{TILE_H, TILE_W};
+    use super::{NeedsGpu, check_target};
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = |w, h| Scene::new(&[], &atlas, &images, (w, h), [0.0; 4]);
+    let mut empty: [u8; 0] = [];
+    let mut small = [0u8; 64];
+
+    assert_eq!(Target::new(&mut empty, u32::MAX, 1).stride, (u32::MAX as usize).saturating_mul(4));
+
+    for (w, h, stride) in [
+        (1, 2, usize::MAX),
+        (1, 2, usize::MAX - 2),
+        (1, 3, (usize::MAX / 2) + 1),
+        (1, 5, (usize::MAX / 4) + 1),
+        (4, 2, 12),
+    ] {
+        assert_eq!(
+            check_target(&scene(w, h), &Target::with_stride(&mut small, w, h, stride)),
+            Err(NeedsGpu::Target),
+            "size=({w}, {h}) stride={stride}",
+        );
+    }
+    assert_eq!(
+        paint(&scene(1, 3), &mut Target::with_stride(&mut small, 1, 3, (usize::MAX / 2) + 1), 1)
+            .unwrap_err(),
+        NeedsGpu::Target,
+    );
+
+    let over_i32 = (i32::MAX as u32) + 1;
+    let wide_tiles = TILE_W * 65_536;
+    let tall_tiles = TILE_H * 65_536;
+    for (w, h) in [(u32::MAX, 1), (over_i32, 1), (1, over_i32), (0x4000_0001, 1), (wide_tiles, tall_tiles)] {
+        assert_eq!(
+            check_target(&scene(w, h), &Target::new(&mut empty, w, h)),
+            Err(NeedsGpu::Target),
+            "size=({w}, {h})",
+        );
+    }
+
+    assert_eq!(check_target(&scene(0, 0), &Target::new(&mut empty, 0, 0)), Ok(()));
+    assert_eq!(check_target(&scene(4, 0), &Target::new(&mut empty, 4, 0)), Err(NeedsGpu::Target));
+    assert_eq!(check_target(&scene(4, 0), &Target::new(&mut small[..16], 4, 0)), Ok(()));
+    assert_eq!(check_target(&scene(4, 2), &Target::new(&mut small[..31], 4, 2)), Err(NeedsGpu::Target));
+    assert_eq!(check_target(&scene(4, 2), &Target::new(&mut small[..32], 4, 2)), Ok(()));
+    assert_eq!(check_target(&scene(4, 2), &Target::with_stride(&mut small[..39], 4, 2, 24)), Err(NeedsGpu::Target));
+    assert_eq!(check_target(&scene(4, 2), &Target::with_stride(&mut small[..40], 4, 2, 24)), Ok(()));
+}
+
+#[path = "paint_mode_tests.rs"]
+mod paint_mode;

@@ -33,12 +33,26 @@ pub(crate) struct Branch {
     pub(crate) receipts: HashMap<String, Receipt>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct TimelineStore {
     branches: HashMap<BranchId, Branch>,
     indexes: HashMap<BranchId, WorldIndex>,
     provenance: HashMap<SessionId, SessionProvenance>,
     owners: HashMap<SessionId, Vec<CharacterOwner>>,
+    commit_updates: Option<tokio::sync::watch::Sender<()>>,
+}
+
+// A cloned world is a detached snapshot, never a second observed owner.
+impl Clone for TimelineStore {
+    fn clone(&self) -> Self {
+        Self {
+            branches: self.branches.clone(),
+            indexes: self.indexes.clone(),
+            provenance: self.provenance.clone(),
+            owners: self.owners.clone(),
+            commit_updates: None,
+        }
+    }
 }
 
 impl Receipt {
@@ -69,6 +83,16 @@ impl Receipt {
 impl TimelineStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn attach_commit_observer(&mut self, updates: tokio::sync::watch::Sender<()>) {
+        self.commit_updates = Some(updates);
+    }
+
+    fn publish_commit(&self) {
+        if let Some(updates) = &self.commit_updates {
+            updates.send_replace(());
+        }
     }
 
     pub(crate) fn persisted_branches(&self) -> Vec<Branch> {
@@ -299,6 +323,7 @@ impl TimelineStore {
             indexes: HashMap::new(),
             provenance: HashMap::new(),
             owners: HashMap::new(),
+            commit_updates: None,
         };
         for info in store.branches.values().map(|branch| branch.info) {
             let mut visited = HashSet::new();
@@ -531,7 +556,9 @@ impl TimelineStore {
             return Err(TimelineError::Conflict);
         }
         validated.validate_provenance()?;
+        validated.commit_updates = self.commit_updates.take();
         *self = validated;
+        self.publish_commit();
         Ok(())
     }
 
@@ -570,9 +597,7 @@ impl TimelineStore {
                 receipts: HashMap::new(),
             },
         );
-        for template in CharacterId::ALL {
-            self.ensure_primary_owner(session_id, template)?;
-        }
+        self.publish_commit();
         Ok(info)
     }
 
@@ -774,6 +799,7 @@ impl TimelineStore {
             .get_mut(&branch_id)
             .expect("branch index initialized")
             .extend(&result)?;
+        self.publish_commit();
         Ok(result)
     }
 
@@ -961,6 +987,7 @@ impl TimelineStore {
                 receipts: HashMap::new(),
             },
         );
+        self.publish_commit();
         Ok(info)
     }
 

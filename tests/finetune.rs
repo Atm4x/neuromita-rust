@@ -352,9 +352,9 @@ async fn provider_capture_is_delivered_independently_and_records_outcomes() {
         done(&first).await.state,
         RequestState::Finished(RequestOutcome::Success(_))
     ));
-    let store = app.finetune().unwrap().store();
+    let store = FineTuneStore::open(app.finetune().unwrap().data_dir().to_owned()).unwrap();
     flush(&app).await;
-    let samples = read_samples(store);
+    let samples = read_samples(&store);
     assert_eq!(samples.len(), 1);
     let captured = &samples[0];
     assert_eq!(captured.request_id, Some(first.id()));
@@ -390,7 +390,7 @@ async fn provider_capture_is_delivered_independently_and_records_outcomes() {
     assert_eq!(stats.total, 1);
     assert_eq!(stats.positive, 1);
     assert_eq!(stats.accepted, 1);
-    assert_eq!(read_samples(store)[0].response, captured.response);
+    assert_eq!(read_samples(&store)[0].response, captured.response);
 
     let failed = presenter
         .chat
@@ -621,7 +621,7 @@ async fn provider_capture_is_delivered_independently_and_records_outcomes() {
         RequestState::Finished(RequestOutcome::Success(_))
     ));
     let disabled_collector = FineTuneCollector::from_settings(&disabled).unwrap();
-    assert_eq!(disabled_collector.store().stats().unwrap().total, 0);
+    assert_eq!(FineTuneStore::open(disabled_collector.data_dir().to_owned()).unwrap().stats().unwrap().total, 0);
     disabled_app.shutdown().await.unwrap();
 }
 
@@ -728,7 +728,7 @@ async fn actual_wire_request_and_prevalidation_response_are_captured() {
     );
     config.finetune = Some(settings);
     let app = ApplicationLifecycle::start(config).await.unwrap();
-    let store = app.finetune().unwrap().store().clone();
+    let store = FineTuneStore::open(app.finetune().unwrap().data_dir().to_owned()).unwrap();
 
     let accepted = app
         .presenter()

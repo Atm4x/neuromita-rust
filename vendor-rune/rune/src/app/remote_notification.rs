@@ -79,11 +79,18 @@ pub struct RemoteNotificationCompletion {
 impl RemoteNotificationCompletion {
     /// Creates a completion token backed by `on_complete`, which runs at most once.
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[inline]
     pub(crate) fn new(
         on_complete: impl FnOnce(RemoteNotificationFetchResult) + Send + 'static,
     ) -> Self {
+        Self::from_boxed(Box::new(on_complete))
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[inline(never)]
+    fn from_boxed(on_complete: FetchCallback) -> Self {
         Self {
-            on_complete: Mutex::new(Some(Box::new(on_complete))),
+            on_complete: Mutex::new(Some(on_complete)),
         }
     }
 
@@ -133,70 +140,62 @@ pub(crate) struct IncomingRemoteNotification {
 }
 
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-type Sink<T> = Arc<dyn Fn(T) + Send + Sync>;
+pub(crate) type Sink<T> = Arc<dyn Fn(T) + Send + Sync>;
 
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-enum Funnel<T> {
-    /// Before `prepare()`: deliveries are buffered for the first listener (e.g. embedded hosts).
-    Unprepared { kept: Vec<T> },
-    /// `prepare()` ran before `UIApplicationMain`: deliveries stay buffered until `listen()` or
-    /// `settle()`.
-    Launch { kept: Vec<T> },
-    /// One or more hosts are listening; deliveries go to the first listener in registration order.
-    Listening { listeners: Vec<(u64, Sink<T>)> },
-    /// Launch settled with no listener; deliveries are dropped immediately outside the lock.
+enum ChannelState<T> {
+    Buffering(Vec<T>),
+    Listening(Vec<(u64, Sink<T>)>),
     Closed,
 }
 
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-struct ChannelState<T> {
-    funnel: Funnel<T>,
-    next_id: u64,
+struct ChannelInner<T> {
+    state: ChannelState<T>,
+    next: u64,
 }
 
 /// Buffered, ordered inbox for one category of incoming remote-notification callback.
+///
+/// Self-contained three-state funnel matching `open_url::incoming::ColdLaunchInbox` (with unit
+/// filter and infallible attach) so `app::remote_notification` does not depend on `open_url`.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub(crate) struct Channel<T: Send + 'static> {
-    state: Mutex<ChannelState<T>>,
+    inner: Mutex<ChannelInner<T>>,
 }
 
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 impl<T: Send + 'static> Channel<T> {
     pub(crate) const fn new() -> Self {
         Self {
-            state: Mutex::new(ChannelState {
-                funnel: Funnel::Unprepared { kept: Vec::new() },
-                next_id: 0,
+            inner: Mutex::new(ChannelInner {
+                state: ChannelState::Buffering(Vec::new()),
+                next: 0,
             }),
         }
     }
 
     /// Marks startup as begun so incoming callbacks stay buffered until a listener attaches or
     /// [`Self::settle`] is called.
-    pub(crate) fn prepare(&self) {
-        let mut state = lock_unpoisoned(&self.state);
-        state.funnel = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-            Funnel::Unprepared { kept } => Funnel::Launch { kept },
-            other => other,
-        };
-    }
+    pub(crate) fn prepare(&self) {}
 
     /// Subscribes `sink`, draining any buffered items in FIFO order outside the channel lock.
     pub(crate) fn listen(&'static self, sink: Sink<T>) -> ChannelGuard<T> {
-        let (id, kept) = {
-            let mut state = lock_unpoisoned(&self.state);
-            let (mut listeners, kept) = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-                Funnel::Listening { listeners } => (listeners, Vec::new()),
-                Funnel::Unprepared { kept } | Funnel::Launch { kept } => (Vec::new(), kept),
-                Funnel::Closed => (Vec::new(), Vec::new()),
-            };
-            let id = state.next_id;
-            state.next_id += 1;
-            listeners.push((id, sink.clone()));
-            state.funnel = Funnel::Listening { listeners };
-            (id, kept)
+        let (id, buffered) = {
+            let mut inner = lock_unpoisoned(&self.inner);
+            let (mut listeners, buffered) =
+                match std::mem::replace(&mut inner.state, ChannelState::Closed) {
+                    ChannelState::Buffering(kept) => (Vec::new(), kept),
+                    ChannelState::Listening(listeners) => (listeners, Vec::new()),
+                    ChannelState::Closed => (Vec::new(), Vec::new()),
+                };
+            let id = inner.next;
+            inner.next = inner.next.wrapping_add(1);
+            listeners.push((id, Arc::clone(&sink)));
+            inner.state = ChannelState::Listening(listeners);
+            (id, buffered)
         };
-        for item in kept {
+        for item in buffered {
             sink(item);
         }
         ChannelGuard { channel: self, id }
@@ -206,20 +205,14 @@ impl<T: Send + 'static> Channel<T> {
     /// outside the mutex so completion tokens run without holding the lock.
     pub(crate) fn settle(&self) {
         let dropped = {
-            let mut state = lock_unpoisoned(&self.state);
-            match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-                Funnel::Listening { listeners } if !listeners.is_empty() => {
-                    state.funnel = Funnel::Listening { listeners };
+            let mut inner = lock_unpoisoned(&self.inner);
+            match std::mem::replace(&mut inner.state, ChannelState::Closed) {
+                ChannelState::Listening(listeners) if !listeners.is_empty() => {
+                    inner.state = ChannelState::Listening(listeners);
                     Vec::new()
                 }
-                Funnel::Unprepared { kept } | Funnel::Launch { kept } => {
-                    state.funnel = Funnel::Closed;
-                    kept
-                }
-                Funnel::Listening { .. } | Funnel::Closed => {
-                    state.funnel = Funnel::Closed;
-                    Vec::new()
-                }
+                ChannelState::Buffering(kept) => kept,
+                ChannelState::Listening(_) | ChannelState::Closed => Vec::new(),
             }
         };
         drop(dropped);
@@ -229,22 +222,23 @@ impl<T: Send + 'static> Channel<T> {
     /// Returns `true` if delivered or buffered, or `false` if dropped (outside the mutex).
     pub(crate) fn try_receive(&self, item: T) -> bool {
         let sink = {
-            let mut state = lock_unpoisoned(&self.state);
-            match &mut state.funnel {
-                Funnel::Unprepared { kept } | Funnel::Launch { kept } => {
+            let mut inner = lock_unpoisoned(&self.inner);
+            match &mut inner.state {
+                ChannelState::Buffering(kept) => {
                     kept.push(item);
                     return true;
                 }
-                Funnel::Listening { listeners } => match listeners.first() {
-                    Some((_, sink)) => sink.clone(),
-                    None => {
-                        drop(state);
+                ChannelState::Listening(listeners) => {
+                    if let Some((_, sink)) = listeners.first() {
+                        Arc::clone(sink)
+                    } else {
+                        drop(inner);
                         drop(item);
                         return false;
                     }
-                },
-                Funnel::Closed => {
-                    drop(state);
+                }
+                ChannelState::Closed => {
+                    drop(inner);
                     drop(item);
                     return false;
                 }
@@ -264,22 +258,105 @@ pub(crate) struct ChannelGuard<T: Send + 'static> {
 
 impl<T: Send + 'static> Drop for ChannelGuard<T> {
     fn drop(&mut self) {
-        let mut state = lock_unpoisoned(&self.channel.state);
-        if let Funnel::Listening { listeners } = &mut state.funnel {
-            listeners.retain(|(id, _)| *id != self.id);
-        }
+        let removed = {
+            let mut inner = lock_unpoisoned(&self.channel.inner);
+            if let ChannelState::Listening(listeners) = &mut inner.state
+                && let Some(pos) = listeners.iter().position(|(id, _)| *id == self.id)
+            {
+                Some(listeners.remove(pos))
+            } else {
+                None
+            }
+        };
+        drop(removed);
     }
 }
+
+/// Non-generic queue and subscription owner shared across all `RemoteNotificationHost<S>`.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+struct RemoteNotificationQueues {
+    pending_tokens: Arc<Mutex<VecDeque<Result<Vec<u8>, String>>>>,
+    pending_notifications: Arc<Mutex<VecDeque<IncomingRemoteNotification>>>,
+    token_guard: Option<ChannelGuard<Result<Vec<u8>, String>>>,
+    notification_guard: Option<ChannelGuard<IncomingRemoteNotification>>,
+}
+
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+impl RemoteNotificationQueues {
+    #[inline(never)]
+    fn subscribe(
+        want_token: bool,
+        want_notification: bool,
+        core: &Arc<SharedCore>,
+        token_channel: &'static Channel<Result<Vec<u8>, String>>,
+        notification_channel: &'static Channel<IncomingRemoteNotification>,
+    ) -> Self {
+        let pending_tokens = Arc::new(Mutex::new(VecDeque::new()));
+        let pending_notifications = Arc::new(Mutex::new(VecDeque::new()));
+
+        let token_guard = want_token.then(|| {
+            let queue = Arc::clone(&pending_tokens);
+            let core = Arc::clone(core);
+            token_channel.listen(Arc::new(move |result| {
+                lock_unpoisoned(&queue).push_back(result);
+                core.wake();
+            }))
+        });
+
+        let notification_guard = want_notification.then(|| {
+            let queue = Arc::clone(&pending_notifications);
+            let core = Arc::clone(core);
+            notification_channel.listen(Arc::new(move |note| {
+                lock_unpoisoned(&queue).push_back(note);
+                core.wake();
+            }))
+        });
+
+        Self {
+            pending_tokens,
+            pending_notifications,
+            token_guard,
+            notification_guard,
+        }
+    }
+
+    #[inline(never)]
+    fn has_pending(&self) -> bool {
+        !lock_unpoisoned(&self.pending_tokens).is_empty()
+            || !lock_unpoisoned(&self.pending_notifications).is_empty()
+    }
+
+    #[inline(never)]
+    fn take_pending(
+        &self,
+    ) -> (
+        VecDeque<Result<Vec<u8>, String>>,
+        VecDeque<IncomingRemoteNotification>,
+    ) {
+        let tokens = std::mem::take(&mut *lock_unpoisoned(&self.pending_tokens));
+        let notifications = std::mem::take(&mut *lock_unpoisoned(&self.pending_notifications));
+        (tokens, notifications)
+    }
+
+    #[inline(never)]
+    fn shutdown(&mut self) {
+        self.token_guard = None;
+        self.notification_guard = None;
+        let dropped_tokens = std::mem::take(&mut *lock_unpoisoned(&self.pending_tokens));
+        let dropped_notes = std::mem::take(&mut *lock_unpoisoned(&self.pending_notifications));
+        drop(dropped_tokens);
+        drop(dropped_notes);
+    }
+}
+
+
 
 /// Per-host owner of `App`'s remote-notification hooks, pending FIFO queues, and channel guards.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub(crate) struct RemoteNotificationHost<S: 'static> {
     on_token: Option<OnRemoteNotificationToken<S>>,
     on_notification: Option<OnRemoteNotification<S>>,
-    pending_tokens: Arc<Mutex<VecDeque<Result<Vec<u8>, String>>>>,
-    pending_notifications: Arc<Mutex<VecDeque<IncomingRemoteNotification>>>,
-    token_guard: Option<ChannelGuard<Result<Vec<u8>, String>>>,
-    notification_guard: Option<ChannelGuard<IncomingRemoteNotification>>,
+    queues: RemoteNotificationQueues,
 }
 
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
@@ -299,49 +376,31 @@ impl<S: 'static> RemoteNotificationHost<S> {
     ) -> Self {
         let on_token = app.on_remote_notification_token.take();
         let on_notification = app.on_remote_notification.take();
-        let pending_tokens = Arc::new(Mutex::new(VecDeque::new()));
-        let pending_notifications = Arc::new(Mutex::new(VecDeque::new()));
-
-        let token_guard = on_token.as_ref().map(|_| {
-            let queue = Arc::clone(&pending_tokens);
-            let core: Arc<SharedCore> = Arc::clone(&app.shared.core);
-            token_channel.listen(Arc::new(move |result| {
-                lock_unpoisoned(&queue).push_back(result);
-                core.wake();
-            }))
-        });
-
-        let notification_guard = on_notification.as_ref().map(|_| {
-            let queue = Arc::clone(&pending_notifications);
-            let core: Arc<SharedCore> = Arc::clone(&app.shared.core);
-            notification_channel.listen(Arc::new(move |note| {
-                lock_unpoisoned(&queue).push_back(note);
-                core.wake();
-            }))
-        });
-
+        let queues = RemoteNotificationQueues::subscribe(
+            on_token.is_some(),
+            on_notification.is_some(),
+            &app.shared.core,
+            token_channel,
+            notification_channel,
+        );
         Self {
             on_token,
             on_notification,
-            pending_tokens,
-            pending_notifications,
-            token_guard,
-            notification_guard,
+            queues,
         }
     }
 
     /// Whether any token results or silent-push payloads are queued for delivery.
+    #[inline]
     pub(crate) fn has_pending(&self) -> bool {
-        !lock_unpoisoned(&self.pending_tokens).is_empty()
-            || !lock_unpoisoned(&self.pending_notifications).is_empty()
+        self.queues.has_pending()
     }
 
     /// Runs every queued token callback and silent-push callback in FIFO order inside normal
     /// `Runtime::update` transactions. Mutexes are released before running user hooks so hooks
     /// can safely re-enter or trigger new registrations. Returns `true` if any callback ran.
     pub(crate) fn drain(&self, rt: &mut crate::Runtime<S>) -> bool {
-        let tokens = std::mem::take(&mut *lock_unpoisoned(&self.pending_tokens));
-        let notifications = std::mem::take(&mut *lock_unpoisoned(&self.pending_notifications));
+        let (tokens, notifications) = self.queues.take_pending();
         let mut ran = false;
 
         if let Some(hook) = self.on_token.as_ref() {
@@ -365,19 +424,15 @@ impl<S: 'static> RemoteNotificationHost<S> {
 
     /// Unsubscribes from both channels and drops any undelivered payloads outside the queue locks
     /// so queued [`RemoteNotificationCompletion`] tokens complete with `NoData` immediately.
+    #[inline]
     pub(crate) fn shutdown(&mut self) {
-        self.token_guard = None;
-        self.notification_guard = None;
-        let dropped_tokens = std::mem::take(&mut *lock_unpoisoned(&self.pending_tokens));
-        let dropped_notes = std::mem::take(&mut *lock_unpoisoned(&self.pending_notifications));
-        drop(dropped_tokens);
-        drop(dropped_notes);
+        self.queues.shutdown();
     }
 }
 
 impl<S: 'static> Drop for RemoteNotificationHost<S> {
     fn drop(&mut self) {
-        self.shutdown();
+        self.queues.shutdown();
     }
 }
 

@@ -37,15 +37,15 @@ fn point_at_byte<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f
     let piece = n.text_layout().expect("text_layout").view().piece_at(byte);
     let (l, shaped) = (piece.layout, piece.shaped(byte));
     let s = rt.env.scale;
-    let cl = parley::Cluster::from_byte_index(l, shaped).expect("cluster");
-    let x0 = cl.visual_offset().expect("visual offset");
-    let adv = cl.advance();
-    let cur = parley::Cursor::from_byte_index(l, shaped, parley::Affinity::Downstream);
+    let vc = l.lines().flat_map(|ln| ln.visual_clusters()).find(|vc| vc.cluster.text_range().contains(&shaped)).expect("cluster");
+    let (x0, adv) = (vc.x0, vc.x1 - vc.x0);
+    let cur = crate::text::Cursor::from_byte_index(l, shaped, crate::text::Affinity::Downstream);
     let bb = crate::text::cursor_geometry(&cur, l, 1.0);
     let r = rect_of(rt, key);
+    let ins = rt.tree.tables.node_inset(n);
     (
-        r[0] + n.inset[0] + (x0 + adv * 0.35) / s,
-        r[1] + n.inset[1] + (piece.y + ((bb.y0 + bb.y1) * 0.5) as f32) / s,
+        r[0] + ins[0] + (x0 + adv * 0.35) / s,
+        r[1] + ins[1] + (piece.y + (bb.y0 + bb.y1) * 0.5) / s,
     )
 }
 
@@ -72,7 +72,7 @@ fn expected_default(word: &str, trailing: &str) -> String {
 
 #[test]
 fn unset_element_allocates_no_cold_block_and_preserves_el_and_text_spec_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
 
     let plain_box = el().key("b");

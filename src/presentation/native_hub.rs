@@ -185,14 +185,14 @@ impl NativeHubApi {
     }
     pub async fn preview_legacy_models(
         &self,
-        request: crate::migration::legacy_models::LegacyModelsRequest,
-    ) -> Result<crate::migration::legacy_models::LegacyModelsPlan, String> {
+        request: crate::ai_runtime::legacy_models::LegacyModelsRequest,
+    ) -> Result<crate::ai_runtime::legacy_models::LegacyModelsPlan, String> {
         self.owner.preview_legacy_models(request).await
     }
 
     pub async fn start_legacy_models_migration(
         &self,
-        request: crate::migration::legacy_models::LegacyModelsRequest,
+        request: crate::ai_runtime::legacy_models::LegacyModelsRequest,
         confirmation: String,
     ) -> Result<uuid::Uuid, String> {
         self.owner
@@ -281,16 +281,16 @@ impl NativeHubApi {
         self.owner.preview_worker_recipe(selection).await
     }
 
-    pub async fn worker_update_models(&self, selection: &crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection) -> Result<Vec<String>, String> {
-        self.owner.worker_update_models(selection).await
+    pub async fn prepare_worker_update(&self, id: &str, digest: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
+        self.owner.prepare_worker_update(id, digest, cancel).await
     }
 
     pub async fn remove_worker(&self, id: &str, digest: &str, model: Option<&str>) -> Result<Option<String>, String> {
         self.owner.remove_worker(id, digest, model).await
     }
 
-    pub async fn stop_service_worker(&self, service: crate::ai_runtime::AiService, model: &crate::settings::InstalledWorkerReference) -> Result<(), String> {
-        self.owner.stop_service_worker(service, model).await
+    pub async fn stop_service_worker(&self, service: crate::ai_runtime::AiService, model: &crate::settings::InstalledWorkerReference, generation: uuid::Uuid) -> Result<(), String> {
+        self.owner.stop_service_worker(service, model, generation).await
     }
 
     pub async fn discover_recipe_rvc(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
@@ -446,6 +446,10 @@ impl NativeHubApi {
 
     pub async fn cancel_download(&self) -> bool {
         self.owner.cancel_download().await
+    }
+
+    pub async fn cancel_download_at(&self, id: uuid::Uuid) -> bool {
+        self.owner.cancel_download_at(id).await
     }
 
     pub fn download_snapshot(&self) -> crate::ai_runtime::native_service::NativeDownloadStatus {

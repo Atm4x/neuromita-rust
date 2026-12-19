@@ -5,14 +5,14 @@ use crate::*;
 /// box's top-left corner and its size in px. An icon is a square centred on the letters of the
 /// word after it; an image replacing its label fills its box on the baseline.
 #[doc(hidden)]
-pub fn bare_icons(layout: &Layout<Ink>, pills: &[PillChip], scale: f32, origin: [f32; 2], out: &mut Vec<(usize, [f32; 2], [f32; 2])>) {
+pub fn bare_icons(layout: &BrokenParagraph, pills: &[PillChip], scale: f32, origin: [f32; 2], out: &mut Vec<(usize, [f32; 2], [f32; 2])>) {
     bare_icons_in_lines(layout, 0..layout.len(), pills, scale, origin, out);
 }
 
 /// Like [`bare_icons`], restricted to visual lines inside `lines`.
 #[doc(hidden)]
 pub fn bare_icons_in_lines(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     lines: std::ops::Range<usize>,
     pills: &[PillChip],
     scale: f32,
@@ -26,7 +26,7 @@ pub fn bare_icons_in_lines(
         let Some(line) = layout.get(li) else { continue };
         let m = line.metrics();
         for item in line.items() {
-            let PositionedLayoutItem::InlineBox(b) = item else { continue };
+            let PositionedItem::InlineBox(b) = item else { continue };
             if b.id & PILL_BOX == 0 || b.id & 1 == 1 {
                 continue;
             }
@@ -38,7 +38,7 @@ pub fn bare_icons_in_lines(
             }
             let (mut asc, mut desc, mut gr_x1) = (0.0f32, 0.0f32, f32::NEG_INFINITY);
             for it in line.items() {
-                if let PositionedLayoutItem::GlyphRun(gr) = it {
+                if let PositionedItem::GlyphRun(gr) = it {
                     let r = gr.run().text_range();
                     if r.start < pill.end as usize && (pill.start as usize) < r.end {
                         let fm = gr.run().font_metrics();
@@ -79,7 +79,7 @@ pub struct PillIcon {
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn pill_chips(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     pills: &[PillChip],
     size: f32,
     scale: f32,
@@ -96,7 +96,7 @@ pub fn pill_chips(
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn pill_chips_with_images(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     pills: &[PillChip],
     size: f32,
     scale: f32,
@@ -106,14 +106,16 @@ pub fn pill_chips_with_images(
     icons: &mut Vec<PillIcon>,
     images: &mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>,
 ) {
-    pill_chips_into(layout, 0..layout.len(), pills, size, scale, origin, bg, out, |pi| icons.push(pi), Some(images));
+    let mut keyed = Vec::new();
+    pill_chips_into(layout, 0..layout.len(), pills, size, scale, origin, bg, out, |pi| icons.push(pi), Some(&mut keyed));
+    images.extend(keyed.into_iter().map(|(pixels, px, at, _)| (pixels, px, at)));
 }
 
 /// Like [`pill_chips_with_images`], restricted to visual lines inside `lines`.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn pill_chips_with_images_in_lines(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     lines: std::ops::Range<usize>,
     pills: &[PillChip],
     size: f32,
@@ -122,7 +124,7 @@ pub fn pill_chips_with_images_in_lines(
     bg: Color,
     out: &mut Vec<PaintedDeco>,
     icons: &mut Vec<PillIcon>,
-    images: &mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>,
+    images: &mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2], u32)>,
 ) {
     pill_chips_into(layout, lines, pills, size, scale, origin, bg, out, |pi| icons.push(pi), Some(images));
 }
@@ -135,10 +137,12 @@ struct ChipGeom {
     bot: f32,
     chip_pm: PillMetrics,
     byte: u32,
+    start_byte: u32,
+    end_byte: u32,
 }
 
 fn for_each_pill_geom(
-    line: &parley::Line<'_, Ink>,
+    line: &LineView<'_>,
     pills: &[PillChip],
     pm: PillMetrics,
     size: f32,
@@ -147,15 +151,15 @@ fn for_each_pill_geom(
     mut f: impl FnMut(usize, &PillChip, bool, ChipGeom),
 ) {
     let m = line.metrics();
-    let boxes: Vec<parley::PositionedInlineBox> = line
+    let boxes: Vec<InlineBoxView<'_>> = line
         .items()
         .filter_map(|it| match it {
-            PositionedLayoutItem::InlineBox(b) if b.id & PILL_BOX != 0 => Some(b),
+            PositionedItem::InlineBox(b) if b.id & PILL_BOX != 0 => Some(b),
             _ => None,
         })
         .collect();
     // Pills whose chip starts on this line, then those whose label wrapped onto it.
-    let mut starts: Vec<(usize, Option<&parley::PositionedInlineBox>)> =
+    let mut starts: Vec<(usize, Option<&InlineBoxView<'_>>)> =
         boxes.iter().filter(|b| b.id & 1 == 0).map(|b| (pill_index(b.id), Some(b))).collect();
     let text = line.text_range();
     for (i, p) in pills.iter().enumerate() {
@@ -171,7 +175,7 @@ fn for_each_pill_geom(
         let trail = boxes.iter().find(|b| b.id == id | 1);
         let (mut asc, mut desc, mut gr_x0, mut gr_x1) = (0.0f32, 0.0f32, f32::INFINITY, f32::NEG_INFINITY);
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 let r = gr.run().text_range();
                 if r.start < pill.end as usize && (pill.start as usize) < r.end {
                     let fm = gr.run().font_metrics();
@@ -185,6 +189,8 @@ fn for_each_pill_geom(
         let margin = chip_pm.margin * scale;
         let pad = chip_pm.pad * scale;
         let byte = text.end.min(pill.end as usize).saturating_sub(1) as u32;
+        let start_byte = text.start.max(pill.start as usize).min(pill.end as usize) as u32;
+        let end_byte = text.end.min(pill.end as usize).max(start_byte as usize) as u32;
         let Some(lead) = lead else {
             // A label carried on from the line above: its chip runs from the line's start,
             // flush with the label (no room was made before it), to its trail, or on to the
@@ -198,7 +204,7 @@ fn for_each_pill_geom(
             let (top, bot) = ((base - asc - 1.0 * scale).round(), (base + desc + 1.0 * scale).round());
             let x0 = gr_x0.min(m.inline_min_coord + m.offset);
             let rect = [(origin[0] + x0).round(), top, (x1 - x0).max(0.0).round(), bot - top];
-            f(i, pill, false, ChipGeom { rect, rtl_lead: false, pad, top, bot, chip_pm, byte });
+            f(i, pill, false, ChipGeom { rect, rtl_lead: false, pad, top, bot, chip_pm, byte, start_byte, end_byte });
             continue;
         };
         let lead_margin = margin.min(lead.width);
@@ -232,7 +238,7 @@ fn for_each_pill_geom(
         let top = (base - asc - 1.0 * scale).round();
         let bot = (base + desc + 1.0 * scale).round();
         let rect = [(origin[0] + x0).round(), top, (x1 - x0).max(0.0).round(), bot - top];
-        f(i, pill, true, ChipGeom { rect, rtl_lead, pad, top, bot, chip_pm, byte });
+        f(i, pill, true, ChipGeom { rect, rtl_lead, pad, top, bot, chip_pm, byte, start_byte, end_byte });
     }
 }
 
@@ -242,7 +248,7 @@ fn for_each_pill_geom(
 /// box and the chip vertically.
 #[doc(hidden)]
 pub fn pill_chip_boxes(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     lines: std::ops::Range<usize>,
     pills: &[PillChip],
     size: f32,
@@ -277,7 +283,7 @@ pub fn pill_chip_boxes(
 
 #[allow(clippy::too_many_arguments)]
 fn pill_chips_into(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     lines: std::ops::Range<usize>,
     pills: &[PillChip],
     size: f32,
@@ -286,7 +292,7 @@ fn pill_chips_into(
     bg: Color,
     out: &mut Vec<PaintedDeco>,
     mut push_icon: impl FnMut(PillIcon),
-    mut images: Option<&mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>>,
+    mut images: Option<&mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2], u32)>>,
 ) {
     if pills.is_empty() || lines.is_empty() {
         return;
@@ -298,14 +304,14 @@ fn pill_chips_into(
             let radius_pt = pill.radius.map_or(5.0, |r| if r.is_finite() && r > 0.0 { r } else { 0.0 });
             let ring = pill.ring.and_then(|(c, w)| (w > 0.0 && w.is_finite()).then_some((c, w * scale)));
             let radius = (radius_pt * scale).min(g.rect[2].min(g.rect[3]) * 0.5);
-            out.push(PaintedDeco::new(Deco { rect: g.rect, color: pill.bg.unwrap_or(bg), radius }, ring, g.byte));
+            out.push(PaintedDeco::new(Deco { rect: g.rect, color: pill.bg.unwrap_or(bg), radius }, ring, g.byte).with_text_range(g.start_byte, g.end_byte).with_line(li as u32));
             if has_lead && pill.has_lead_visual() {
                 let px = (g.chip_pm.icon * scale).round().max(1.0);
                 let ix = if g.rtl_lead { g.rect[0] + g.rect[2] - g.pad - px } else { g.rect[0] + g.pad };
                 let at = [ix.round(), ((g.top + g.bot - px) * 0.5).round()];
                 if let Some(pixels) = &pill.image {
                     if let Some(images) = images.as_deref_mut() {
-                        images.push((pixels.clone(), px, at));
+                        images.push((pixels.clone(), px, at, pill.start));
                     }
                 } else if let Some(icon) = pill.icon {
                     push_icon(PillIcon {

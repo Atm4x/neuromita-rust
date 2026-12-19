@@ -8,9 +8,7 @@
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
 
-use bytemuck::{Pod, Zeroable};
-
-use crate::native_surface::{DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS};
+use crate::image::{DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS};
 use crate::tooling::CaptureEncode;
 
 /// Scale factor matching `rune_media::native_surface::hdr::HLG_PEAK_SCALE` and `video.wgsl`:
@@ -41,7 +39,7 @@ pub(super) fn sanitize_pq_params(sdr_white_nits: f32, peak_nits: f32) -> (f32, f
 
 /// 32-byte uniform block matching `struct HdrEncodeUniforms` in [`WGSL`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct HdrEncodeUniforms {
     /// `[sdr_white_nits / 10_000, peak_nits / 10_000, 1.0 / HLG_PEAK_SCALE, 0.0]`.
     pub(super) params: [f32; 4],
@@ -54,6 +52,16 @@ const _: () = {
     assert!(offset_of!(HdrEncodeUniforms, params) == 0);
     assert!(offset_of!(HdrEncodeUniforms, flags) == 16);
 };
+
+impl HdrEncodeUniforms {
+    #[inline]
+    const fn to_words(&self) -> [u32; 8] {
+        [
+            self.params[0].to_bits(), self.params[1].to_bits(), self.params[2].to_bits(), self.params[3].to_bits(),
+            self.flags[0], self.flags[1], self.flags[2], self.flags[3],
+        ]
+    }
+}
 
 impl HdrEncodeUniforms {
     #[inline]
@@ -201,56 +209,58 @@ fn encode_hlg(bt2020_edr: vec3<f32>, inv_hlg_peak_scale: f32) -> vec3<f32> {
 /// Lazily initialized fullscreen render pipeline encoding `Rgba16Float` linear extended sRGB into
 /// BT.2020 PQ or HLG `Rgb10a2Unorm` / `Rgba16Float` sink targets.
 pub(super) struct HdrEncodePass {
-    layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
-    uniforms: wgpu::Buffer,
+    layout: rune_gpu::BindGroupLayout,
+    pipeline: rune_gpu::RenderPipeline,
+    uniforms: rune_gpu::Buffer,
 }
 
 impl HdrEncodePass {
     pub(super) fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        format: rune_gpu::TextureFormat,
         encode: CaptureEncode,
     ) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("hdr capture encode"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
+                rune_gpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                    visibility: rune_gpu::ShaderStages::FRAGMENT,
+                    ty: rune_gpu::BindingType::Buffer {
+                        ty: rune_gpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: NonZeroU64::new(size_of::<HdrEncodeUniforms>() as u64),
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
+                rune_gpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                    visibility: rune_gpu::ShaderStages::FRAGMENT,
+                    ty: rune_gpu::BindingType::Texture {
+                        sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: rune_gpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
                     count: None,
                 },
             ],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("hdr capture encode"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        crate::gpu::register_effects_metallib();
+        crate::gpu::register_wgsl_compiler();
+        let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("hdr capture encode"),
-            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+            source: rune_gpu::ShaderSource::Wgsl(WGSL.into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("hdr capture encode"),
             layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
+            vertex: rune_gpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
@@ -259,60 +269,60 @@ impl HdrEncodePass {
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(rune_gpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(rune_gpu::ColorTargetState {
                     format,
                     blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: rune_gpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
             cache: None,
         });
         let data = HdrEncodeUniforms::from_encode(encode);
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        let uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("hdr capture encode uniforms"),
             size: size_of::<HdrEncodeUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&uniforms, 0, bytemuck::bytes_of(&data));
+        queue.write_buffer(&uniforms, 0, bytemuck::bytes_of(&data.to_words()));
         Self { layout, pipeline, uniforms }
     }
 
     pub(super) fn encode(
         &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        source_view: &wgpu::TextureView,
-        target_view: &wgpu::TextureView,
+        device: &rune_gpu::Device,
+        encoder: &mut rune_gpu::CommandEncoder,
+        source_view: &rune_gpu::TextureView,
+        target_view: &rune_gpu::TextureView,
     ) {
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("hdr capture encode"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 0,
                     resource: self.uniforms.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(source_view),
+                    resource: rune_gpu::BindingResource::TextureView(source_view),
                 },
             ],
         });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("hdr capture encode"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: target_view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,
@@ -364,7 +374,7 @@ pub(in crate::tooling) fn encode_pq_bt2020_cpu(
     let bt2020 = crate::color::linear_srgb_to_bt2020(sanitize_finite_cpu(rgb_linear_srgb));
     let sdr_over_pq = white / PQ_PEAK_NITS;
     let peak_norm = peak / PQ_PEAK_NITS;
-    bt2020.map(|c| crate::native_surface::pq_inv_eotf((c * sdr_over_pq).clamp(0.0, peak_norm)))
+    bt2020.map(|c| crate::image::pq_inv_eotf((c * sdr_over_pq).clamp(0.0, peak_norm)))
 }
 
 /// CPU reference mirror of [`WGSL`] `encode_hlg` on extended linear sRGB input.

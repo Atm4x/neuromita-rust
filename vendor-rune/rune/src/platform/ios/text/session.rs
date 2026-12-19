@@ -49,8 +49,9 @@ pub(crate) struct SessionSnapshot {
 pub(crate) enum SessionEffect {
     /// Retire responder `id` immediately so late callbacks reach nothing. When `resign` is true,
     /// also resign first responder and remove it (returning first responder to `RuneView` for
-    /// hardware keyboard shortcuts). When `resign` is false, a new responder is about to take
-    /// first responder in the same batch without hiding the keyboard.
+    /// hardware keyboard shortcuts). When `resign` is false, either a new responder is about to
+    /// take first responder in the same batch without hiding the keyboard, or UIKit already
+    /// resigned this responder.
     RetireResponder { id: SessionId, resign: bool },
     /// Create and attach a hidden `RuneTextInput` for `id` with `traits` and make it first
     /// responder.
@@ -58,6 +59,9 @@ pub(crate) enum SessionEffect {
     /// Re-call `becomeFirstResponder` on an already-open responder after the user re-tapped a
     /// focused field whose keyboard had been dismissed.
     ReopenResponder { id: SessionId },
+    /// Call `resignFirstResponder` on an active responder to dismiss the soft keyboard (e.g.
+    /// from `KeyboardDismissMode::OnDrag` or `Interactive`) without retiring the session.
+    DismissResponder { id: SessionId },
     /// Apply updated `UITextInputTraits` on `id` and call `reloadInputViews`.
     ReloadTraits { id: SessionId, traits: TextTraits },
     /// Notify `id`'s `UITextInputDelegate` that document text or selection changed externally.
@@ -81,6 +85,13 @@ pub(crate) struct ResponderOutcome {
     pub(crate) reload_traits: Option<(SessionId, TextTraits)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponderState {
+    Active,
+    Dismissing,
+    Dismissed,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveSession {
     pub(crate) id: SessionId,
@@ -90,7 +101,7 @@ pub(crate) struct ActiveSession {
     pub(crate) doc: TextDoc,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
-    dismissed: bool,
+    responder: ResponderState,
 }
 
 /// Owns the currently active iOS text-input session (at most one per `RuneView`).
@@ -129,8 +140,21 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                     field_tap,
                 };
             };
+            let return_inserts_newline = rt.focused_editable_return_inserts_newline();
+            let enter_key_hint = rt.focused_editable_enter_key_hint();
             let autofill = rt.focused_editable_autofill();
-            let traits = TextTraits::from_field(mode, single_line, secure, autofill);
+            let autocapitalize = rt.focused_editable_autocapitalize();
+            let autocorrect = rt.focused_editable_autocorrect();
+            let traits = TextTraits::from_field_with_overrides(
+                mode,
+                single_line,
+                secure,
+                return_inserts_newline,
+                enter_key_hint,
+                autofill,
+                autocapitalize,
+                autocorrect,
+            );
             let ime_text = if secure { None } else { rt.ime_text() };
             let preedit = if secure {
                 None
@@ -223,11 +247,14 @@ impl SessionManager {
         if !same_target {
             let opening_next = next.is_some();
             if let Some(old) = self.active.take() {
+                let was_resigned = old.responder == ResponderState::Dismissed;
                 out.effects.push(SessionEffect::RetireResponder {
                     id: old.id,
-                    resign: !opening_next,
+                    resign: !opening_next && !was_resigned,
                 });
-                out.closed_target = Some(old.target);
+                if !was_resigned {
+                    out.closed_target = Some(old.target);
+                }
             }
             if let Some((target, traits)) = next {
                 let id = SessionId::next();
@@ -239,6 +266,7 @@ impl SessionManager {
                 let doc = TextDoc::new(
                     kind,
                     traits.single_line,
+                    traits.return_inserts_newline,
                     snapshot.ime_text.as_ref(),
                     preedit_ref,
                     snapshot.secure_nonempty,
@@ -251,7 +279,7 @@ impl SessionManager {
                     doc,
                     caret_rect: snapshot.caret_rect,
                     lines: snapshot.lines,
-                    dismissed: false,
+                    responder: ResponderState::Active,
                 });
                 out.effects.push(SessionEffect::OpenResponder { id, traits });
             }
@@ -274,6 +302,7 @@ impl SessionManager {
             .map(|(s, c)| (s.as_str(), *c));
         let doc_changed = cur.doc.reconcile(
             next_traits.single_line,
+            next_traits.return_inserts_newline,
             snapshot.ime_text.as_ref(),
             preedit_ref,
             snapshot.secure_nonempty,
@@ -294,19 +323,12 @@ impl SessionManager {
                     traits: next_traits,
                 });
             }
-        } else if !cur.doc.is_composing()
-            && let Some(pending) = cur.pending_traits.take()
-            && pending != cur.traits
-        {
-            cur.traits = pending;
-            out.effects.push(SessionEffect::ReloadTraits {
-                id: cur.id,
-                traits: pending,
-            });
+        } else {
+            cur.pending_traits = None;
         }
 
-        if cur.dismissed && snapshot.field_tap {
-            cur.dismissed = false;
+        if cur.responder != ResponderState::Active && snapshot.field_tap {
+            cur.responder = ResponderState::Active;
             out.effects
                 .push(SessionEffect::ReopenResponder { id: cur.id });
         }
@@ -320,11 +342,14 @@ impl SessionManager {
     pub(crate) fn close_all(&mut self) -> SyncOutput {
         let mut out = SyncOutput::default();
         if let Some(old) = self.active.take() {
+            let was_resigned = old.responder == ResponderState::Dismissed;
             out.effects.push(SessionEffect::RetireResponder {
                 id: old.id,
-                resign: true,
+                resign: !was_resigned,
             });
-            out.closed_target = Some(old.target);
+            if !was_resigned {
+                out.closed_target = Some(old.target);
+            }
         }
         out
     }
@@ -354,15 +379,32 @@ impl SessionManager {
     }
 
     /// Called when UIKit resigns first responder on `id` externally (for example iPad Hide
-    /// Keyboard or focus moving to a sibling native SwiftUI text field).
+    /// Keyboard or focus moving to a sibling native SwiftUI text field) or after
+    /// [`SessionEffect::DismissResponder`].
     ///
-    /// Returns the target to queue `Action::KeyboardClosed` if `id` was still the active session;
-    /// returns `None` if `id` was already retired.
+    /// Returns the target to queue `Action::KeyboardClosed` if `id` was still the active session
+    /// and had not already been resigned; returns `None` if `id` was already retired or dismissed.
     pub(crate) fn on_resigned(&mut self, id: SessionId) -> Option<KeyboardTarget> {
         let cur = self.active.as_mut().filter(|s| s.id == id)?;
-        cur.dismissed = true;
+        if cur.responder == ResponderState::Dismissed {
+            return None;
+        }
+        cur.responder = ResponderState::Dismissed;
         // Clear any local marked range because `Action::KeyboardClosed` will commit/cancel it.
-        let _ = cur.doc.unmark_text();
+        cur.doc.clear_marked();
         Some(cur.target.clone())
+    }
+
+    /// Dismisses the active soft-keyboard responder without retiring the session (triggered by a
+    /// scroll viewport's `KeyboardDismissMode::OnDrag` or `Interactive` gesture).
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn dismiss_active(&mut self) -> Option<SessionEffect> {
+        let cur = self.active.as_mut()?;
+        if cur.responder != ResponderState::Active {
+            return None;
+        }
+        cur.responder = ResponderState::Dismissing;
+        cur.doc.clear_marked();
+        Some(SessionEffect::DismissResponder { id: cur.id })
     }
 }

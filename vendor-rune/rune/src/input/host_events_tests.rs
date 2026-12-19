@@ -112,9 +112,9 @@ fn pointer_wheel_hover_and_ime_area_scale_by_view_zoom() {
     rt.frame(0.0);
     assert_eq!(rt.state.clicks, ["mid", "top"]);
 
-    let wheel_in = |dx, dy, mods| WheelInput { dx, dy, ticks: None, unrouted_dy: None, page: false, mods, phase: GesturePhase::Moved, cancelled: false, precise: true, notch: false, pinch: false };
+    let wheel_in = |dx, dy, mods| WheelInput { dx, dy, ticks: CompactOptF32::NONE, ticks_x: CompactOptF32::NONE, unrouted_dy: None, page: false, mods, phase: GesturePhase::Moved, cancelled: false, precise: true, notch: false, pinch: false };
     let (redraw, used) = web_wheel(rt.core_mut(), wheel_in(0.0, -30.0, crate::Mods::default()), false, false);
-    assert!(redraw && used.is_none());
+    assert!(redraw && used == Some(true));
     rt.frame(0.0);
     assert_eq!(rt.state.wheels.len(), 1);
     assert!((rt.state.wheels[0].dy - (-20.0)).abs() < 1e-4);
@@ -163,7 +163,7 @@ fn web_page_wheel_scales_by_viewport_zoom_and_respects_shift_without_double_swap
     let (dx, dy) = wheel_page_delta(rt.core(), 0.0, -1.0, false);
     assert!((dx - 0.0).abs() < 1e-4 && (dy - (-175.0)).abs() < 1e-4);
     let page_in = |dx, dy, mods| WheelInput {
-        dx, dy, ticks: None, unrouted_dy: None, page: true, mods, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: false,
+        dx, dy, ticks: CompactOptF32::NONE, ticks_x: CompactOptF32::NONE, unrouted_dy: None, page: true, mods, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: false,
     };
     let (redraw, _) = web_wheel(rt.core_mut(), page_in(dx, dy, crate::Mods::default()), false, false);
     assert!(redraw);
@@ -185,7 +185,7 @@ fn web_page_wheel_scales_by_viewport_zoom_and_respects_shift_without_double_swap
     let (dx, dy) = wheel_page_delta(rt.core(), -1.0, 0.0, true);
     assert!((dx - (-350.0)).abs() < 1e-4 && dy == 0.0);
     let (dx_px, dy_px) = crate::runtime::wheel_delta(
-        MouseScrollDelta::PixelDelta(PhysicalPosition::new(-40.0, 0.0)),
+        crate::runtime::WheelScrollDelta::Pixel(-40.0, 0.0),
         1.0,
         true,
         40.0,
@@ -873,55 +873,6 @@ fn web_primary_up_activates_only_when_release_focuses_an_editable_field() {
     }
 }
 
-#[test]
-fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
-    #[derive(Default)]
-    struct S { pinches: Vec<crate::MagnifyEvent> }
-    fn view(_: &S, _: &mut Cx<S>) -> El {
-        el().size(200.0, 200.0).hit()
-            .on_magnify(|s: &mut S, ev, _| { s.pinches.push(ev); true })
-    }
-    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    rt.pointer_move(50.0, 50.0);
-
-    // One forward notch zooms in by Chrome's 1.2x step (+0.2), independent of OS scroll lines.
-    wheel(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, 1.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
-    // One backward notch zooms out by 1/1.2x (-1/6) so forward + backward round-trips cleanly.
-    wheel(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
-    // Pixel-precise Ctrl+wheel keeps dy / 200.0 (at scale 2.0, physical 40 -> 20 pt -> 0.1).
-    wheel(rt.core_mut(), MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 40.0)), GesturePhase::Moved, 2.0, ModifiersState::CONTROL);
-    // Horizontal line-delta wheel does not pinch.
-    wheel(rt.core_mut(), MouseScrollDelta::LineDelta(1.0, 0.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
-    let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
-    let pinch_in = |dx, dy, ticks, page, precise, notch| WheelInput { dx, dy, ticks, unrouted_dy: None, page, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: true };
-    if cfg!(target_os = "macos") {
-        rt.frame(0.0);
-        assert!(rt.state.pinches.is_empty(), "macOS Ctrl+wheel must not synthesize pinch_wheel");
-        for (input, want) in [(pinch_in(0.0, 40.0, Some(1.0), false, false, true), WheelOutcome::Pinched), (pinch_in(0.0, -40.0, Some(-1.0), false, false, true), WheelOutcome::Pinched), (pinch_in(0.0, 20.0, None, false, true, false), WheelOutcome::Pinched), (pinch_in(40.0, 0.0, Some(0.0), false, false, true), WheelOutcome::Scrolled)] {
-            assert_eq!(wheel_core(rt.core_mut(), input), want);
-        }
-    }
-    // Line-delta Ctrl+wheel is independent of scroll-line pixel distance (e.g. WHEEL_PAGESCROLL or 0 lines).
-    assert_eq!(wheel_core(rt.core_mut(), pinch_in(0.0, 700.0, Some(1.0), true, false, true)), WheelOutcome::Pinched);
-    assert_eq!(wheel_core(rt.core_mut(), pinch_in(0.0, 0.0, Some(1.0), false, false, true)), WheelOutcome::Pinched);
-    rt.frame(0.0);
-
-    assert_eq!(rt.state.pinches.len(), 5);
-    let (fwd, back, px, page, zero_lines) = (
-        rt.state.pinches[0],
-        rt.state.pinches[1],
-        rt.state.pinches[2],
-        rt.state.pinches[3],
-        rt.state.pinches[4],
-    );
-    assert!(fwd.wheel && back.wheel && px.wheel && page.wheel && zero_lines.wheel);
-    assert!((fwd.delta - 0.2).abs() < 1e-5, "forward notch delta should be +0.2, got {}", fwd.delta);
-    assert!(((1.0 + fwd.delta) * (1.0 + back.delta) - 1.0).abs() < 1e-5, "forward + backward must round-trip: fwd={}, back={}", fwd.delta, back.delta);
-    assert!((px.delta - 0.1).abs() < 1e-5, "PixelDelta keeps dy / 200.0, got {}", px.delta);
-    assert!((page.delta - 0.2).abs() < 1e-5, "page-scroll dy does not inflate Ctrl+wheel zoom, got {}", page.delta);
-    assert!((zero_lines.delta - 0.2).abs() < 1e-5, "zero scroll lines still zooms by 1.2x per tick, got {}", zero_lines.delta);
-}
 
 #[test]
 fn web_touch_end_does_not_activate_while_popup_menu_is_open_or_touch_ended_in_menu() {

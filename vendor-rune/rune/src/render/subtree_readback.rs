@@ -3,12 +3,18 @@
 
 use std::sync::{Arc, Mutex};
 
-pub(crate) use rune_render::SubtreeCapture;
+pub(crate) type SubtreeCapture = rune_render::SubtreeCapture<crate::text::FontSmoothing>;
 
 use super::{Gpu, Renderer};
 
 /// A completed or immediately failed subtree capture paired with its runtime-owned request ID.
 pub(crate) type SubtreeReadbackResult = (u64, Result<crate::Pixels, String>);
+
+#[cold]
+#[inline(never)]
+fn oversize(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
 
 /// One GPU subtree capture awaiting its non-blocking `map_async` readback completion.
 struct InFlightCapture {
@@ -57,16 +63,16 @@ impl SubtreeReadbackQueue {
             if w > max_dim || h > max_dim {
                 immediate.push((
                     *id,
-                    Err(format!(
+                    Err(oversize(format_args!(
                         "subtree capture ({w}x{h}) exceeds GPU max texture size {max_dim}"
-                    )),
+                    ))),
                 ));
                 continue;
             }
             let target_format = renderer.subtree_target_format(capture.srgb_blend);
             let bgra = matches!(
                 target_format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+                rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb
             );
             let srgb_target = target_format.is_srgb();
             let readback = renderer.render_subtree_to_readback(
@@ -83,9 +89,9 @@ impl SubtreeReadbackQueue {
             readback
                 .buffer()
                 .slice(..)
-                .map_async(wgpu::MapMode::Read, move |res| {
-                    *crate::sync::lock_unpoisoned(&slot) =
-                        Some(res.map_err(|e| format!("GPU readback failed: {e}")));
+                .map_async(rune_gpu::MapMode::Read, move |res| {
+                    let outcome = res.map_err(|e| format!("GPU readback failed: {e}"));
+                    *crate::sync::lock_unpoisoned(&slot) = Some(outcome);
                     wake_map();
                 });
             let wake_done = wake.clone();
@@ -104,7 +110,7 @@ impl SubtreeReadbackQueue {
     #[must_use]
     pub(crate) fn poll(
         &mut self,
-        device: Option<&wgpu::Device>,
+        device: Option<&rune_gpu::Device>,
         gpu_lost: bool,
     ) -> Vec<SubtreeReadbackResult> {
         if self.in_flight.is_empty() {
@@ -113,7 +119,7 @@ impl SubtreeReadbackQueue {
         if gpu_lost
             || device.is_some_and(|device| {
                 matches!(
-                    rune_gpu::health::poll(device, wgpu::PollType::Poll),
+                    rune_gpu::health::poll(device, rune_gpu::PollType::Poll),
                     Err(rune_gpu::health::PollFailed::Lost)
                 )
             })

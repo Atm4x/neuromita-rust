@@ -6,6 +6,8 @@
 //! accounts can coexist under one service. `CredWriteW` replaces a target whole or not at all.
 #![allow(unsafe_code)]
 
+use std::fmt::Write as _;
+
 use super::{Credential, CredentialError};
 
 /// Win32 `CRED_MAX_CREDENTIAL_BLOB_SIZE` (2,560 bytes).
@@ -26,7 +28,7 @@ pub(super) const WIN32_ERROR_NOT_FOUND: u32 = 1168;
 /// lowercase BLAKE3 tag keeps distinct casings (such as `"Alice"` vs `"alice"`) on separate
 /// targets despite Windows matching `TargetName` case-insensitively.
 pub(super) fn account_target_name(service: &str, account: &str) -> String {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(b"rune:credentials:account:v1\0");
     hasher.update(&(service.len() as u64).to_le_bytes());
     hasher.update(service.as_bytes());
@@ -34,17 +36,29 @@ pub(super) fn account_target_name(service: &str, account: &str) -> String {
     hasher.update(account.as_bytes());
     let hex = hasher.finalize().to_hex();
     let tag = &hex.as_str()[..32];
-    format!("rune:acct:{}:{service}:{account}#{tag}", service.len())
+    let mut out = String::with_capacity(
+        "rune:acct:::#".len() + 20 + service.len() + account.len() + tag.len(),
+    );
+    write!(out, "rune:acct:{}:{service}:{account}#{tag}", service.len()).ok();
+    out
 }
 
 /// Encodes `s` as NUL-terminated UTF-16 and checks that its length (including the NUL terminator,
 /// matching the Win32 Credential Manager RPC buffer bounds `CRED_MAX_GENERIC_TARGET_NAME_LENGTH`
 /// and `CRED_MAX_USERNAME_LENGTH`) fits in `max_units_with_nul`.
 pub(super) fn encode_wide(s: &str, max_units_with_nul: usize) -> Result<Vec<u16>, CredentialError> {
-    let wide: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
-    if wide.len() > max_units_with_nul {
+    if max_units_with_nul == 0 {
         return Err(CredentialError::Invalid);
     }
+    let cap = s.len().saturating_add(1).min(max_units_with_nul);
+    let mut wide = Vec::with_capacity(cap);
+    for unit in s.encode_utf16() {
+        if wide.len() + 1 >= max_units_with_nul {
+            return Err(CredentialError::Invalid);
+        }
+        wide.push(unit);
+    }
+    wide.push(0);
     Ok(wide)
 }
 
@@ -55,6 +69,8 @@ fn check_wide_len(s: &str, max_units_with_nul: usize) -> Result<(), CredentialEr
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn error_from_code(call: &str, code: u32) -> CredentialError {
     match code {
         WIN32_ERROR_ACCESS_DENIED => CredentialError::Denied,
@@ -157,13 +173,13 @@ pub(super) fn delete_account_with<O: CredOps>(
 
 #[cfg(target_os = "windows")]
 mod native {
-    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, GetLastError};
-    use windows_sys::Win32::Security::Credentials::{
+    use rune_core::wipe::wipe_bytes;
+    use rune_win32::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, GetLastError};
+    use rune_win32::Win32::Security::Credentials::{
         CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_MAX_GENERIC_TARGET_NAME_LENGTH, CRED_MAX_USERNAME_LENGTH,
         CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
         CredWriteW,
     };
-    use zeroize::Zeroize;
 
     use super::{
         CredOps, MAX_CREDENTIAL_BLOB_SIZE, MAX_GENERIC_TARGET_NAME_LENGTH, MAX_USERNAME_LENGTH,
@@ -210,13 +226,15 @@ mod native {
                 return;
             }
             // SAFETY: `self.ptr` is a valid, exclusively owned `CREDENTIALW` block until `free`
-            // runs. `Zeroize::zeroize` performs volatile writes with a compiler fence so the wipe
-            // cannot be eliminated as dead before `CredFree`.
+            // runs. `rune_core::wipe::wipe_bytes` performs volatile writes with a compiler fence
+            // so the wipe cannot be eliminated as dead before `CredFree`.
             unsafe {
                 let c = &*self.ptr;
                 if !c.CredentialBlob.is_null() && c.CredentialBlobSize > 0 {
-                    std::slice::from_raw_parts_mut(c.CredentialBlob, c.CredentialBlobSize as usize)
-                        .zeroize();
+                    wipe_bytes(std::slice::from_raw_parts_mut(
+                        c.CredentialBlob,
+                        c.CredentialBlobSize as usize,
+                    ));
                 }
                 (self.free)(self.ptr);
             }

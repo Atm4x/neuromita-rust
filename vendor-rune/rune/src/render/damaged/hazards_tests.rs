@@ -27,7 +27,7 @@ fn blur_inst(rect: [f32; 4], sigma: f32) -> Instance {
 }
 
 fn mode_ok() -> FrameRenderMode {
-    FrameRenderMode { viewport_matches: true, dst_copy_src: true, srgb_blend: true, fade_stops: [0; 2] }
+    FrameRenderMode { viewport_matches: true, dst_copy_src: true, srgb_blend: true, fade_stops: [0; 2], allow_layer_redraw: true }
 }
 
 fn sample_blur(bounds: [i32; 4], sigma: f32) -> BlurHazard {
@@ -72,6 +72,8 @@ fn sample_layer(local_bounds: [i32; 4], screen_bounds: [i32; 4], blur: f32, turn
         free: turn.is_some(),
         fade: [0; 4],
         hole_bits: [0; 4],
+        effect_sig: (0, 0),
+        partial_mode: LayerPartialMode::DisjointOnly,
         content: LayerContentSig::Rendered { len: 3, hash: (0x1111, 0x2222) },
     }
 }
@@ -300,16 +302,16 @@ fn render_armed_scene(
     clear: [f32; 4],
     size: (u32, u32),
 ) -> (Vec<u8>, super::super::Drawn) {
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("hazard-test-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -348,6 +350,7 @@ fn striped_bg(size: (u32, u32)) -> Vec<Instance> {
 #[test]
 fn gpu_partial_damage_backdrop_blur_disjoint_overlap_and_changes() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let size = (320, 128);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -428,6 +431,7 @@ fn gpu_partial_damage_backdrop_blur_disjoint_overlap_and_changes() {
 #[test]
 fn gpu_partial_damage_aborts_for_cascading_overlapping_backdrop_blurs() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let size = (320, 128);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -473,6 +477,7 @@ fn gpu_partial_damage_aborts_for_cascading_overlapping_backdrop_blurs() {
 #[test]
 fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::element_shader::register_element_shader_render();
     let size = (320, 160);
     let clear = [0.06, 0.06, 0.09, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -495,10 +500,11 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     let (px_b2, d_b2) = render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&far_dirty), clear, size);
     assert_eq!(d_b2, Ok(KeptDraw::Partial));
     assert_eq!(px_b2, render_fresh(&gpu, atlas, &b2, clear, size));
-    // Touching vis right edge x=98 aborts.
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&[[98, 60, 12, 12]]), clear, size).1, Err("layer"));
-    // Child color edit inside blurred layer aborts even with a disjoint dirty rect.
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&far_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    // Touching vis right edge x=98 stays partial for an unchanged blurred layer with exact pixels.
+    let (px_b_hit, d_b_hit) = render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&[[98, 60, 12, 12]]), clear, size);
+    assert_eq!(d_b_hit, Ok(KeptDraw::Partial));
+    assert_eq!(px_b_hit, render_fresh(&gpu, atlas, &b2, clear, size));
+    // Child color edit inside blurred layer still aborts when dirty rect does not cover the layer.
     let b3 = blurred(6.0, [0.1, 0.9, 0.9, 1.0], [0.2, 1.0, 0.2, 1.0]);
     let (px_b3, d_b3) = render_armed_scene(&gpu, &mut renderer, atlas, &b3, Some(&far_dirty), clear, size);
     assert_eq!(d_b3, Err("layer"));
@@ -518,27 +524,30 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     let (px_t2, d_t2) = render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&mid_dirty), clear, size);
     assert_eq!(d_t2, Ok(KeptDraw::Partial));
     assert_eq!(px_t2, render_fresh(&gpu, atlas, &t2, clear, size));
-    // Hit rotated screen bounds (disjoint from local).
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&[[195, 75, 16, 16]]), clear, size).1, Err("layer"));
-    // Hit unrotated local bounds (disjoint from rotated screen).
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&mid_dirty), clear, size).1, Ok(KeptDraw::Whole));
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&[[25, 65, 16, 16]]), clear, size).1, Err("layer"));
-    // Rotating the layer itself aborts even with the disjoint middle rect.
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&mid_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    // Hit rotated screen bounds (disjoint from local): unchanged turned layer stays partial with exact pixels.
+    let (px_t_scr, d_t_scr) = render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&[[195, 75, 16, 16]]), clear, size);
+    assert_eq!(d_t_scr, Ok(KeptDraw::Partial));
+    assert_eq!(px_t_scr, render_fresh(&gpu, atlas, &t2, clear, size));
+    // Hit unrotated local bounds (disjoint from rotated screen): also stays partial with exact pixels.
+    let (px_t_loc, d_t_loc) = render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&[[25, 65, 16, 16]]), clear, size);
+    assert_eq!(d_t_loc, Ok(KeptDraw::Partial));
+    assert_eq!(px_t_loc, render_fresh(&gpu, atlas, &t2, clear, size));
+    // Rotating the layer itself still aborts with the disjoint middle rect.
     let t3 = turned(std::f32::consts::PI + 0.25, [0.1, 0.9, 0.5, 1.0]);
     let (px_t3, d_t3) = render_armed_scene(&gpu, &mut renderer, atlas, &t3, Some(&mid_dirty), clear, size);
     assert_eq!(d_t3, Err("layer"));
     assert_eq!(px_t3, render_fresh(&gpu, atlas, &t3, clear, size));
 
-    // 3. Active El::shader layer always aborts even when dirty rect is disjoint (#4369).
+    // 3. Static El::shader layer stays partial for disjoint dirty rects (#6475) while global
+    //    `Layers::in_place` / `redraws_in_place` remain conservative and non-covering edits abort (#4369).
     const TINT_WGSL: &str = "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv); }";
     let mut shader_marker = Instance::begin_layer([16.0, 16.0, 32.0, 32.0], NO_CLIP, LayerSpec::default());
     shader_marker.params[3] = LAYER_SHADER_PARAM;
-    let shader_scene = vec![
+    let shader_scene = |child: [f32; 4], swatch: [f32; 4]| vec![
         shader_marker,
-        rect_inst([16.0, 16.0, 32.0, 32.0], [1.0, 0.0, 0.0, 1.0]),
+        rect_inst([16.0, 16.0, 32.0, 32.0], child),
         Instance::end_layer(),
-        rect_inst([240.0, 80.0, 24.0, 24.0], [0.0, 1.0, 0.0, 1.0]),
+        rect_inst([240.0, 80.0, 24.0, 24.0], swatch),
     ];
     let draw_desc = ElementShaderDraw::new(
         0,
@@ -551,10 +560,25 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
         0,
     );
     renderer.set_element_shaders(&[draw_desc]);
-    let (_, d_shader) = render_armed_scene(&gpu, &mut renderer, atlas, &shader_scene, Some(&[[238, 78, 28, 28]]), clear, size);
+    let sh1 = shader_scene([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]);
+    let (_, d_seed) = render_armed_scene(&gpu, &mut renderer, atlas, &sh1, Some(&[[238, 78, 28, 28]]), clear, size);
     assert!(!renderer.layers.in_place());
     assert_eq!(renderer.redraws_in_place(false), Err("layer"));
-    assert_eq!(d_shader, Err("layer"));
+    assert_eq!(d_seed, Ok(KeptDraw::Whole));
+    let sh2 = shader_scene([1.0, 0.0, 0.0, 1.0], [0.2, 0.4, 1.0, 1.0]);
+    let (px_sh2, d_sh2) = render_armed_scene(&gpu, &mut renderer, atlas, &sh2, Some(&[[238, 78, 28, 28]]), clear, size);
+    assert_eq!(d_sh2, Ok(KeptDraw::Partial));
+    assert_eq!(px_sh2, {
+        let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        fresh.set_element_shaders(&[ElementShaderDraw::new(
+            0, crate::ShaderSpec::new(TINT_WGSL), [32.0, 32.0], [16.0, 16.0, 32.0, 32.0], 1.0, 0.0, [[0.0; 4]; 16], 0,
+        )]);
+        render_armed_scene(&gpu, &mut fresh, atlas, &sh2, None, clear, size).0
+    });
+    // Child edit inside shader with non-covering dirty rect still aborts (#4369).
+    let sh3 = shader_scene([0.0, 1.0, 1.0, 1.0], [0.2, 0.4, 1.0, 1.0]);
+    let (_, d_sh3) = render_armed_scene(&gpu, &mut renderer, atlas, &sh3, Some(&[[16, 16, 12, 12]]), clear, size);
+    assert_eq!(d_sh3, Err("layer"));
     renderer.set_element_shaders(&[]);
 }
 
@@ -562,6 +586,7 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
 #[test]
 fn gpu_arm_loop_keeps_partial_with_disjoint_blur_and_turned_layer_and_aborts_on_overlap() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let size = (320, 128);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -709,6 +734,7 @@ fn cull_runs_does_not_bridge_short_gap_across_layer_blur_or_effect() {
 #[test]
 fn gpu_partial_damage_rejects_root_backdrop_blur_when_dst_lacks_copy_src() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let size = (320, 128);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -717,14 +743,14 @@ fn gpu_partial_damage_rejects_root_backdrop_blur_when_dst_lacks_copy_src() {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
     // Simulates a WebGL2 / Android GL swapchain texture exposing RENDER_ATTACHMENT without COPY_SRC.
-    let no_copy_src = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let no_copy_src = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("hazard-no-copy-src"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = no_copy_src.create_view(&Default::default());
@@ -869,6 +895,7 @@ fn check_hazards_prefix_allows_halo_only_when_after_blur_and_outside_rect() {
 #[test]
 fn gpu_partial_damage_caret_painter_order_within_backdrop_blur_reach() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let size = (220, 200);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());

@@ -2,29 +2,26 @@
 
 use super::*;
 use crate::platform::macos::test_pasteboard::{self, Board};
-use objc2_foundation::NSData;
+use rune_objc::foundation::NSData;
 
 /// A private pasteboard holding `items`, or None without a pasteboard.
 fn board(items: &[&[(&str, &[u8])]]) -> Option<Board> {
     let pb = test_pasteboard::unique()?;
-    pb.clearContents();
+    pb.clear_contents();
     let items: Vec<Retained<NSPasteboardItem>> = items.iter().map(|types| {
         let item = NSPasteboardItem::new();
-        for (t, data) in *types { item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(t)); }
+        for (t, data) in *types { item.set_data_for_type(&NSData::with_bytes(data), &NSString::from_str(t)); }
         item
     }).collect();
-    let objects: Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
-        items.into_iter().map(objc2::runtime::ProtocolObject::from_retained).collect();
-    assert!(pb.writeObjects(&NSArray::from_retained_slice(&objects)));
+    let ptrs: Vec<*const AnyObject> = items.iter().map(|i| i.as_objc_ptr().cast_const()).collect();
+    // SAFETY: Every pointer in `ptrs` is a live `NSPasteboardItem` implementing `NSPasteboardWriting`.
+    let wrote = unsafe { pb.write_objects(&NSArray::from_ptrs(&ptrs)) };
+    assert!(wrote);
     Some(pb)
 }
 
 fn png() -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut e = png::Encoder::new(&mut out, 2, 1);
-    e.set_color(png::ColorType::Rgba);
-    e.write_header().unwrap().write_image_data(&[255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
-    out
+    rune_codecs::png::encode_rgba8(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]).unwrap()
 }
 
 fn found(pb: &NSPasteboard) -> Vec<Item> {
@@ -52,13 +49,13 @@ fn a_file_url_wins_over_the_image_beside_it() {
 #[test]
 fn a_promise_is_named_for_its_type() {
     let Some(pb) = board(&[&[("com.apple.NSFilePromiseItemMetaData", b"x"), (PROMISED_TYPE, b"public.png")]]) else { return };
-    assert_eq!(found(&pb), [Item::Promise(Some("png"))]);
+    assert_eq!(found(&pb), [Item::Promise(Some("png".into()))]);
 }
 
 #[test]
 fn hover_paths_stand_in_for_files_to_come() {
     assert_eq!(Item::File("/tmp/a.txt".into()).hover_path(), PathBuf::from("/tmp/a.txt"));
-    assert_eq!(Item::Promise(Some("png")).hover_path(), PathBuf::from("File.png"));
+    assert_eq!(Item::Promise(Some("png".into())).hover_path(), PathBuf::from("File.png"));
     assert_eq!(Item::Promise(None).hover_path(), PathBuf::from("File"));
     assert_eq!(Item::Image("public.tiff", "png").hover_path(), PathBuf::from("Image.png"));
 }
@@ -136,17 +133,16 @@ fn images_are_written_named_for_their_url() {
 
 #[test]
 fn staged_image_drop_offloads_dir_transcode_and_write_off_calling_thread() {
-    use objc2_app_kit::NSBitmapImageRep;
+    use rune_objc::app_kit::NSBitmapImageRep;
     use std::sync::mpsc;
 
     // Encode a valid 2x1 TIFF to verify off-thread TIFF -> PNG transcoding as well as raw PNG.
     let png_bytes = png();
-    let tiff_bytes = autoreleasepool(|_| {
-        let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png_bytes))
+    let tiff_bytes = autoreleasepool(|| {
+        let rep = NSBitmapImageRep::with_data(&NSData::with_bytes(&png_bytes))
             .expect("NSBitmapImageRep from test PNG");
-        let tiff = rep.TIFFRepresentation().expect("TIFFRepresentation");
-        // SAFETY: `tiff` is retained for this closure and not mutated while borrowed.
-        unsafe { tiff.as_bytes_unchecked() }.to_vec()
+        let tiff = rep.tiff_representation().expect("TIFFRepresentation");
+        tiff.to_vec()
     });
     let Some(pb) = board(&[
         &[(FILE_URL, b"file:///tmp/first.txt")],
@@ -310,7 +306,7 @@ fn pending_drop_waits_for_every_receiver_to_be_asked() {
 fn drop_callbacks_answer_refused_when_their_body_panics() {
     assert_eq!(contained(7usize, || 1), 1);
     assert_eq!(contained(0usize, || panic!("boom")), 0);
-    assert!(!contained(Bool::NO, || -> Bool { panic!("boom") }).as_bool());
+    assert!(!contained(false, || -> bool { panic!("boom") }));
 }
 
 #[test]
@@ -381,36 +377,23 @@ fn dropping_guard_prunes_view_and_rejects_stale_promises_on_recycled_address() {
 }
 
 #[test]
-fn kvo_observed_drop_subclass_in_both_orders() {
-    use objc2_foundation::NSObject;
-    let key = NSString::from_str("probe");
-    let observer = NSObject::new();
-
-    // Order 1: Rune subclasses first, then KVO observes and removes the observer.
-    let below = NSObject::new();
-    // SAFETY: `below` and `observer` are live `NSObject` instances; KVO selectors match Foundation.
-    unsafe {
-        assert!(subclass_view(&below));
-        assert!(has_subclass(&below, b"RuneDrops_"));
-        let _: () = msg_send![&*below, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
-        let kvo_class = below.class();
-        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
-        assert!(subclass_view(&below), "already-subclassed view stays valid beneath KVO");
-        assert!(std::ptr::eq(below.class(), kvo_class), "KVO's class must stay on top");
-        let _: () = msg_send![&*below, removeObserver: &*observer, forKeyPath: &*key];
+fn drag_destination_is_native_on_rune_view_without_isa_subclassing() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let view = std::fs::read_to_string(manifest.join("../rune-window/src/macos/view.rs"))
+        .expect("read rune-window macOS view.rs");
+    let drop_rs = std::fs::read_to_string(manifest.join("src/platform/macos/drop.rs"))
+        .expect("read platform/macos/drop.rs");
+    for sel in [
+        "sel!(draggingEntered:)",
+        "sel!(draggingUpdated:)",
+        "sel!(draggingExited:)",
+        "sel!(prepareForDragOperation:)",
+        "sel!(performDragOperation:)",
+    ] {
+        assert!(view.contains(sel), "RuneView must implement {sel} natively");
     }
-
-    // Order 2: KVO observes first, then Rune runs, then KVO removes the observer.
-    let above = NSObject::new();
-    // SAFETY: `above` and `observer` are live `NSObject` instances; KVO selectors match Foundation.
-    unsafe {
-        let _: () = msg_send![&*above, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
-        let kvo_class = above.class();
-        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
-        assert!(!subclass_view(&above), "skip already KVO-observed view");
-        assert!(std::ptr::eq(above.class(), kvo_class), "KVO's class must stay on top");
-        let _: () = msg_send![&*above, removeObserver: &*observer, forKeyPath: &*key];
-    }
+    assert!(!drop_rs.contains("RuneDrops_"));
+    assert!(!drop_rs.contains("AnyObject::set_class"));
 }
 
 #[test]
@@ -437,4 +420,147 @@ fn plain_text_pasteboard_extracts_utf8_and_plain_text_and_tracks_over_text() {
     });
     assert_eq!(drag_state(key), (false, false, None));
     drop(guard);
+}
+
+#[test]
+fn promise_wins_over_transient_file_url_and_image_on_same_item() {
+    let Some(pb) = board(&[
+        &[
+            (FILE_URL, b"file:///var/folders/ab/cd/T/TemporaryItems/NSIRD_screencaptureui_1/.Screenshot.png"),
+            ("com.apple.NSFilePromiseItemMetaData", b"x"),
+            (PROMISED_TYPE, b"public.png"),
+            ("public.png", &png()),
+        ],
+        &[
+            (FILE_URL, b"file:///var/folders/ab/cd/T/TemporaryItems/NSIRD_screencaptureui_2/.Capture.webp"),
+            ("com.apple.NSFilePromiseItemMetaData", b"x"),
+            (PROMISED_TYPE, b"public.data"),
+            (PROMISED_NAME, b"Capture.webp"),
+        ],
+        &[
+            (FILE_URL, b"file:///var/folders/ab/cd/T/TemporaryItems/NSIRD_screencaptureui_3/.Shot.heic"),
+            ("com.apple.NSFilePromiseItemMetaData", b"x"),
+        ],
+    ]) else { return };
+    assert_eq!(
+        found(&pb),
+        [
+            Item::Promise(Some("png".into())),
+            Item::Promise(Some("webp".into())),
+            Item::Promise(Some("heic".into())),
+        ],
+    );
+}
+
+#[test]
+fn empty_or_invalid_file_url_falls_through_to_promise_or_image() {
+    let Some(pb) = board(&[
+        &[(FILE_URL, b""), ("public.png", &png())],
+        &[(FILE_URL, b"https://example.com/not-a-file.png"), ("public.tiff", b"II*\0")],
+        &[(FILE_URL, b""), ("com.apple.NSFilePromiseItemMetaData", b"x"), (PROMISED_TYPE, b"com.adobe.pdf")],
+    ]) else { return };
+    assert_eq!(
+        found(&pb),
+        [
+            Item::Image("public.png", "png"),
+            Item::Image("public.tiff", "png"),
+            Item::Promise(Some("pdf".into())),
+        ],
+    );
+}
+
+#[test]
+fn ephemeral_drop_path_detection() {
+    assert!(is_ephemeral_drop_path(Path::new("/var/folders/ab/cd/T/TemporaryItems/NSIRD_screencaptureui_1/.Screenshot.png")));
+    assert!(is_ephemeral_drop_path(Path::new("/private/var/folders/ab/cd/T/com.apple.screencaptureui/Shot.png")));
+    assert!(is_ephemeral_drop_path(Path::new("/Users/alice/Desktop/.TemporaryItems/folders.501/TemporaryItems/a.png")));
+    assert!(is_ephemeral_drop_path(Path::new("/Users/alice/Docs/(A Document Being Saved By Preview)/report.pdf")));
+    assert!(is_ephemeral_drop_path(Path::new("/Users/alice/Library/Containers/com.apple.mail/Data/tmp/photo.jpg")));
+    assert!(is_ephemeral_drop_path(Path::new("/Users/alice/Library/Containers/com.apple.mail/Data/Library/Mail Downloads/1/doc.pdf")));
+
+    assert!(!is_ephemeral_drop_path(Path::new("/var/folders/ab/cd/T/rune-drops/123-456-0/Image.png")));
+    assert!(!is_ephemeral_drop_path(Path::new("/Users/alice/Desktop/photo.png")));
+    assert!(!is_ephemeral_drop_path(Path::new("/Users/alice/Desktop/NSIRD_notes.txt")));
+    assert!(!is_ephemeral_drop_path(Path::new("/Users/alice/Desktop/TemporaryItems.txt")));
+    assert!(!is_ephemeral_drop_path(Path::new("/Volumes/Work/clip.mov")));
+    assert!(!is_ephemeral_drop_path(Path::new("/Applications/Safari.app")));
+    assert!(!is_ephemeral_drop_path(Path::new("/tmp/notes.txt")));
+}
+
+#[test]
+fn ephemeral_file_snapshot_survives_immediate_source_deletion_and_strips_leading_dot() {
+    let scratch = std::env::temp_dir()
+        .join("TemporaryItems")
+        .join(format!("NSIRD_rune_test_{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let ephemeral = scratch.join(".Screenshot 2026-12-14.png");
+    let png_bytes = png();
+    std::fs::write(&ephemeral, &png_bytes).unwrap();
+    assert!(is_ephemeral_drop_path(&ephemeral));
+
+    let url = NSURL::file_url_with_path(&NSString::from_str(&ephemeral.to_string_lossy()))
+        .absolute_string()
+        .expect("file URL string")
+        .to_string_utf8();
+    let Some(pb) = board(&[&[(FILE_URL, url.as_bytes())]]) else {
+        std::fs::remove_dir_all(&scratch).ok();
+        return;
+    };
+
+    let raw = items(&pb);
+    assert_eq!(raw.len(), 1);
+    let (item, Item::File(path)) = &raw[0] else { panic!("expected Item::File") };
+    // SAFETY: `item` is a live `NSPasteboardItem` returned from `items(&pb)`.
+    let entry = unsafe { stage_file_item(item, path) }.expect("ephemeral file pinned");
+    assert!(entry.needs_background_write(), "ephemeral snapshot must materialize on worker thread");
+
+    // Simulate `screencaptureui` unlinking the temporary file immediately when the drag ends.
+    std::fs::remove_file(&ephemeral).unwrap();
+    assert!(!ephemeral.exists());
+
+    let paths = materialize_entries(vec![entry]);
+    assert_eq!(paths.len(), 1);
+    let materialized = &paths[0];
+    assert_eq!(materialized.file_name().unwrap(), "Screenshot 2026-12-14.png");
+    assert_eq!(std::fs::read(materialized).unwrap(), png_bytes);
+
+    if let Some(dir) = materialized.parent() {
+        std::fs::remove_dir_all(dir).ok();
+    }
+    std::fs::remove_dir_all(&scratch).ok();
+}
+
+#[test]
+fn already_deleted_ephemeral_file_falls_back_to_pasteboard_image_bytes() {
+    let missing = PathBuf::from(format!(
+        "/var/folders/ab/cd/T/TemporaryItems/NSIRD_rune_missing_{}/.Gone.png",
+        std::process::id(),
+    ));
+    let url = format!("file://{}", missing.to_string_lossy());
+    let png_bytes = png();
+
+    let Some(pb) = board(&[
+        &[(FILE_URL, url.as_bytes()), ("public.png", &png_bytes)],
+        &[(FILE_URL, url.as_bytes())],
+    ]) else { return };
+
+    let raw = items(&pb);
+    assert_eq!(raw.len(), 2);
+
+    // Item 0: vanished ephemeral file with pasteboard PNG -> falls back to staged image bytes.
+    let (item0, Item::File(path0)) = &raw[0] else { panic!("expected Item::File for item 0") };
+    // SAFETY: `item0` is a live `NSPasteboardItem` returned from `items(&pb)`.
+    let entry0 = unsafe { stage_file_item(item0, path0) }.expect("falls back to pasteboard PNG");
+    assert!(matches!(entry0, StagedEntry::Image(_)));
+    let paths = materialize_entries(vec![entry0]);
+    assert_eq!(paths.len(), 1);
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), png_bytes);
+    if let Some(dir) = paths[0].parent() {
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // Item 1: vanished ephemeral file with no image fallback -> omitted instead of emitting dead path.
+    let (item1, Item::File(path1)) = &raw[1] else { panic!("expected Item::File for item 1") };
+    // SAFETY: `item1` is a live `NSPasteboardItem` returned from `items(&pb)`.
+    assert!(unsafe { stage_file_item(item1, path1) }.is_none());
 }

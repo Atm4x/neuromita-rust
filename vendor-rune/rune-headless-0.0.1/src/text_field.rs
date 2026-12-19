@@ -1,12 +1,13 @@
 //! Headless text-field primitives ([`TextField`], [`FieldGroup`], [`EditActs`]) providing WAI-ARIA
-//! label, placeholder fallback, description/error joining, `invalid`, `read_only`, `disabled`,
-//! `secure`, `auto_complete`, `active_descendant`, and disabled-safe handler wiring over
-//! [`rune::text_input`] with zero visual chrome.
+//! label, placeholder fallback, description/error joining, `invalid`, `read_only`, `required`,
+//! `disabled`, `secure`, `auto_complete`, `active_descendant`, and disabled-safe handler wiring
+//! over [`rune::text_input`] with zero visual chrome.
 
 use rune::{
     AutoComplete, BoolHandler, Color, EditLens, El, FieldMenuBuildHandler, FieldMenuPickHandler,
     InputCopyHandler, InputPasteHandler, InputPressHandler, KeyHandler, LiveRegion,
-    PillPressHandler, PointerHandler, TextEdit, TextStyle, Tx, TxHandler, text_input,
+    PhysicalInputHandler, PillPressHandler, PointerHandler, TextEdit, TextStyle, Tx, TxHandler,
+    text_input,
 };
 
 type ElOp = Box<dyn FnOnce(El) -> El>;
@@ -110,6 +111,12 @@ impl EditActs {
         self.visual.push(Box::new(f));
     }
 
+    /// Queues [`El::multi_caret_click`] as a visual/configuration modifier.
+    pub fn multi_caret_click(&mut self, mode: impl Into<rune::MultiCaretClick>) {
+        let mode = mode.into();
+        self.visual(move |e| e.multi_caret_click(mode));
+    }
+
     edit_act_methods! {
         [fn S] edit => on_edit (f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static);
         [fn S] edit_opt => on_edit_opt (f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static);
@@ -118,6 +125,8 @@ impl EditActs {
             / submit_handler => on_submit_handler (handler: TxHandler);
         [pair S] key => on_input_key (f: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static)
             / key_handler => on_input_key_handler (handler: KeyHandler);
+        [pair S] physical_input => on_physical_input (f: impl Fn(&mut S, &rune::PhysicalInput, &mut Tx) -> bool + 'static)
+            / physical_input_handler => on_physical_input_handler (handler: PhysicalInputHandler);
         [pair S] change => on_input_change (f: impl Fn(&mut S, &mut Tx) + 'static)
             / change_handler => on_input_change_handler (handler: TxHandler);
         [pair S] selection => on_input_selection (f: impl Fn(&mut S, &mut Tx) + 'static)
@@ -151,6 +160,25 @@ impl EditActs {
         [unit] animate_edit_layout => animate_edit_layout;
     }
 
+    /// Queues [`El::on_physical_input`] (alias for [`Self::physical_input`]; skipped when
+    /// disabled).
+    ///
+    /// Match `PhysicalInput::Key { pressed: true, .. }` for key presses and check
+    /// `tx.key_fallback().is_none()` before returning `true` so pending window and menu fallback
+    /// actions still fall through.
+    pub fn on_physical_input<S: 'static>(
+        &mut self,
+        f: impl Fn(&mut S, &rune::PhysicalInput, &mut Tx) -> bool + 'static,
+    ) {
+        self.physical_input(f);
+    }
+
+    /// Queues [`El::on_physical_input_handler`] (alias for [`Self::physical_input_handler`];
+    /// skipped when disabled).
+    pub fn on_physical_input_handler(&mut self, handler: PhysicalInputHandler) {
+        self.physical_input_handler(handler);
+    }
+
     /// Applies queued visual modifiers unconditionally, and interactive handlers only when
     /// `!disabled`.
     pub fn apply(self, mut e: El, disabled: bool) -> El {
@@ -173,8 +201,8 @@ pub fn join_description(description: Option<&str>, error: Option<&str>) -> Optio
         description.filter(|s| !s.is_empty()),
         error.filter(|s| !s.is_empty()),
     ) {
-        (Some(d), Some(e)) if d.ends_with(['.', '!', '?']) => Some(format!("{d} {e}")),
-        (Some(d), Some(e)) => Some(format!("{d}. {e}")),
+        (Some(d), Some(e)) if d.ends_with(['.', '!', '?']) => Some([d, " ", e].concat()),
+        (Some(d), Some(e)) => Some([d, ". ", e].concat()),
         (Some(d), None) => Some(d.to_owned()),
         (None, Some(e)) => Some(e.to_owned()),
         (None, None) => None,
@@ -283,6 +311,7 @@ pub struct TextField {
     error: Option<String>,
     invalid: Option<bool>,
     read_only: Option<bool>,
+    required: Option<bool>,
     disabled: bool,
     secure: bool,
     auto_complete: Option<AutoComplete>,
@@ -304,6 +333,7 @@ impl TextField {
             error: None,
             invalid: None,
             read_only: None,
+            required: None,
             disabled: false,
             secure: false,
             auto_complete: None,
@@ -318,6 +348,9 @@ impl TextField {
     }
 
     /// Creates a new headless multi-line field (`key("input")`) over `edit`.
+    ///
+    /// Multi-line layout does not imply newline insertion on `Return`; editors should call
+    /// [`.return_inserts_newline(true)`](Self::return_inserts_newline).
     pub fn area(edit: &TextEdit, style: TextStyle) -> Self {
         Self::wrap(text_input(edit, style).key("input"))
     }
@@ -351,6 +384,13 @@ impl TextField {
         self
     }
 
+    /// Configures modifier+click additive multi-caret placement and dragging
+    /// ([`El::multi_caret_click`]). Defaults to [`rune::MultiCaretClick::Off`].
+    pub fn multi_caret_click(mut self, mode: impl Into<rune::MultiCaretClick>) -> Self {
+        self.edits.multi_caret_click(mode);
+        self
+    }
+
     text_field_setters! {
         /// Overrides the inner editor's element key.
         [some_into] key(key: impl Into<String>) => key;
@@ -378,6 +418,10 @@ impl TextField {
         /// Marks the editor read-only (`aria-readonly`): keeps focus, navigation, selection, and Copy
         /// while refusing edits.
         [some] read_only(read_only: bool) => read_only;
+        /// Marks the editor as required before submitting (`aria-required`, [`El::required`]).
+        [some] required(required: bool) => required;
+        /// Sets or clears the optional `aria-required` state.
+        [set] required_opt(required: Option<bool>) => required;
         /// Disables the editor and drops all interactive handlers registered via [`EditActs`].
         [set] disabled(disabled: bool) => disabled;
         /// Enables password / masked-input protection ([`El::secure`]).
@@ -402,6 +446,14 @@ impl TextField {
         [edit S] on_submit(f: impl Fn(&mut S, &mut Tx) + 'static) => submit;
         /// Intercepts key events on the inner editor (skipped when disabled).
         [edit S] on_key(f: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static) => key;
+        /// Receives raw physical keyboard events on the focused inner editor before logical
+        /// editing, app shortcuts, and focus navigation ([`El::on_physical_input`], skipped when
+        /// disabled).
+        ///
+        /// Match `PhysicalInput::Key { pressed: true, .. }` for key presses and check
+        /// `tx.key_fallback().is_none()` before returning `true` so pending platform window and
+        /// menu fallback actions still fall through.
+        [edit S] on_physical_input(f: impl Fn(&mut S, &rune::PhysicalInput, &mut Tx) -> bool + 'static) => physical_input;
         /// Called when the editor loses focus, including window deactivation (skipped when disabled).
         [edit S] on_blur(f: impl Fn(&mut S, &mut Tx) + 'static) => blur;
         /// Called on in-window focus gain/loss (skipped when disabled).
@@ -417,6 +469,13 @@ impl TextField {
         [handler] on_submit_handler(handler: TxHandler) => submit_handler;
         /// Installs a pre-erased input [`KeyHandler`] (skipped when disabled).
         [handler] on_key_handler(handler: KeyHandler) => key_handler;
+        /// Installs a pre-erased [`PhysicalInputHandler`] on the inner editor
+        /// ([`El::on_physical_input_handler`], skipped when disabled).
+        ///
+        /// Match `PhysicalInput::Key { pressed: true, .. }` for key presses and check
+        /// `tx.key_fallback().is_none()` before returning `true` so pending platform window and
+        /// menu fallback actions still fall through.
+        [handler] on_physical_input_handler(handler: PhysicalInputHandler) => physical_input_handler;
         /// Installs a pre-erased focus-lost [`TxHandler`] (skipped when disabled).
         [handler] on_blur_handler(handler: TxHandler) => blur_handler;
         /// Installs a pre-erased focus-change [`BoolHandler`] (skipped when disabled).
@@ -467,6 +526,9 @@ impl TextField {
         }
         if let Some(read_only) = self.read_only {
             field = field.read_only(read_only);
+        }
+        if let Some(required) = self.required {
+            field = field.required(required);
         }
         if self.secure {
             field = field.secure();

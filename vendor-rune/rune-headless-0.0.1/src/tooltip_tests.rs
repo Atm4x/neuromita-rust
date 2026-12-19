@@ -9,7 +9,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
@@ -366,4 +366,123 @@ fn headless_hover_card_builder_roles_hover_and_escape() {
 fn tooltip_and_hover_card_key_helpers_match_canonical_format() {
     assert_eq!(tooltip_key("save"), "save-tooltip");
     assert_eq!(hover_card_key("user"), "user-card");
+}
+
+#[test]
+fn headless_popover_and_hover_card_boundary_confines_placement_and_defaults_to_unbounded() {
+    struct App {
+        boundary: Option<&'static str>,
+        clear_after: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let mut pop = crate::Popover::new("hp")
+            .trigger(rune::el().size(80.0, 30.0))
+            .open(true)
+            .content(col().size(220.0, 40.0));
+        let mut card = HoverCard::new("hhc")
+            .trigger(rune::el().size(80.0, 30.0))
+            .open(true)
+            .content(col().size(220.0, 40.0));
+        // Set boundary before placement/gap to verify order independence.
+        if let Some(b) = s.boundary {
+            pop = pop.boundary(b);
+            card = card.boundary(b);
+        }
+        if s.clear_after {
+            pop = pop.boundary("");
+            card = card.boundary("");
+        }
+        let pop_trigger = pop.placement(Placement::RightStart).gap(8.0).build(&mut layer);
+        let card_trigger = card.placement(Placement::RightStart).gap(8.0).build(&mut layer);
+        let pane = rune::el()
+            .key("pane")
+            .absolute(100.0, 0.0)
+            .size(400.0, 600.0)
+            .child(rune::el().absolute(300.0, 80.0).w(80.0).child(pop_trigger))
+            .child(rune::el().absolute(300.0, 200.0).w(80.0).child(card_trigger));
+        let drawer = rune::el().key("drawer").absolute(500.0, 0.0).size(300.0, 600.0);
+        crate::root(rune::el().size(800.0, 600.0).child(pane).child(drawer), layer)
+    }
+
+    let mut rt = Runtime::new(
+        App { boundary: None, clear_after: false },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    let pop_unbounded = find_el(&rt, "hp-content").target;
+    let card_unbounded = find_el(&rt, "hhc-card").target;
+    assert!(pop_unbounded[0] >= 480.0, "unbounded headless Popover: {pop_unbounded:?}");
+    assert!(card_unbounded[0] >= 480.0, "unbounded headless HoverCard: {card_unbounded:?}");
+
+    rt.update(|s, _| s.boundary = Some("pane"));
+    settle(&mut rt);
+    let pop_bounded = find_el(&rt, "hp-content").target;
+    let card_bounded = find_el(&rt, "hhc-card").target;
+    assert!(
+        pop_bounded[0] >= 108.0 - 0.5 && pop_bounded[0] + pop_bounded[2] <= 400.0,
+        "bounded headless Popover should flip left inside pane, got {pop_bounded:?}"
+    );
+    assert!(
+        card_bounded[0] >= 108.0 - 0.5 && card_bounded[0] + card_bounded[2] <= 400.0,
+        "bounded headless HoverCard should flip left inside pane, got {card_bounded:?}"
+    );
+
+    rt.update(|s, _| s.clear_after = true);
+    settle(&mut rt);
+    assert_eq!(find_el(&rt, "hp-content").target, pop_unbounded);
+    assert_eq!(find_el(&rt, "hhc-card").target, card_unbounded);
+}
+
+#[test]
+fn tooltip_and_hover_card_anchor_rect_anchor_key_and_build_overlay() {
+    #[derive(Clone, Copy)]
+    struct S {
+        open: bool,
+        use_key: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut layer = Vec::new();
+        let mut tip = Tooltip::new("ht")
+            .open(s.open)
+            .placement(Placement::BottomStart)
+            .gap(4.0)
+            .content(col().size(80.0, 24.0));
+        let mut card = HoverCard::new("hh")
+            .open(s.open)
+            .placement(Placement::RightStart)
+            .gap(6.0)
+            .content(col().size(90.0, 30.0));
+        if s.use_key {
+            tip = tip.anchor_rect([120.0, 80.0, 20.0, 10.0]).anchor_key("ext");
+            card = card.anchor_rect([120.0, 80.0, 20.0, 10.0]).anchor_key("ext");
+        } else {
+            tip = tip.anchor_key("ext").anchor_rect([120.0, 80.0, 20.0, 10.0]);
+            card = card.anchor_key("ext").anchor_rect([120.0, 80.0, 20.0, 10.0]);
+        }
+        tip.build_overlay(&mut layer);
+        card.build_overlay(&mut layer);
+        crate::root(
+            rune::el().size(400.0, 300.0).child(rune::el().key("ext").absolute(30.0, 40.0).size(50.0, 20.0)),
+            layer,
+        )
+    }
+
+    let mut rt = Runtime::new(S { open: false, use_key: false }, view, (400.0, 300.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("ht-tooltip")));
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("hh-card")));
+
+    rt.update(|s, _| s.open = true);
+    settle(&mut rt);
+    assert_eq!(find_el(&rt, "ht-tooltip").target, [120.0, 94.0, 80.0, 24.0]);
+    assert_eq!(find_el(&rt, "hh-card").target, [146.0, 80.0, 90.0, 30.0]);
+
+    rt.update(|s, _| s.use_key = true);
+    settle(&mut rt);
+    assert_eq!(find_el(&rt, "ht-tooltip").target, [30.0, 64.0, 80.0, 24.0]);
+    assert_eq!(find_el(&rt, "hh-card").target, [86.0, 40.0, 90.0, 30.0]);
 }

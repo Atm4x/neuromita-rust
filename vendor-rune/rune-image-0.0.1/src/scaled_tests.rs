@@ -1,4 +1,3 @@
-use std::io::Cursor;
 use std::sync::Arc;
 
 use crate::{ImageCache, ImageLimits, header, mips, scaled};
@@ -7,24 +6,19 @@ use crate::{ImageCache, ImageLimits, header, mips, scaled};
 /// images encode in milliseconds inside unit tests.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_banded_rgb_png(w: u32, h: u32, top: [u8; 3], bottom: [u8; 3]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    enc.set_filter(png::Filter::NoFilter);
-    let mut writer = enc.write_header().expect("png header");
-    let mut stream = writer.stream_writer().expect("png stream");
     let top_row: Vec<u8> = top.repeat(w as usize);
     let bot_row: Vec<u8> = bottom.repeat(w as usize);
     let half = h / 2;
-    use std::io::Write;
+    let mut raw = Vec::with_capacity(w as usize * h as usize * 3);
     for y in 0..h {
-        stream.write_all(if y < half { &top_row } else { &bot_row }).expect("png row");
+        raw.extend_from_slice(if y < half { &top_row } else { &bot_row });
     }
-    stream.finish().expect("png finish");
-    drop(writer);
-    out
+    let opts = rune_codecs::png::EncodeOptions {
+        compression: 1,
+        filter: rune_codecs::png::FilterStrategy::None,
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+    rune_codecs::png::encode_rgb8_with_options(w, h, &raw, &opts).expect("png encode")
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -34,10 +28,7 @@ fn encode_solid_rgb_jpeg(w: u32, h: u32, color: [u8; 3]) -> Vec<u8> {
     for _ in 0..h {
         raw.extend_from_slice(&row);
     }
-    let mut out = Vec::new();
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
-    enc.encode(&raw, w, h, image::ExtendedColorType::Rgb8).expect("jpeg encode");
-    out
+    crate::test_fixtures::encode_jpeg_rgb(w, h, &raw, 85, None)
 }
 
 /// Inserts a minimal EXIF APP1 segment with a single Orientation tag (`orient` in 1..=8) right
@@ -181,50 +172,78 @@ fn scaled_png_over_8192_rejects_by_default_and_streams_when_opted_in() {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn scaled_png_over_256_mib_rgba_streams_inside_default_alloc_cap() {
-    // 9000 x 8000 = 72 MP (> 67M MAX_PIXELS, 288 MiB as RGBA8 > 256 MiB MAX_ALLOC).
-    let png_bytes = encode_banded_rgb_png(9000, 8000, [10, 200, 30], [10, 200, 30]);
+    // Verify ImageLimits::default() enforces the 256 MiB MAX_ALLOC cap on 72 MP (9000 x 8000) RGBA
+    // while allowing opted-in source dimensions for row-streamed decode.
+    let defaults = ImageLimits::default();
+    assert_eq!(defaults.max_alloc(), crate::MAX_ALLOC);
+    assert_eq!(defaults.max_source_alloc(), crate::MAX_ALLOC);
+    assert!(!defaults.fits(9000, 8000, 4));
+    let default_raised = defaults.with_max_source_side(16_384).with_max_source_pixels(80_000_000);
+    assert!(default_raised.source_fits_dimensions(9000, 8000));
+    assert!(!default_raised.source_fits_alloc(9000, 8000, 4));
+
+    // 1024 x 1024 = 1 MP (4 MiB as RGBA8, 3 MiB as RGB8 — both exceed the 2 MiB alloc cap).
+    let png_bytes = encode_banded_rgb_png(1024, 1024, [10, 200, 30], [10, 200, 30]);
     let cache = ImageCache::new(Arc::new(|| {}));
+    let base = ImageLimits::new()
+        .with_max_side(512)
+        .with_max_pixels(512 * 512)
+        .with_max_alloc(2 << 20);
 
-    // Raising only max_source_side still enforces the default 8192^2 source pixel budget.
-    let side_only = ImageLimits::new().with_max_source_side(16_384);
-    assert!(cache.load_scaled_with_limits(png_bytes.clone(), 450.0, 1.0, side_only).wait().is_err());
+    // Raising only max_source_side still enforces the base source pixel budget.
+    let side_only = base.with_max_source_side(2_048);
+    assert!(cache.load_scaled_with_limits(png_bytes.clone(), 256.0, 1.0, side_only).wait().is_err());
 
-    // Raising source side + source pixels streams without raising max_source_alloc (>256 MiB)!
-    let raised = ImageLimits::new()
-        .with_max_source_side(16_384)
-        .with_max_source_pixels(80_000_000);
-    assert_eq!(raised.max_source_alloc(), crate::MAX_ALLOC);
-    let img = cache.load_scaled_with_limits(png_bytes, 450.0, 1.0, raised);
-    assert_eq!(img.wait(), Ok([450, 400]));
+    // Raising source side + source pixels streams rows inside the 2 MiB max_source_alloc cap.
+    let raised = base
+        .with_max_source_side(2_048)
+        .with_max_source_pixels(2_000_000)
+        .with_max_source_alloc(2 << 20);
+    assert_eq!(raised.max_source_alloc(), 2 << 20);
+    let img = cache.load_scaled_with_limits(png_bytes, 256.0, 1.0, raised);
+    assert_eq!(img.wait(), Ok([256, 256]));
     let px = &img.decoded().unwrap().unwrap().mips[0].pixels[0..4];
     assert_eq!(px, &[10, 200, 30, 255]);
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
-fn scaled_jpeg_over_8192_and_over_256_mib_uses_dct_scaling_and_exif() {
-    // 9600 x 7200 = 69.12 MP (> 67M MAX_PIXELS, 276 MiB as RGBA8 > 256 MiB MAX_ALLOC).
-    let jpeg = encode_solid_rgb_jpeg(9600, 7200, [40, 160, 220]);
+fn scaled_jpeg_over_source_limits_decodes_rgb8_downscale_and_exif() {
     let cache = ImageCache::new(Arc::new(|| {}));
-
-    // Default refuses >8192 px JPEG.
-    assert!(cache.load_scaled(jpeg.clone(), 400.0, 1.0).wait().is_err());
-
-    // Opt-in source side + pixels decodes at 1/8 DCT scale (1200 x 900) inside default MAX_ALLOC.
-    let raised = ImageLimits::new()
+    // Verify ImageLimits::default() enforces MAX_ALLOC (256 MiB) on 69.12 MP RGBA (276 MiB > 256 MiB)
+    // while allowing full 3-byte RGB8 decode + downscale (207 MiB <= 256 MiB), and refuses >8192 px end-to-end.
+    let default_raised = ImageLimits::default()
         .with_max_source_side(16_384)
         .with_max_source_pixels(80_000_000);
+    assert!(!default_raised.source_fits_alloc(9600, 7200, 4));
+    assert!(default_raised.source_fits_alloc(9600, 7200, 3));
+    let over_8192 = encode_solid_rgb_jpeg(9000, 16, [40, 160, 220]);
+    assert!(cache.load_scaled(over_8192, 400.0, 1.0).wait().is_err());
+
+    // 1600 x 1200 = 1.92 MP (7.68 MiB as RGBA8 > 6 MiB cap, 5.76 MiB as RGB8 <= 6 MiB cap),
+    // exercising full RGB8 decode + 4x downscale (1600 x 1200 -> 400 x 300) under max_source_alloc / max_source_side.
+    let jpeg = encode_solid_rgb_jpeg(1600, 1200, [40, 160, 220]);
+    let base = ImageLimits::new()
+        .with_max_side(512)
+        .with_max_pixels(512 * 512)
+        .with_max_alloc(6 << 20);
+    assert!(cache.load_scaled_with_limits(jpeg.clone(), 400.0, 1.0, base).wait().is_err());
+
+    let raised = base
+        .with_max_source_side(2_048)
+        .with_max_source_pixels(2_000_000)
+        .with_max_source_alloc(6 << 20);
     let img = cache.load_scaled_with_limits(jpeg, 400.0, 1.0, raised);
     assert_eq!(img.wait(), Ok([400, 300]));
     let px = &img.decoded().unwrap().unwrap().mips[0].pixels[0..4];
     assert!((i16::from(px[0]) - 40).abs() <= 4 && (i16::from(px[1]) - 160).abs() <= 4 && (i16::from(px[2]) - 220).abs() <= 4);
     assert_eq!(px[3], 255);
 
-    // EXIF Rotate90 swaps dimensions on DCT-scaled JPEG (9000 x 128 -> upright 128 x 9000 -> 6 x 450).
-    let wide = encode_solid_rgb_jpeg(9000, 128, [200, 100, 50]);
+    // EXIF Rotate90 swaps dimensions on scaled JPEG (1024 x 128 -> upright 128 x 1024 -> 32 x 256).
+    let wide = encode_solid_rgb_jpeg(1024, 128, [200, 100, 50]);
     let rotated = inject_jpeg_exif_orientation(&wide, 6);
-    let img_rot = cache.load_scaled_with_limits(rotated, 450.0, 1.0, ImageLimits::new().with_max_source_side(16_384));
-    assert_eq!(img_rot.wait(), Ok([6, 450]));
+    let img_rot = cache.load_scaled_with_limits(rotated, 256.0, 1.0, base.with_max_source_side(2_048));
+    assert_eq!(img_rot.wait(), Ok([32, 256]));
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -239,24 +258,24 @@ fn scaled_png_handles_exif_grayscale_alpha_and_interlaced_source_alloc_fallback(
     assert_eq!(img.wait(), Ok([16, 32]));
 
     // 2. GrayscaleAlpha PNG row-streaming preserves alpha.
-    let mut ga_png = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut ga_png, 32, 32);
-        enc.set_color(png::ColorType::GrayscaleAlpha);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut w = enc.write_header().unwrap();
-        w.write_image_data(&[180u8, 128].repeat(32 * 32)).unwrap();
-    }
+    let ga_png = rune_codecs::png::encode_raw(
+        32,
+        32,
+        rune_codecs::png::ColorType::GrayscaleAlpha,
+        rune_codecs::png::BitDepth::Eight,
+        &[180u8, 128].repeat(32 * 32),
+        None,
+        None,
+        &rune_codecs::png::EncodeOptions::default(),
+    )
+    .unwrap();
     let ga = cache.load_scaled(ga_png, 8.0, 1.0);
     assert_eq!(ga.wait(), Ok([8, 8]));
     let px = &ga.decoded().unwrap().unwrap().mips[0].pixels[0..4];
     assert_eq!(px[3], 128);
 
     // 3. Non-streaming format (BMP) respects with_max_source_alloc fallback!
-    let mut bmp = Vec::new();
-    image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 20, 30, 255]))
-        .write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp)
-        .unwrap();
+    let bmp = crate::test_fixtures::encode_bmp_rgba(64, 64, &[10u8, 20, 30, 255].repeat(64 * 64));
     // 64x64 RGBA = 16384 bytes; output 8x8 RGBA = 256 bytes.
     let too_tight = ImageLimits::new().with_max_alloc(4096);
     assert!(cache.load_scaled_with_limits(bmp.clone(), 8.0, 1.0, too_tight).wait().is_err());
@@ -277,10 +296,7 @@ fn file_scaled_and_file_scaled_with_limits_scale_rasters_isolate_cache_and_prese
     std::fs::create_dir_all(&dir).unwrap();
 
     let small_path = dir.join("small.png");
-    let mut small_png = Vec::new();
-    image::RgbaImage::from_pixel(128, 64, image::Rgba([50, 100, 150, 255]))
-        .write_to(&mut Cursor::new(&mut small_png), image::ImageFormat::Png)
-        .unwrap();
+    let small_png = crate::test_fixtures::encode_png_solid(128, 64, [50, 100, 150, 255]);
     std::fs::write(&small_path, &small_png).unwrap();
 
     let wide_path = dir.join("wide.png");
@@ -352,4 +368,67 @@ fn web_scaled_preflight_and_resize_target_respect_source_and_output_limits() {
     let tight_out = raised.with_max_side(512);
     assert!(scaled::web_resize_target(&jpeg, 1600, tight_out).is_err());
     assert_eq!(scaled::web_resize_target(&jpeg, 512, tight_out), Ok(Some((512, 341))));
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn load_resized_jpeg_respects_exif_orientation_and_preserves_upright_intrinsic_size() {
+    use crate::SurfaceFit;
+
+    // 400x200 sensor JPEG with EXIF Rotate90 -> upright dimensions are 200x400.
+    let base_jpg = encode_solid_rgb_jpeg(400, 200, [40, 120, 200]);
+    let rotated_jpg = inject_jpeg_exif_orientation(&base_jpg, 6);
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Fit into 100x100 pt @ 1x -> upright 50x100, intrinsic stays upright 200x400.
+    let fit = cache.load_resized(rotated_jpg.clone(), [100.0, 100.0], 1.0, SurfaceFit::Fit);
+    assert_eq!(fit.wait(), Ok([50, 100]));
+    assert_eq!(fit.intrinsic_size(), Some([200.0, 400.0]));
+
+    // Fill a 100x80 pt @ 1x card -> upright 100x200 (covers width=100 at 1:1), intrinsic 200x400.
+    let fill = cache.load_resized(rotated_jpg, [100.0, 80.0], 1.0, SurfaceFit::Fill);
+    assert_eq!(fill.wait(), Ok([100, 200]));
+    assert_eq!(fill.intrinsic_size(), Some([200.0, 400.0]));
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "icc"))]
+#[test]
+fn linear_rgb_icc_converts_before_downsampling_on_png_and_jpeg() {
+    let linear_icc = crate::test_fixtures::icc_linear_srgb();
+
+    // 8x8 black/white 2x2 checkerboard (0 or 255 in linear RGB => also 0 or 255 in sRGB).
+    // Averaged in linear light: 0.5 -> sRGB ~188 (deferring Linear->sRGB ICC after sRGB
+    // resampling would wrongly re-apply the sRGB curve to 188 and yield ~223).
+    let mut rgb = Vec::with_capacity(8 * 8 * 3);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let v = if ((x / 2) + (y / 2)) % 2 == 0 { 0u8 } else { 255u8 };
+            rgb.extend_from_slice(&[v, v, v]);
+        }
+    }
+
+    // PNG with Linear RGB iCCP chunk downscaled 4x -> 2x2.
+    let png_bytes = crate::test_fixtures::encode_png_rgb(8, 8, &rgb, Some(&linear_icc));
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let png_scaled = cache.load_scaled(png_bytes, 2.0, 1.0);
+    assert_eq!(png_scaled.wait(), Ok([2, 2]));
+    let png_px = png_scaled.to_rgba().unwrap().2;
+    for p in png_px.as_chunks::<4>().0 {
+        assert!(
+            p[0].abs_diff(188) <= 3 && p[1].abs_diff(188) <= 3 && p[2].abs_diff(188) <= 3,
+            "Linear-RGB PNG downscale must average to sRGB ~188 (not ~223): {p:?}",
+        );
+    }
+
+    // JPEG with Linear RGB APP2 ICC downscaled 4x -> 2x2.
+    let jpg_bytes = crate::test_fixtures::encode_jpeg_rgb(8, 8, &rgb, 100, Some(&linear_icc));
+    let jpg_scaled = cache.load_scaled(jpg_bytes, 2.0, 1.0);
+    assert_eq!(jpg_scaled.wait(), Ok([2, 2]));
+    let jpg_px = jpg_scaled.to_rgba().unwrap().2;
+    for p in jpg_px.as_chunks::<4>().0 {
+        assert!(
+            p[0].abs_diff(188) <= 5 && p[1].abs_diff(188) <= 5 && p[2].abs_diff(188) <= 5,
+            "Linear-RGB JPEG downscale must average to sRGB ~188 (not ~223): {p:?}",
+        );
+    }
 }

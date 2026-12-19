@@ -14,6 +14,8 @@ mod backdrop_blur_suite {
     use crate::render::*;
     use rune_render::backdrop_blur::*;
     use rune_render::pass;
+    #[path = "backdrop_blur_filter_tests.rs"]
+    mod filter_tests;
     #[path = "backdrop_blur_tests.rs"]
     mod tests;
 }
@@ -68,6 +70,8 @@ mod damaged_suite {
         use rune_render::damaged::*;
         #[path = "blur_cache_tests.rs"]
         mod blur_cache_tests;
+        #[path = "layer_hazards_tests.rs"]
+        mod layer_hazards_tests;
         #[path = "pixels_tests.rs"]
         mod pixels_tests;
         #[path = "hazards_tests.rs"]
@@ -92,13 +96,28 @@ mod damaged_suite {
         #[path = "retained_tests.rs"]
         mod tests;
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[path = "damaged"]
+    mod scroll_blit_mod {
+        use crate::render::*;
+        use rune_render::damaged::*;
+        #[path = "scroll_blit_tests.rs"]
+        mod tests;
+    }
 }
 
 #[path = "draw"]
 mod draw_suite {
     use crate::render::*;
     use rune_render::draw::*;
+    mod compact_glyph_lcd_tests;
+    mod compact_glyph_tests;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod frame_tests;
     mod glyph_pack_tests;
+    mod hoist_tests;
+    mod outline_rgb_tests;
 
     #[path = "."]
     mod ground_mod {
@@ -113,6 +132,8 @@ mod draw_suite {
 mod dxbc_suite {
     use crate::render::*;
     use rune_render::dxbc::*;
+    #[path = "dxbc_layers_tests.rs"]
+    mod layers_tests;
     #[path = "dxbc_tests.rs"]
     mod tests;
 }
@@ -138,7 +159,9 @@ mod element_shader_suite {
     use crate::render::*;
     use rune_render::element_shader::abi::{UniformBlock, build_base, build_pipeline};
     use rune_render::element_shader::*;
+    mod prewarm_pending_tests;
     mod tests;
+    mod textures_tests;
     #[cfg(not(target_arch = "wasm32"))]
     mod worker_tests;
 }
@@ -166,6 +189,10 @@ mod layers_suite {
     mod continuous_corner_tests;
     #[path = "layer_filter_tests.rs"]
     mod filter_tests;
+    #[path = "layers/blur_pool_tests.rs"]
+    mod blur_pool_tests;
+    #[path = "layers/drop_shadow_tests.rs"]
+    mod drop_shadow_tests;
     #[path = "layers/mask_tests.rs"]
     mod mask_tests;
     #[path = "layers/motion_blur_tests.rs"]
@@ -174,6 +201,9 @@ mod layers_suite {
     mod plan_frame_tests;
     #[path = "layer_rebind_tests.rs"]
     mod rebind_tests;
+    #[cfg(not(target_arch = "wasm32"))]
+    #[path = "layers/rest_evict_tests.rs"]
+    mod rest_evict_tests;
     #[path = "../runtime/rounded_clip_tests.rs"]
     mod rounded_clip_tests;
     #[path = "layers/scroll_fade_blur_tests.rs"]
@@ -250,6 +280,16 @@ mod pass_suite {
         #[path = "blit_tests.rs"]
         mod tests;
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[path = "."]
+    mod split_mod {
+        use crate::render::*;
+        use rune_render::pass::blit::{BackdropCopyMode, BackdropCopyPath};
+        use rune_render::pass::*;
+        #[path = "split_tests.rs"]
+        mod tests;
+    }
 }
 
 #[path = "pipelines"]
@@ -297,6 +337,8 @@ mod residency_suite {
     use rune_render::residency::*;
     #[path = "residency/gpu_resources_tests.rs"]
     mod gpu_resources_tests;
+    #[path = "residency/layer_pools_tests.rs"]
+    mod layer_pools_tests;
 }
 
 #[path = "."]
@@ -322,12 +364,16 @@ mod upload_suite {
     use rune_render::BatchBind;
     use rune_render::upload::*;
     use rune_staging::Staging;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod atlas_growth_tests;
     mod atlas_tests;
     mod block_hash_tests;
     mod image_fast_tests;
     mod occlude_skip_tests;
     mod occlude_tests;
     mod pixels_tests;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod prefix_atlas_tests;
     mod prefix_tests;
     mod span_scan_tests;
     mod tests;

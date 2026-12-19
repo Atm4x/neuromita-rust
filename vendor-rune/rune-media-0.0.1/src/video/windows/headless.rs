@@ -5,8 +5,9 @@ use super::machine::{Event, Phase};
 use super::state::{LayerEvent, step_layer};
 use super::{Native, Screen, clip_time, still, vsync};
 use crate::lock::lock;
-use crate::native_surface::{ByteFrame, NativeSurface};
-use crate::video::{Kind, MediaSource, Meta, Shared, playback_enabled};
+use crate::native_surface::{NativeSurface, Orient};
+use crate::video::phases::sanitize_non_neg;
+use crate::video::{Kind, MediaSource, Meta, Shared, VirtualFrameRequest, VirtualPicture, playback_enabled};
 use rune_core::time::Instant;
 use std::sync::Arc;
 
@@ -132,12 +133,13 @@ pub(in crate::video) fn decode(
     native: &mut Native,
     source: &MediaSource,
     headers: &[(String, String)],
-    at: f64,
-) -> Result<(ByteFrame, f64), String> {
+    req: VirtualFrameRequest,
+) -> Result<(VirtualPicture, f64), String> {
     if native.still.is_none() {
         probe(native, source, headers, Kind::Video)?;
     }
-    native.still.as_mut().ok_or("no video track")?.frame(at)
+    let (frame, pts) = native.still.as_mut().ok_or("no video track")?.frame(req.at)?;
+    Ok((VirtualPicture::Bytes { frame, orient: Orient::UP }, pts))
 }
 
 pub(in crate::video) fn preload(shared: &Arc<Shared>) {
@@ -186,8 +188,11 @@ pub(in crate::video) fn live_time(shared: &Shared, _: bool) -> Option<f64> {
         return None;
     }
     let clock = native.clock.get()?;
-    let duration = native.facts.map(|f| f.meta.duration).filter(|d| *d > 0.0)?;
-    Some(clock.position(rune_core::time::now()).rem_euclid(duration))
+    let pos = sanitize_non_neg(clock.position(rune_core::time::now()));
+    Some(match native.facts.and_then(|f| f.meta.known_duration()) {
+        Some(duration) => pos.rem_euclid(duration).min(duration),
+        None => pos,
+    })
 }
 
 /// When the frame that draws the clip next should come; None while nothing is due.

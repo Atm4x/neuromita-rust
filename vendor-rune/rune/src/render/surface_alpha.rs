@@ -2,9 +2,11 @@
 
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) use rune_render::surface_alpha::WGSL;
-pub(crate) use rune_render::surface_alpha::{
-    AlphaSurface, premul_to_straight_rgba, straight_alpha,
-};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use rune_render::surface_alpha::AlphaSurface;
+pub(crate) use rune_render::surface_alpha::premul_to_straight_rgba;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) use rune_render::surface_alpha::straight_alpha;
 
 #[cfg(test)]
 mod tests {
@@ -23,20 +25,20 @@ mod tests {
         ] {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             {
-                let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let _pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                     label: None,
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &alpha.view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                        ops: rune_gpu::Operations {
+                            load: rune_gpu::LoadOp::Clear(rune_gpu::Color {
                                 r: color[0] as f64,
                                 g: color[1] as f64,
                                 b: color[2] as f64,
                                 a: color[3] as f64,
                             }),
-                            store: wgpu::StoreOp::Store,
+                            store: rune_gpu::StoreOp::Store,
                         },
                     })],
                     depth_stencil_attachment: None,

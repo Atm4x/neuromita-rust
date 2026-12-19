@@ -114,39 +114,20 @@ fn build_sources(lines: &[Line]) -> (Arc<Source>, Arc<Source>) {
     let (mut old_cap, mut new_cap) = (0usize, 0usize);
     for l in lines {
         let len = l.text.len() + usize::from(!l.no_newline);
-        match l.kind {
-            LineKind::Context => {
-                old_cap += len;
-                new_cap += len;
-            }
-            LineKind::Removed => old_cap += len,
-            LineKind::Added => new_cap += len,
-        }
+        old_cap += usize::from(l.kind != LineKind::Added) * len;
+        new_cap += usize::from(l.kind != LineKind::Removed) * len;
     }
     let mut old = String::with_capacity(old_cap);
     let mut new = String::with_capacity(new_cap);
     for l in lines {
-        match l.kind {
-            LineKind::Context => {
-                old.push_str(&l.text);
-                new.push_str(&l.text);
-                if !l.no_newline {
-                    old.push('\n');
-                    new.push('\n');
-                }
-            }
-            LineKind::Removed => {
-                old.push_str(&l.text);
-                if !l.no_newline {
-                    old.push('\n');
-                }
-            }
-            LineKind::Added => {
-                new.push_str(&l.text);
-                if !l.no_newline {
-                    new.push('\n');
-                }
-            }
+        let newline = if l.no_newline { "" } else { "\n" };
+        if l.kind != LineKind::Added {
+            old.push_str(&l.text);
+            old.push_str(newline);
+        }
+        if l.kind != LineKind::Removed {
+            new.push_str(&l.text);
+            new.push_str(newline);
         }
     }
     (
@@ -161,7 +142,8 @@ pub(super) fn hunks(old: &Source, new: &Source, options: DiffOptions) -> Vec<Hun
     let context = options.context_lines();
     let ignore_ws = options.ignores_edge_whitespace();
     // Intern lines; a last line without its break differs from the same text with one.
-    let mut ids: HashMap<(&str, bool), u32> = HashMap::new();
+    let mut ids: HashMap<(&str, bool), u32> =
+        HashMap::with_capacity(old.len().max(new.len()) as usize);
     let a = intern(old, &mut ids, ignore_ws);
     let b = intern(new, &mut ids, ignore_ws);
     let ops = myers::diff(&a, &b);
@@ -214,45 +196,27 @@ pub(super) fn hunks(old: &Source, new: &Source, options: DiffOptions) -> Vec<Hun
             let shift = first.0.start - start;
             let (os, ns) = (start, first.1.start - shift);
             let end_old = last.0.end.saturating_add(context).min(old.len());
-            let mut lines = Vec::new();
+            let added_lines: usize = g.iter().map(|c| (c.1.end - c.1.start) as usize).sum();
+            let mut lines = Vec::with_capacity(end_old.saturating_sub(os) as usize + added_lines);
+            let context_line = |i: u32, j: u32| {
+                Line::new(LineKind::Context, Some(i + 1), Some(j + 1), text_at(old, i))
+            };
+            let removed = |n: u32| Line::new(LineKind::Removed, Some(n + 1), None, text_at(old, n));
+            let added = |n: u32| Line::new(LineKind::Added, None, Some(n + 1), text_at(new, n));
             let (mut i, mut j) = (os, ns);
             for c in &g {
                 while i < c.0.start {
-                    lines.push(Line::new(
-                        LineKind::Context,
-                        Some(i + 1),
-                        Some(j + 1),
-                        text_at(old, i),
-                    ));
+                    lines.push(context_line(i, j));
                     i += 1;
                     j += 1;
                 }
-                for n in c.0.clone() {
-                    lines.push(Line::new(
-                        LineKind::Removed,
-                        Some(n + 1),
-                        None,
-                        text_at(old, n),
-                    ));
-                }
-                for n in c.1.clone() {
-                    lines.push(Line::new(
-                        LineKind::Added,
-                        None,
-                        Some(n + 1),
-                        text_at(new, n),
-                    ));
-                }
+                lines.extend(c.0.clone().map(removed));
+                lines.extend(c.1.clone().map(added));
                 i = c.0.end;
                 j = c.1.end;
             }
             while i < end_old {
-                lines.push(Line::new(
-                    LineKind::Context,
-                    Some(i + 1),
-                    Some(j + 1),
-                    text_at(old, i),
-                ));
+                lines.push(context_line(i, j));
                 i += 1;
                 j += 1;
             }

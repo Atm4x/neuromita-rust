@@ -163,7 +163,7 @@ fn parse_xft_scale(resources: &str) -> f32 {
 
 /// Logical size in points for an XWayland window of `size` pixels at `scale`, matching the
 /// coordinate space of `dispatch` pointer events and `regions` hit rects.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) fn logical_size(size: (u16, u16), scale: f32) -> (f32, f32) {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     (f32::from(size.0) / scale, f32::from(size.1) / scale)
@@ -171,8 +171,40 @@ pub(crate) fn logical_size(size: (u16, u16), scale: f32) -> (f32, f32) {
 
 /// Computes an XWayland overlay window's `(x, y, width, height)` in X11 pixels inside a RandR
 /// monitor with pixel bounds `[x0, y0, x1, y1]` at desktop `scale`, using optional display-local
-/// logical `pointer` coordinates for `OverlayPlacement::AtPointer`.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+/// logical `pointer` coordinates and `policy` for pointer-anchored placements.
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
+pub(crate) fn monitor_window_rect_with_pointer_policy(
+    bounds: [f64; 4],
+    at: crate::overlay::Placement,
+    options: &crate::OverlayOptions,
+    sizing: crate::ContentSizing,
+    scale: f32,
+    pointer: Option<(f32, f32)>,
+    policy: crate::PointerEdgePolicy,
+) -> (i16, i16, u16, u16) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let mon_w = (bounds[2] - bounds[0]).max(1.0) as f32;
+    let mon_h = (bounds[3] - bounds[1]).max(1.0) as f32;
+    let area = (mon_w / scale, mon_h / scale);
+    let r = crate::overlay::sizing::local_rect_for_pointer_with_policy(
+        at,
+        options.placement,
+        area,
+        sizing,
+        pointer,
+        policy,
+    );
+    let px = |v: f32| (v * scale).round();
+    let x = (bounds[0] as f32 + px(r[0])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+    let y = (bounds[1] as f32 + px(r[1])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+    let size = |v: f32| px(v).clamp(1.0, f32::from(u16::MAX)) as u16;
+    (x, y, size(r[2]), size(r[3]))
+}
+
+/// Computes an XWayland overlay window's `(x, y, width, height)` in X11 pixels inside a RandR
+/// monitor with pixel bounds `[x0, y0, x1, y1]` at desktop `scale`, using optional display-local
+/// logical `pointer` coordinates for `OverlayPlacement::AtPointer` with `PointerEdgePolicy::Clamp`.
+#[cfg(test)]
 pub(crate) fn monitor_window_rect_with_pointer(
     bounds: [f64; 4],
     at: crate::overlay::Placement,
@@ -181,16 +213,15 @@ pub(crate) fn monitor_window_rect_with_pointer(
     scale: f32,
     pointer: Option<(f32, f32)>,
 ) -> (i16, i16, u16, u16) {
-    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let mon_w = (bounds[2] - bounds[0]).max(1.0) as f32;
-    let mon_h = (bounds[3] - bounds[1]).max(1.0) as f32;
-    let area = (mon_w / scale, mon_h / scale);
-    let r = crate::overlay::sizing::local_rect_for_pointer(at, options.placement, area, sizing, pointer);
-    let px = |v: f32| (v * scale).round();
-    let x = (bounds[0] as f32 + px(r[0])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-    let y = (bounds[1] as f32 + px(r[1])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-    let size = |v: f32| px(v).clamp(1.0, f32::from(u16::MAX)) as u16;
-    (x, y, size(r[2]), size(r[3]))
+    monitor_window_rect_with_pointer_policy(
+        bounds,
+        at,
+        options,
+        sizing,
+        scale,
+        pointer,
+        crate::PointerEdgePolicy::Clamp,
+    )
 }
 
 /// Computes an XWayland overlay window's `(x, y, width, height)` in X11 pixels inside a RandR
@@ -206,7 +237,7 @@ pub(crate) fn monitor_window_rect(
     monitor_window_rect_with_pointer(bounds, at, options, sizing, scale, None)
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod native {
     use std::num::NonZeroU32;
     use std::os::fd::AsRawFd;
@@ -214,16 +245,15 @@ mod native {
 
     use winit::event_loop::ActiveEventLoop;
     use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
-    use x11rb::connection::Connection;
-    use x11rb::protocol::Event;
-    use x11rb::protocol::randr::ConnectionExt as _;
-    use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
-    use x11rb::protocol::xproto::{
-        AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _,
-        CreateWindowAux, EventMask, KeyButMask, PropMode, Rectangle, StackMode, VisualClass, WindowClass,
+    use rune_x11::{
+        self as x11, Event, XcbConn,
+        shape::{SK, SO},
+        xproto::{
+            AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
+            CreateWindowAux, EventMask, KeyButMask, PropMode, Rectangle, StackMode, VisualClass,
+            WindowClass,
+        },
     };
-    use x11rb::wrapper::ConnectionExt as _;
-    use x11rb::xcb_ffi::XCBConnection;
 
     use super::{DisplayHint, RandrMonitor, parse_xft_scale, select_monitor};
     use crate::overlay::Placement;
@@ -319,7 +349,7 @@ mod native {
         /// before `connection` closes its socket.
         watch: Option<Watch>,
         wake: Option<Waker>,
-        connection: XCBConnection,
+        connection: XcbConn,
         screen: usize,
         root: u32,
         window: u32,
@@ -336,17 +366,19 @@ mod native {
         /// input region needs. `input` is the overlay's resolved input; anything but `None` asks
         /// for pointer events once `show` maps the window, and `wake` turns the event loop when
         /// they arrive.
+        #[allow(clippy::too_many_arguments)]
         pub fn new(
             name: &str,
             at: Placement,
             options: &OverlayOptions,
+            pointer_edge: crate::PointerEdgePolicy,
             sizing: crate::ContentSizing,
             input: OverlayInput,
             wake: Option<Waker>,
             event_loop: Option<&ActiveEventLoop>,
         ) -> Option<Self> {
             std::env::var_os("DISPLAY").filter(|display| !display.is_empty())?;
-            let (connection, screen) = XCBConnection::connect(None).ok()?;
+            let (connection, screen) = XcbConn::connect(None).ok()?;
             let version = connection.shape_query_version().ok()?.reply().ok()?;
             if (version.major_version, version.minor_version) < (1, 1) { return None; }
             let root_screen = connection.setup().roots.get(screen)?;
@@ -360,7 +392,7 @@ mod native {
             let wake = (input != OverlayInput::None).then_some(wake).flatten();
             let state = SurfaceState::new(input, wake.is_some());
             let mut this = Self { watch: None, wake, connection, screen, root, window: 0, colormap, scale, state, regions: None, size: (1, 1) };
-            let (x, y, w, h) = this.rect(at, options, sizing, event_loop)?;
+            let (x, y, w, h) = this.rect(at, options, pointer_edge, sizing, event_loop)?;
             this.size = (w, h);
             let aux = CreateWindowAux::new().override_redirect(1).background_pixel(0).border_pixel(0).colormap(colormap)
                 .event_mask(EventMask::NO_EVENT);
@@ -371,7 +403,7 @@ mod native {
             let c = &this.connection;
             c.change_property32(PropMode::REPLACE, window, kind, AtomEnum::ATOM, &[notification]).ok()?;
             c.change_property8(PropMode::REPLACE, window, AtomEnum::WM_NAME, AtomEnum::STRING, name.as_bytes()).ok()?;
-            let id = crate::tooling::app_id().unwrap_or(name);
+            let id = crate::app::app_id().unwrap_or(name);
             let class = [id.as_bytes(), b"\0", id.as_bytes(), b"\0"].concat();
             c.change_property8(PropMode::REPLACE, window, AtomEnum::WM_CLASS, AtomEnum::STRING, &class).ok()?;
             // Start unmapped with an empty input shape: a prewarmed overlay takes no clicks before
@@ -419,7 +451,7 @@ mod native {
             self.regions = None;
             let c = &self.connection;
             match input {
-                OverlayInput::All => c.shape_mask(SO::SET, SK::INPUT, self.window, 0, 0, x11rb::NONE).ok()?.check().ok(),
+                OverlayInput::All => c.shape_mask(SO::SET, SK::INPUT, self.window, 0, 0, x11::NONE).ok()?.check().ok(),
                 _ => c.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.window, 0, 0, &[]).ok()?.check().ok(),
             }
         }
@@ -465,10 +497,11 @@ mod native {
             &mut self,
             at: Placement,
             options: &OverlayOptions,
+            pointer_edge: crate::PointerEdgePolicy,
             sizing: crate::ContentSizing,
             event_loop: Option<&ActiveEventLoop>,
         ) {
-            let Some((x, y, w, h)) = self.rect(at, options, sizing, event_loop) else { return };
+            let Some((x, y, w, h)) = self.rect(at, options, pointer_edge, sizing, event_loop) else { return };
             self.size = (w, h);
             let mut aux = ConfigureWindowAux::new().x(i32::from(x)).y(i32::from(y)).width(u32::from(w)).height(u32::from(h));
             if self.state.shown() { aux = aux.stack_mode(StackMode::ABOVE); }
@@ -506,6 +539,7 @@ mod native {
             &self,
             at: Placement,
             options: &OverlayOptions,
+            pointer_edge: crate::PointerEdgePolicy,
             sizing: crate::ContentSizing,
             event_loop: Option<&ActiveEventLoop>,
         ) -> Option<(i16, i16, u16, u16)> {
@@ -527,7 +561,7 @@ mod native {
                     .map(|m| {
                         m.outputs
                             .iter()
-                            .map(|&out| self.connection.randr_get_output_info(out, x11rb::CURRENT_TIME).ok())
+                            .map(|&out| self.connection.randr_get_output_info(out, x11::CURRENT_TIME).ok())
                             .collect()
                     })
                     .collect()
@@ -570,15 +604,21 @@ mod native {
                     }
                 }
             }
-            let need_x_pointer = options.display == DisplayTarget::UnderPointer
-                || matches!(options.placement, Some(crate::OverlayPlacement::AtPointer { .. }));
+            let is_pointer_placement = options
+                .placement
+                .is_some_and(|p| p.pointer_offset().is_some());
+            let project_outside = options
+                .placement
+                .is_some_and(crate::OverlayPlacement::is_follow_pointer);
+            let need_x_pointer =
+                options.display == DisplayTarget::UnderPointer || is_pointer_placement;
             let pointer = need_x_pointer.then(|| {
                 let p = self.connection.query_pointer(self.root).ok()?.reply().ok()?;
                 p.same_screen.then_some((f64::from(p.root_x), f64::from(p.root_y)))
             }).flatten();
             let idx = select_monitor(&randr_monitors, hint.as_ref(), pointer, self.scale)?;
             let bounds = randr_monitors[idx].bounds;
-            let local_pointer = if matches!(options.placement, Some(crate::OverlayPlacement::AtPointer { .. })) {
+            let local_pointer = if is_pointer_placement {
                 let tracked_wayland = event_loop.and_then(|el| {
                     if !crate::window::is_wayland(el) {
                         return None;
@@ -598,12 +638,13 @@ mod native {
                     let (px, py) = pointer?;
                     let inside = px >= bounds[0] && py >= bounds[1] && px < bounds[2] && py < bounds[3];
                     let scale = if self.scale.is_finite() && self.scale > 0.0 { f64::from(self.scale) } else { 1.0 };
-                    inside.then_some((((px - bounds[0]) / scale) as f32, ((py - bounds[1]) / scale) as f32))
+                    (project_outside || inside)
+                        .then_some((((px - bounds[0]) / scale) as f32, ((py - bounds[1]) / scale) as f32))
                 })
             } else {
                 None
             };
-            Some(super::monitor_window_rect_with_pointer(bounds, at, options, sizing, self.scale, local_pointer))
+            Some(super::monitor_window_rect_with_pointer_policy(bounds, at, options, sizing, self.scale, local_pointer, pointer_edge))
         }
     }
 
@@ -647,14 +688,14 @@ mod native {
     }
 
     /// `Xft.dpi` from the root window's resource database, as a scale; 1 when unset.
-    fn xft_scale(connection: &XCBConnection, root: u32) -> f32 {
+    fn xft_scale(connection: &XcbConn, root: u32) -> f32 {
         let Some(reply) = connection.get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 1 << 16)
             .ok().and_then(|cookie| cookie.reply().ok()) else { return 1.0 };
         parse_xft_scale(&String::from_utf8_lossy(&reply.value))
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) use native::XwaylandSurface;
 
 #[cfg(test)]

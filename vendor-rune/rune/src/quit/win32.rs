@@ -21,9 +21,9 @@
 use std::cell::RefCell;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, TRUE, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, TRUE, WPARAM};
+use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EndMenu, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
     PostQuitMessage, QS_ALLINPUT, RegisterClassW, TranslateMessage, WM_QUIT, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
@@ -87,6 +87,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
 
 /// Starts the quit and has the loop run the hooks, before the answer when the loop can run.
 fn answer(ending: bool, reason: QuitReason) {
+    // Never block OS shutdown or unwind across WndProc FFI; cancel any pending handoff off-FFI.
+    super::on_os_session_end_off_ffi();
     // The loop carries out the effects when the quit reaches it.
     let _ = super::send(Event::Start { ending, after: super::After::Exit, reason });
     let sent = DELIVER.with(|d| d.try_borrow().ok().and_then(|d| d.as_ref().map(|d| d(ending)))).unwrap_or(false);

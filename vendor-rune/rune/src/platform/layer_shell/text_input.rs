@@ -1,8 +1,8 @@
 //! Wayland `zwp_text_input_v3` protocol dispatch and wire request execution for layer-shell
 //! overlays. The protocol state machine lives in `layer_shell_machine::text_input`.
 
-use wayland_client::{Connection, Dispatch, QueueHandle};
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+use rune_wayland::{Connection, Dispatch, QueueHandle};
+use rune_wayland::wp::text_input::zv3::client::zwp_text_input_v3::{
     self, ContentHint, ContentPurpose, ZwpTextInputV3,
 };
 
@@ -46,6 +46,7 @@ fn apply_wire(ti: &ZwpTextInputV3, effect: &Effect) -> bool {
                 crate::ImePurpose::Normal => (ContentHint::None, ContentPurpose::Normal),
                 crate::ImePurpose::Password => (ContentHint::SensitiveData, ContentPurpose::Password),
                 crate::ImePurpose::Terminal => (ContentHint::None, ContentPurpose::Terminal),
+                _ => (ContentHint::None, ContentPurpose::Normal),
             };
             ti.set_content_type(hint, purpose);
         }
@@ -79,6 +80,9 @@ impl State {
     /// `Ime::Enabled`/`Disabled` transition to the runtime.
     pub(super) fn sync_text_input(&mut self, step: ImeStep) -> (bool, Option<crate::Ime>) {
         if self.text_input.is_none() {
+            if step.cancel {
+                self.reset_compose();
+            }
             return (false, None);
         }
         let mut sent = false;
@@ -115,6 +119,7 @@ impl State {
 
     /// Drops text-input protocol state when the connection died or proxies are tearing down.
     pub(super) fn reset_text_input_gone(&mut self) {
-        let _ = text_input::step(&mut self.text_input_state, Event::Gone);
+        let effects = text_input::step(&mut self.text_input_state, Event::Gone);
+        debug_assert!(effects.is_empty());
     }
 }

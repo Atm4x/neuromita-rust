@@ -12,16 +12,24 @@
 //! On Android and on Wayland compositors without data-control (such as GNOME), the host (`rune`)
 //! registers narrow JNI / `wl_data_device` callbacks so seat and bridge ownership remain host-side.
 use std::hash::{BuildHasher, RandomState};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+use std::sync::atomic::AtomicBool;
+#[cfg(any(test, not(target_arch = "wasm32")))]
+use std::sync::atomic::Ordering;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 #[cfg(any(test, not(target_arch = "wasm32")))]
-use std::sync::OnceLock;
+use std::sync::mpsc;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::time::Duration;
-use rune_core::{Waker, machine::Seq, time::Instant};
-use zeroize::Zeroizing;
+use rune_core::{machine::Seq, time::Instant};
+#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android"))]
+use rune_core::zeroize::Zeroizing;
+
+mod backend;
+mod process;
+mod request;
 
 #[cfg(any(target_os = "android", test))]
 #[doc(hidden)]
@@ -29,7 +37,7 @@ pub mod android;
 #[cfg(test)]
 mod android_tests;
 mod content;
-mod html;
+pub(crate) mod html;
 #[cfg(any(target_os = "ios", test))]
 mod ios;
 #[cfg(test)]
@@ -47,16 +55,19 @@ pub mod uri_list;
 pub mod watch;
 mod write;
 #[cfg(any(target_os = "windows", test))]
-mod windows;
+pub(crate) mod windows;
 #[cfg(test)]
 mod windows_tests;
-#[cfg(any(x11, test))]
+#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test))]
 mod x11;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod native;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod retire;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
@@ -89,228 +100,40 @@ pub use native::{
     clipboard_available_formats, clipboard_read_format, clipboard_read_primary,
     clipboard_read_primary_format, clipboard_write_formats, keep_alive, set_keep_alive,
 };
+#[cfg(target_os = "ios")]
+#[doc(hidden)]
+pub use native::{IosSyncPaste, try_read_ios_paste_sync};
 pub use secret::{SecretCopy, SecretState};
 pub use watch::{ClipboardSubscription, on_changed};
 pub use web_file::{MAX_WEB_FILES, WebFile};
 pub use write::ClipboardWrite;
 use offer::LostNotice;
 use secret::{Alarm, Hold, HoldEffect, HoldEvent, Slot, step_hold};
+use backend::Backend;
+pub use request::{CopyReply, Forms, Notify, Purpose, Reply, Request, Route};
+pub use process::revision;
+#[cfg(target_os = "windows")]
+pub use process::clear_secret_now;
+#[cfg(not(target_arch = "wasm32"))]
+pub use process::shutdown;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+pub use process::native_worker_started;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { rune_core::sync::lock_unpoisoned(m) }
 
+/// Extractor returning `(byte_range, pill_id)` pairs parsed from clipboard HTML.
+pub type HtmlPillExtractor = fn(&str) -> Vec<(std::ops::Range<usize>, String)>;
 
+static HTML_PILL_EXTRACTOR: OnceLock<HtmlPillExtractor> = OnceLock::new();
 
-#[doc(hidden)]
-#[derive(Clone)]
-pub enum Route {
-    #[cfg(not(target_arch = "wasm32"))]
-    System(mpsc::Sender<Request>),
-    Memory(MemoryClipboard),
-}
-impl Route {
-    fn send(&self, request: Request) {
-        match self {
-            #[cfg(not(target_arch = "wasm32"))]
-            Route::System(worker) => { worker.send(request).ok(); }
-            Route::Memory(m) => m.handle(request),
-        }
-    }
+/// Registers the HTML pill extractor used to recognize Rune's own copied pills on round-trip
+/// paste. Called lazily by `rune` when text editing is first used so apps without editable fields
+/// never root `rune_edit::TextEdit::from_html` through `rune-transfer`.
+#[inline]
+pub fn register_html_pill_extractor(extractor: HtmlPillExtractor) {
+    HTML_PILL_EXTRACTOR.set(extractor).ok();
 }
 
-/// Why the clipboard is read.
-#[derive(Clone, Debug, PartialEq)]
-#[doc(hidden)]
-pub enum Purpose {
-    /// Primary-selection or untagged paste, for this focused field or (`None`) the app, and the
-    /// forms that target takes.
-    Paste(Option<String>, Forms),
-    /// Ordered interactive paste (`Cmd/Ctrl+V`, `EditAction::Paste`, `Tx::request_paste`) with a
-    /// monotonic request id. Always answers (`Reply::Content` or `Reply::PasteEmpty`) so the
-    /// runtime can release buffered keystrokes immediately on an empty or failed clipboard read.
-    PasteQueued { id: u64, forms: Forms },
-    /// `Tx::read_clipboard`'s callback with this id. It always hears back, empty or not.
-    Read(u64),
-}
-
-/// The forms a paste target takes, so a read fetches no more than it needs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[doc(hidden)]
-pub enum Forms {
-    /// A plain field or a plain `on_paste`.
-    Text,
-    /// A rich [`TextEdit`](rune_edit::TextEdit) with no hook: text, HTML and RTF.
-    Rich,
-    /// A hook (`on_input_paste`, `on_paste_content`): every form, images too.
-    All,
-}
-#[doc(hidden)]
-pub enum Reply {
-    Content { purpose: Purpose, content: ClipboardContent },
-    PasteEmpty { id: u64 },
-    PrimaryText { id: u64, text: Option<String> },
-    CopyImage { id: u64, result: Result<(), CopyImageError> },
-    Formats { id: u64, formats: Vec<String> },
-    FormatData { id: u64, data: Option<Vec<u8>> },
-}
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct CopyReply { pub id: u64, pub sender: mpsc::Sender<Reply>, pub wake: Waker }
-impl CopyReply {
-    pub fn send(self, result: Result<(), CopyImageError>) {
-        if self.sender.send(Reply::CopyImage { id: self.id, result }).is_ok() { (self.wake)(); }
-    }
-}
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct Notify { pub changed: Arc<AtomicBool>, pub wake: Waker }
-impl Notify {
-    fn send(&self) { self.changed.store(true, Ordering::SeqCst); (self.wake)(); }
-}
-#[allow(clippy::large_enum_variant, reason = "one request at a time, made and consumed on the clipboard thread")]
-#[doc(hidden)]
-pub enum Request {
-    #[cfg(not(target_arch = "wasm32"))]
-    Shutdown,
-    #[cfg(not(target_arch = "wasm32"))]
-    Wake,
-    /// A focused Wayland write ran directly on winit's connection; drop any worker hold/lost notice.
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-    SupersedeWrite,
-    Write(ClipboardWrite, Option<Notify>),
-    #[cfg(not(target_arch = "wasm32"))]
-    WriteDirect { offer: ClipboardOffer, reply: mpsc::Sender<Result<(), CopyError>> },
-    /// Clear this secret, or whichever secret is held, if the clipboard still holds it.
-    Clear(Option<Arc<Slot>>),
-    #[cfg(not(target_arch = "wasm32"))]
-    Read { purpose: Purpose, reply: mpsc::Sender<Reply>, wake: Waker },
-    #[cfg(not(target_arch = "wasm32"))]
-    Formats { id: u64, reply: mpsc::Sender<Reply>, wake: Waker },
-    #[cfg(not(target_arch = "wasm32"))]
-    FormatsDirect { reply: mpsc::Sender<Vec<String>> },
-    #[cfg(not(target_arch = "wasm32"))]
-    ReadFormat { id: u64, mime: String, reply: mpsc::Sender<Reply>, wake: Waker },
-    #[cfg(not(target_arch = "wasm32"))]
-    ReadFormatDirect { mime: String, reply: mpsc::Sender<Option<Vec<u8>>> },
-    #[cfg(any(target_os = "linux", test))]
-    ReadPrimary { id: u64, reply: mpsc::Sender<Reply>, wake: Waker },
-    #[cfg(any(target_os = "linux", test))]
-    ReadPrimaryDirect { reply: mpsc::Sender<Option<String>> },
-    #[cfg(any(target_os = "linux", test))]
-    ReadPrimaryFormat { id: u64, mime: String, reply: mpsc::Sender<Reply>, wake: Waker },
-    #[cfg(any(target_os = "linux", test))]
-    ReadPrimaryFormatDirect { mime: String, reply: mpsc::Sender<Option<Vec<u8>>> },
-}
-impl Purpose {
-    pub fn forms(&self) -> Forms {
-        match self {
-            Purpose::Paste(_, forms) | Purpose::PasteQueued { forms, .. } => *forms,
-            Purpose::Read(_) => Forms::All,
-        }
-    }
-    /// Reads what this purpose needs from `cb` and what to send back: an untagged paste skips an
-    /// empty clipboard; a queued paste answers with `Reply::PasteEmpty`.
-    fn answer<B: Backend>(self, cb: &mut B) -> Option<Reply> {
-        let content = match self.forms() {
-            Forms::Text => cb.text().map(ClipboardContent::from),
-            forms => cb.content(forms == Forms::All),
-        };
-        self.reply(content)
-    }
-    pub fn reply(self, content: Option<ClipboardContent>) -> Option<Reply> {
-        let content = match self {
-            Purpose::Paste(..) => content?,
-            Purpose::PasteQueued { id, .. } => match content {
-                Some(content) => content,
-                None => return Some(Reply::PasteEmpty { id }),
-            },
-            Purpose::Read(_) => content.unwrap_or_default(),
-        };
-        Some(Reply::Content { purpose: self, content: content.untrusted() })
-    }
-}
-
-/// The OS clipboard's current change counter, when the platform exposes one without reading
-/// the clipboard's contents.
-///
-/// Returns `Some(n)` on macOS (`NSPasteboard.changeCount`), iOS
-/// (`UIPasteboard.generalPasteboard.changeCount`, metadata-only without triggering the iOS 16+
-/// paste banner), Windows (`GetClipboardSequenceNumber`), Android (from
-/// `OnPrimaryClipChangedListener` once a `RuneView` has initialized), and Linux/BSD while a
-/// clipboard watcher ([`on_changed`], `App::on_clipboard_change`,
-/// or `WindowSpec::on_clipboard_change`) is active
-/// (focused-only on Wayland compositors without `ext_data_control_v1` / `zwlr_data_control_v1`,
-/// such as GNOME). Returns `None` on Linux/BSD when no watcher is active, and on web.
-///
-/// Reading the counter never opens or reads the clipboard's contents and starts no background
-/// work. Compare two readings for inequality (`!=`) rather than ordering, as the Windows
-/// sequence number is a 32-bit counter that can wrap.
-///
-/// ```
-/// if let Some(rev) = rune_transfer::clipboard::revision() {
-///     // Compare against the last seen revision before requesting a read.
-///     let _ = rev;
-/// }
-/// ```
-pub fn revision() -> Option<u64> {
-    #[cfg(not(target_arch = "wasm32"))]
-    { native::revision() }
-    #[cfg(target_arch = "wasm32")]
-    { None }
-}
-
-/// Wipes the secret Rune copied last, if the clipboard still holds it, from outside any handler
-/// (the session locking, `platform::win32::session_lock`). Nothing was copied yet: nothing to do.
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub fn clear_secret_now() {
-    native::clear_secret_now();
-}
-
-/// Called by the shared event-loop exit path, including overlay-only applications.
-#[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)]
-pub fn shutdown() {
-    native::shutdown();
-}
-
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-#[doc(hidden)]
-pub fn native_worker_started() -> bool {
-    native::worker_started()
-}
-
-trait Backend {
-    fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String>;
-    fn write_offer(&mut self, offer: &ClipboardOffer, _secret: bool) -> Result<(), String> {
-        self.write(&ClipboardWrite::new(offer.to_content()))
-    }
-    fn text(&mut self) -> Option<Zeroizing<String>>;
-    /// Every form a paste can use, unsanitised, and the image and files only when asked (`all`):
-    /// decoding an image can take a while.
-    fn content(&mut self, _all: bool) -> Option<ClipboardContent> { self.text().map(ClipboardContent::from) }
-    fn available_formats(&mut self) -> Vec<String> {
-        self.content(true).map(|c| ClipboardOffer::from_content(&c).format_names()).unwrap_or_default()
-    }
-    fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
-        self.content(true).and_then(|c| ClipboardOffer::from_content(&c).resolve(mime))
-    }
-    fn primary_text(&mut self) -> Option<String> { None }
-    fn read_primary_format(&mut self, _mime: &str) -> Option<Vec<u8>> { None }
-    fn revision(&self) -> Option<u64>;
-    fn clear(&mut self) -> Result<(), String>;
-    /// True when `revision()` alone proves whether the clipboard still holds our last write
-    /// without reading its contents back (iOS 16+, where background reads trigger the paste banner).
-    fn revision_only_unchanged(&self) -> bool { false }
-    /// True when the backend fires `ClipboardOffer::on_lost` directly from OS ownership-loss
-    /// events (Wayland `cancelled`, X11 `SelectionClear`).
-    fn handles_own_lost_notice(&self) -> bool { false }
-    #[cfg(not(target_arch = "wasm32"))]
-    fn holds_selection(&self) -> bool { false }
-    #[cfg(not(target_arch = "wasm32"))]
-    fn set_ownership_wake(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
-    #[cfg(not(target_arch = "wasm32"))]
-    fn is_alive(&self) -> bool { true }
-}
 /// How often the worker checks that a held secret is still on the clipboard. Where there is no
 /// change count (Linux) it compares the text's fingerprint, so it checks less often.
 #[cfg(not(target_arch = "wasm32"))]
@@ -321,10 +144,15 @@ const WATCH: Duration = if cfg!(any(target_os = "macos", target_os = "ios", targ
 };
 
 /// The pill copy Rune wrote last, while the clipboard still holds that exact write.
+///
+/// When copied before `register_html_pill_extractor` has run, `html` keeps the copied markup so
+/// pill ranges can be extracted lazily once text editing mounts (or compared via sanitized HTML
+/// equality when `rune-transfer` is used standalone without `rune-edit`).
 struct OwnPills {
     revision: Option<u64>,
     text_print: u64,
-    pills: Vec<(std::ops::Range<usize>, String)>,
+    html: String,
+    pills: Option<Vec<(std::ops::Range<usize>, String)>>,
 }
 
 /// The outside moments of a write, in the order it reaches them: encoding an image, starting a
@@ -349,8 +177,14 @@ struct Core {
     own_pills: Option<OwnPills>,
     last_own_revision: Option<u64>,
     active_lost: Option<(Option<u64>, LostNotice)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    mutation_gen: u64,
 }
 impl Core {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_mutation_gen(mutation_gen: u64) -> Self {
+        Self { mutation_gen, ..Self::default() }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn is_idle(&self) -> bool { self.hold.is_free() && self.active_lost.is_none() }
 
@@ -371,13 +205,20 @@ impl Core {
 
     fn handle<B: Backend>(&mut self, cb: &mut B, request: Request) {
         match request {
-            Request::Write(copy, notify) => self.write(cb, copy, notify, &RealTime),
+            Request::Write(copy, notify) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                }
+                self.write(cb, copy, notify, &RealTime);
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Request::WriteDirect { mut offer, reply } => {
-                let notice = (!cb.handles_own_lost_notice()).then(|| offer.take_lost_notice()).flatten();
-                self.fire_active_lost();
+                self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 match cb.write_offer(&offer, false) {
                     Ok(()) => {
+                        let notice = (!cb.handles_own_lost_notice()).then(|| offer.take_lost_notice()).flatten();
+                        self.fire_active_lost();
                         self.apply(cb, HoldEvent::Lost);
                         let rev = cb.revision();
                         self.last_own_revision = rev;
@@ -386,16 +227,29 @@ impl Core {
                         reply.send(Ok(())).ok();
                     }
                     Err(e) => {
-                        if let Some(n) = notice { n.fire(); }
                         offer.fire_lost();
                         reply.send(Err(CopyError::Failed(e))).ok();
                     }
                 }
             }
-            Request::Clear(which) => self.clear(cb, which.as_ref()),
+            Request::Clear(which) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                }
+                self.clear(cb, which.as_ref());
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Read { purpose, reply, wake } => {
                 if let Some(answer) = self.answer(cb, purpose) && reply.send(answer).is_ok() { wake(); }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::ReadPrefetched { purpose, content, revision, write_gen, reply, wake } => {
+                if let Some(answer) = self.answer_prefetched(cb, purpose, content, revision, write_gen)
+                    && reply.send(answer).is_ok()
+                {
+                    wake();
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Formats { id, reply, wake } => {
@@ -427,6 +281,7 @@ impl Core {
             Request::Wake => {},
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
             Request::SupersedeWrite => {
+                self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 self.fire_active_lost();
                 self.apply(cb, HoldEvent::Lost);
                 self.own_pills = None;
@@ -434,23 +289,53 @@ impl Core {
         }
     }
 
-    fn answer<B: Backend>(&mut self, cb: &mut B, purpose: Purpose) -> Option<Reply> {
-        let mut reply = purpose.answer(cb)?;
-        if let Reply::Content { content, .. } = &mut reply && let Some(own) = &self.own_pills {
-            let rev_ok = match (own.revision, cb.revision()) {
+    fn mark_own_pills_if_matching(&mut self, reply: &mut Reply, revision: Option<u64>) {
+        if let Reply::Content { content, .. } = reply && let Some(own) = &mut self.own_pills {
+            let rev_ok = match (own.revision, revision) {
                 (Some(a), Some(b)) => a == b,
                 (None, None) => true,
                 _ => false,
             };
             let html_ok = content.html().is_some_and(|h| {
-                let frag = rune_edit::TextEdit::from_html(h);
-                frag.pills().count() == own.pills.len()
-                    && frag.pills().zip(&own.pills).all(|((r1, id1), (r2, id2))| r1 == *r2 && id1 == id2)
+                if let Some(extract) = HTML_PILL_EXTRACTOR.get() {
+                    let expected = own.pills.get_or_insert_with(|| extract(&own.html));
+                    if expected.is_empty() {
+                        return false;
+                    }
+                    let pills = extract(h);
+                    pills.len() == expected.len()
+                        && pills.iter().zip(expected.iter()).all(|((r1, id1), (r2, id2))| r1 == r2 && id1 == id2)
+                } else {
+                    !own.html.is_empty() && html::sanitize_html(&own.html) == h
+                }
             });
             if rev_ok && self.keys.hash_one(content.text()) == own.text_print && html_ok {
                 content.mark_own_pills();
             }
         }
+    }
+
+    fn answer<B: Backend>(&mut self, cb: &mut B, purpose: Purpose) -> Option<Reply> {
+        let mut reply = purpose.answer(cb)?;
+        let rev = cb.revision();
+        self.mark_own_pills_if_matching(&mut reply, rev);
+        Some(reply)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn answer_prefetched<B: Backend>(
+        &mut self,
+        cb: &mut B,
+        purpose: Purpose,
+        content: Option<ClipboardContent>,
+        revision: Option<u64>,
+        write_gen: u64,
+    ) -> Option<Reply> {
+        if self.mutation_gen != write_gen {
+            return self.answer(cb, purpose);
+        }
+        let mut reply = purpose.reply(content)?;
+        self.mark_own_pills_if_matching(&mut reply, revision);
         Some(reply)
     }
 
@@ -481,21 +366,20 @@ impl Core {
             if let Some(r) = copy_reply { r.send(Err(CopyImageError::Superseded)); }
             return; // `Unwritten` settles it as cleared.
         }
-        let managed_lost = (!cb.handles_own_lost_notice())
-            .then(|| copy.offer.as_mut().and_then(ClipboardOffer::take_lost_notice))
-            .flatten();
         let write_res = match copy.clipboard_offer() {
             Some(offer) => cb.write_offer(offer, copy.is_secret()),
             None => cb.write(&copy),
         };
         if let Err(error) = write_res {
-            if let Some(n) = managed_lost { n.fire(); }
             copy.fire_lost();
             if let Some(r) = copy_reply { r.send(Err(CopyImageError::Failed(error.clone()))); }
             if let Some(s) = &slot { s.set(SecretState::Failed(error)); }
             if let Some(n) = &notify { n.send(); }
             return;
         }
+        let managed_lost = (!cb.handles_own_lost_notice())
+            .then(|| copy.offer.as_mut().and_then(ClipboardOffer::take_lost_notice))
+            .flatten();
         self.fire_active_lost();
         if let Some(r) = copy_reply { r.send(Ok(())); }
         self.apply(cb, HoldEvent::Lost);
@@ -508,15 +392,25 @@ impl Core {
             .then(|| copy.content.html())
             .flatten()
             .filter(|h| h.contains("<span data-pill="))
-            .map(|h| {
-                let frag = rune_edit::TextEdit::from_html(h);
-                OwnPills {
-                    revision: rev,
-                    text_print: self.keys.hash_one(copy.content.text()),
-                    pills: frag.pills().map(|(r, id)| (r, id.to_owned())).collect(),
+            .and_then(|h| {
+                let text_print = self.keys.hash_one(copy.content.text());
+                if let Some(extract) = HTML_PILL_EXTRACTOR.get() {
+                    let pills = extract(h);
+                    (!pills.is_empty()).then(|| OwnPills {
+                        revision: rev,
+                        text_print,
+                        html: String::new(),
+                        pills: Some(pills),
+                    })
+                } else {
+                    Some(OwnPills {
+                        revision: rev,
+                        text_print,
+                        html: h.to_owned(),
+                        pills: None,
+                    })
                 }
-            })
-            .filter(|o| !o.pills.is_empty());
+            });
         if let (Some(delay), Some(slot)) = (copy.clear_after, slot) {
             slot.held();
             let due = steps.now().checked_add(delay);

@@ -16,6 +16,11 @@ use super::{
     MarkdownListItem, MarkdownTaskState,
 };
 
+/// Maximum recursive block nesting depth rendered by [`MarkdownSlots`] (depths `0..128`).
+///
+/// Blocks at or beyond this depth render as empty containers.
+pub(super) const MAX_MARKDOWN_DEPTH: usize = 128;
+
 // ---- Pluggable type-erased slots & builder ----
 
 /// Context passed to [`MarkdownSlots::code_slot`].
@@ -86,12 +91,17 @@ pub fn aria_markdown_heading(el: El, level: u8) -> El {
 /// Decorates `el` as a WAI-ARIA `checkbox` representing a GFM task (`Open` = unchecked, `Active` =
 /// mixed/indeterminate, `Done` = checked). Read-only tasks are marked `aria-disabled` and
 /// non-focusable; interactive tasks are focusable.
+#[inline]
 pub fn aria_markdown_task(
     el: El,
     state: MarkdownTaskState,
     label: impl Into<String>,
     interactive: bool,
 ) -> El {
+    aria_markdown_task_owned(el, state, label.into(), interactive)
+}
+
+fn aria_markdown_task_owned(el: El, state: MarkdownTaskState, label: String, interactive: bool) -> El {
     let mut e = el.role("checkbox").label(label).focusable(interactive);
     e = match state {
         MarkdownTaskState::Open => e.checked(false),
@@ -293,7 +303,7 @@ impl MarkdownSlots {
             .blocks
             .iter()
             .enumerate()
-            .map(|(i, b)| self.render_block(b, i))
+            .map(|(i, b)| self.render_block(b, format!("{}-b-{i}", self.key), 0))
             .collect();
         root.children(children)
     }
@@ -305,9 +315,15 @@ impl MarkdownSlots {
         }
     }
 
-    fn render_block(&self, block: &MarkdownBlock, index: usize) -> El {
+    fn render_block(&self, block: &MarkdownBlock, block_key: String, depth: usize) -> El {
+        if depth >= MAX_MARKDOWN_DEPTH {
+            let mut empty = col();
+            if !self.key.is_empty() {
+                empty = empty.key(block_key);
+            }
+            return empty;
+        }
         let hl = self.highlights_for(block.source());
-        let block_key = format!("{}-b-{index}", self.key);
         let mut node = match block {
             MarkdownBlock::Heading { level, inlines, id, .. } => {
                 let inner = match &self.heading_slot {
@@ -339,7 +355,7 @@ impl MarkdownSlots {
                 let ctx = DiagramBlockCtx { kind, code, source: source.clone() };
                 match &self.diagram_slot {
                     Some(slot) => slot(&ctx),
-                    None => el().role("figure").label(format!("{kind} diagram")),
+                    None => el().role("figure").label([kind.as_str(), " diagram"].concat()),
                 }
             }
             MarkdownBlock::MathBlock { tex, source } => {
@@ -353,7 +369,7 @@ impl MarkdownSlots {
                 let kids: Vec<El> = blocks
                     .iter()
                     .enumerate()
-                    .map(|(j, b)| self.render_block(b, index * 1024 + j + 1))
+                    .map(|(j, b)| self.render_block(b, format!("{block_key}-q-{j}"), depth + 1))
                     .collect();
                 col().role("blockquote").children(kids)
             }
@@ -362,7 +378,7 @@ impl MarkdownSlots {
                 let kids: Vec<El> = items
                     .iter()
                     .enumerate()
-                    .map(|(j, item)| self.render_list_item(item, j, total, index))
+                    .map(|(j, item)| self.render_list_item(item, j, total, &block_key, depth))
                     .collect();
                 col().role("list").children(kids)
             }
@@ -407,7 +423,7 @@ impl MarkdownSlots {
             MarkdownBlock::ThematicBreak { .. } => el().role("separator"),
         };
 
-        if node.key_ref().is_none() && !self.key.is_empty() {
+        if !self.key.is_empty() && node.key_ref().is_none() {
             node = node.key(block_key);
         }
         node
@@ -432,10 +448,12 @@ impl MarkdownSlots {
         item: &MarkdownListItem,
         item_index: usize,
         total: usize,
-        block_index: usize,
+        block_key: &str,
+        depth: usize,
     ) -> El {
+        let li_key = format!("{block_key}-li-{item_index}");
         let mut li = row()
-            .key(format!("{}-b-{block_index}-li-{item_index}", self.key))
+            .key(li_key.clone())
             .role("listitem")
             .position_in_set(item_index + 1, total);
 
@@ -449,7 +467,8 @@ impl MarkdownSlots {
                     | MarkdownBlock::Heading { inlines, .. } => {
                         MarkdownInline::plain_text(inlines)
                     }
-                    _ => format!("Task {}", item_index + 1),
+                    // Blank, so the `filter` below falls through to the one `Task N` label.
+                    _ => String::new(),
                 })
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("Task {}", item_index + 1));
@@ -488,7 +507,7 @@ impl MarkdownSlots {
             .blocks
             .iter()
             .enumerate()
-            .map(|(k, b)| self.render_block(b, (block_index + 1) * 1024 + item_index * 32 + k))
+            .map(|(k, b)| self.render_block(b, format!("{li_key}-b-{k}"), depth + 1))
             .collect();
         li.child(col().children(body_kids))
     }

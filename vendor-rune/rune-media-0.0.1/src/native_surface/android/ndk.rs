@@ -86,7 +86,7 @@ pub(super) fn is_available() -> bool {
 
 /// RAII owned reference to an Android `AHardwareBuffer`. Always calls `AHardwareBuffer_release`
 /// on `Drop`.
-pub(super) struct OwnedAhb {
+pub(in crate::native_surface) struct OwnedAhb {
     ptr: NonNull<c_void>,
     buffer_id: Option<u64>,
     release: ReleaseFn,
@@ -164,7 +164,7 @@ impl OwnedAhb {
     pub(super) fn cache_key(&self, desc: AHardwareBufferDesc) -> AhbCacheKey {
         AhbCacheKey {
             buffer_id: self.buffer_id,
-            raw_ptr: self.ptr.as_ptr() as usize,
+            raw_ptr: self.ptr.as_ptr().addr(),
             width: desc.width,
             height: desc.height,
             ahb_format: desc.format,

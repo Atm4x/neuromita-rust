@@ -141,7 +141,7 @@ impl OverlayCore {
                     let inner = window.inner_size();
                     !window.is_minimized().unwrap_or(false) && inner.width > 0 && inner.height > 0
                 }
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 Backing::Xwayland(_) => false,
             };
             if !live_ready {
@@ -282,10 +282,11 @@ impl OverlayCore {
         }
         self.clipboard.flush_core(app.rt_mut());
         self.open_popup(app);
+        self.open_file_dialog(app);
         app.rt_mut().schedule_pending_wakes();
         let close_requested = matches!(app.rt_mut().shell_request.take(), Some(crate::el::Shell::Close));
         self.take_window_requests(app.rt_mut());
-        if close_requested && self.presence.drawing() {
+        if close_requested {
             self.hide(app);
             return;
         }

@@ -4,7 +4,7 @@
 //!
 //! The pure-Rust state machine ([`State`], [`Event`], [`Effect`], [`step`]) compiles and is
 //! unit-tested on all targets. On Windows, `native` initializes COM STA (`MANUALUPDATE` mode),
-//! hooks `DM_POINTERHITTEST` via `SetWindowSubclass` (`PT_TOUCHPAD` only—leaving touchscreen
+//! hooks `DM_POINTERHITTEST` via `RuneWndProc`'s `Win32DirectManipulationHook` (`PT_TOUCHPAD` only—leaving touchscreen
 //! `PT_TOUCH`, pen `PT_PEN`, and mouse `PT_MOUSE` untouched), and polls `Update(None)` on frame
 //! ticks only while armed, running, or coasting. Any COM/init failure cleans up before balancing
 //! `CoUninitialize` and returns `None`, falling back cleanly to legacy `WM_MOUSEWHEEL`.
@@ -56,7 +56,7 @@ pub(crate) struct ComApartmentState { needs_uninit: bool }
 
 impl ComApartmentState {
     pub(crate) const fn initialized() -> Self { Self { needs_uninit: true } }
-    pub(crate) fn take_uninit(&mut self) -> bool { std::mem::replace(&mut self.needs_uninit, false) }
+    pub(crate) fn take_uninit(&mut self) -> bool { std::mem::take(&mut self.needs_uninit) }
 }
 
 /// Runs a COM callback body inside `catch_unwind` so panics never cross the `extern "system"` ABI.

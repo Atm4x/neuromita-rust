@@ -2,10 +2,11 @@
 //! all Linux/BSD builds, both default and `wayland_only`), or, on compositors without them
 //! (GNOME), over the `wl_data_device` a window holds (`platform::wayland::drop`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 pub(in crate::clipboard) mod protocol;
 mod wire;
@@ -26,7 +27,12 @@ use wire::{Cmd, READ_TIMEOUT, connect_data_control, run_loop};
 /// compositors without data-control (GNOME); the host UI thread answers on its display queue.
 pub enum WaylandClipboardCmd {
     /// Owns the selection with these formats, served on request.
-    Write { offer: ClipboardOffer, secret: bool, reply: mpsc::Sender<Result<(), String>> },
+    Write {
+        offer: ClipboardOffer,
+        secret: bool,
+        cancelled: Arc<AtomicBool>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     /// The selection's formats.
     Formats { reply: mpsc::Sender<Vec<String>> },
     /// The selection in `mime`, read on a worker thread.
@@ -75,6 +81,13 @@ pub(super) fn pump_clipboard() {
     }
 }
 
+/// Hook invoked by `platform::wayland::drop`'s `wl_data_device.selection` handler when the
+/// compositor delivers a selection event while Rune's `wl_data_device` does not own the
+/// selection. Native X11 ownership now tracks `SelectionClear` events directly, so this is a
+/// no-op retained for host compatibility.
+#[doc(hidden)]
+pub fn notify_external_selection(_has_offer: bool) {}
+
 /// Live Wayland data-control clipboard backend supporting `ext_data_control_v1` and
 /// `zwlr_data_control_v1` with lazy MIME serving and immediate `cancelled` notices.
 pub(super) struct DataControlBoard {
@@ -97,6 +110,14 @@ impl DataControlBoard {
         has_clipboard().then_some(Self { worker: None })
     }
 
+    /// Whether this board routes through a window's `wl_data_device` rather than a Wayland
+    /// data-control connection (compositors without `ext_data_control_v1` / `zwlr_data_control_v1`,
+    /// such as GNOME).
+    #[cfg(any(feature = "x11", test))]
+    pub(super) fn is_window_device(&self) -> bool {
+        self.worker.is_none()
+    }
+
     /// Asks the window's data device and waits for its answer.
     fn ask<T>(cmd: impl FnOnce(mpsc::Sender<T>) -> ClipboardCmd) -> Option<T> {
         let (reply, rx) = mpsc::channel();
@@ -106,15 +127,65 @@ impl DataControlBoard {
         rx.recv_timeout(READ_TIMEOUT).ok()
     }
 
+    /// Sends a queued `wl_data_device` write and cancels it on timeout so a late dequeue on the UI
+    /// thread never replaces the OS clipboard after failure was already reported.
+    pub(super) fn write_window_device(
+        offer: &ClipboardOffer,
+        secret: bool,
+        send: impl FnOnce(ClipboardCmd) -> bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (reply, rx) = mpsc::channel();
+        if !send(ClipboardCmd::Write {
+            offer: offer.clone(),
+            secret,
+            cancelled: Arc::clone(&cancelled),
+            reply,
+        }) {
+            offer.fire_lost();
+            return Err("Wayland clipboard write timed out".into());
+        }
+        Self::wait_write_reply(offer, &cancelled, &rx, timeout)
+    }
+
+    fn wait_write_reply(
+        offer: &ClipboardOffer,
+        cancelled: &AtomicBool,
+        rx: &mpsc::Receiver<Result<(), String>>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Atomically claim cancellation: if the consumer already claimed the command,
+                // await its definitive reply instead of reporting a spurious timeout.
+                if cancelled.swap(true, Ordering::AcqRel) {
+                    return rx.recv().unwrap_or_else(|_| {
+                        offer.fire_lost();
+                        Err("Wayland clipboard write channel closed".into())
+                    });
+                }
+                offer.fire_lost();
+                Err("Wayland clipboard write timed out".into())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::Release);
+                offer.fire_lost();
+                Err("Wayland clipboard write channel closed".into())
+            }
+        }
+    }
+
     fn open_with<F>(connect: F) -> Option<Self>
     where
         F: FnOnce(
                 Arc<SelectionOwnership>,
                 Arc<StopSignal>,
             ) -> Option<(
-                wayland_client::Connection,
-                wayland_client::globals::GlobalList,
-                wayland_client::EventQueue<wire::WlState>,
+                rune_wayland::Connection,
+                rune_wayland::globals::GlobalList,
+                rune_wayland::EventQueue<wire::WlState>,
                 wire::WlState,
             )> + Send
             + 'static,
@@ -141,7 +212,7 @@ impl DataControlBoard {
             })
             .ok()?;
         if ready_rx.recv_timeout(Duration::from_secs(2)).ok() != Some(true) {
-            let _ = join_bounded(thread, &done_wait, THREAD_JOIN_BOUND);
+            join_bounded(thread, &done_wait, THREAD_JOIN_BOUND);
             return None;
         }
         Some(Self {
@@ -154,9 +225,60 @@ impl DataControlBoard {
         Self::open_with(connect_data_control)
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn open_primary() -> Option<Self> {
+        std::env::var_os("WAYLAND_DISPLAY")?;
+        Self::open_with(|ownership, wake| {
+            connect_data_control(ownership, wake)
+                .filter(|(_, _, _, state)| state.supports_primary_selection())
+        })
+    }
+
     #[cfg(test)]
-    pub(super) fn open_with_connection(conn: wayland_client::Connection) -> Option<Self> {
+    pub(super) fn open_with_connection(conn: rune_wayland::Connection) -> Option<Self> {
         Self::open_with(move |ownership, wake| wire::connect_data_control_on(conn, ownership, wake))
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_primary_with_connection(conn: rune_wayland::Connection) -> Option<Self> {
+        Self::open_with(move |ownership, wake| {
+            wire::connect_data_control_on(conn, ownership, wake)
+                .filter(|(_, _, _, state)| state.supports_primary_selection())
+        })
+    }
+
+    fn write_kind(
+        &mut self,
+        kind: SelectionKind,
+        offer: &ClipboardOffer,
+        secret: bool,
+    ) -> Result<(), String> {
+        if self.worker.is_none() {
+            if kind != SelectionKind::Clipboard {
+                offer.fire_lost();
+                return Err("Wayland window device does not write primary selection".into());
+            }
+            return Self::write_window_device(offer, secret, send_clipboard, READ_TIMEOUT);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (reply, rx) = mpsc::channel();
+        if !self.send(Cmd::WriteOffer {
+            kind,
+            offer: offer.clone(),
+            secret,
+            cancelled: Arc::clone(&cancelled),
+            reply,
+        }) {
+            offer.fire_lost();
+            return Err("Wayland clipboard worker stopped".into());
+        }
+        Self::wait_write_reply(offer, &cancelled, &rx, READ_TIMEOUT)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn write_primary_text(&mut self, text: String) -> Result<(), String> {
+        let offer = ClipboardOffer::new().text(text);
+        self.write_kind(SelectionKind::Primary, &offer, false)
     }
 
     fn send(&self, cmd: Cmd) -> bool {
@@ -171,9 +293,9 @@ impl DataControlBoard {
     fn read_kind(&self, kind: SelectionKind, mime: &str) -> Option<Vec<u8>> {
         if self.worker.is_none() {
             // The window's device reads the clipboard; Rune reads the primary selection natively.
-            let mime = mime.to_owned();
+            // Copy `mime` only when a clipboard read is actually sent: primary reads return `None`.
             return (kind == SelectionKind::Clipboard)
-                .then(|| Self::ask(|reply| ClipboardCmd::Read { mime, max_bytes: MAX_FORMAT_BYTES, reply }))
+                .then(|| Self::ask(|reply| ClipboardCmd::Read { mime: mime.to_owned(), max_bytes: MAX_FORMAT_BYTES, reply }))
                 .flatten()
                 .flatten();
         }
@@ -187,11 +309,11 @@ impl DataControlBoard {
 
 impl Drop for DataControlBoard {
     fn drop(&mut self) {
-        let _ = self.send(Cmd::Shutdown);
+        self.send(Cmd::Shutdown);
         if let Some(worker) = &mut self.worker
             && let Some(thread) = worker.thread.take()
         {
-            let _ = join_bounded(thread, &worker.done, THREAD_JOIN_BOUND);
+            join_bounded(thread, &worker.done, THREAD_JOIN_BOUND);
         }
     }
 }
@@ -207,22 +329,7 @@ impl Backend for DataControlBoard {
     }
 
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
-        if self.worker.is_none() {
-            let owned = offer.clone();
-            return Self::ask(|reply| ClipboardCmd::Write { offer: owned, secret, reply }).unwrap_or_else(|| {
-                offer.fire_lost();
-                Err("Wayland clipboard write timed out".into())
-            });
-        }
-        let (reply, rx) = mpsc::channel();
-        if !self.send(Cmd::WriteOffer { offer: offer.clone(), secret, reply }) {
-            offer.fire_lost();
-            return Err("Wayland clipboard worker stopped".into());
-        }
-        rx.recv_timeout(READ_TIMEOUT).unwrap_or_else(|_| {
-            offer.fire_lost();
-            Err("Wayland clipboard write timed out".into())
-        })
+        self.write_kind(SelectionKind::Clipboard, offer, secret)
     }
 
     fn text(&mut self) -> Option<Zeroizing<String>> {
@@ -293,37 +400,41 @@ impl Backend for DataControlBoard {
     }
 
     fn is_alive(&self) -> bool {
-        self.worker.as_ref().is_none_or(|w| !w.done.is_done())
+        match &self.worker {
+            Some(w) => !w.done.is_done(),
+            None => has_clipboard(),
+        }
     }
 }
 
-/// Primary-selection fallback over `wl-clipboard-rs` when built without the `x11` feature.
-#[cfg(wayland_only)]
-pub(super) struct Clipboard;
+/// In-process Wayland primary-selection board over `ext_data_control_v1` / `zwlr_data_control_v1`.
+#[cfg(target_os = "linux")]
+pub(super) struct Clipboard(DataControlBoard);
 
-#[cfg(wayland_only)]
+#[cfg(target_os = "linux")]
 impl Clipboard {
     pub(super) fn open() -> Option<Self> {
-        wl_clipboard_rs::utils::is_primary_selection_supported().ok().map(|_| Self)
+        DataControlBoard::open_primary().map(Self)
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(super) fn write_primary(&self, text: String) {
-        use wl_clipboard_rs::copy::{self, MimeSource, MimeType, Source};
-        let mut options = copy::Options::new();
-        options.clipboard(copy::ClipboardType::Primary);
-        let src = MimeSource { source: Source::Bytes(text.into_bytes().into()), mime_type: MimeType::Text };
-        options.copy_multi(vec![src]).ok();
+    pub(super) fn write_primary(&mut self, text: String) {
+        self.0.write_primary_text(text).ok();
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(super) fn read_primary(&self) -> Option<String> {
-        use std::io::Read;
-        use wl_clipboard_rs::paste::{self, Seat};
-        let (mut pipe, _) = paste::get_contents(paste::ClipboardType::Primary, Seat::Unspecified, paste::MimeType::Text).ok()?;
-        let mut bytes = Vec::new();
-        pipe.read_to_end(&mut bytes).ok()?;
-        String::from_utf8(bytes).ok().filter(|t| !t.is_empty())
+    pub(super) fn read_primary(&mut self) -> Option<String> {
+        self.0.primary_text()
+    }
+
+    pub(super) fn holds_primary(&self) -> bool {
+        self.0.holds_selection()
+    }
+
+    pub(super) fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.0.set_ownership_wake(wake);
+    }
+
+    pub(super) fn is_alive(&self) -> bool {
+        self.0.is_alive()
     }
 }
 

@@ -69,7 +69,11 @@ fn export(dir: &Path) {
             match pc::export(set, scale) {
                 Ok(json) => {
                     std::fs::create_dir_all(&sub).unwrap();
-                    std::fs::write(sub.join(format!("cases-{scale}x.json")), serde_json::to_vec(&json).unwrap()).unwrap();
+                    let file = std::fs::File::create(sub.join(format!("cases-{scale}x.json"))).unwrap();
+                    let mut w = std::io::BufWriter::new(file);
+                    let bytes = rune_json::to_vec(&json).unwrap();
+                    std::io::Write::write_all(&mut w, &bytes).unwrap();
+                    std::io::Write::flush(&mut w).unwrap();
                 }
                 Err(e) => eprintln!("skipping {}: {e}", set.name()),
             }

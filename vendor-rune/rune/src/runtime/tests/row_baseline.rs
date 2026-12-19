@@ -32,12 +32,13 @@ fn painted_first_baseline<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
     let flow = n.text_layout().expect("text layout").view();
     let s = rt.env.scale;
     let th = crate::runtime::commit::text_layout::text_height(spec, flow, s) / s;
-    let oy = crate::runtime::commit::text_layout::text_y(spec, r[1] + n.inset[1], r[1] + r[3] - n.inset[3], th);
+    let ins = rt.tree.tables.node_inset(n);
+    let oy = crate::runtime::commit::text_layout::text_y(spec, r[1] + ins[1], r[1] + r[3] - ins[3], th);
     let base_px = flow.first_baseline().expect("first line baseline");
     oy + base_px / s
 }
 
-fn tree_el<'a>(tree: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+fn tree_el<'a>(tree: &'a rune_json::Value, key: &str) -> &'a rune_json::Value {
     tree["elements"]
         .as_array()
         .expect("elements array")
@@ -48,9 +49,10 @@ fn tree_el<'a>(tree: &'a serde_json::Value, key: &str) -> &'a serde_json::Value 
 
 #[test]
 fn struct_sizes_unchanged() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
-    assert_eq!(std::mem::size_of::<Node>(), 192);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 136);
 }
 
 #[test]
@@ -169,7 +171,6 @@ fn mixed_size_row_chip_and_nested_container_align_at_1x_and_2x() {
         assert!((jt - b_title).abs() <= 0.02, "scale={scale}: tree title={jt} vs painted={b_title}");
         assert!((jt - jw).abs() <= 0.02, "scale={scale}: tree title={jt} vs word={jw}");
         assert!((jt - jct).abs() <= 0.02, "scale={scale}: tree title={jt} vs chip-text={jct}");
-        #[cfg(not(feature = "baseline-taffy"))]
         {
             let jc = tree_el(&tree, "chip")["baseline"].as_f64().expect("chip baseline") as f32;
             let jn = tree_el(&tree, "nested-row")["baseline"].as_f64().expect("nested-row baseline") as f32;
@@ -311,7 +312,7 @@ fn truncated_single_line_text_matches_untruncated_baseline() {
 
         let full_n = node_by_key(&rt, "full");
         let trunc_n = node_by_key(&rt, "trunc");
-        assert!(trunc_n.text_cut(scale), "scale={scale}: expected text to be truncated");
+        assert!(trunc_n.text_cut(&rt.tree.tables, scale), "scale={scale}: expected text to be truncated");
         assert_eq!(
             rt.commit.layout.first_baseline(full_n.taffy),
             rt.commit.layout.first_baseline(trunc_n.taffy),

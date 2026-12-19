@@ -53,6 +53,64 @@ impl Wav2WavTtsExtension for RvcTtsExtension {
     }
 }
 
+/// The process is exclusively owned by the slot. Its published lifecycle
+/// projection stays available during correlated IPC, without a second process owner.
+pub(super) struct RvcOwner {
+    slot: tokio::sync::Mutex<Option<RvcSession>>,
+    observed: tokio::sync::watch::Sender<super::runtime_status::ServiceRuntimeStatus>,
+    changed: tokio::sync::watch::Sender<()>,
+}
+
+impl RvcOwner {
+    pub fn new(changed: tokio::sync::watch::Sender<()>) -> Self {
+        Self {
+            slot: tokio::sync::Mutex::new(None),
+            observed: tokio::sync::watch::channel(Default::default()).0,
+            changed,
+        }
+    }
+
+    pub async fn lock(&self) -> RvcGuard<'_> {
+        RvcGuard { owner: self, slot: self.slot.lock().await }
+    }
+
+    pub fn try_lock(&self) -> Result<RvcGuard<'_>, tokio::sync::TryLockError> {
+        Ok(RvcGuard { owner: self, slot: self.slot.try_lock()? })
+    }
+
+    pub fn snapshot(&self) -> super::runtime_status::ServiceRuntimeStatus {
+        // Refresh external liveness when idle; busy inference retains the last
+        // published loaded model rather than pretending the worker disappeared.
+        drop(self.try_lock().ok());
+        self.observed.borrow().clone()
+    }
+}
+
+pub(super) struct RvcGuard<'a> {
+    owner: &'a RvcOwner,
+    slot: tokio::sync::MutexGuard<'a, Option<RvcSession>>,
+}
+impl std::ops::Deref for RvcGuard<'_> {
+    type Target = Option<RvcSession>;
+    fn deref(&self) -> &Self::Target { &self.slot }
+}
+impl std::ops::DerefMut for RvcGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.slot }
+}
+impl RvcGuard<'_> {
+    pub fn publish(&mut self) {
+        let next = self.slot.as_mut().map(RvcSession::runtime_status).unwrap_or_default();
+        if self.owner.observed.send_if_modified(|old| {
+            if *old == next { false } else { *old = next; true }
+        }) {
+            self.owner.changed.send_replace(());
+        }
+    }
+}
+impl Drop for RvcGuard<'_> {
+    fn drop(&mut self) { self.publish(); }
+}
+
 pub(super) struct RvcSession {
     worker: IndexedWorkerSession,
     model: InstalledWorkerReference,

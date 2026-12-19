@@ -1,12 +1,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// Binary tests start the same process-global Core as the desktop code.
+#[cfg(test)]
+static CORE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 mod cli_tools;
-#[cfg(any(feature = "gui", feature = "rune-ui"))]
+#[cfg(feature = "rune-ui")]
 #[path = "bin/desktop-common/mod.rs"]
 mod desktop_common;
-#[cfg(all(feature = "gui", not(feature = "rune-ui")))]
-#[path = "bin/neuromita-gui/main.rs"]
-mod desktop;
 #[cfg(feature = "rune-ui")]
 #[path = "bin/neuromita-rune/mod.rs"]
 mod desktop;
@@ -50,7 +51,7 @@ fn main() -> ExitCode {
         println!("NeuroMita {}", neuromita::version::VERSION);
         return ExitCode::SUCCESS;
     }
-    #[cfg(any(feature = "gui", feature = "rune-ui"))]
+    #[cfg(feature = "rune-ui")]
     if !arguments.iter().any(|argument| argument == "--headless")
         && (arguments.is_empty()
             || arguments.first().is_some_and(|argument| {
@@ -64,8 +65,6 @@ fn main() -> ExitCode {
                         | "--translations-dir"
                         | "--language"
                         | "--sandbox"
-                        | "--voice-preview"
-                        | "--asr-preview"
                         | "--unity-dir"
                         | "--launcher-config"
                 )

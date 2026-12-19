@@ -30,7 +30,6 @@ fn source(value: serde_json::Value) -> Vec<u8> {
 
 fn baseline() -> StoredSettings {
     let mut settings = AppSettings::initial_profile();
-    settings.presets.active = neuromita::settings::PresetId(88);
     settings.voice.voice = "existing-rust-voice".to_string();
     settings.interface.hide_private = false;
     StoredSettings {
@@ -68,12 +67,8 @@ fn preview_overlays_only_confirmed_python_fields_and_lists_omissions() {
     assert!(migrated.settings.interface.hide_private);
     assert_eq!(migrated.settings.voice.volume, Volume::new(42).unwrap());
     assert_eq!(
-        migrated.settings.characters.crazy.prompt_set.as_deref(),
+        preview.prompt_sets[&neuromita::character::CharacterId::Crazy].as_deref(),
         Some("My Custom Set")
-    );
-    assert_eq!(
-        migrated.settings.presets.active,
-        current.settings.presets.active
     );
     assert_eq!(migrated.settings.voice.voice, "existing-rust-voice");
     assert!(
@@ -172,10 +167,6 @@ fn offline_import_creates_prewrite_backup_and_is_idempotent() {
     assert_eq!(fs::read(&backup).unwrap(), original);
     let restored = repository.load().unwrap();
     assert_eq!(restored.revision, 8);
-    assert_eq!(
-        restored.settings.presets.active,
-        current.settings.presets.active
-    );
     let after = fs::read(&path).unwrap();
     let receipt = repository.review_python(&bytes).unwrap().1;
     let repeated = repository.import_python_reviewed(&bytes, &receipt).unwrap();
@@ -230,13 +221,7 @@ fn python_entry_text_values_are_supported_without_coercing_invalid_strings() {
     assert_eq!(preview.transfer.stored().settings.interface.font_size, 22);
     assert_eq!(preview.transfer.stored().settings.voice.volume.get(), 65);
     assert_eq!(
-        preview
-            .transfer
-            .stored()
-            .settings
-            .characters
-            .crazy
-            .prompt_set,
+        preview.prompt_sets[&neuromita::character::CharacterId::Crazy],
         None
     );
 }
@@ -301,10 +286,9 @@ fn pr109_unique_flags_merge_into_current_rust_values() {
     assert_eq!(after.voice.volume.get(), 33);
     assert_eq!(after.interface.font_size, 20);
     assert_eq!(
-        after.characters.crazy.prompt_set.as_deref(),
+        planned.prompt_sets[&neuromita::character::CharacterId::Crazy].as_deref(),
         Some("My Custom Set")
     );
-    assert_eq!(after.presets, current.settings.presets);
     assert_eq!(planned.imported_keys.len(), 8);
     assert!(planned.skipped_keys.is_empty());
 }

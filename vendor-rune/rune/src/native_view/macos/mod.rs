@@ -22,7 +22,10 @@
 mod backend;
 mod focus;
 #[cfg(test)]
+mod hover_tests;
+#[cfg(test)]
 mod key_equiv_tests;
+mod shell;
 mod views;
 mod watch;
 
@@ -30,22 +33,26 @@ use std::cell::{Cell, RefCell};
 use std::ptr;
 use std::rc::{Rc, Weak};
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
-use objc2::{ClassType, MainThreadMarker, msg_send};
-use objc2_app_kit::{NSView, NSWindowOrderingMode};
+use rune_objc::app_kit::{NSView, NSWindowOrderingMode};
+use rune_objc::foundation::NSThread;
+use rune_objc::{AnyObject, Retained, msg_send, objc_bool};
 
 use crate::system_material::{PresentFlag, STATIC_SETTLE_FRAMES, material_sync_flag};
 
 use super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::{
-    AppliedState, NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices,
-    shown_matches_draws,
+    AppliedState, NativeViewDraw, NativeViewId, NativeViewInner, NativeViewPlacement,
+    dedup_last_indices, shown_matches_draws, upgrade_inner,
 };
 pub(crate) use self::backend::Backend;
-use self::views::{AUTORESIZE_WIDTH_HEIGHT, HostIvars, HostView, Transaction};
+pub(crate) use self::shell::{NativeViews, register_native_views};
+#[cfg(test)]
+pub(crate) use self::shell::native_views_hook_registered;
+use self::views::{AUTORESIZE_WIDTH_HEIGHT, HostIvars, Transaction, alloc_host};
 use self::watch::{DispatchState, FirstResponderWatch};
 
+/// Between `RuneMaterialHost` (`zPosition = 0.0`) and `CAMetalLayer` / CPU `CALayer` (`1.0`).
+const UNDER_HOST_Z_POSITION: f64 = 0.5;
 /// Above `system_material::macos`'s `CAMetalLayer` (`zPosition = 1.0`).
 const HOST_Z_POSITION: f64 = 2.0;
 
@@ -55,11 +62,31 @@ struct Tracked {
     applied: Option<AppliedState>,
 }
 
-/// Per-window macOS coordinator for hosted [`El::native_view`](crate::El::native_view) containers.
-pub(crate) struct NativeViews {
+#[inline]
+fn add_subview_positioned(
+    parent: &NSView,
+    subview: &NSView,
+    mode: NSWindowOrderingMode,
+    relative_to: Option<&NSView>,
+) {
+    let other = relative_to.map_or(ptr::null(), ptr::from_ref);
+    // SAFETY: `parent`, `subview`, and `relative_to` (if `Some`) are live `NSView`s on the main thread.
+    unsafe {
+        let (): () = msg_send![
+            parent,
+            addSubview: subview.as_ptr(),
+            positioned: mode,
+            relativeTo: other,
+        ];
+    }
+}
+
+/// Concrete per-window macOS coordinator stored behind [`NativeViews`]'s lazy hook shell.
+pub(super) struct NativeViewsInner {
     active: bool,
     view: Option<Retained<NSView>>,
-    host: Option<Retained<HostView>>,
+    host: Option<Retained<NSView>>,
+    under_host: Option<Retained<NSView>>,
     metal: Option<Retained<AnyObject>>,
     flag: Rc<Cell<PresentFlag>>,
     static_frames: u8,
@@ -70,7 +97,7 @@ pub(crate) struct NativeViews {
     watch: Rc<RefCell<Option<FirstResponderWatch>>>,
 }
 
-impl NativeViews {
+impl NativeViewsInner {
     pub(crate) fn new(flag: Rc<Cell<PresentFlag>>) -> Self {
         let inbox = Rc::new(FocusInbox::default());
         let dispatch = DispatchState::new(Rc::clone(&inbox));
@@ -78,6 +105,7 @@ impl NativeViews {
             active: false,
             view: None,
             host: None,
+            under_host: None,
             metal: None,
             flag,
             static_frames: 0,
@@ -119,7 +147,7 @@ impl NativeViews {
     }
 
     fn ensure_responder_watch(&self) {
-        let Some(parent) = self.view.as_ref() else {
+        let Some(parent) = self.view.as_deref() else {
             return;
         };
         let Some(window) = parent.window() else {
@@ -127,7 +155,7 @@ impl NativeViews {
             return;
         };
         let mut slot = self.watch.borrow_mut();
-        if slot.as_ref().is_some_and(|w| w.watches_ptr(Retained::as_ptr(&window))) {
+        if slot.as_ref().is_some_and(|w| w.watches_ptr(window.as_ptr())) {
             return;
         }
         *slot = FirstResponderWatch::attach(&window, &self.dispatch);
@@ -149,6 +177,14 @@ impl NativeViews {
         out
     }
 
+    #[inline]
+    fn host_for(&self, placement: NativeViewPlacement) -> Option<&NSView> {
+        match placement {
+            NativeViewPlacement::Above => self.host.as_deref(),
+            NativeViewPlacement::Under => self.under_host.as_deref(),
+        }
+    }
+
     /// Whether hosted native views currently require a synchronous full frame (blocking
     /// `only_loops` and `Gate::QuietTimer`).
     pub(crate) fn requires_sync(&self) -> bool {
@@ -158,7 +194,28 @@ impl NativeViews {
         if !self.active {
             return !self.shown.is_empty();
         }
-        self.host.is_none() || self.static_frames < STATIC_SETTLE_FRAMES
+        (self.host.is_none() && self.under_host.is_none())
+            || self.static_frames < STATIC_SETTLE_FRAMES
+    }
+
+    pub(crate) fn requires_quiet_sync(
+        &self,
+        draws: &[NativeViewDraw],
+        scale: f32,
+        ignore_live_resize: bool,
+    ) -> bool {
+        if !ignore_live_resize {
+            return self.requires_sync();
+        }
+        if self.flag.get().has_non_live_window_transaction() {
+            return true;
+        }
+        if !self.active {
+            return !self.shown.is_empty() || !draws.is_empty();
+        }
+        (self.host.is_none() && self.under_host.is_none())
+            || !shown_matches_draws(&self.shown, draws, scale)
+            || self.needs_reparent_or_prune(draws)
     }
 
     /// Whether `present` would be a pure pass-through with no native views to update and no active
@@ -168,14 +225,14 @@ impl NativeViews {
     }
 
     fn needs_reparent_or_prune(&self, draws: &[NativeViewDraw]) -> bool {
-        let Some(host) = self.host.as_deref() else {
-            return !draws.is_empty();
-        };
         if self.tracked.iter().any(|t| t.weak.strong_count() == 0) {
             return true;
         }
         draws.iter().any(|d| {
-            d.upgrade_inner()
+            let Some(host) = self.host_for(d.placement) else {
+                return true;
+            };
+            upgrade_inner(d)
                 .is_some_and(|inner| inner.backend.is_backed() && !inner.backend.is_in_host(host))
         })
     }
@@ -188,7 +245,7 @@ impl NativeViews {
         draws: &[NativeViewDraw],
         scale: f32,
         window: &winit::window::Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
     ) -> bool {
         if !self.active {
             if draws.is_empty() {
@@ -198,7 +255,11 @@ impl NativeViews {
                 return false;
             };
             self.view = Some(view);
-            self.metal = crate::gpu::with_layer(surface, objc2::Message::retain);
+            self.metal = crate::gpu::with_layer(surface, |layer| {
+                // SAFETY: `layer` is a live `CAMetalLayer` borrowed for the closure duration.
+                unsafe { Retained::retain_raw(ptr::from_ref(layer).cast_mut()) }
+            })
+            .flatten();
             self.active = true;
             self.static_frames = 0;
             if let Some(on) = self.update_flag(|f| f.native_views(true)) {
@@ -222,8 +283,7 @@ impl NativeViews {
             }
             return false;
         }
-        let changed = self.host.is_none()
-            || !shown_matches_draws(&self.shown, draws, scale)
+        let changed = !shown_matches_draws(&self.shown, draws, scale)
             || self.needs_reparent_or_prune(draws);
         match material_sync_flag(changed, &mut self.static_frames) {
             Some(true) => {
@@ -250,8 +310,7 @@ impl NativeViews {
             return present();
         }
         let effective = if self.active { draws } else { &[] };
-        if self.host.is_some()
-            && shown_matches_draws(&self.shown, effective, scale)
+        if shown_matches_draws(&self.shown, effective, scale)
             && !self.needs_reparent_or_prune(effective)
         {
             return present();
@@ -266,7 +325,7 @@ impl NativeViews {
         {
             // SAFETY: live `CAMetalLayer` on the main thread.
             unsafe {
-                let _: () = msg_send![metal, setPresentsWithTransaction: Bool::new(on)];
+                let (): () = msg_send![metal, setPresentsWithTransaction: objc_bool(on)];
             }
         }
     }
@@ -288,8 +347,7 @@ impl NativeViews {
             self.view = crate::platform::macos::content_view(window);
         }
         self.active = !draws.is_empty();
-        if self.host.is_some()
-            && shown_matches_draws(&self.shown, draws, scale)
+        if shown_matches_draws(&self.shown, draws, scale)
             && !self.needs_reparent_or_prune(draws)
         {
             return present();
@@ -301,21 +359,29 @@ impl NativeViews {
         out
     }
 
-    /// Detaches every tracked view still owned by this window's host (without destroying live
-    /// [`NativeView`](super::NativeView) slots) and removes the host view.
+    /// Detaches every tracked view still owned by this window's above or under host (without
+    /// destroying live [`NativeView`](super::NativeView) slots) and removes both host views.
     pub(crate) fn detach_all(&mut self) {
         *self.watch.borrow_mut() = None;
-        if let Some(host) = self.host.take() {
-            for entry in self.tracked.drain(..) {
-                if let Some(inner) = entry.weak.upgrade() {
-                    let _had = inner.backend.detach_if_in_host(&host);
+        let above = self.host.take();
+        let under = self.under_host.take();
+        for entry in self.tracked.drain(..) {
+            if let Some(inner) = entry.weak.upgrade() {
+                if let Some(host) = above.as_deref() {
+                    let _had = inner.backend.detach_if_in_host(host);
+                }
+                if let Some(host) = under.as_deref() {
+                    let _had = inner.backend.detach_if_in_host(host);
                 }
             }
-            if MainThreadMarker::new().is_some() {
-                host.removeFromSuperview();
+        }
+        if NSThread::is_main_thread() {
+            if let Some(host) = above {
+                host.remove_from_superview();
             }
-        } else {
-            self.tracked.clear();
+            if let Some(host) = under {
+                host.remove_from_superview();
+            }
         }
         self.dispatch.clear();
         self.shown.clear();
@@ -325,41 +391,66 @@ impl NativeViews {
         self.static_frames = 0;
     }
 
-    fn ensure_host(&mut self) -> Option<Retained<HostView>> {
-        let mtm = MainThreadMarker::new()?;
-        let parent = self.view.clone()?;
-        if self.host.is_none() {
-            let bounds = parent.bounds();
-            // SAFETY: `mtm` proves AppKit main thread; `initWithFrame:` is `NSView`'s designated
-            // initializer immediately following `set_ivars`.
-            let host: Retained<HostView> = unsafe {
-                msg_send![
-                    super(mtm.alloc::<HostView>().set_ivars(HostIvars {
-                        watch: Rc::downgrade(&self.watch),
-                    })),
-                    initWithFrame: bounds
-                ]
-            };
-            host.setAutoresizingMask(AUTORESIZE_WIDTH_HEIGHT);
-            host.setWantsLayer(true);
-            parent.addSubview_positioned_relativeTo(
-                host.as_super(),
-                NSWindowOrderingMode::Above,
-                None,
-            );
-            self.host = Some(host);
+    fn alloc_host(&self, parent: &NSView) -> Option<Retained<NSView>> {
+        let host = alloc_host(
+            HostIvars { watch: Rc::downgrade(&self.watch) },
+            parent.bounds(),
+        )?;
+        host.set_autoresizing_mask(AUTORESIZE_WIDTH_HEIGHT);
+        host.set_wants_layer(true);
+        Some(host)
+    }
+
+    fn ensure_host(&mut self, placement: NativeViewPlacement) -> Option<Retained<NSView>> {
+        if !NSThread::is_main_thread() {
+            return None;
         }
-        let host = self.host.clone()?;
-        // Keep the host layer strictly above `system_material`'s Metal layer (`zPosition = 1.0`).
+        let parent = self.view.clone()?;
+        match placement {
+            NativeViewPlacement::Above => {
+                if self.host.is_none() {
+                    let host = self.alloc_host(&parent)?;
+                    add_subview_positioned(&parent, &host, NSWindowOrderingMode::Above, None);
+                    self.host = Some(host);
+                }
+            }
+            NativeViewPlacement::Under => {
+                if self.under_host.is_none() {
+                    let under = self.alloc_host(&parent)?;
+                    if let Some(above) = self.host.as_deref() {
+                        add_subview_positioned(
+                            &parent,
+                            &under,
+                            NSWindowOrderingMode::Below,
+                            Some(above),
+                        );
+                    } else {
+                        add_subview_positioned(&parent, &under, NSWindowOrderingMode::Above, None);
+                    }
+                    self.under_host = Some(under);
+                }
+            }
+        }
+        // Keep `under_host` ordered below `host` in `contentView.subviews` so reverse-order
+        // `hitTest:` visits above-hosts first, then under-hosts, then winit's content view.
+        if let (Some(under), Some(above)) = (self.under_host.as_ref(), self.host.as_ref()) {
+            let pair = [Retained::clone(under), Retained::clone(above)];
+            if !subview_order_matches(&parent, &pair) {
+                add_subview_positioned(&parent, under, NSWindowOrderingMode::Below, Some(&**above));
+            }
+        }
+        let (host, z_pos) = match placement {
+            NativeViewPlacement::Above => (self.host.clone()?, HOST_Z_POSITION),
+            NativeViewPlacement::Under => (self.under_host.clone()?, UNDER_HOST_Z_POSITION),
+        };
         // SAFETY: main-thread `CALayer` `zPosition` write on our own host view's layer.
         unsafe {
             let layer: *mut AnyObject = msg_send![&*host, layer];
             if let Some(layer) = layer.as_ref() {
-                let _: () = msg_send![layer, setZPosition: HOST_Z_POSITION];
+                let (): () = msg_send![layer, setZPosition: z_pos];
             }
         }
-        let host_view = Retained::into_super(Retained::clone(&host));
-        self.dispatch.set_views(Some(parent), Some(host_view));
+        self.dispatch.set_views(Some(parent), self.host.clone(), self.under_host.clone());
         self.ensure_responder_watch();
         Some(host)
     }
@@ -368,10 +459,16 @@ impl NativeViews {
         self.tracked.retain(|t| t.weak.strong_count() > 0);
         let mut needs_reclaim = false;
         if draws.is_empty() {
-            if let Some(host) = self.host.as_deref() {
-                for entry in &mut self.tracked {
-                    if entry.applied.take().is_some()
-                        && let Some(inner) = entry.weak.upgrade()
+            for entry in &mut self.tracked {
+                if entry.applied.take().is_some()
+                    && let Some(inner) = entry.weak.upgrade()
+                {
+                    if let Some(host) = self.host.as_deref()
+                        && inner.backend.hide_if_in_host(host)
+                    {
+                        needs_reclaim = true;
+                    }
+                    if let Some(host) = self.under_host.as_deref()
                         && inner.backend.hide_if_in_host(host)
                     {
                         needs_reclaim = true;
@@ -385,75 +482,88 @@ impl NativeViews {
             self.shown.clear();
             return;
         }
-        let Some(host) = self.ensure_host() else {
-            return;
-        };
         let winners = dedup_last_indices(draws);
         let mut next_shown = Vec::with_capacity(winners.len());
-        let mut visible_clips: Vec<Retained<NSView>> = Vec::with_capacity(winners.len());
+        let mut visible_above: Vec<Retained<NSView>> = Vec::new();
+        let mut visible_under: Vec<Retained<NSView>> = Vec::new();
         let mut seen_ids: Vec<NativeViewId> = Vec::with_capacity(winners.len());
 
         for idx in winners {
             let draw = &draws[idx];
-            let Some(inner) = draw.upgrade_inner() else {
+            let Some(inner) = upgrade_inner(draw) else {
                 continue;
             };
             let Some(clip) = inner.backend.clip.as_ref() else {
                 continue;
             };
+            let Some(target_host) = self.ensure_host(draw.placement) else {
+                continue;
+            };
             let state = AppliedState::from_draw(draw, scale);
-            let was_in_host = inner.backend.is_in_host(&host);
-            if !was_in_host {
-                host.addSubview(clip.as_super());
+            let was_in_target = inner.backend.is_in_host(&target_host);
+            if !was_in_target {
+                target_host.add_subview(clip);
             }
             let prev = if let Some(entry) = self.tracked.iter_mut().find(|t| t.id == draw.view_id) {
-                let prev = if was_in_host { entry.applied } else { None };
-                entry.applied = Some(state);
-                prev
+                if was_in_target {
+                    entry.applied.replace(state.clone())
+                } else {
+                    entry.applied = Some(state.clone());
+                    None
+                }
             } else {
                 self.tracked.push(Tracked {
                     id: draw.view_id,
-                    weak: draw.weak.clone(),
-                    applied: Some(state),
+                    weak: Rc::downgrade(&inner),
+                    applied: Some(state.clone()),
                 });
                 None
             };
-            let went_inert =
-                prev.is_some_and(|p| p.hit_enabled) && !state.hit_enabled && inner.backend.holds_first_responder();
+            let went_inert = !state.hit_enabled && inner.backend.holds_first_responder();
             let weak_inbox = Rc::downgrade(&self.inbox);
             *inner.inbox.borrow_mut() = Some(weak_inbox.clone());
             inner.backend.set_inbox(weak_inbox);
-            inner.backend.apply_state(prev, state);
-            if !was_in_host {
+            inner.backend.apply_state(prev.as_ref(), &state);
+            if !was_in_target {
                 inner.backend.relink_key_views();
             }
             if went_inert {
                 needs_reclaim = true;
             }
-            visible_clips.push(Retained::into_super(Retained::clone(clip)));
+            let clip_ns = Retained::clone(clip);
+            match draw.placement {
+                NativeViewPlacement::Above => visible_above.push(clip_ns),
+                NativeViewPlacement::Under => visible_under.push(clip_ns),
+            }
             seen_ids.push(draw.view_id);
             next_shown.push(state);
         }
 
-        // Hide previously shown slots absent from this frame (leaving them in `host` so
+        // Hide previously shown slots absent from this frame (leaving them in their host so
         // `in_window()` remains true and web views survive conditional unmount or modal cover).
         for entry in &mut self.tracked {
-            if !seen_ids.contains(&entry.id)
-                && entry.applied.take().is_some()
+            if !seen_ids.contains(&entry.id) && entry.applied.take().is_some()
                 && let Some(inner) = entry.weak.upgrade()
-                && inner.backend.hide_if_in_host(&host)
             {
-                needs_reclaim = true;
+                if let Some(host) = self.host.as_deref()
+                    && inner.backend.hide_if_in_host(host)
+                {
+                    needs_reclaim = true;
+                }
+                if let Some(host) = self.under_host.as_deref()
+                    && inner.backend.hide_if_in_host(host)
+                {
+                    needs_reclaim = true;
+                }
             }
         }
 
-        // Match AppKit subview stacking to Rune's paint order only when the order differs.
-        if visible_clips.len() > 1 && !subview_order_matches(host.as_super(), &visible_clips) {
-            let mut prev: Option<&NSView> = None;
-            for clip in &visible_clips {
-                host.addSubview_positioned_relativeTo(clip, NSWindowOrderingMode::Above, prev);
-                prev = Some(&**clip);
-            }
+        // Match AppKit subview stacking to Rune's paint order inside each host independently.
+        if let Some(host) = self.host.as_deref() {
+            reorder_host_clips(host, &visible_above);
+        }
+        if let Some(under) = self.under_host.as_deref() {
+            reorder_host_clips(under, &visible_under);
         }
 
         self.sync_dispatch_slots();
@@ -476,7 +586,8 @@ impl NativeViews {
         scale: f32,
     ) {
         if self.view.is_none() {
-            self.view = Some(objc2::Message::retain(parent));
+            // SAFETY: `parent` is a live `NSView` on the main thread.
+            self.view = unsafe { Retained::retain_raw(parent.as_ptr()) };
         }
         self.active = !draws.is_empty();
         let mut tx = Transaction::begin();
@@ -486,12 +597,27 @@ impl NativeViews {
 
     #[cfg(test)]
     pub(super) fn host_view(&self) -> Option<Retained<NSView>> {
-        self.host.clone().map(Retained::into_super)
+        self.host.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn under_host_view(&self) -> Option<Retained<NSView>> {
+        self.under_host.clone()
     }
 
     #[cfg(test)]
     pub(super) fn tracked_len(&self) -> usize {
         self.tracked.len()
+    }
+}
+
+fn reorder_host_clips(host: &NSView, visible: &[Retained<NSView>]) {
+    if visible.len() > 1 && !subview_order_matches(host, visible) {
+        let mut prev: Option<&NSView> = None;
+        for clip in visible {
+            add_subview_positioned(host, clip, NSWindowOrderingMode::Above, prev);
+            prev = Some(&**clip);
+        }
     }
 }
 
@@ -502,15 +628,16 @@ fn subview_order_matches(host: &NSView, wanted: &[Retained<NSView>]) -> bool {
         if cursor == wanted.len() {
             return true;
         }
-        let child = subviews.objectAtIndex(i);
-        if ptr::eq(Retained::as_ptr(&child), Retained::as_ptr(&wanted[cursor])) {
+        if let Some(child) = subviews.object_at_index(i)
+            && ptr::eq(child.as_ptr().cast_const(), wanted[cursor].as_ptr().cast_const().cast())
+        {
             cursor += 1;
         }
     }
     cursor == wanted.len()
 }
 
-impl Drop for NativeViews {
+impl Drop for NativeViewsInner {
     fn drop(&mut self) {
         self.detach_all();
     }

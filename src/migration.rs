@@ -1,4 +1,3 @@
-pub mod legacy_models;
 mod service;
 mod startup;
 

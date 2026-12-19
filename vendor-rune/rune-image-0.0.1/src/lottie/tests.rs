@@ -1,9 +1,8 @@
-use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
-use rune_core::{DotLottieLimits, LottieError};
+use rune_vector::{DotLottieLimits, LottieError};
 
 use super::{LottieCache, LottieCacheConfig, LottieStatus, LottieUrlPolicy};
 use crate::{ImageCache, ImageLimits};
@@ -71,11 +70,7 @@ fn make_box_json(name: &str, size: u32) -> String {
 }
 
 fn make_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let mut buf = Cursor::new(Vec::new());
-    image::RgbaImage::from_pixel(w, h, image::Rgba(rgba))
-        .write_to(&mut buf, image::ImageFormat::Png)
-        .expect("encode png");
-    buf.into_inner()
+    crate::test_fixtures::encode_png_solid(w, h, rgba)
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -393,7 +388,7 @@ fn dropped_pending_handle_cancels_without_waking() {
     let pending = cache.load_gated([77u8; 32], MOVING_RECT_JSON.as_bytes(), gate_rx);
     assert!(pending.is_pending());
     drop(pending);
-    gate_tx.send(()).expect("release worker");
+    gate_tx.send(()).ok();
 
     // Queue a second load to flush the worker pool cleanly, then check wakes == 1 (only second).
     let live = cache.load(MOVING_RECT_JSON.as_bytes());
@@ -552,7 +547,7 @@ fn file_and_url_loading_and_ssrf_scheme_security_policy() {
 
     // Tight limits on load_with_limits never poison a full-budget load of the same bytes.
     let tight = DotLottieLimits {
-        lottie: rune_core::LottieLimits { max_bytes: 16, ..rune_core::LottieLimits::default() },
+        lottie: rune_vector::LottieLimits { max_bytes: 16, ..rune_vector::LottieLimits::default() },
         ..DotLottieLimits::default()
     };
     let rejected = cache.load_with_limits(MOVING_RECT_JSON.as_bytes(), tight);
@@ -648,9 +643,9 @@ fn decoded_image_budget_blocks_svg_and_png_bombs_and_accounts_decoded_bytes_in_l
     assert!(png_64.len() < 1024, "solid 64x64 PNG compresses under 1 KB");
     let png_json = r#"{"w":64,"h":64,"fr":30,"ip":0,"op":10,"assets":[{"id":"p","w":64,"h":64,"u":"i/","p":"p.png","e":0}],"layers":[]}"#;
     let png_arc: Arc<[u8]> = Arc::from(png_64);
-    let resolved_anim = rune_core::LottieAnimation::from_json_with_resolver(
+    let resolved_anim = rune_vector::LottieAnimation::from_json_with_resolver(
         png_json.as_bytes(),
-        &rune_core::LottieLimits::default(),
+        &rune_vector::LottieLimits::default(),
         |_| Some(Arc::clone(&png_arc)),
     )
     .expect("resolve 64x64 png");
@@ -674,6 +669,9 @@ fn decoded_image_budget_blocks_svg_and_png_bombs_and_accounts_decoded_bytes_in_l
     .expect("64x64 PNG fits 64 KiB decoded budget");
     let img = &loaded.images[0].1;
     assert_eq!(img.wait(), Ok([64, 64]));
+    // Opaque 64x64 PNG starts with mip 0 (16,384 B) and materializes full mip chain (> 20 KB) on downscale.
+    assert_eq!(img.decoded_bytes(), 64 * 64 * 4);
+    assert_eq!(img.with_mip(1, |w, h, _| (w, h)), Some((32, 32)));
     let decoded_px_bytes = img.decoded_bytes();
     assert!(decoded_px_bytes > 20_000, "64x64 mip chain is > 20 KB, got {decoded_px_bytes}");
     assert!(
@@ -681,6 +679,14 @@ fn decoded_image_budget_blocks_svg_and_png_bombs_and_accounts_decoded_bytes_in_l
         "estimated_bytes ({}) must count decoded pixels (>= {decoded_px_bytes}), not encoded PNG bytes",
         loaded.estimated_bytes
     );
+    // LOTTIE_GAUGE tracks anim_bytes alone so embedded rasters in rune.image.caches are not double-counted.
+    assert_eq!(loaded.anim_bytes, loaded.animation.estimated_bytes());
+    assert!(loaded.anim_bytes < loaded.estimated_bytes);
+    let state = Arc::new(super::handle::State::new([0xEE; 32], None, None));
+    let mut guard = cache.inner.lock().unwrap();
+    let before_gauge = guard.gauge_bytes();
+    guard.retain_in_lru_with_gauge([0xEE; 32], state, loaded.estimated_bytes, loaded.anim_bytes);
+    assert_eq!(guard.gauge_bytes() - before_gauge, loaded.anim_bytes);
 }
 
 #[test]
@@ -766,4 +772,218 @@ fn url_policy_canonicalizes_and_blocks_parser_differentials_and_unc_paths() {
         seen_v6.get().map(String::as_str),
         Some("https://[2606:4700:4700::1111]/a.json")
     );
+}
+
+#[test]
+fn lottie_gauge_tracks_lru_lifecycle_and_releases_on_drop() {
+    use super::cache::LOTTIE_GAUGE;
+
+    assert_eq!(LOTTIE_GAUGE.name(), "rune.image.lottie");
+    assert_eq!(LOTTIE_GAUGE.kind(), procwatch::GaugeKind::Heap);
+
+    let (tx, rx) = mpsc::channel();
+    let waker = Arc::new(move || {
+        tx.send(()).ok();
+    });
+    let cache = LottieCache::new(waker);
+
+    let a = cache.load_asset("gauge-a", make_box_json("gauge-a", 48).into_bytes());
+    let b = cache.load_asset("gauge-b", make_box_json("gauge-b", 64).into_bytes());
+    assert!(a.wait().is_ok());
+    assert!(b.wait().is_ok());
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+
+    let expected = a.estimated_bytes() + b.estimated_bytes();
+    assert!(expected > 0);
+    assert_eq!(cache.cached_bytes(), expected);
+    assert_eq!(cache.inner.lock().unwrap().gauge_bytes(), expected);
+    if procwatch::gauges_enabled() {
+        assert!(
+            procwatch::gauges()
+                .iter()
+                .any(|(name, _)| *name == "rune.image.lottie"),
+            "rune.image.lottie must register in procwatch::gauges()"
+        );
+        assert!(LOTTIE_GAUGE.get() >= expected as i64);
+    }
+
+    // Evicting one entry updates both cached_bytes and lease.
+    assert!(cache.evict(a.id()));
+    assert_eq!(cache.cached_bytes(), b.estimated_bytes());
+    assert_eq!(cache.inner.lock().unwrap().gauge_bytes(), b.estimated_bytes());
+
+    // Tightening budget evicts remaining entry and zeroes lease.
+    cache.set_budget(1, b.estimated_bytes().saturating_sub(1));
+    assert_eq!(cache.cached_bytes(), 0);
+    assert_eq!(cache.inner.lock().unwrap().gauge_bytes(), 0);
+
+    // Reload and verify clear() zeroes lease.
+    cache.set_budget(8, 32 * 1024 * 1024);
+    let c = cache.load_asset("gauge-c", make_box_json("gauge-c", 32).into_bytes());
+    assert!(c.wait().is_ok());
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    assert_eq!(cache.inner.lock().unwrap().gauge_bytes(), c.estimated_bytes());
+
+    cache.clear();
+    assert_eq!(cache.cached_bytes(), 0);
+    assert_eq!(cache.inner.lock().unwrap().gauge_bytes(), 0);
+
+    // Reload one more entry and drop cache to ensure Lease::drop releases bytes cleanly.
+    let d = cache.load_asset("gauge-d", make_box_json("gauge-d", 32).into_bytes());
+    assert!(d.wait().is_ok());
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    assert!(cache.inner.lock().unwrap().gauge_bytes() > 0);
+    drop(d);
+    drop(cache);
+    if procwatch::gauges_enabled() {
+        assert!(LOTTIE_GAUGE.get() >= 0);
+    }
+}
+
+#[test]
+fn rest_drops_unmounted_entries_and_keeps_mounted_handles_alive_and_deduplicated() {
+    let (tx, rx) = mpsc::channel();
+    let waker = Arc::new(move || {
+        tx.send(()).ok();
+    });
+    let cache = LottieCache::new(waker);
+
+    let mounted_bytes = make_box_json("rest-mounted", 64).into_bytes();
+    let unmounted_bytes = make_box_json("rest-unmounted", 96).into_bytes();
+    let mounted = cache.load_asset("rest-mounted", mounted_bytes.clone());
+    let unmounted = cache.load_asset("rest-unmounted", unmounted_bytes.clone());
+    assert!(mounted.wait().is_ok());
+    assert!(unmounted.wait().is_ok());
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+
+    let mounted_sz = mounted.estimated_bytes();
+    let unmounted_sz = unmounted.estimated_bytes();
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.cached_bytes(), mounted_sz + unmounted_sz);
+
+    // Drop the unmounted handle while keeping `mounted` live, then rest.
+    drop(unmounted);
+    let evictions_before = cache.stats().evictions;
+    cache.rest();
+
+    assert_eq!(cache.len(), 1, "rest() drops unmounted strong_count == 1 entries");
+    assert_eq!(cache.stats().evictions, evictions_before + 1);
+    assert_eq!(cache.cached_bytes(), mounted_sz);
+    assert_eq!(cache.inner.lock().unwrap().gauge_bytes(), mounted_sz);
+    assert_eq!(cache.inner.lock().unwrap().weak_map_len(), 1);
+    assert!(mounted.animation().is_some(), "mounted handle stays valid after rest()");
+
+    // Mounted animation remains deduplicated in weak_map (cache hit, exact same State Arc).
+    let hits_before = cache.stats().hits;
+    let mounted_again = cache.load_asset("rest-mounted", mounted_bytes);
+    assert!(Arc::ptr_eq(mounted.state(), mounted_again.state()));
+    assert_eq!(cache.stats().hits, hits_before + 1);
+
+    // Dropped unmounted animation must re-parse as a miss.
+    let misses_before = cache.stats().misses;
+    let reloaded = cache.load_asset("rest-unmounted", unmounted_bytes);
+    assert!(reloaded.wait().is_ok());
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    assert_eq!(cache.stats().misses, misses_before + 1);
+
+    // Dropping all caller handles and resting clears everything to 0.
+    drop(mounted);
+    drop(mounted_again);
+    drop(reloaded);
+    cache.rest();
+    assert!(cache.is_empty());
+    assert_eq!(cache.cached_bytes(), 0);
+    assert_eq!(cache.inner.lock().unwrap().gauge_bytes(), 0);
+    assert_eq!(cache.inner.lock().unwrap().weak_map_len(), 0);
+}
+
+#[test]
+fn trim_unused_caps_unmounted_to_4mib_sweeps_dead_weaks_and_preserves_mounted() {
+    use super::handle::State;
+
+    const MIB: usize = 1024 * 1024;
+    let (tx, rx) = mpsc::channel();
+    let waker = Arc::new(move || {
+        tx.send(()).ok();
+    });
+    let cache = LottieCache::new(waker);
+
+    // One real mounted Lottie animation.
+    let mounted_json = make_box_json("trim-mounted", 64).into_bytes();
+    let mounted = cache.load_asset("trim-mounted", mounted_json.clone());
+    assert!(mounted.wait().is_ok());
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    let mounted_real_sz = mounted.estimated_bytes();
+
+    // Add synthetic mounted (6 MiB) + 3 unmounted entries (3 MiB oldest, 2 MiB mid, 2 MiB newest)
+    // plus one dead weak entry so total unmounted (7 MiB) exceeds the 4 MiB trim cap.
+    let id_mounted_big = [1u8; 32];
+    let id_unmounted_old = [2u8; 32];
+    let id_unmounted_mid = [3u8; 32];
+    let id_unmounted_new = [4u8; 32];
+    let id_dead_weak = [5u8; 32];
+
+    let mounted_big_pin = Arc::new(State::new(id_mounted_big, None, None));
+    let unmounted_old = Arc::new(State::new(id_unmounted_old, None, None));
+    let unmounted_mid = Arc::new(State::new(id_unmounted_mid, None, None));
+    let unmounted_new = Arc::new(State::new(id_unmounted_new, None, None));
+    let dead_weak = {
+        let tmp = Arc::new(State::new(id_dead_weak, None, None));
+        Arc::downgrade(&tmp)
+    };
+    assert_eq!(dead_weak.strong_count(), 0);
+
+    {
+        let mut guard = cache.inner.lock().unwrap();
+        guard.insert_weak_for_test(id_mounted_big, Arc::downgrade(&mounted_big_pin));
+        guard.retain_in_lru(id_mounted_big, Arc::clone(&mounted_big_pin), 6 * MIB);
+
+        guard.insert_weak_for_test(id_unmounted_old, Arc::downgrade(&unmounted_old));
+        guard.retain_in_lru(id_unmounted_old, unmounted_old, 3 * MIB);
+
+        guard.insert_weak_for_test(id_unmounted_mid, Arc::downgrade(&unmounted_mid));
+        guard.retain_in_lru(id_unmounted_mid, unmounted_mid, 2 * MIB);
+
+        guard.insert_weak_for_test(id_unmounted_new, Arc::downgrade(&unmounted_new));
+        guard.retain_in_lru(id_unmounted_new, unmounted_new, 2 * MIB);
+
+        guard.insert_weak_for_test(id_dead_weak, dead_weak);
+    }
+
+    assert_eq!(cache.cached_bytes(), mounted_real_sz + 13 * MIB);
+    assert_eq!(cache.inner.lock().unwrap().gauge_bytes(), mounted_real_sz + 13 * MIB);
+
+    // trim_unused() evicts oldest unmounted (3 MiB) to cap unmounted bytes at 4 MiB, sweeps dead
+    // weak_map entries, and keeps both mounted entries intact.
+    let evictions_before_trim = cache.stats().evictions;
+    cache.trim_unused();
+
+    let expected_after_trim = mounted_real_sz + 6 * MIB + 4 * MIB;
+    assert_eq!(cache.stats().evictions, evictions_before_trim + 1);
+    assert_eq!(cache.cached_bytes(), expected_after_trim);
+    assert_eq!(cache.inner.lock().unwrap().gauge_bytes(), expected_after_trim);
+    assert_eq!(
+        cache.len(),
+        4,
+        "mounted real + mounted 6 MiB + 2 newest unmounted (2+2 MiB) stay resident"
+    );
+    assert_eq!(
+        cache.inner.lock().unwrap().weak_map_len(),
+        4,
+        "dead weak and evicted oldest unmounted weak must be swept"
+    );
+    assert!(mounted.animation().is_some());
+    assert!(Arc::ptr_eq(
+        mounted.state(),
+        cache.load_asset("trim-mounted", mounted_json).state()
+    ));
+
+    // Dropping the mounted pin and resting reclaims the synthetic 6 MiB + remaining 4 MiB unmounted.
+    drop(mounted_big_pin);
+    cache.rest();
+    assert_eq!(cache.cached_bytes(), mounted_real_sz);
+    assert_eq!(cache.inner.lock().unwrap().gauge_bytes(), mounted_real_sz);
+    assert_eq!(cache.len(), 1);
 }
