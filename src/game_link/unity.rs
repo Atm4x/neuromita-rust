@@ -134,7 +134,9 @@ impl Connection {
                 send(tx, json!({
                     "type": "hello_ack", "protocol_version": PROTOCOL_VERSION,
                     "session_id": unity_id(session), "client_role": client_role, "owns_player_input": true,
-                })).await
+                })).await?;
+                let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
+                send(tx, settings_frame(&snapshot)).await
             }
             Command::GetSettings {} => {
                 let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
