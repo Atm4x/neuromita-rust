@@ -247,6 +247,12 @@ pub(crate) fn project_history_window(
     (messages, target_present)
 }
 
+fn uses_unity(context: &CharacterContext) -> bool {
+    context.runtime_context.as_ref().is_some_and(|runtime| {
+        runtime.executor == crate::game_context::GameExecutor::Unity
+    })
+}
+
 impl LlmConversation {
     /// Keep stable and dynamic segments separate until provider serialization.
     /// The legacy character prompt is used only when no prompt set is assigned.
@@ -255,17 +261,20 @@ impl LlmConversation {
         context: &CharacterContext,
         prepared: Option<&PreparedPrompt>,
     ) -> Vec<String> {
-        let Some(prepared) = prepared else {
-            return vec![self.system_instruction.clone()];
+        let mut segments = match prepared {
+            Some(prepared) => {
+                let mut segments = Vec::with_capacity(prepared.stable.len() + prepared.dynamic.len() + 3);
+                segments.push(context.description.to_string());
+                segments.extend(prepared.stable.iter().map(|s| s.to_string()));
+                segments.extend(prepared.dynamic.iter().map(|s| s.to_string()));
+                segments.push(format!("Принятых ответов: {}.", context.state.accepted_replies));
+                segments
+            }
+            None => vec![self.system_instruction.clone()],
         };
-        let mut segments = Vec::with_capacity(prepared.stable.len() + prepared.dynamic.len() + 2);
-        segments.push(context.description.to_string());
-        segments.extend(prepared.stable.iter().map(|s| s.to_string()));
-        segments.extend(prepared.dynamic.iter().map(|s| s.to_string()));
-        segments.push(format!(
-            "Принятых ответов: {}.",
-            context.state.accepted_replies
-        ));
+        if uses_unity(context) {
+            segments.push("For game actions, use the Unity scene's intent_rules and runtime_capabilities. Include each chosen action as a structured segment intent. The game checks what is currently possible. Do not report outcomes before the world confirms them.".into());
+        }
         segments
             .into_iter()
             .filter(|s| !s.trim().is_empty())
@@ -381,7 +390,7 @@ impl LlmConversation {
                 source: None,
             });
         }
-        if let Some(game) = &context.game {
+        if let Some(game) = context.game.as_ref().filter(|_| !uses_unity(context)) {
             messages.push(LlmMessage {
                 role: LlmRole::Assistant,
                 text: game.prompt_block(),

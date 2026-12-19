@@ -9,7 +9,10 @@ use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     task::JoinHandle,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+#[cfg(test)]
+use crate::timeline::domain::ActorKey;
 
 use super::{
     CharacterContext, CharacterConversationView, CharacterId, CharacterState, CharacterView,
@@ -30,12 +33,12 @@ use crate::{
         GameError, GameExpectation, GameId, GamePolicy, GameReceipt, GameReply, GameSlot, InviteCause, PendingInvite,
         ReactionInvite, UserGameCommand, seabattle::Side as GameSide,
     },
-    identity::RequestId,
+    identity::{RequestId, SessionId},
     interaction::{TurnIntent, UserInput},
     memory::MemoryCommand,
     timeline::reminder::{ReminderProjection, resolve_requests, prompt_reminders_at},
     settings::{RemindersSettings, SettingsOwner},
-    timeline::domain::{AppliedEffect, CharacterBehavior},
+    timeline::domain::{AppliedEffect, CharacterBehavior, CharacterOwner},
     timeline::{
         ContextAnchor, ContextCaptureError, ContextPosition, EventId, GeneratedReply,
         SessionTimeline,
@@ -91,6 +94,8 @@ pub enum CharacterError {
     Internal(String),
     #[error("invalid mini-game command: {0}")]
     InvalidGame(GameError),
+    #[error("character owner does not match the active timeline")]
+    OwnerMismatch,
 }
 
 #[derive(Debug, Clone)]
@@ -194,11 +199,16 @@ enum Command {
 
 #[derive(Clone)]
 pub struct CharacterHandle {
+    owner: CharacterOwner,
     commands: mpsc::Sender<Command>,
     memory_updates: watch::Receiver<u64>,
 }
 
 impl CharacterHandle {
+    pub(crate) fn owner(&self) -> CharacterOwner {
+        self.owner
+    }
+
     pub(crate) fn memory_updates(&self) -> watch::Receiver<u64> {
         self.memory_updates.clone()
     }
@@ -430,7 +440,21 @@ impl CharacterHandle {
 
 #[derive(Clone)]
 pub(crate) struct CharacterRegistry {
-    handles: HashMap<CharacterId, CharacterHandle>,
+    timeline: Arc<Mutex<SessionTimeline>>,
+    active: Arc<Mutex<PrimaryHandles>>,
+    runtime: tokio::runtime::Handle,
+    tasks: TaskTracker,
+    stop: CancellationToken,
+    capacity: usize,
+    reminders: Option<ReminderBridge>,
+    policy: GamePolicy,
+    game_start: Option<GameStartGate>,
+}
+
+#[derive(Default)]
+struct PrimaryHandles {
+    session: Option<SessionId>,
+    by_template: HashMap<CharacterId, CharacterHandle>,
 }
 
 impl CharacterRegistry {
@@ -511,37 +535,20 @@ impl CharacterRegistry {
             Self::maintenance_pass(&mut locked, Self::now_unix_ms())
                 .expect("memory expiration maintenance must commit at startup");
         }
-        let mut handles = HashMap::new();
-        let mut tasks = Vec::new();
-        for id in CharacterId::ALL {
-            let (send, receive) = mpsc::channel(capacity);
-            let mut character = Character::create(id);
-            character.state = {
-                let timeline = timeline.lock().expect("timeline lock poisoned");
-                state_at(&timeline, id, timeline.anchor()).expect("owned timeline is readable")
-            };
-            let handler = CharacterHandler {
-                character,
-                timeline: Arc::clone(&timeline),
-                policy,
-                game_start: game_start.clone(),
-                reminders: reminders.clone(),
-            };
-            let memory_updates = timeline
-                .lock()
-                .expect("timeline lock poisoned")
-                .observe_memory_changes(id);
-            handles.insert(
-                id,
-                CharacterHandle {
-                    commands: send,
-                    memory_updates,
-                },
-            );
-            tasks.push(tokio::spawn(handler.run(receive, stop.clone())));
-        }
-        let maintenance_timeline = Arc::clone(&timeline);
-        tasks.push(tokio::spawn(async move {
+        let registry = Self {
+            timeline: Arc::clone(&timeline),
+            active: Arc::new(Mutex::new(PrimaryHandles::default())),
+            runtime: tokio::runtime::Handle::current(),
+            tasks: TaskTracker::new(),
+            stop: stop.clone(),
+            capacity,
+            reminders,
+            policy,
+            game_start,
+        };
+        drop(registry.refresh().expect("the active session must have primary actors"));
+        let character_tasks = registry.tasks.clone();
+        let maintenance = tokio::spawn(async move {
             let mut timer = tokio::time::interval(interval);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             timer.tick().await;
@@ -551,7 +558,7 @@ impl CharacterRegistry {
                     _ = stop.cancelled() => break,
                     _ = timer.tick() => {
                         let result = {
-                            let mut timeline = maintenance_timeline.lock().expect("timeline lock poisoned");
+                            let mut timeline = timeline.lock().expect("timeline lock poisoned");
                             Self::maintenance_pass(&mut timeline, Self::now_unix_ms())
                         };
                         if let Err(error) = result {
@@ -560,16 +567,55 @@ impl CharacterRegistry {
                     }
                 }
             }
-        }));
-        (Self { handles }, tasks)
+            character_tasks.close();
+            character_tasks.wait().await;
+        });
+        (registry, vec![maintenance])
+    }
+
+    fn refresh(&self) -> Result<std::sync::MutexGuard<'_, PrimaryHandles>, CharacterError> {
+        let timeline = self.timeline.lock().map_err(|_| CharacterError::Unavailable)?;
+        let mut active = self.active.lock().map_err(|_| CharacterError::Unavailable)?;
+        if self.stop.is_cancelled() {
+            return Err(CharacterError::Unavailable);
+        }
+        let session = timeline.session();
+        if active.session != Some(session) {
+            let owners = timeline.owners().map_err(|error| CharacterError::Internal(error.to_string()))?;
+            let mut by_template = HashMap::new();
+            for id in CharacterId::ALL {
+                let owner = owners.iter().find(|owner| owner.is_primary() && owner.template() == id)
+                    .copied().ok_or(CharacterError::OwnerMismatch)?;
+                let (commands, receive) = mpsc::channel(self.capacity);
+                let mut character = Character::create(id);
+                character.state = state_at(&timeline, id, timeline.anchor())?;
+                let handler = CharacterHandler::new(
+                    owner, character, Arc::clone(&self.timeline), self.policy,
+                    self.game_start.clone(), self.reminders.clone(),
+                );
+                let memory_updates = timeline.observe_memory_changes(id);
+                by_template.insert(id, CharacterHandle { owner, commands, memory_updates });
+                self.tasks.spawn_on(handler.run(receive, self.stop.clone()), &self.runtime);
+            }
+            *active = PrimaryHandles { session: Some(session), by_template };
+        }
+        Ok(active)
     }
 
     pub(crate) fn get(&self, id: CharacterId) -> Option<CharacterHandle> {
-        self.handles.get(&id).cloned()
+        let handle = self.refresh().ok()?.by_template.get(&id).cloned()?;
+        debug_assert_eq!(handle.owner().template(), id);
+        Some(handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_by_key(&self, key: crate::timeline::domain::ActorKey) -> Option<CharacterHandle> {
+        self.refresh().ok()?.by_template.values().find(|handle| handle.owner().key() == key).cloned()
     }
 }
 
 struct CharacterHandler {
+    owner: CharacterOwner,
     character: Character,
     timeline: Arc<Mutex<SessionTimeline>>,
     policy: GamePolicy,
@@ -578,6 +624,64 @@ struct CharacterHandler {
 }
 
 impl CharacterHandler {
+    fn new(
+        owner: CharacterOwner,
+        character: Character,
+        timeline: Arc<Mutex<SessionTimeline>>,
+        policy: GamePolicy,
+        game_start: Option<GameStartGate>,
+        reminders: Option<ReminderBridge>,
+    ) -> Self {
+        debug_assert_eq!(character.id, owner.template());
+        Self {
+            owner,
+            character,
+            timeline,
+            policy,
+            game_start,
+            reminders,
+        }
+    }
+
+    #[cfg(test)]
+    fn for_character(
+        character: Character,
+        timeline: Arc<Mutex<SessionTimeline>>,
+        policy: GamePolicy,
+        game_start: Option<GameStartGate>,
+        reminders: Option<ReminderBridge>,
+    ) -> Self {
+        let owner = timeline
+            .lock()
+            .expect("timeline lock poisoned")
+            .owners()
+            .expect("actor bindings must load")
+            .into_iter()
+            .find(|owner| owner.is_primary() && owner.template() == character.id)
+            .expect("session must own a primary actor for every template");
+        Self::new(owner, character, timeline, policy, game_start, reminders)
+    }
+
+    fn assert_owner(&self, timeline: &SessionTimeline) -> Result<(), CharacterError> {
+        if timeline.session() != self.owner.session() || self.character.id != self.owner.template()
+        {
+            return Err(CharacterError::OwnerMismatch);
+        }
+        Ok(())
+    }
+
+    fn assert_owner_turn(
+        &self,
+        timeline: &SessionTimeline,
+        turn: TimelineTurn,
+    ) -> Result<(), CharacterError> {
+        self.assert_owner(timeline)?;
+        if turn.character != self.owner.template() || turn.owner != self.owner.key() {
+            return Err(CharacterError::OwnerMismatch);
+        }
+        Ok(())
+    }
+
     fn check_game_start(&self, game: GameId) -> Result<(), CharacterError> {
         if !self.policy.enabled {
             return Err(CharacterError::InvalidGame(GameError::Disabled));
@@ -623,6 +727,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|timeline| {
+                            self.assert_owner(&timeline)?;
                             read_memory_snapshot(&timeline, self.character.id)
                                 .map_err(|error| CharacterError::Internal(error.to_string()))
                         });
@@ -634,6 +739,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|timeline| {
+                            self.assert_owner(&timeline)?;
                             read_variables_snapshot(&timeline, self.character.id)
                                 .map_err(|error| CharacterError::Internal(error.to_string()))
                         });
@@ -645,6 +751,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|timeline| {
+                            self.assert_owner(&timeline)?;
                             read_portable_snapshot(&timeline, self.character.id)
                                 .map_err(|error| CharacterError::Internal(error.to_string()))
                         });
@@ -661,6 +768,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|mut timeline| {
+                            self.assert_owner(&timeline)?;
                             import_portable_snapshot(
                                 &mut timeline,
                                 self.character.id,
@@ -690,6 +798,8 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|mut timeline| {
+                            self.assert_owner(&timeline)?;
+                            timeline.assert_sandbox_write().map_err(|error| CharacterError::Internal(error.to_string()))?;
                             edit_variables_snapshot(
                                 &mut timeline,
                                 self.character.id,
@@ -718,6 +828,8 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|mut timeline| {
+                            self.assert_owner(&timeline)?;
+                            timeline.assert_sandbox_write().map_err(|error| CharacterError::Internal(error.to_string()))?;
                             edit_memory_snapshot(
                                 &mut timeline,
                                 self.character.id,
@@ -756,6 +868,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|timeline| {
+                            self.assert_owner(&timeline)?;
                             timeline
                                 .character_debug_variables(self.character.id)
                                 .map_err(|error| CharacterError::Internal(error.to_string()))
@@ -768,6 +881,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|timeline| {
+                            self.assert_owner(&timeline)?;
                             state_at(&timeline, self.character.id, timeline.anchor())
                         });
                     if let Ok(ref state) = state {
@@ -781,7 +895,10 @@ impl CharacterHandler {
                 Command::ConversationView { at, reply } => {
                     let result = self.timeline.lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
-                        .and_then(|timeline| timeline.inspect_conversation_at(self.character.id, at).map_err(CharacterError::Internal));
+                        .and_then(|timeline| {
+                            self.assert_owner(&timeline)?;
+                            timeline.inspect_conversation_at(self.character.id, at).map_err(CharacterError::Internal)
+                        });
                     let _ = reply.send(result);
                 }
                 Command::Observe { input, reply } => {
@@ -790,6 +907,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|mut timeline| {
+                            self.assert_owner(&timeline)?;
                             timeline
                                 .observe(
                                     self.character.id,
@@ -824,6 +942,7 @@ impl CharacterHandler {
                 .timeline
                 .lock()
                 .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))?;
+            self.assert_owner(&timeline)?;
             timeline
                 .assert_admission(self.character.id, admission)
                 .map_err(|_| CharacterError::StaleState)?;
@@ -882,6 +1001,7 @@ impl CharacterHandler {
             .timeline
             .lock()
             .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))?;
+        self.assert_owner(&timeline)?;
         timeline
             .assert_admission(self.character.id, admission)
             .map_err(|_| CharacterError::StaleState)?;
@@ -1007,6 +1127,7 @@ impl CharacterHandler {
             .timeline
             .lock()
             .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))?;
+        self.assert_owner_turn(&timeline, context.turn)?;
         let current_at = timeline.anchor();
         if context.require_exact_timeline_prefix && current_at != context.anchor {
             return Err(CharacterError::StaleState);
@@ -1250,6 +1371,7 @@ impl CharacterHandler {
             .timeline
             .lock()
             .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))?;
+        self.assert_owner(&timeline)?;
         let branch = timeline.selection().branch_id;
         if let Some(game) = command.starting_game() {
             self.check_game_start(game)?;
@@ -1282,6 +1404,7 @@ impl CharacterHandler {
             .timeline
             .lock()
             .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))?;
+        self.assert_owner(&timeline)?;
         let (game, _) = timeline
             .game_at(self.character.id, timeline.anchor())
             .map_err(CharacterError::Internal)?;
@@ -1318,6 +1441,7 @@ impl CharacterHandler {
             .timeline
             .lock()
             .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))?;
+        self.assert_owner(&timeline)?;
         let captured = timeline
             .inspect_context_at(self.character.id, at)
             .map_err(CharacterError::Internal)?;
@@ -1357,13 +1481,13 @@ mod turn_tests {
     use crate::timeline::domain::{BranchId, EventDraft, EventKind};
 
     fn handler() -> CharacterHandler {
-        CharacterHandler {
-            character: Character::create(CharacterId::Crazy),
-            timeline: Arc::new(Mutex::new(SessionTimeline::new())),
-            policy: GamePolicy::default(),
-            game_start: None,
-            reminders: None,
-        }
+        CharacterHandler::for_character(
+            Character::create(CharacterId::Crazy),
+            Arc::new(Mutex::new(SessionTimeline::new())),
+            GamePolicy::default(),
+            None,
+            None,
+        )
     }
 
     fn game_proposal() -> TurnProposal {
@@ -1708,13 +1832,13 @@ mod turn_tests {
                 root,
             })
             .unwrap();
-            let mut owner = CharacterHandler {
-                character: Character::create(CharacterId::Crazy),
-                timeline: Arc::new(Mutex::new(timeline)),
-                policy: GamePolicy::default(),
-                game_start: None,
-                reminders: None,
-            };
+            let mut owner = CharacterHandler::for_character(
+                Character::create(CharacterId::Crazy),
+                Arc::new(Mutex::new(timeline)),
+                GamePolicy::default(),
+                None,
+                None,
+            );
             let (request, context) = prepare(&mut owner);
             let proposal = ProposedResponse::from_structured(
                 crate::generation::StructuredResponse::spoken("persistent"),
@@ -1862,13 +1986,13 @@ mod turn_tests {
                 root,
             })
             .unwrap();
-            let mut handler = CharacterHandler {
-                character: Character::create(CharacterId::Crazy),
-                timeline: Arc::new(Mutex::new(timeline)),
-                policy: GamePolicy::default(),
-                game_start: None,
-                reminders: None,
-            };
+            let mut handler = CharacterHandler::for_character(
+                Character::create(CharacterId::Crazy),
+                Arc::new(Mutex::new(timeline)),
+                GamePolicy::default(),
+                None,
+                None,
+            );
             let (request, context) = prepare(&mut handler);
             accept_with_state_change(&mut handler, request, acceptance(&context), 3.2, -1.0, 2.0)
                 .unwrap();
@@ -2091,13 +2215,13 @@ mod turn_tests {
                 root,
             })
             .unwrap();
-            let mut handler = CharacterHandler {
-                character: Character::create(CharacterId::Crazy),
-                timeline: Arc::new(Mutex::new(timeline)),
-                policy: GamePolicy::default(),
-                game_start: None,
-                reminders: None,
-            };
+            let mut handler = CharacterHandler::for_character(
+                Character::create(CharacterId::Crazy),
+                Arc::new(Mutex::new(timeline)),
+                GamePolicy::default(),
+                None,
+                None,
+            );
             let (request, context) = prepare(&mut handler);
             accept(&mut handler, request, acceptance(&context)).unwrap();
             let mut timeline = handler.timeline.lock().unwrap();
@@ -2112,13 +2236,13 @@ mod turn_tests {
                 root,
             })
             .unwrap();
-            let mut handler = CharacterHandler {
-                character: Character::create(CharacterId::Crazy),
-                timeline: Arc::new(Mutex::new(timeline)),
-                policy: GamePolicy::default(),
-                game_start: None,
-                reminders: None,
-            };
+            let mut handler = CharacterHandler::for_character(
+                Character::create(CharacterId::Crazy),
+                Arc::new(Mutex::new(timeline)),
+                GamePolicy::default(),
+                None,
+                None,
+            );
             let (request, context) = prepare(&mut handler);
             assert_eq!(context.state.accepted_replies, 1);
             assert_eq!(context.view.count(), 1);
@@ -2196,13 +2320,13 @@ mod turn_tests {
             root,
         })
         .unwrap();
-        let mut handler = CharacterHandler {
-            character: Character::create(CharacterId::Crazy),
-            timeline: Arc::new(Mutex::new(timeline)),
-            policy: GamePolicy::default(),
-            game_start: None,
-            reminders: None,
-        };
+        let mut handler = CharacterHandler::for_character(
+            Character::create(CharacterId::Crazy),
+            Arc::new(Mutex::new(timeline)),
+            GamePolicy::default(),
+            None,
+            None,
+        );
         let (request, context) = prepare(&mut handler);
         let token = acceptance(&context);
         let mut other = SqliteTimelineRepository::open(&path).unwrap();
@@ -2214,6 +2338,137 @@ mod turn_tests {
         ));
         drop(other);
         drop(handler);
+        for suffix in ["", "-shm", "-wal"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_binds_every_template_to_one_owner_in_the_active_session() {
+        let timeline = Arc::new(Mutex::new(SessionTimeline::new()));
+        let session = timeline.lock().unwrap().session();
+        let stop = CancellationToken::new();
+        let (registry, tasks) = CharacterRegistry::spawn(Arc::clone(&timeline), stop.clone(), 8);
+        let mut actors = std::collections::BTreeSet::new();
+        for id in CharacterId::ALL {
+            let handle = registry.get(id).expect("every template owns one handle");
+            let owner = handle.owner();
+            assert_eq!(owner.session(), session);
+            assert_eq!(owner.template(), id);
+            assert!(actors.insert(owner.actor()), "actors must be distinct");
+            assert_eq!(
+                registry
+                    .get_by_key(owner.key())
+                    .expect("owner key resolves")
+                    .owner(),
+                owner
+            );
+        }
+        stop.cancel();
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn accept_rejects_a_turn_captured_for_another_template() {
+        let mut handler = handler();
+        let (request, context) = prepare(&mut handler);
+        let before = handler.timeline.lock().unwrap().anchor();
+        let mut token = acceptance(&context);
+        token.turn.character = CharacterId::Kind;
+        assert!(matches!(
+            accept(&mut handler, request, token),
+            Err(CharacterError::OwnerMismatch)
+        ));
+        assert_eq!(handler.timeline.lock().unwrap().anchor(), before);
+        assert_eq!(handler.character.state.accepted_replies, 0);
+    }
+
+    #[test]
+    fn accept_rejects_a_turn_from_another_instance_of_the_same_template() {
+        let mut handler = handler();
+        let (request, context) = prepare(&mut handler);
+        let before = handler.timeline.lock().unwrap().anchor();
+        let mut token = acceptance(&context);
+        token.turn.owner = ActorKey::new(
+            handler.owner.session(),
+            crate::identity::ActorId::new(),
+        );
+        assert!(matches!(
+            accept(&mut handler, request, token),
+            Err(CharacterError::OwnerMismatch)
+        ));
+        assert_eq!(handler.timeline.lock().unwrap().anchor(), before);
+        assert_eq!(handler.character.state.accepted_replies, 0);
+    }
+
+    #[test]
+    fn accept_rejects_an_owner_bound_to_another_session() {
+        let mut handler = handler();
+        let (request, context) = prepare(&mut handler);
+        let token = acceptance(&context);
+        let before = handler.timeline.lock().unwrap().anchor();
+        handler.owner = CharacterOwner::instance(
+            ActorKey::new(
+                crate::timeline::domain::SessionId::new(),
+                crate::identity::ActorId::new(),
+            ),
+            CharacterId::Crazy,
+        );
+        assert!(matches!(
+            accept(&mut handler, request, token),
+            Err(CharacterError::OwnerMismatch)
+        ));
+        assert_eq!(handler.timeline.lock().unwrap().anchor(), before);
+    }
+
+    #[cfg(feature = "sqlite-system")]
+    #[tokio::test]
+    async fn registry_restores_actor_bindings_after_sqlite_reopen() {
+        use crate::timeline::{TimelineConfig, domain::SessionId};
+        let path =
+            std::env::temp_dir().join(format!("neuromita-actors-{}.db", uuid::Uuid::new_v4()));
+        let session = SessionId::new();
+        let root = BranchId::new();
+        let first = {
+            let timeline = SessionTimeline::from_config(TimelineConfig::Sqlite {
+                database: path.clone(),
+                session,
+                root,
+            })
+            .unwrap();
+            let stop = CancellationToken::new();
+            let (registry, tasks) =
+                CharacterRegistry::spawn(Arc::new(Mutex::new(timeline)), stop.clone(), 8);
+            let owners: Vec<_> = CharacterId::ALL
+                .into_iter()
+                .map(|id| registry.get(id).unwrap().owner())
+                .collect();
+            stop.cancel();
+            for task in tasks {
+                task.await.unwrap();
+            }
+            owners
+        };
+        {
+            let timeline = SessionTimeline::from_config(TimelineConfig::Sqlite {
+                database: path.clone(),
+                session,
+                root,
+            })
+            .unwrap();
+            let stop = CancellationToken::new();
+            let (registry, tasks) =
+                CharacterRegistry::spawn(Arc::new(Mutex::new(timeline)), stop.clone(), 8);
+            for (index, id) in CharacterId::ALL.into_iter().enumerate() {
+                assert_eq!(registry.get(id).unwrap().owner(), first[index]);
+            }
+            stop.cancel();
+            for task in tasks {
+                task.await.unwrap();
+            }
+        }
         for suffix in ["", "-shm", "-wal"] {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
         }

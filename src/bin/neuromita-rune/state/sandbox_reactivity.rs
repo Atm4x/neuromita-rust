@@ -19,7 +19,7 @@ fn request(id: u128, character: CharacterId, intent: TurnIntent, state: RequestS
 
 fn snapshot(revision: u64, head: u64, requests: Vec<RequestView>, messages: Vec<ProjectedMessage>) -> Box<ConversationSnapshot> {
     Box::new(ConversationSnapshot {
-        group: None, character: CharacterId::Crazy, at: ContextAnchor { branch_id: uuid::Uuid::nil(), through: head },
+        group: None, read_only: false, character: CharacterId::Crazy, at: ContextAnchor { branch_id: uuid::Uuid::nil(), through: head },
         selection: TimelineSelection { branch_id: BranchId(uuid::Uuid::nil()), generation: 1 },
         state: CharacterState { accepted_replies: 0, revision: 0, attitude: 0.0, boredom: 0.0, stress: 0.0 },
         actionable_messages: Arc::new(messages.iter().map(|m| m.event_id).collect()), messages: Arc::new(messages.into_iter().map(Arc::new).collect()),
@@ -31,7 +31,7 @@ fn snapshot(revision: u64, head: u64, requests: Vec<RequestView>, messages: Vec<
 
 fn request_tick(previous: &ConversationSnapshot, revision: u64, requests: Vec<RequestView>) -> Box<ConversationSnapshot> {
     Box::new(ConversationSnapshot {
-        group: None, character: previous.character, at: previous.at, selection: previous.selection,
+        group: None, read_only: previous.read_only, character: previous.character, at: previous.at, selection: previous.selection,
         state: previous.state.clone(), messages: Arc::clone(&previous.messages),
         actionable_messages: Arc::clone(&previous.actionable_messages), participants: Arc::clone(&previous.participants),
         accepted_replies: Arc::clone(&previous.accepted_replies),
@@ -717,7 +717,7 @@ fn rune_reactivity_confirmation_admits_only_matching_visible_transition() {
     state.selection=Some(ChatSelection{character:CharacterId::Crazy,revision:1});
     let origin=state.origin().unwrap();
     let ticket=uuid::Uuid::new_v4();
-    state.chat.operations_mut().begin_change(ticket,origin,ChangeKind::Clear);
+    state.chat.operations_mut().begin_change(ticket,origin,ChangeKind::Reset);
     let mut rt=Runtime::new(state,crate::desktop::view,(1440.0,900.0),Env::new(true,1.0));
     rt.add_font(include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
     rt.settle_all();frame(&mut rt);
@@ -725,15 +725,15 @@ fn rune_reactivity_confirmation_admits_only_matching_visible_transition() {
     let preview=|rt:&mut Runtime<State>,id,op| {
         rt.update_if(|s,tx|s.apply_rendered(Update::ChangePreviewReceipt(id,origin,Ok((op,3))),tx));frame(rt);
     };
-    preview(&mut rt,uuid::Uuid::new_v4(),ConversationChange::ClearMessages);
-    preview(&mut rt,ticket,ConversationChange::ResetContext);
-    assert_eq!(rt.state.chat.operations().change().unwrap().phase,ChangePhase::Preview);
+    preview(&mut rt,uuid::Uuid::new_v4(),ConversationChange::ResetContext);
     preview(&mut rt,ticket,ConversationChange::ClearMessages);
+    assert_eq!(rt.state.chat.operations().change().unwrap().phase,ChangePhase::Preview);
+    preview(&mut rt,ticket,ConversationChange::ResetContext);
     assert_eq!(rt.state.chat.operations().change().unwrap().phase,ChangePhase::Confirm(3));
     assert_eq!(rt.stats.rebuilds,before);
     rt.update(|s,_| {s.navigate(Page::Sandbox);let flow=s.chat.operations().change().unwrap();s.chat.operations_mut().record_decision(flow,true);});rt.settle_all();frame(&mut rt);
     let before=rt.stats.rebuilds;
-    preview(&mut rt,ticket,ConversationChange::ClearMessages);
+    preview(&mut rt,ticket,ConversationChange::ResetContext);
     let decision=|rt:&mut Runtime<State>,id,owner| {
         rt.update_if(|s,tx|s.apply_rendered(Update::ChangeDecisionReceipt(id,owner,Ok(())),tx));frame(rt);
     };

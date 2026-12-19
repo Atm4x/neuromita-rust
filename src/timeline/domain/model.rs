@@ -9,10 +9,98 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 pub use crate::character_state::{CharacterBehavior, CharacterStateDelta, CharacterWorkingState};
-use crate::identity::{CharacterId, EventId};
+use crate::identity::{ActorId, CharacterId, EventId};
 use crate::memory::MemoryChange;
 
 pub use crate::identity::{SessionId, BranchId};
+
+/// Mutable-state key of one character instance inside a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ActorKey {
+    pub session: SessionId,
+    pub actor: ActorId,
+}
+
+impl ActorKey {
+    pub fn new(session: SessionId, actor: ActorId) -> Self {
+        Self { session, actor }
+    }
+}
+
+/// Why one instance exists in a session.
+///
+/// The primary instance is the one that template-addressed APIs, settings and
+/// the single-character interface resolve to. A session has at most one primary
+/// instance per template, while ordinary instances of the same template may
+/// coexist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorRole {
+    Primary,
+    Instance,
+}
+
+/// Canonical binding of an instance key to its character template.
+///
+/// The timeline resolves the binding before an owner exists, so the fields stay
+/// private and callers read them through accessors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterOwner {
+    key: ActorKey,
+    template: CharacterId,
+    role: ActorRole,
+}
+
+impl CharacterOwner {
+    pub(crate) fn primary(key: ActorKey, template: CharacterId) -> Self {
+        Self {
+            key,
+            template,
+            role: ActorRole::Primary,
+        }
+    }
+
+    pub(crate) fn instance(key: ActorKey, template: CharacterId) -> Self {
+        Self {
+            key,
+            template,
+            role: ActorRole::Instance,
+        }
+    }
+
+    pub fn key(&self) -> ActorKey {
+        self.key
+    }
+
+    pub fn session(&self) -> SessionId {
+        self.key.session
+    }
+
+    pub fn actor(&self) -> ActorId {
+        self.key.actor
+    }
+
+    pub fn template(&self) -> CharacterId {
+        self.template
+    }
+
+    pub fn role(&self) -> ActorRole {
+        self.role
+    }
+
+    pub fn is_primary(&self) -> bool {
+        self.role == ActorRole::Primary
+    }
+}
+
+/// Who authored or is addressed by a timeline event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum EventActor {
+    Player,
+    Character(ActorId),
+    System,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]

@@ -4,8 +4,8 @@ use uuid::Uuid;
 use crate::identity::{CharacterId, EventId};
 
 use super::{
-    AppendGuard, BranchId, BranchInfo, EventDraft, KnownEvent, RequestEvidence, SessionId,
-    TimelineError, TimelineFact, TimelineStore,
+    AppendGuard, BranchId, BranchInfo, CharacterOwner, EventDraft, KnownEvent, RequestEvidence,
+    SessionId, TimelineError, TimelineFact, TimelineStore,
 };
 
 /// Semantic timeline operations; SQLite and future CFMD must obey identical laws.
@@ -16,6 +16,13 @@ pub trait TimelineRepository {
         session: SessionId,
         root: BranchId,
     ) -> Result<BranchInfo, TimelineError>;
+    fn owners(&self, session: SessionId) -> Result<Vec<CharacterOwner>, TimelineError>;
+    fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError>;
+    fn ensure_primary_owner(
+        &mut self,
+        session: SessionId,
+        template: CharacterId,
+    ) -> Result<CharacterOwner, TimelineError>;
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError>;
     fn world(&self, id: BranchId) -> Result<Vec<TimelineFact>, TimelineError>;
     /// Discover only fork markers for one session and recipient. Does not
@@ -312,6 +319,19 @@ impl TimelineRepository for TimelineStore {
         root: BranchId,
     ) -> Result<BranchInfo, TimelineError> {
         TimelineStore::create_session(self, session, root)
+    }
+    fn owners(&self, session: SessionId) -> Result<Vec<CharacterOwner>, TimelineError> {
+        Ok(TimelineStore::owners(self, session).to_vec())
+    }
+    fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError> {
+        TimelineStore::bind_owner(self, owner)
+    }
+    fn ensure_primary_owner(
+        &mut self,
+        session: SessionId,
+        template: CharacterId,
+    ) -> Result<CharacterOwner, TimelineError> {
+        TimelineStore::ensure_primary_owner(self, session, template)
     }
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError> {
         TimelineStore::branch(self, id)

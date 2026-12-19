@@ -289,6 +289,7 @@ pub struct GroupConversation {
 /// The launcher path shares all history payloads across ticks at one exact fence.
 pub struct ConversationSnapshot {
     pub group: Option<GroupConversation>,
+    pub read_only: bool,
     pub character: CharacterId,
     pub at: ContextAnchor,
     pub selection: TimelineSelection,
@@ -433,6 +434,7 @@ impl ConversationPresenter {
                 .timeline
                 .lock()
                 .map_err(|_| ConversationError::TimelineUnavailable)?;
+            timeline.assert_sandbox_write()?;
             (timeline.anchor(), timeline.selection())
         };
         let view = self.characters.context(character, at).await?;
@@ -867,7 +869,7 @@ impl ConversationPresenter {
             turn: turn.filter(|turn| turn.scope == scope && turn.timeline == fence.selection && Some(turn.input) == projection.last_group_input),
         });
         Ok(ConversationSnapshot {
-            group, character, at: fence.at, selection: fence.selection,
+            group, read_only: self.read_only_at(fence)?, character, at: fence.at, selection: fence.selection,
             state: projection.state.clone(),
             messages: Arc::clone(&projection.history.messages),
             actionable_messages: Arc::clone(&projection.actionable_messages),
@@ -1064,6 +1066,7 @@ impl ConversationPresenter {
             return self.preview_history_change(scope.selection.character, fence, operation).await;
         }
         self.require_history_fence(fence)?;
+        if self.read_only_at(fence)? { return Err(crate::timeline::domain::TimelineError::Invalid("game history is read-only").into()); }
         let projection = self.scoped_history_at(scope,fence).await?;
         let history = &projection.history;
         let eligible = &projection.actionable_messages;
@@ -1243,6 +1246,12 @@ impl ConversationPresenter {
         Ok((settings, preset, preset_name, model))
     }
 
+    fn read_only_at(&self, fence: TimelineFence) -> Result<bool, ConversationError> {
+        let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
+        if timeline.selection() != fence.selection { return Err(ConversationError::StalePreview); }
+        Ok(timeline.assert_sandbox_write().is_err())
+    }
+
     /// Returns a fixed-prefix character view and independent request observations.
     /// A terminal request alone does not prove membership in the selected branch.
     pub async fn snapshot(&self, character: CharacterId) -> Result<ConversationSnapshot, ConversationError> {
@@ -1253,7 +1262,7 @@ impl ConversationPresenter {
         let messages = view.view.messages();
         let actionable_messages = messages.iter().map(|m| m.event_id).collect();
         Ok(ConversationSnapshot {
-            group: None, character, at: fence.at, selection: fence.selection,
+            group: None, read_only: self.read_only_at(fence)?, character, at: fence.at, selection: fence.selection,
             state: view.state,
             messages: Arc::new(messages.into_iter().map(Arc::new).collect()),
             actionable_messages: Arc::new(actionable_messages),

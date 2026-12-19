@@ -1104,16 +1104,16 @@ mod b84_tests {
     async fn history_only_scoring_never_replaces_canonical_memory_membership() {
         use crate::timeline::{domain::BranchId, selection::TimelineSelection};
         let character = CharacterId::Crazy;
-        let turn = TimelineTurn {
-            selection: TimelineSelection {
+        let turn = TimelineTurn::fixture(
+            TimelineSelection {
                 branch_id: BranchId(uuid::Uuid::new_v4()),
                 generation: 1,
             },
             character,
-            context_head: 4,
-            context_epoch: 0,
-            trigger: None,
-        };
+            4,
+            0,
+            None,
+        );
         let provider = Arc::new(CountedEmbeddingProvider {
             space: EmbeddingSpace::new("test", "projection", "v1", 2).unwrap(),
             calls: AtomicUsize::new(0),
@@ -1158,16 +1158,16 @@ mod b84_tests {
     fn memory_reconciliation_preserves_inflight_joint_context_and_history_cache() {
         use crate::timeline::{domain::BranchId, selection::TimelineSelection};
         let character = CharacterId::Crazy;
-        let turn = TimelineTurn {
-            selection: TimelineSelection {
+        let turn = TimelineTurn::fixture(
+            TimelineSelection {
                 branch_id: BranchId(uuid::Uuid::new_v4()),
                 generation: 1,
             },
             character,
-            context_head: 4,
-            context_epoch: 0,
-            trigger: None,
-        };
+            4,
+            0,
+            None,
+        );
         let mut pinned = turn;
         pinned.trigger = Some(EventId(uuid::Uuid::new_v4()));
         let space = EmbeddingSpace::new("test", "context", "v1", 2).unwrap();
@@ -1272,16 +1272,16 @@ mod b84_tests {
                 })
             }))
             .unwrap();
-        let turn = TimelineTurn {
-            selection: TimelineSelection {
+        let turn = TimelineTurn::fixture(
+            TimelineSelection {
                 branch_id: BranchId(uuid::Uuid::new_v4()),
                 generation: 0,
             },
-            character: CharacterId::Crazy,
-            context_head: 0,
-            context_epoch: 0,
-            trigger: None,
-        };
+            CharacterId::Crazy,
+            0,
+            0,
+            None,
+        );
         let sources = [(
             CachedSourceId::Memory(MemoryId(uuid::Uuid::new_v4())),
             "private document",

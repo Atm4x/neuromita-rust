@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     character::CharacterContext,
+    game_context::{GameExecutor, GameSkills},
     memory::{MemoryKind, MemoryState},
 };
 
@@ -11,7 +12,45 @@ use super::GenerationError;
 
 pub use crate::generation_contract::ToolSettings;
 
-pub(crate) fn response_schema(settings: &ToolSettings) -> Value {
+#[derive(Clone, Copy)]
+pub(crate) struct ToolAvailability<'a> {
+    settings: &'a ToolSettings,
+    skills: Option<&'a GameSkills>,
+    executor: GameExecutor,
+}
+
+impl<'a> ToolAvailability<'a> {
+    pub(crate) fn for_context(settings: &'a ToolSettings, context: &'a CharacterContext) -> Self {
+        let runtime = context.runtime_context.as_ref();
+        Self {
+            settings,
+            skills: runtime.map(|runtime| &runtime.skills),
+            executor: runtime.map_or(GameExecutor::Native, |runtime| runtime.executor),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_settings(settings: &'a ToolSettings) -> Self {
+        Self { settings, skills: None, executor: GameExecutor::Native }
+    }
+
+    pub(crate) fn supports(self, name: &str) -> bool {
+        if name == "load_skill" {
+            return self.settings.max_depth > 0 && self.skills.is_some_and(|skills| !skills.is_empty());
+        }
+        self.settings.supports(name)
+    }
+
+    fn available_names(self) -> Vec<&'static str> {
+        let mut names = self.settings.available_names();
+        if self.supports("load_skill") {
+            names.push("load_skill");
+        }
+        names
+    }
+}
+
+pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
     let mut schema = super::structured::gemini_message_schema();
     let mut names = vec![Value::String("reminder".into())];
     names.extend(
@@ -21,10 +60,35 @@ pub(crate) fn response_schema(settings: &ToolSettings) -> Value {
             .map(|name| Value::String(name.into())),
     );
     schema["properties"]["tool_call"]["properties"]["name"]["enum"] = Value::Array(names);
+    if settings.executor == GameExecutor::Unity {
+        let properties = schema["properties"]["segments"]["items"]["properties"]
+            .as_object_mut().expect("segment schema has properties");
+        for name in [
+            "animations", "idle_animations", "commands", "movement_modes", "visual_effects",
+            "clothes", "music", "interactions", "face_params",
+        ] {
+            properties.insert(name.into(), serde_json::json!({"type":"array","items":{"type":"string"}}));
+        }
+        for name in ["start_game", "end_game", "target"] {
+            properties.insert(name.into(), serde_json::json!({"type":"string"}));
+        }
+        properties.insert("allow_sleep".into(), serde_json::json!({"type":"boolean"}));
+        properties.insert("intents".into(), serde_json::json!({
+            "type":"array",
+            "description":"Actions from intent_rules in the live game snapshot",
+            "items":{
+                "type":"object", "required":["type","payload"],
+                "properties":{
+                    "type":{"type":"string"},
+                    "payload":{"type":"string","description":"JSON-encoded object of arguments for this game intent"}
+                }
+            }
+        }));
+    }
     schema
 }
 
-pub(crate) fn native_definitions(settings: &ToolSettings) -> Vec<Value> {
+pub(crate) fn native_definitions(settings: ToolAvailability<'_>) -> Vec<Value> {
     settings.available_names().into_iter().map(|name| {
         let (description, properties, required) = match name {
             "calculator" => (
@@ -47,6 +111,14 @@ pub(crate) fn native_definitions(settings: &ToolSettings) -> Vec<Value> {
                 serde_json::json!({"query":{"type":"string","maxLength":256},"limit":{"type":"integer","minimum":1,"maximum":10}}),
                 vec!["query"],
             ),
+            "load_skill" => (
+                "Read one or two skills from the active game scene catalog",
+                serde_json::json!({
+                    "id":{"type":"string","maxLength":40},
+                    "ids":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"string","maxLength":40}}
+                }),
+                Vec::new(),
+            ),
             _ => unreachable!("available_names only returns registered tools"),
         };
         serde_json::json!({
@@ -64,7 +136,7 @@ pub(crate) fn native_definitions(settings: &ToolSettings) -> Vec<Value> {
     }).collect()
 }
 
-pub(crate) fn advertisement(settings: &ToolSettings) -> Option<String> {
+pub(crate) fn advertisement(settings: ToolAvailability<'_>) -> Option<String> {
     let available = settings.available_names();
     if available.is_empty() {
         return None;
@@ -84,8 +156,16 @@ pub(crate) fn advertisement(settings: &ToolSettings) -> Option<String> {
             "memory_search" => instructions.push_str(
                 "memory_search({query: string, limit?: 1..10}, character-scoped memories); ",
             ),
-            _ => {}
+            "load_skill" => {
+                instructions.push_str("load_skill({id: string} or {ids: [string, string]}, live scene mechanics); ");
+            }
+            _ => unreachable!("available_names only returns registered tools"),
         }
+    }
+    if let Some(skills) = settings.skills.filter(|_| settings.supports("load_skill")) {
+        instructions.push_str("\n[GAME SKILLS]\n");
+        instructions.push_str(&skills.catalog());
+        instructions.push_str("[/GAME SKILLS]");
     }
     Some(instructions)
 }
@@ -97,10 +177,20 @@ pub(crate) async fn execute(
     context: &CharacterContext,
 ) -> Result<String, GenerationError> {
     let invalid = |reason: &str| GenerationError::Response(format!("tool {name}: {reason}"));
-    if !settings.supports(name) {
+    let available = ToolAvailability::for_context(settings, context);
+    if !available.supports(name) {
         return Err(invalid("disabled or unknown tool"));
     }
     match name {
+        "load_skill" => {
+            let ids = match (args.get("id"), args.get("ids"), args.len()) {
+                (Some(Value::String(id)), None, 1) => vec![id.as_str()],
+                (None, Some(Value::Array(ids)), 1) => ids.iter().map(Value::as_str)
+                    .collect::<Option<Vec<_>>>().ok_or_else(|| invalid("skill ids must be strings"))?,
+                _ => return Err(invalid("expected id or ids")),
+            };
+            available.skills.expect("registered game catalog").load(&ids).map_err(invalid)
+        }
         "web_search" | "web_reader" => super::web_tools::execute(&settings.web, name, args).await,
         "calculator" => {
             if args.len() != 1 {
@@ -333,17 +423,17 @@ mod tests {
     fn enabled_tool_policy_advertises_only_enabled_names() {
         let mut settings = ToolSettings::default();
         assert_eq!(
-            response_schema(&settings)["properties"]["tool_call"]["properties"]["name"]["enum"],
+            response_schema(ToolAvailability::for_settings(&settings))["properties"]["tool_call"]["properties"]["name"]["enum"],
             serde_json::json!(["reminder"])
         );
         settings.enabled = true;
         settings.calculator = true;
-        let schema = response_schema(&settings);
+        let schema = response_schema(ToolAvailability::for_settings(&settings));
         assert_eq!(
             schema["properties"]["tool_call"]["properties"]["name"]["enum"],
             serde_json::json!(["reminder", "calculator", "memory_search"])
         );
-        assert!(advertisement(&settings).unwrap().contains("calculator"));
+        assert!(advertisement(ToolAvailability::for_settings(&settings)).unwrap().contains("calculator"));
         assert!(settings.supports("calculator"));
         assert!(!settings.supports("web_reader"));
     }
@@ -363,9 +453,9 @@ mod tests {
         settings.validate().unwrap();
         assert!(settings.supports("web_search"));
         assert!(settings.supports("web_reader"));
-        assert!(advertisement(&settings).unwrap().contains("web_search"));
+        assert!(advertisement(ToolAvailability::for_settings(&settings)).unwrap().contains("web_search"));
         assert!(
-            native_definitions(&settings)
+            native_definitions(ToolAvailability::for_settings(&settings))
                 .iter()
                 .any(|schema| schema["name"] == "web_reader")
         );

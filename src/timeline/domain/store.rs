@@ -4,14 +4,14 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::identity::{CharacterId, EventId};
+use crate::identity::{ActorId, CharacterId, EventId};
 
 use super::{
     index::{AppendIndex, WorldIndex, WorldLookup},
     messages::CharacterMessageProjection,
     model::{
-        BranchId, BranchInfo, CausalRelation, EventDraft, EventKind, KnownEvent, SessionId,
-        TimelineError, TimelineFact,
+        ActorKey, BranchId, BranchInfo, CausalRelation, CharacterOwner, EventDraft, EventKind,
+        KnownEvent, SessionId, TimelineError, TimelineFact,
     },
     projection::{character_view, present_characters},
     provenance::SessionProvenance,
@@ -38,6 +38,7 @@ pub struct TimelineStore {
     branches: HashMap<BranchId, Branch>,
     indexes: HashMap<BranchId, WorldIndex>,
     provenance: HashMap<SessionId, SessionProvenance>,
+    owners: HashMap<SessionId, Vec<CharacterOwner>>,
     commit_updates: Option<tokio::sync::watch::Sender<()>>,
 }
 
@@ -48,6 +49,7 @@ impl Clone for TimelineStore {
             branches: self.branches.clone(),
             indexes: self.indexes.clone(),
             provenance: self.provenance.clone(),
+            owners: self.owners.clone(),
             commit_updates: None,
         }
     }
@@ -101,6 +103,60 @@ impl TimelineStore {
 
     pub fn session_provenance(&self, session: SessionId) -> Option<&SessionProvenance> {
         self.provenance.get(&session)
+    }
+
+    pub(crate) fn owners(&self, session: SessionId) -> &[CharacterOwner] {
+        self.owners.get(&session).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn primary_owner(
+        &self,
+        session: SessionId,
+        template: CharacterId,
+    ) -> Option<CharacterOwner> {
+        self.owners
+            .get(&session)?
+            .iter()
+            .find(|owner| owner.is_primary() && owner.template() == template)
+            .copied()
+    }
+
+    /// One instance key belongs to exactly one template, and a session holds at
+    /// most one primary instance per template. Additional instances of the same
+    /// template stay allowed.
+    pub(crate) fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError> {
+        if let Some(existing) = self
+            .owners
+            .values()
+            .flatten()
+            .find(|existing| existing.actor() == owner.actor())
+        {
+            return if *existing == owner {
+                Ok(())
+            } else {
+                Err(TimelineError::Conflict)
+            };
+        }
+        if owner.is_primary() && self.primary_owner(owner.session(), owner.template()).is_some() {
+            return Err(TimelineError::Conflict);
+        }
+        self.owners.entry(owner.session()).or_default().push(owner);
+        Ok(())
+    }
+
+    /// Creates the primary instance of one template only when the session has
+    /// none. Callers use this at session creation, never to repair an open session.
+    pub(crate) fn ensure_primary_owner(
+        &mut self,
+        session: SessionId,
+        template: CharacterId,
+    ) -> Result<CharacterOwner, TimelineError> {
+        if let Some(owner) = self.primary_owner(session, template) {
+            return Ok(owner);
+        }
+        let owner = CharacterOwner::primary(ActorKey::new(session, ActorId::new()), template);
+        self.bind_owner(owner)?;
+        Ok(owner)
     }
 
     pub(crate) fn load_persisted_with_provenance(
@@ -266,6 +322,7 @@ impl TimelineStore {
             branches: map,
             indexes: HashMap::new(),
             provenance: HashMap::new(),
+            owners: HashMap::new(),
             commit_updates: None,
         };
         for info in store.branches.values().map(|branch| branch.info) {
@@ -438,6 +495,7 @@ impl TimelineStore {
         &mut self,
         incoming: Vec<Branch>,
         provenance: Option<SessionProvenance>,
+        owners: Vec<CharacterOwner>,
     ) -> Result<(), TimelineError> {
         if incoming.is_empty() {
             return Err(TimelineError::Invalid("archive has no branches"));
@@ -466,6 +524,29 @@ impl TimelineStore {
         candidate.extend(incoming);
         let mut validated = Self::load_persisted(candidate)?;
         validated.provenance = self.provenance.clone();
+        validated.owners = self.owners.clone();
+        for owner in owners {
+            if owner.session() != imported_session {
+                return Err(TimelineError::Invalid(
+                    "archive actor belongs to another session",
+                ));
+            }
+            validated.bind_owner(owner)?;
+        }
+        if CharacterId::ALL.into_iter().any(|template| {
+            validated
+                .owners
+                .get(&imported_session)
+                .is_none_or(|owners| {
+                    !owners
+                        .iter()
+                        .any(|owner| owner.is_primary() && owner.template() == template)
+                })
+        }) {
+            return Err(TimelineError::Invalid(
+                "archive is missing a primary actor for a template",
+            ));
+        }
         if let Some(provenance) = provenance
             && validated
                 .provenance
@@ -516,6 +597,9 @@ impl TimelineStore {
                 receipts: HashMap::new(),
             },
         );
+        for template in CharacterId::ALL {
+            self.ensure_primary_owner(session_id, template)?;
+        }
         self.publish_commit();
         Ok(info)
     }

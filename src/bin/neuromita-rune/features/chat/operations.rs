@@ -23,7 +23,6 @@ struct Pending {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::desktop) enum ChangeKind {
-    Clear,
     Reset,
     Hide(EventId),
     Revise(EventId),
@@ -32,7 +31,6 @@ pub(in crate::desktop) enum ChangeKind {
 impl ChangeKind {
     pub fn command(self) -> Option<ConversationChange> {
         match self {
-            Self::Clear => Some(ConversationChange::ClearMessages),
             Self::Reset => Some(ConversationChange::ResetContext),
             _ => None,
         }
@@ -40,7 +38,7 @@ impl ChangeKind {
 
     fn matches(self, operation: &ConversationChange) -> bool {
         match (self, operation) {
-            (Self::Clear, ConversationChange::ClearMessages) | (Self::Reset, ConversationChange::ResetContext) => true,
+            (Self::Reset, ConversationChange::ResetContext) => true,
             (Self::Hide(id), ConversationChange::HideMessage(other)) |
             (Self::Revise(id), ConversationChange::ReviseMessage(other, _)) => id == *other,
             _ => false,

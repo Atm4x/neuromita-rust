@@ -55,6 +55,13 @@ impl WorldIndex {
     }
 
     fn insert(&mut self, fact: &TimelineFact) -> Result<(), TimelineError> {
+        if fact.draft.kind == EventKind::CharacterContextReset
+            && fact.draft.payload.contains_key("hardcore_death_id")
+        {
+            for observer in &fact.draft.observers {
+                self.memories.remove(observer);
+            }
+        }
         if fact.draft.kind == EventKind::CharacterMemoryChanged {
             let character = effect_character(&fact.draft)?;
             let change = payload::<MemoryChange>(&fact.draft, "change")?;

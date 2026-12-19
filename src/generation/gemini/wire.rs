@@ -171,7 +171,8 @@ pub(super) fn encode_observed(
     }));
     prompt.extend_from_slice(tools.history);
     origins.extend(std::iter::repeat_n(None, tools.history.len()));
-    if let Some(instructions) = super::super::tools::advertisement(tools.settings) {
+    let availability = super::super::tools::ToolAvailability::for_context(tools.settings, &context);
+    if let Some(instructions) = super::super::tools::advertisement(availability) {
         origins.insert(0, None);
         prompt.insert(
             0,
@@ -186,7 +187,7 @@ pub(super) fn encode_observed(
         origins,
         template,
         tools.native_history,
-        tools.settings,
+        availability,
         media.as_ref(),
     )
 }
@@ -203,7 +204,7 @@ fn encode_prompt(
         vec![None; prompt.len()],
         template,
         native_history,
-        tools,
+        super::super::tools::ToolAvailability::for_settings(tools),
         None,
     )
     .expect("text-only Gemini serialization cannot fail")
@@ -214,7 +215,7 @@ fn encode_prompt_with_media(
     mut origins: Vec<Option<crate::identity::EventId>>,
     template: &GeminiTemplate,
     native_history: &[super::super::provider::NativeToolExchange],
-    tools: &super::super::ToolSettings,
+    tools: super::super::tools::ToolAvailability<'_>,
     media: Option<&super::super::live_multimodal::LiveMedia>,
 ) -> Result<EncodedRequest, GenerationError> {
     let parameters = template.options().parameters.as_ref();
@@ -883,10 +884,10 @@ mod tests {
     fn reply_focus_marks_old_target_without_dropping_newer_messages() {
         use crate::{
             character::{CharacterState, GenerationFocus},
-            identity::CharacterId,
+            identity::{ActorId, CharacterId},
             timeline::{
                 ContextAnchor,
-                domain::{BranchId, EventDraft, EventKind, SessionId, TimelineStore},
+                domain::{ActorKey, BranchId, EventDraft, EventKind, SessionId, TimelineStore},
                 selection::{TimelineSelection, TimelineTurn},
                 view::TimelineMessageQueries,
             },
@@ -947,6 +948,7 @@ mod tests {
                 },
                 context_head: 3,
                 character: CharacterId::Crazy,
+                owner: ActorKey::new(SessionId::new(), ActorId::new()),
                 context_epoch: 0,
                 trigger: Some(ids[1]),
             },
@@ -1047,10 +1049,10 @@ mod tests {
     fn reaction_focus_includes_non_message_cause_without_leaking_other_characters() {
         use crate::{
             character::{CharacterState, GenerationFocus, ReactionCause},
-            identity::CharacterId,
+            identity::{ActorId, CharacterId},
             timeline::{
                 ContextAnchor,
-                domain::{BranchId, EventDraft, EventKind, SessionId, TimelineStore},
+                domain::{ActorKey, BranchId, EventDraft, EventKind, SessionId, TimelineStore},
                 selection::{TimelineSelection, TimelineTurn},
                 view::TimelineMessageQueries,
             },
@@ -1125,6 +1127,7 @@ mod tests {
                 },
                 context_head: 3,
                 character: CharacterId::Crazy,
+                owner: ActorKey::new(SessionId::new(), ActorId::new()),
                 context_epoch: 0,
                 trigger: None,
             },

@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, path::Path};
 
 use ring::digest::{SHA256, digest};
 
-use super::{Connection, SCHEMA, SqliteTimelineRepository, index_fact, load, revision, storage};
+use super::{Connection, SCHEMA, SCHEMA_VERSION, SqliteTimelineRepository, index_fact, load, revision, storage};
 use crate::timeline::domain::TimelineError;
 
 const MAX_PREVIEW_EVENTS: usize = 100_000;
@@ -149,7 +149,7 @@ fn populate_indexes(
 
 fn preview_in_transaction(connection: &Connection) -> Result<DerivedIndexPreview, TimelineError> {
     let versions = connection.query("SELECT version FROM timeline_schema", &[])?;
-    if versions != [vec!["2".to_owned()]] {
+    if versions != [vec![SCHEMA_VERSION.to_owned()]] {
         return Err(storage("unsupported timeline schema version"));
     }
     let store = load(connection)?;

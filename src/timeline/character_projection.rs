@@ -5,6 +5,12 @@ use crate::{
     timeline::domain::{self, CausalRelation, EventKind, TimelineError, TimelineFact},
 };
 
+fn resets_hardcore_actor(fact: &TimelineFact, character: CharacterId) -> bool {
+    fact.draft.kind == EventKind::CharacterContextReset
+        && fact.draft.observers.contains(&character)
+        && fact.draft.payload.contains_key("hardcore_death_id")
+}
+
 pub(crate) fn character_state(
     facts: &[TimelineFact],
     character: CharacterId,
@@ -61,6 +67,9 @@ fn fold_character_behavior_from(
     mut observe: impl FnMut(&TimelineFact, CharacterBehavior, CharacterBehavior),
 ) -> Result<CharacterBehavior, TimelineError> {
     for fact in facts.iter() {
+        if resets_hardcore_actor(fact, character) {
+            current = CharacterBehavior::default();
+        }
         if fact.draft.kind != EventKind::CharacterStateChanged
             || fact
                 .draft
@@ -160,9 +169,10 @@ pub(crate) fn character_memory_revision_at(
     character: CharacterId,
 ) -> Option<crate::identity::EventId> {
     facts.iter().rev().find_map(|fact| {
-        (fact.draft.kind == EventKind::CharacterMemoryChanged
-            && fact.draft.actor.as_deref().and_then(CharacterId::parse) == Some(character))
-        .then_some(fact.draft.id)
+        (resets_hardcore_actor(fact, character)
+            || (fact.draft.kind == EventKind::CharacterMemoryChanged
+                && fact.draft.actor.as_deref().and_then(CharacterId::parse) == Some(character)))
+            .then_some(fact.draft.id)
     })
 }
 
@@ -172,6 +182,9 @@ pub(crate) fn character_memories_at(
 ) -> Result<CharacterMemories, TimelineError> {
     let mut book = CharacterMemories::default();
     for fact in facts.iter() {
+        if resets_hardcore_actor(fact, character) {
+            book = CharacterMemories::default();
+        }
         if fact.draft.kind != EventKind::CharacterMemoryChanged
             || fact
                 .draft
@@ -231,6 +244,9 @@ pub(crate) fn character_variables_at(
 ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, TimelineError> {
     let mut values = std::collections::BTreeMap::new();
     for fact in facts {
+        if resets_hardcore_actor(fact, character) {
+            values.clear();
+        }
         if fact.draft.kind != EventKind::CharacterVariablesChanged
             || fact.draft.actor.as_deref().and_then(CharacterId::parse) != Some(character)
         {

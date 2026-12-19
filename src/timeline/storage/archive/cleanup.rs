@@ -98,7 +98,7 @@ fn with_plan<T>(
         let mut archive_pins = BTreeMap::new();
         for pin in archives {
             let bytes = pin.read_checked()?;
-            let (_, _, binaries, _) = prepare_import(&bytes)?;
+            let binaries = prepare_import(&bytes)?.binaries;
             let path = pin.path.canonicalize()?;
             if path.starts_with(&directory) || archive_pins.insert(path, pin.sha256.clone()).is_some() { return Err(invalid("duplicate external archive root or root inside asset storage")); }
             for (reference, _) in binaries { merge(&mut required, reference)?; }

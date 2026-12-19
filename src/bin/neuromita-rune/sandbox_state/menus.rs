@@ -36,7 +36,7 @@ pub(in crate::desktop) struct RosterBinding {
 
 #[derive(Clone, Copy)]
 pub(in crate::desktop) enum InspectorIntent {
-    Toggle, Close, Select(InspectorTab), CharacterSettings, History, Refresh, Diagnostics, Guide,
+    Toggle, Close, Select(InspectorTab), CharacterSettings, History, Refresh, ClearDisplay, Diagnostics, Guide,
     Change(ChangeKind), OpenMemory, OpenApi,
 }
 
@@ -46,7 +46,7 @@ pub(in crate::desktop) enum AttachmentIntent {
 
 #[derive(Clone, Copy)]
 pub(in crate::desktop) enum RosterIntent {
-    Toggle, Finish, Select(CharacterId), Member(CharacterId, bool), Group(bool),
+    Toggle, Finish, Select(CharacterId), AllHistory, Member(CharacterId, bool), Group(bool),
 }
 
 impl SandboxUi {
@@ -116,16 +116,25 @@ impl State {
             InspectorIntent::Close if view.open => self.sandbox_ui.set_inspector_open(false),
             InspectorIntent::Select(tab) if view.open => self.sandbox_ui.set_inspector_tab(tab),
             InspectorIntent::CharacterSettings if view.open && view.tab == InspectorTab::Session && self.selection.is_some() => self.sandbox_open_character_settings(false),
-            InspectorIntent::History if view.open && view.tab == InspectorTab::Actions && self.sandbox_live() && !self.group_mode() => self.sandbox_open_character_settings(true),
-            InspectorIntent::Refresh if view.open && view.tab == InspectorTab::Actions && self.sandbox_live() => {
-                if self.dispatch(Command::Refresh) { self.sandbox_ui.set_inspector_open(false); }
+            InspectorIntent::History if view.open && view.tab == InspectorTab::Actions && self.sandbox_connected() && !self.group_mode() => self.sandbox_open_character_settings(true),
+            InspectorIntent::Refresh if view.open && view.tab == InspectorTab::Actions && self.sandbox_connected() => {
+                if self.dispatch(Command::Refresh) {
+                    self.set_hidden_chat_through(None);
+                    self.sandbox_ui.set_inspector_open(false);
+                }
+            }
+            InspectorIntent::ClearDisplay if view.open && view.tab == InspectorTab::Actions => {
+                if let Some(snapshot) = self.chat().conversation().snapshot() {
+                    self.set_hidden_chat_through(Some(snapshot.at.through));
+                    self.sandbox_ui.set_inspector_open(false);
+                }
             }
             InspectorIntent::Diagnostics if view.open && matches!(view.tab, InspectorTab::Actions | InspectorTab::Debug) => self.sandbox_diagnostics(),
             InspectorIntent::Guide if view.open && view.tab == InspectorTab::Actions && self.sandbox_live() && !self.guide_pending() => {
                 self.sandbox_ui.set_inspector_open(false);
                 self.open_guide();
             }
-            InspectorIntent::Change(kind) if view.open && view.tab == InspectorTab::Actions && matches!(kind, ChangeKind::Clear | ChangeKind::Reset) => self.sandbox_change(kind),
+            InspectorIntent::Change(kind) if view.open && view.tab == InspectorTab::Actions && matches!(kind, ChangeKind::Reset) => self.sandbox_change(kind),
             InspectorIntent::OpenMemory if view.open && view.tab == InspectorTab::State => { self.navigate_settings(Tab::Section(SettingsArea::Models)); }
             InspectorIntent::OpenApi if view.open && view.tab == InspectorTab::Debug => { self.navigate_settings(Tab::Section(SettingsArea::Api)); }
             _ => {}
@@ -172,14 +181,14 @@ impl State {
         RosterBinding { surface: self.chat_surface_stamp(), publication: self.sandbox_ui.roster_menu.publication() }
     }
     pub(in crate::desktop) fn roster_editable(&self) -> bool {
-        self.mount().page() == Some(Page::Sandbox) && self.sandbox_live() && self.media_idle() && self.sandbox_ui.file.is_none()
+        self.mount().page() == Some(Page::Sandbox) && self.sandbox_connected() && self.media_idle() && self.sandbox_ui.file.is_none()
             && self.sandbox_ui.file_dialog.is_none() && self.chat().conversation().snapshot().is_some()
     }
     pub(in crate::desktop) fn roster_intent(&mut self, binding: RosterBinding, intent: RosterIntent) {
         if !self.chat_surface_current(binding.surface) || !self.sandbox_ui.roster_menu.admits(binding.publication) { return; }
         let open = binding.publication.value();
         if open && matches!(intent, RosterIntent::Finish | RosterIntent::Toggle) {
-            if !self.roster_editable() { self.sandbox_ui.close_roster(); return; }
+            if !self.roster_editable() || self.all_mitas_history() { self.sandbox_ui.close_roster(); return; }
             let Some(selection) = self.selection else { self.sandbox_ui.close_roster(); return; };
             if let Some(roster) = self.sandbox_ui.roster_menu.finish(binding.publication, selection.character) {
                 self.sandbox_select_roster(roster);
@@ -189,7 +198,12 @@ impl State {
         if !self.roster_editable() { return; }
         match intent {
             RosterIntent::Toggle if !open => {
-                if let Some(roster) = self.chat_roster() {
+                let roster = if self.all_mitas_history() {
+                    self.selection.map(|selection| neuromita::presentation::ChatRoster::single(selection.character))
+                } else {
+                    self.chat_roster()
+                };
+                if let Some(roster) = roster {
                     self.sandbox_ui.set_inspector_open(false);
                     self.sandbox_ui.set_attach_menu_open(false);
                     self.sandbox_ui.roster_menu.begin(binding.publication, roster);
@@ -198,8 +212,17 @@ impl State {
             RosterIntent::Select(id) => {
                 if let Some(roster) = self.sandbox_ui.roster_menu.select(binding.publication, id) { self.sandbox_select_roster(roster); }
             }
+            RosterIntent::AllHistory if open => {
+                if self.speech.session().phase == SpeechSessionPhase::Starting { return; }
+                if self.speech.microphone_active() {
+                    let microphone = self.chat_microphone_read().binding;
+                    if !self.chat_microphone_intent(microphone) { return; }
+                }
+                self.sandbox_ui.close_roster();
+                self.sandbox_ui.set_all_mitas_history(true);
+            }
             RosterIntent::Member(id, expected) => { self.sandbox_ui.roster_menu.toggle_member(binding.publication, id, expected); }
-            RosterIntent::Group(expected) => {
+            RosterIntent::Group(expected) if !self.all_mitas_history() => {
                 if let Some(roster) = self.chat_roster() { self.sandbox_ui.roster_menu.toggle_group(binding.publication, expected, roster); }
             }
             _ => {}

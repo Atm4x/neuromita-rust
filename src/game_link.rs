@@ -1,6 +1,8 @@
 //! Game-origin command and result channel. A session survives TCP reconnects for
 //! the lifetime of the application; request state is owned by RequestHandle.
 mod camera;
+mod unity;
+pub(crate) use unity::recover_committed_deliveries;
 
 use crate::{
     character::CharacterId,
@@ -176,7 +178,14 @@ impl crate::character::UnityConnectionPresence for GameLinkHandle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionProtocol {
+    GameLink,
+    Unity,
+}
+
 struct Session {
+    protocol: SessionProtocol,
     token: Uuid,
     command_gate: Arc<AsyncMutex<()>>,
     connection: Option<(Uuid, mpsc::Sender<Value>, CancellationToken)>,
@@ -232,6 +241,7 @@ impl Sessions {
         disconnect: CancellationToken,
         max: usize,
         ttl: Duration,
+        protocol: SessionProtocol,
     ) -> Result<(Uuid, Uuid), &'static str> {
         let mut sessions = self.0.lock().expect("game sessions poisoned");
         sessions.retain(|_, session| {
@@ -250,11 +260,19 @@ impl Sessions {
         if sessions.len() >= max {
             return Err("game session capacity reached");
         }
+        if protocol == SessionProtocol::Unity
+            && sessions.values().any(|session| {
+                session.protocol == protocol && session.connection.as_ref().is_some_and(|(_, _, stop)| !stop.is_cancelled())
+            })
+        {
+            return Err("another Unity connection owns player input");
+        }
         let id = Uuid::new_v4();
         let token = Uuid::new_v4();
         sessions.insert(
             id,
             Session {
+                protocol,
                 token,
                 command_gate: Arc::new(AsyncMutex::new(())),
                 connection: Some((connection, outbound, disconnect)),
@@ -282,7 +300,7 @@ impl Sessions {
         let _admission = gate.lock().await;
         let mut sessions = self.0.lock().expect("game sessions poisoned");
         let session = sessions.get_mut(&id).ok_or("unknown session")?;
-        if session.token != token {
+        if session.protocol != SessionProtocol::GameLink || session.token != token {
             return Err("invalid session credential");
         }
         if session
@@ -332,16 +350,19 @@ impl Sessions {
         Ok(())
     }
     fn clear(&self, id: Uuid, connection: Uuid) {
-        if let Some(session) = self.0.lock().expect("game sessions poisoned").get_mut(&id)
-            && session
-                .connection
-                .as_ref()
-                .is_some_and(|(active, _, _)| *active == connection)
-        {
-            session.connection = None;
-            session.disconnected_at = Some(Instant::now());
-            self.1.send_replace(());
+        let mut sessions = self.0.lock().expect("game sessions poisoned");
+        let Some(session) = sessions.get_mut(&id) else { return };
+        if session.connection.as_ref().is_none_or(|(active, _, _)| *active != connection) {
+            return;
         }
+        match session.protocol {
+            SessionProtocol::Unity => { sessions.remove(&id); }
+            SessionProtocol::GameLink => {
+                session.connection = None;
+                session.disconnected_at = Some(Instant::now());
+            }
+        }
+        self.1.send_replace(());
     }
     fn disconnect_all(&self) {
         let now = Instant::now();
@@ -461,16 +482,20 @@ impl Sessions {
         session.receipts.insert(command, (fingerprint, result));
         Ok(())
     }
-    async fn broadcast(&self, frame: Value) {
-        let sessions: Vec<Uuid> = self
+    async fn broadcast_settings(&self, settings: &crate::settings::SettingsSnapshot) {
+        let sessions: Vec<_> = self
             .0
             .lock()
             .expect("game sessions poisoned")
             .iter()
-            .filter_map(|(id, session)| session.connection.as_ref().map(|_| *id))
+            .filter_map(|(id, session)| session.connection.as_ref().map(|_| (*id, session.protocol)))
             .collect();
-        for session in sessions {
-            self.push(session, frame.clone()).await;
+        for (session, protocol) in sessions {
+            let frame = match protocol {
+                SessionProtocol::GameLink => game_settings_frame(settings, None, "game_settings_updated"),
+                SessionProtocol::Unity => unity::settings_frame(settings),
+            };
+            self.push(session, frame).await;
         }
     }
     async fn push(&self, id: Uuid, frame: Value) {
@@ -892,7 +917,7 @@ impl GameLinkLifecycle {
                     if settings.closed { break; }
                     if settings.values.game_link.enabled {
                         if connection_epoch.is_cancelled() { connection_epoch = self.lifetime.child_token(); }
-                        self.sessions.broadcast(game_settings_frame(&settings, None, "game_settings_updated")).await;
+                        self.sessions.broadcast_settings(&settings).await;
                     } else {
                         connection_epoch.cancel();
                         self.sessions.disconnect_all();
@@ -995,11 +1020,17 @@ async fn client(
     let mut writer = tokio::spawn(write_connection(write, rx, writer_stop, writer_finish));
     let mut reader = BufReader::new(read);
     let mut camera_upload: Option<camera::Upload> = None;
+    let mut unity = None;
     let mut partial_line = Vec::new();
     let deadline = tokio::time::Instant::now() + config.handshake_timeout;
     let result = async {
         loop {
             let camera_deadline = camera_upload.as_ref().map(|upload| upload.deadline).unwrap_or(deadline);
+            let limit = if unity.is_some() {
+                config.max_command_bytes.max(unity::MAX_COMMAND_BYTES)
+            } else {
+                config.max_command_bytes
+            };
             let line = tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
@@ -1013,7 +1044,7 @@ async fn client(
                     tx.send(json!({"type":"camera_upload_expired","upload_id":upload_id})).await.map_err(io::Error::other)?;
                     continue;
                 },
-                incoming = read_bounded_line(&mut reader, &mut partial_line, config.max_command_bytes) => match incoming {
+                incoming = read_bounded_line(&mut reader, &mut partial_line, limit) => match incoming {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
                     Err(e) if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds configured limit") => {
@@ -1026,6 +1057,11 @@ async fn client(
             if !api.settings.snapshot_all().is_ok_and(|s| s.values.game_link.enabled) {
                 break;
             }
+            if unity.is_some() || lease.session.is_none() && unity::is_unity_frame(&line) {
+                let unity = unity.get_or_insert_with(unity::Connection::default);
+                unity.handle(&line, &mut lease, &api, &config, &tx).await?;
+                continue;
+            }
             let frame: Frame = match serde_json::from_str(&line) {
                 Ok(frame) => frame,
                 Err(e) => { tx.send(error(None,"invalid_command",e)).await.map_err(io::Error::other)?; continue; }
@@ -1034,7 +1070,7 @@ async fn client(
             match frame.command {
                 GameCommand::Hello {} => {
                     if lease.session.is_some() { tx.send(error(Some(id),"already_connected","session already established")).await.map_err(io::Error::other)?; continue; }
-                    match sessions.create(connection,tx.clone(),connection_stop.clone(),config.max_sessions,config.disconnected_session_ttl) {
+                    match sessions.create(connection,tx.clone(),connection_stop.clone(),config.max_sessions,config.disconnected_session_ttl,SessionProtocol::GameLink) {
                         Ok((session,token)) => { lease.session=Some(session); tx.send(json!({"type":"hello_ack","command_id":id,"session_id":session,"session_token":token})).await.map_err(io::Error::other)?; },
                         Err(e)=>tx.send(error(Some(id),"capacity",e)).await.map_err(io::Error::other)?,
                     }
@@ -1635,7 +1671,7 @@ mod ownership_linearization_tests {
         let next = Uuid::new_v4();
         let ttl = Duration::from_secs(60);
         let (old_tx, _old_rx) = mpsc::channel(4);
-        let (id, token) = sessions.create(first, old_tx, CancellationToken::new(), 2, ttl).unwrap();
+        let (id, token) = sessions.create(first, old_tx, CancellationToken::new(), 2, ttl, SessionProtocol::GameLink).unwrap();
         assert!(updates.has_changed().unwrap());
         updates.borrow_and_update();
         let (new_tx, _new_rx) = mpsc::channel(4);
@@ -1670,6 +1706,7 @@ mod ownership_linearization_tests {
                 CancellationToken::new(),
                 2,
                 Duration::from_secs(60),
+                SessionProtocol::GameLink,
             )
             .unwrap();
         let gate = sessions.command_gate(id).unwrap();

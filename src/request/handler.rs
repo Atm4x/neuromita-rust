@@ -6,7 +6,7 @@ use tracing::Instrument;
 
 use super::*;
 use crate::{
-    character::{AcceptanceContext, CharacterError, CharacterHandle},
+    character::{AcceptanceContext, CharacterError, CharacterRegistry},
     finetune::{
         CaptureScope, CaptureStatus, FineTuneCaptureObserver, FineTuneCollector, SampleOutcome,
     },
@@ -49,7 +49,7 @@ pub(crate) trait ProviderDispatchFence: Send + Sync {
 
 #[derive(Clone)]
 pub(crate) struct MessageHandler {
-    pub(crate) character: CharacterHandle,
+    pub(crate) characters: CharacterRegistry,
     pub(crate) registry: Arc<RequestRegistry>,
     pub(crate) generator: Arc<ResponseGenerator>,
     pub(crate) knowledge: Arc<KnowledgeRuntime>,
@@ -132,6 +132,10 @@ impl MessageHandler {
         stop: CancellationToken,
     ) {
         let id = record.snapshot().metadata.id;
+        let Some(character) = self.characters.get(message.character_id()) else {
+            record.finish(RequestOutcome::InternalError(record.failure("active character owner unavailable".into())));
+            return;
+        };
         let settings = record.admitted_settings();
         let voice_settings = settings.values.voice.clone();
         let voice_enabled = match message.source() {
@@ -150,7 +154,7 @@ impl MessageHandler {
                 return;
             }
             result = self.prompt_preparation.prepare(
-                &self.character,
+                &character,
                 id,
                 Arc::from(message.guidance()),
                 message.intent(),
@@ -349,7 +353,7 @@ impl MessageHandler {
                     history_window = Some(window);
                 }
                 if history_policy.mode != HistoryGenerationMode::Off {
-                    let latest = self.character.memories().await.map_err(|error| {
+                    let latest = character.memories().await.map_err(|error| {
                         GenerationError::Response(format!("history selection check failed: {error}"))
                     })?;
                     if latest.anchor() != context.anchor {
@@ -563,8 +567,7 @@ impl MessageHandler {
             Ok(audio) => (audio, None),
             Err(error) => (None, Some(error)),
         };
-        let accepted = match self
-            .character
+        let accepted = match character
             .accept(id, acceptance, proposed, audio, message.audience().clone())
             .await
         {

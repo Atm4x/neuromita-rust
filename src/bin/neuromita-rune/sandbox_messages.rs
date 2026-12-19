@@ -38,6 +38,9 @@ impl MessageScope {
 
     pub fn message(self, s: &super::state::State, id: EventId) -> Option<&ProjectedMessage> {
         let message = self.canonical_message(s,id)?;
+        if s.hidden_chat_through().is_some_and(|through| message.sequence <= through) {
+            return None;
+        }
         (message.role != MessageRole::System || s.settings.as_ref().is_none_or(|v| v.values.interface.chat_presentation.show_system_messages)).then_some(message)
     }
 }
@@ -46,6 +49,7 @@ impl MessageScope {
 pub(super) struct MessageUi {
     epoch: u64,
     system_epoch: u64,
+    hidden_through: Option<u64>,
     expanded: RowDisclosures,
     expanded_series: RowDisclosures,
     pub thumbnails: super::sandbox_thumbnails::Thumbnails,
@@ -81,9 +85,18 @@ pub(super) fn format_timestamp(unix_ms: u64, zone: Option<chrono_tz::Tz>) -> Opt
 
 impl MessageUi {
     pub fn selection_changed(&mut self) {
+        self.hidden_through = None;
         self.retire_epoch();
         self.clear_dialogs();
         self.thumbnails.selection_changed();
+    }
+
+    pub fn hidden_through(&self) -> Option<u64> { self.hidden_through }
+
+    pub fn set_hidden_through(&mut self, through: Option<u64>) {
+        if self.hidden_through == through { return; }
+        self.selection_changed();
+        self.hidden_through = through;
     }
 
     pub fn clear_dialogs(&mut self) { self.menu.clear(); self.edit.clear(); self.image.clear(); }

@@ -172,10 +172,10 @@ mod tests {
         assert!(chat.operations_mut().finish_change(ticket, origin(1), Ok(())).is_none());
 
         let second = Uuid::new_v4();
-        chat.operations_mut().begin_change(second, origin(1), ChangeKind::Clear);
+        chat.operations_mut().begin_change(second, origin(1), ChangeKind::Reset);
         let flow = chat.operations().change().unwrap();
         chat.operations_mut().record_decision(flow, false);
-        assert!(chat.operations_mut().finish_preview(second, origin(1), Ok((ConversationChange::ClearMessages, 2))).is_none());
+        assert!(chat.operations_mut().finish_preview(second, origin(1), Ok((ConversationChange::ResetContext, 2))).is_none());
         assert_eq!(chat.operations_mut().finish_change(second, origin(1), Ok(())), Some(Ok(false)));
         assert!(chat.operations().change().is_none());
     }

@@ -158,19 +158,32 @@ impl ProposedResponse {
     /// The caller must capture the active memory policy with the generation request.
     /// This conversion is side-effect free; Timeline acceptance owns the write.
     pub fn from_structured_with_memory_policy(
-        mut structured: StructuredResponse,
+        structured: StructuredResponse,
         policy: ModelMemoryAddPolicy,
     ) -> Result<Self, GenerationError> {
+        Self::from_structured_for(structured, policy, crate::game_context::GameExecutor::Native)
+    }
+
+    fn from_structured_for(
+        mut structured: StructuredResponse,
+        policy: ModelMemoryAddPolicy,
+        executor: crate::game_context::GameExecutor,
+    ) -> Result<Self, GenerationError> {
+        use crate::game_context::GameExecutor;
+
         structured.validate()?;
         structured.normalize_segment_hints()?;
-        structured.ensure_supported_effects()?;
+        structured.ensure_supported_effects_for(executor)?;
         let text = structured.full_text();
-        let effects = structured.proposed_effects_with_memory_policy(policy)?;
-        let segments = structured
-            .segments
-            .iter()
-            .map(crate::turn::ResponseSegment::sanitized_for_persistence)
-            .collect();
+        let effects = structured.proposed_effects_for(policy, executor)?;
+        let segments = match executor {
+            GameExecutor::Native => structured
+                .segments
+                .iter()
+                .map(crate::turn::ResponseSegment::sanitized_for_persistence)
+                .collect(),
+            GameExecutor::Unity => structured.segments,
+        };
         Ok(Self::validated(text, segments, effects))
     }
 }
@@ -331,7 +344,7 @@ impl ResponseGenerator {
                     "intermediate tool response must not include segment actions".into(),
                 ));
             }
-            if !tools.supports(&tool_call.name) {
+            if !super::tools::ToolAvailability::for_context(&tools, &input.context).supports(&tool_call.name) {
                 return Err(GenerationError::Response(format!(
                     "tool {}: disabled or unknown tool",
                     tool_call.name
@@ -413,7 +426,12 @@ impl ResponseGenerator {
         };
         let mut variables = prompt_variables;
         variables.extend(post_variables);
-        match ProposedResponse::from_structured_with_memory_policy(structured, model_memory_policy)
+        let executor = input
+            .context
+            .runtime_context
+            .as_ref()
+            .map_or(crate::game_context::GameExecutor::Native, |runtime| runtime.executor);
+        match ProposedResponse::from_structured_for(structured, model_memory_policy, executor)
         {
             Ok(response) => Ok(response.with_character_variables(variables)),
             Err(error) => {

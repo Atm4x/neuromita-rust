@@ -257,6 +257,7 @@ impl KnowledgeDispatchLease {
 }
 
 pub(crate) struct SessionTimeline {
+    session: SessionId,
     branch: BranchId,
     store: Box<dyn TimelineRepository + Send>,
     workspace: SessionWorkspace,
@@ -281,11 +282,158 @@ impl SessionTimeline {
     pub(crate) fn dispatch_repository(&self) -> Option<storage::SqliteTimelineRepository> {
         self.selection_repository.clone()
     }
+
+    pub(crate) fn unity_session_command(
+        &mut self, command: &str, intent: serde_json::Value,
+    ) -> Result<serde_json::Value, domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &mut self.selection_repository {
+            let response = repository.unity_session_command(command, intent)?;
+            if matches!(command, "prepare" | "reconnect" | "commit" | "hardcore_end" | "hardcore_reset" | "hardcore_actor_death") {
+                self.refresh_persistent_timeline(None)?;
+            }
+            if command == "hardcore_actor_death" {
+                if let Some(character) = response["template_id"].as_str().and_then(CharacterId::parse) {
+                    self.notify_memory_changed(character);
+                }
+            }
+            return Ok(response);
+        }
+        let _ = (command, intent);
+        Err(domain::TimelineError::Invalid("Unity joint sessions require persistent Timeline storage"))
+    }
+
+    /// Receipt state is transport metadata. Canonical input and accepted replies
+    /// remain the source of truth if a process stops between commit and delivery.
+    pub(crate) fn unity_player_task(
+        &self, request: crate::identity::RequestId, character: CharacterId, fingerprint: &str,
+    ) -> Result<Option<serde_json::Value>, domain::TimelineError> {
+        let admission = self.admission(character, self.selection())?;
+        self.assert_game_scope(character, None)?;
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.unity_player_task(request.0, character, admission.selection, admission.context_epoch, fingerprint);
+        }
+        let _ = (request, fingerprint, admission);
+        Ok(None)
+    }
+
+    pub(crate) fn pending_unity_player_replies(&self) -> Result<Vec<(uuid::Uuid, CharacterId, domain::TimelineFact)>, domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.pending_unity_player_replies();
+        }
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn finish_unity_player_task(
+        &self, request: crate::identity::RequestId, terminal: &serde_json::Value,
+    ) -> Result<(), domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.finish_unity_player_task(request.0, terminal);
+        }
+        let _ = (request, terminal);
+        Ok(())
+    }
+
+    pub(crate) fn assert_game_scope(
+        &self, character: CharacterId, scope: Option<&crate::game_context::HardcoreTurnScope>,
+    ) -> Result<(), domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.unity_admit_game_scope(character, scope);
+        }
+        let _ = character;
+        if scope.is_some() {
+            return Err(domain::TimelineError::Invalid("exact game turns require persistent storage"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_unity_action_receipt(
+        &mut self, character: CharacterId, request: crate::identity::RequestId, receipt: serde_json::Value,
+    ) -> Result<bool, domain::TimelineError> {
+        self.assert_sandbox_write()?;
+        let at = self.anchor();
+        let reply = self.accepted_reply_at(character, request, at)?.ok_or(domain::TimelineError::NotFound)?;
+        self.reaction_cause_at(character, TurnIntent::Reply(reply.draft.id), at)?;
+        let key = format!("{}:{}:{}:{}:{}", request, receipt["segment"], receipt["field"], receipt["index"], receipt["seq"]);
+        let hash = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&hash.as_ref()[..16]);
+        let mut draft = EventDraft::new(EventKind::CharacterObservation);
+        draft.id = EventId(uuid::Uuid::from_bytes(bytes));
+        draft.actor = Some(character.to_string());
+        draft.observers.insert(character);
+        draft.links.push(domain::CausalLink { relation: domain::CausalRelation::CausedBy, event_id: reply.draft.id });
+        draft.payload.insert("content".into(), json!(format!("Unity action execution receipt (higher seq is newer): {receipt}")));
+        draft.payload.insert("unity_action_receipt".into(), receipt);
+        match self.store.event(self.branch, draft.id) {
+            Ok(old) if old.draft.same_intent(&draft) => return Ok(false),
+            Ok(_) => return Err(domain::TimelineError::Conflict),
+            Err(domain::TimelineError::NotFound) => {},
+            Err(error) => return Err(error),
+        }
+        let selection = self.selection();
+        let admission = self.admission(character, selection)?;
+        self.store.append_guarded(self.branch, at.through, &format!("unity-receipt:{key}"), json!({"request": request}), vec![draft], AppendGuard {
+            selection_generation: selection.generation,
+            context: Some((character, admission.context_epoch, Some(reply.draft.id))),
+            accepted_reply_revision: None,
+        })?;
+        Ok(true)
+    }
+
+    pub(crate) fn assert_sandbox_write(&self) -> Result<(), domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.unity_sandbox_write();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn assert_gameplay_ready(&self) -> Result<(), domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            repository.unity_gameplay_ready()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn session(&self) -> SessionId {
+        self.session
+    }
+
+    pub(crate) fn owners(&self) -> Result<Vec<domain::CharacterOwner>, domain::TimelineError> {
+        self.store.owners(self.session)
+    }
+
+    /// Every session must have a persisted primary instance per template.
+    /// Pre-actor SQLite databases are upgraded before the workspace is opened.
+    fn require_primary_owners(&self) -> Result<(), domain::TimelineError> {
+        self.require_session_primary_owners(self.session)
+    }
+
+    fn require_session_primary_owners(&self, session: SessionId) -> Result<(), domain::TimelineError> {
+        let owners = self.store.owners(session)?;
+        let missing = CharacterId::ALL
+            .into_iter()
+            .find(|template| !owners.iter().any(|owner| owner.is_primary() && owner.template() == *template));
+        match missing {
+            None => Ok(()),
+            Some(_) => Err(domain::TimelineError::Storage(
+                "session is missing a primary actor".into(),
+            )),
+        }
+    }
+
     pub(crate) fn new() -> Self {
         let mut store = TimelineStore::new();
+        let session = SessionId::new();
         let branch = BranchId::new();
         store
-            .create_session(SessionId::new(), branch)
+            .create_session(session, branch)
             .expect("fresh session must create its branch");
         let mut workspace = SessionWorkspace::default();
         workspace
@@ -296,6 +444,7 @@ impl SessionTimeline {
         let commit_updates = watch::channel(()).0;
         store.attach_commit_observer(commit_updates.clone());
         Self {
+            session,
             branch,
             store: Box::new(store),
             commit_updates,
@@ -351,7 +500,8 @@ impl SessionTimeline {
                     return Err(domain::TimelineError::Conflict);
                 }
                 let context_updates = Self::context_channels(&store, selection.branch_id)?;
-                Ok(Self {
+                let timeline = Self {
+                    session,
                     branch: selection.branch_id,
                     store: Box::new(store),
                     commit_updates,
@@ -361,7 +511,9 @@ impl SessionTimeline {
                     memory_updates: Self::memory_channels(),
                     context_summaries: RefCell::new(ContextSummaryCache::default()),
                     selection_repository: Some(selection_repository),
-                })
+                };
+                timeline.require_primary_owners()?;
+                Ok(timeline)
             }
         }
     }
@@ -403,6 +555,7 @@ impl SessionTimeline {
         selection: TimelineSelection,
     ) -> Result<TimelineAdmission, domain::TimelineError> {
         self.assert_selection(selection)?;
+        self.assert_gameplay_ready()?;
         Ok(TimelineAdmission {
             selection,
             context_epoch: self.store.context_epoch(self.branch, character)?,
@@ -415,6 +568,7 @@ impl SessionTimeline {
         admission: TimelineAdmission,
     ) -> Result<(), domain::TimelineError> {
         self.assert_selection(admission.selection)?;
+        self.assert_gameplay_ready()?;
         if self.store.context_epoch(self.branch, character)? != admission.context_epoch {
             return Err(domain::TimelineError::ConcurrentWrite);
         }
@@ -511,6 +665,7 @@ impl SessionTimeline {
         id: EventId,
     ) -> Result<EventId, domain::TimelineError> {
         self.assert_selection(expected)?;
+        self.assert_sandbox_write()?;
         let mut reset = EventDraft::new(EventKind::CharacterContextReset);
         reset.id = id;
         reset.observers.insert(character);
@@ -603,10 +758,10 @@ impl SessionTimeline {
             return Ok(None);
         };
         if observed.selection != self.selection() {
-            if self.store.branch(observed.selection.branch_id)?.session_id
-                != self.store.branch(self.branch)?.session_id
-            {
-                return Err(domain::TimelineError::Conflict);
+            let session = self.store.branch(observed.selection.branch_id)?.session_id;
+            if session != self.session {
+                self.require_session_primary_owners(session)?;
+                self.session = session;
             }
             self.branch = observed.selection.branch_id;
             self.workspace.install_selection(observed.selection);
@@ -637,7 +792,7 @@ impl SessionTimeline {
         branch: BranchId,
         expected: TimelineSelection,
     ) -> Result<TimelineSelection, domain::TimelineError> {
-        if self.store.branch(branch)?.session_id != self.store.branch(self.branch)?.session_id {
+        if self.store.branch(branch)?.session_id != self.session {
             return Err(domain::TimelineError::Conflict);
         }
         if self.workspace.selected() != Some(expected) {
@@ -840,7 +995,7 @@ impl SessionTimeline {
                 "invalid regenerate page size",
             ));
         }
-        let session = self.store.branch(self.branch)?.session_id;
+        let session = self.session;
         let revision = self.store.enumeration_revision()?;
         #[cfg(feature = "sqlite-system")]
         let selection = if let Some(repository) = &self.selection_repository {
@@ -2186,7 +2341,7 @@ impl SessionTimeline {
         &self,
         branch: BranchId,
     ) -> Result<(u64, Vec<domain::TimelineFact>), domain::TimelineError> {
-        if self.store.branch(branch)?.session_id != self.store.branch(self.branch)?.session_id {
+        if self.store.branch(branch)?.session_id != self.session {
             return Err(domain::TimelineError::Invalid(
                 "branch belongs to another session",
             ));
@@ -2218,7 +2373,7 @@ impl SessionTimeline {
                 "only delivery transitions may target another branch",
             ));
         }
-        if self.store.branch(branch)?.session_id != self.store.branch(self.branch)?.session_id {
+        if self.store.branch(branch)?.session_id != self.session {
             return Err(domain::TimelineError::Invalid(
                 "branch belongs to another session",
             ));
@@ -2253,7 +2408,7 @@ impl SessionTimeline {
 
     fn inspection_branch(&self, at: ContextAnchor) -> Result<BranchId, domain::TimelineError> {
         let branch = BranchId(at.branch_id);
-        let active_session = self.store.branch(self.branch)?.session_id;
+        let active_session = self.session;
         let info = self.store.branch(branch)?;
         if info.session_id != active_session {
             return Err(domain::TimelineError::Invalid(
@@ -2477,6 +2632,7 @@ impl SessionTimeline {
         operation: EventId, action: MessageAction,
     ) -> Result<domain::TimelineFact, domain::TimelineError> {
         self.assert_selection(expected)?;
+        self.assert_sandbox_write()?;
         let observers: std::collections::BTreeSet<_> = observers.into_iter().collect();
         let character = *observers.first().ok_or(domain::TimelineError::Invalid("message action requires observers"))?;
         let mut draft = action.into_draft(operation, character);
@@ -3547,5 +3703,82 @@ mod tests {
         assert_eq!(timeline.events().len(), 1);
         assert_eq!(timeline.capture_context(CharacterId::Crazy, ContextPosition::Latest).unwrap().view.count(), 1);
         assert_eq!(timeline.capture_context(CharacterId::Kind, ContextPosition::Latest).unwrap().view.count(), 0);
+    }
+
+    #[test]
+    fn actor_binding_rejects_rebinding_an_actor_to_another_template() {
+        let mut timeline = SessionTimeline::new();
+        let owner = domain::CharacterOwner::instance(
+            domain::ActorKey::new(timeline.session(), domain::ActorId::new()),
+            CharacterId::Crazy,
+        );
+        timeline.store.bind_owner(owner).unwrap();
+        let conflicting = domain::CharacterOwner::instance(
+            domain::ActorKey::new(owner.session(), owner.actor()),
+            CharacterId::Kind,
+        );
+        assert_eq!(
+            timeline.store.bind_owner(conflicting),
+            Err(domain::TimelineError::Conflict)
+        );
+        assert_eq!(timeline.owners().unwrap().last().copied(), Some(owner));
+    }
+
+    #[test]
+    fn a_session_owns_exactly_one_primary_actor_per_template() {
+        let mut timeline = SessionTimeline::new();
+        let session = timeline.session();
+        let primary = timeline
+            .store
+            .ensure_primary_owner(session, CharacterId::Crazy)
+            .unwrap();
+        assert!(primary.is_primary());
+        assert_eq!(
+            timeline
+                .store
+                .ensure_primary_owner(session, CharacterId::Crazy)
+                .unwrap(),
+            primary
+        );
+        let second_primary = domain::CharacterOwner::primary(
+            domain::ActorKey::new(session, domain::ActorId::new()),
+            CharacterId::Crazy,
+        );
+        assert_eq!(
+            timeline.store.bind_owner(second_primary),
+            Err(domain::TimelineError::Conflict)
+        );
+        let owners = timeline.owners().unwrap();
+        for template in CharacterId::ALL {
+            let primaries = owners
+                .iter()
+                .filter(|owner| owner.is_primary() && owner.template() == template)
+                .count();
+            assert_eq!(primaries, 1, "template {template:?}");
+        }
+    }
+
+    #[test]
+    fn one_actor_identity_cannot_belong_to_two_sessions() {
+        let mut timeline = SessionTimeline::new();
+        let first = timeline.owners().unwrap()[0];
+        let other_session = domain::SessionId::new();
+        let stolen = domain::CharacterOwner::instance(
+            domain::ActorKey::new(other_session, first.actor()),
+            first.template(),
+        );
+        assert_eq!(
+            timeline.store.bind_owner(stolen),
+            Err(domain::TimelineError::Conflict)
+        );
+        assert_eq!(
+            timeline
+                .owners()
+                .unwrap()
+                .iter()
+                .filter(|owner| owner.actor() == first.actor())
+                .count(),
+            1
+        );
     }
 }

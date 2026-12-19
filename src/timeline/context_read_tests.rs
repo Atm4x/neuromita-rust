@@ -1,5 +1,5 @@
 use super::*;
-use domain::{BranchInfo, KnownEvent, TimelineError, TimelineFact};
+use domain::{BranchInfo, CharacterOwner, KnownEvent, TimelineError, TimelineFact};
 use serde_json::Value;
 use std::sync::{
     Arc,
@@ -18,6 +18,19 @@ impl TimelineRepository for Counted {
         root: BranchId,
     ) -> Result<BranchInfo, TimelineError> {
         TimelineStore::create_session(&mut self.inner, session, root)
+    }
+    fn owners(&self, session: SessionId) -> Result<Vec<CharacterOwner>, TimelineError> {
+        Ok(TimelineStore::owners(&self.inner, session).to_vec())
+    }
+    fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError> {
+        TimelineStore::bind_owner(&mut self.inner, owner)
+    }
+    fn ensure_primary_owner(
+        &mut self,
+        session: SessionId,
+        template: CharacterId,
+    ) -> Result<CharacterOwner, TimelineError> {
+        TimelineStore::ensure_primary_owner(&mut self.inner, session, template)
     }
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError> {
         TimelineStore::branch(&self.inner, id)
@@ -139,7 +152,7 @@ fn context_uses_one_prefix_read_for_history_state_and_memory() {
     let mut timeline = SessionTimeline::new();
     let branch = timeline.branch;
     let mut inner = TimelineStore::new();
-    inner.create_session(SessionId::new(), branch).unwrap();
+    inner.create_session(timeline.session(), branch).unwrap();
     let mut observed = EventDraft::new(EventKind::CharacterObservation);
     observed.actor = Some("Crazy".into());
     observed.observers.insert(CharacterId::Crazy);

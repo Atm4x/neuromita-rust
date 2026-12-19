@@ -5,9 +5,9 @@ use uuid::Uuid;
 
 use crate::identity::{CharacterId, EventId};
 use crate::timeline::domain::{
-    AppendGuard, Branch, BranchId, BranchInfo, EventDraft, EventKind, KnownEvent, Receipt,
-    SessionId, SessionProvenance, TimelineError, TimelineFact, TimelineRepository, TimelineStore,
-    WorldLookup,
+    ActorId, ActorKey, ActorRole, AppendGuard, Branch, BranchId, BranchInfo, CharacterOwner,
+    EventDraft, EventKind, KnownEvent, Receipt, SessionId, SessionProvenance, TimelineError,
+    TimelineFact, TimelineRepository, TimelineStore, WorldLookup,
 };
 use crate::timeline::selection::{
     SessionWorkspace, TimelineSelection, TimelineSelectionRepository, TimelineTurn,
@@ -22,6 +22,7 @@ use crate::timeline::{
 mod backup;
 mod maintenance;
 mod native;
+mod unity_sessions;
 pub use backup::{VerifiedTimelineBackup, VerifiedTimelineRestore};
 pub use maintenance::{DerivedIndexDrift, DerivedIndexPreview};
 use native::Connection;
@@ -31,6 +32,8 @@ enum ForkAnchor<'a> {
     PlayerInput(EventId, CharacterId),
     Regenerate(&'a RegenerateAdmissionReceipt),
 }
+
+const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS timeline_schema(version INTEGER NOT NULL);
@@ -43,6 +46,17 @@ CREATE TABLE IF NOT EXISTS timeline_session_provenance(
     session_id TEXT PRIMARY KEY,
     metadata_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS timeline_actors(
+    ordinal INTEGER PRIMARY KEY,
+    actor_id TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL,
+    template TEXT NOT NULL,
+    role TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS timeline_actors_by_session
+    ON timeline_actors(session_id, ordinal);
+CREATE UNIQUE INDEX IF NOT EXISTS timeline_primary_actor
+    ON timeline_actors(session_id, template) WHERE role = 'primary';
 CREATE TABLE IF NOT EXISTS timeline_branches(
     branch_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -217,7 +231,7 @@ impl SqliteTimelineRepository {
                     let session = SessionId::new();
                     let root = BranchId::new();
                     store.create_session(session, root)?;
-                    save_branch(connection, store, root)?;
+                    save_session_root(connection, store, session, root)?;
                     Ok((session, root))
                 }
                 [row] => Ok((SessionId(parse_uuid(&row[0])?), BranchId(parse_uuid(&row[1])?))),
@@ -239,19 +253,37 @@ impl SqliteTimelineRepository {
         conn.exec("PRAGMA journal_mode = WAL")?;
         conn.exec("BEGIN IMMEDIATE")?;
         let result = (|| {
+            let actor_columns =
+                conn.query("SELECT name FROM pragma_table_info('timeline_actors')", &[])?;
+            let had_actors = !actor_columns.is_empty();
+            if had_actors && !actor_columns.iter().any(|row| row[0] == "role") {
+                return Err(storage("timeline_actors has no explicit actor roles"));
+            }
             conn.exec(SCHEMA)?;
+            conn.exec(unity_sessions::SCHEMA)?;
             let versions = conn.query("SELECT version FROM timeline_schema", &[])?;
             match versions.as_slice() {
-                [] => conn.write("INSERT INTO timeline_schema(version) VALUES('2')", &[]),
-                [version] if version[0] == "2" => Ok(()),
-                [version] if version[0] == "1" => {
-                    for row in conn.query(
-                        "SELECT fact_json FROM timeline_events ORDER BY branch_id,sequence",
-                        &[],
-                    )? {
-                        index_fact(&conn, &decode::<TimelineFact>(&row[0])?)?;
+                [] => conn.write(
+                    "INSERT INTO timeline_schema(version) VALUES(?)",
+                    &[SCHEMA_VERSION],
+                ),
+                [version] if version[0] == SCHEMA_VERSION && had_actors => Ok(()),
+                [version] if version[0] == SCHEMA_VERSION => {
+                    Err(storage("timeline_actors is missing from an actor-aware database"))
+                }
+                [version] if matches!(version[0].as_str(), "1" | "2") => {
+                    if version[0] == "1" {
+                        for row in conn.query(
+                            "SELECT fact_json FROM timeline_events ORDER BY branch_id,sequence",
+                            &[],
+                        )? {
+                            index_fact(&conn, &decode::<TimelineFact>(&row[0])?)?;
+                        }
                     }
-                    conn.write("UPDATE timeline_schema SET version='2'", &[])
+                    if !had_actors {
+                        migrate_template_sessions_to_actors(&conn)?;
+                    }
+                    conn.write("UPDATE timeline_schema SET version=?", &[SCHEMA_VERSION])
                 }
                 _ => Err(storage("unsupported timeline schema version")),
             }
@@ -315,14 +347,16 @@ impl SqliteTimelineRepository {
         &mut self,
         branches: Vec<Branch>,
         provenance: Option<SessionProvenance>,
+        owners: Vec<CharacterOwner>,
     ) -> Result<(), TimelineError> {
-        self.archive_install(branches, provenance, false)
+        self.archive_install(branches, provenance, owners, false)
     }
 
     pub(crate) fn archive_install(
         &mut self,
         branches: Vec<Branch>,
         provenance: Option<SessionProvenance>,
+        owners: Vec<CharacterOwner>,
         select_if_empty: bool,
     ) -> Result<(), TimelineError> {
         let session = branches.first().map(|branch| branch.info.session_id);
@@ -332,9 +366,14 @@ impl SqliteTimelineRepository {
             .map(|branch| branch.info.id)
             .collect::<Vec<_>>();
         self.with_write(move |connection, store| {
-            store.install_archive_branches_with_provenance(branches, provenance)?;
+            store.install_archive_branches_with_provenance(branches, provenance, owners)?;
             for id in ids {
                 save_branch(connection, store, id)?;
+            }
+            if let Some(session) = session {
+                for owner in store.owners(session) {
+                    insert_actor(connection, *owner)?;
+                }
             }
             if let Some(session) = session
                 && let Some(provenance) = store.session_provenance(session)
@@ -455,6 +494,7 @@ impl SqliteTimelineRepository {
         let connection = Connection::open_existing(&self.path)?;
         connection.exec("BEGIN IMMEDIATE")?;
         let validation = (|| {
+            unity_sessions::guard_gameplay(&connection)?;
             if read_selection(&connection)? != Some(turn.selection) {
                 return Err(TimelineError::ConcurrentWrite);
             }
@@ -683,6 +723,133 @@ impl SqliteTimelineRepository {
     }
 }
 
+fn actor_role_text(role: ActorRole) -> &'static str {
+    match role {
+        ActorRole::Primary => "primary",
+        ActorRole::Instance => "instance",
+    }
+}
+
+fn parse_actor_role(text: &str) -> Result<ActorRole, TimelineError> {
+    match text {
+        "primary" => Ok(ActorRole::Primary),
+        "instance" => Ok(ActorRole::Instance),
+        _ => Err(storage("unknown persisted actor role")),
+    }
+}
+
+fn actor_from_row(session: SessionId, row: &[String]) -> Result<CharacterOwner, TimelineError> {
+    let key = ActorKey::new(session, ActorId(parse_uuid(&row[0])?));
+    let template =
+        CharacterId::parse(&row[1]).ok_or_else(|| storage("unknown persisted actor template"))?;
+    Ok(match parse_actor_role(&row[2])? {
+        ActorRole::Primary => CharacterOwner::primary(key, template),
+        ActorRole::Instance => CharacterOwner::instance(key, template),
+    })
+}
+
+fn read_actors(
+    connection: &Connection,
+    session: SessionId,
+) -> Result<Vec<CharacterOwner>, TimelineError> {
+    let rows = connection.query(
+        "SELECT actor_id, template, role FROM timeline_actors WHERE session_id=? ORDER BY ordinal",
+        &[&session.0.to_string()],
+    )?;
+    rows.iter()
+        .map(|row| actor_from_row(session, row))
+        .collect()
+}
+
+fn read_actor(
+    connection: &Connection,
+    actor: ActorId,
+) -> Result<Option<CharacterOwner>, TimelineError> {
+    let rows = connection.query(
+        "SELECT actor_id, template, role, session_id FROM timeline_actors WHERE actor_id=?",
+        &[&actor.0.to_string()],
+    )?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => {
+            let session = SessionId(parse_uuid(&row[3])?);
+            Ok(Some(actor_from_row(session, row)?))
+        }
+        _ => Err(TimelineError::Conflict),
+    }
+}
+
+fn read_primary_actor(
+    connection: &Connection,
+    session: SessionId,
+    template: CharacterId,
+) -> Result<Option<CharacterOwner>, TimelineError> {
+    let rows = connection.query(
+        "SELECT actor_id, template, role FROM timeline_actors
+         WHERE session_id=? AND template=? AND role='primary'",
+        &[&session.0.to_string(), template.as_str()],
+    )?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => Ok(Some(actor_from_row(session, row)?)),
+        _ => Err(TimelineError::Conflict),
+    }
+}
+
+/// Writes one immutable binding. The partial unique index keeps a session at one
+/// primary instance per template, and the check below reports that as a conflict
+/// instead of a storage failure.
+fn insert_actor(connection: &Connection, owner: CharacterOwner) -> Result<(), TimelineError> {
+    if let Some(stored) = read_actor(connection, owner.actor())? {
+        return if stored == owner {
+            Ok(())
+        } else {
+            Err(TimelineError::Conflict)
+        };
+    }
+    if owner.is_primary() && read_primary_actor(connection, owner.session(), owner.template())?.is_some()
+    {
+        return Err(TimelineError::Conflict);
+    }
+    connection.write(
+        "INSERT INTO timeline_actors(actor_id, session_id, template, role) VALUES(?,?,?,?)",
+        &[
+            &owner.actor().0.to_string(),
+            &owner.session().0.to_string(),
+            owner.template().as_str(),
+            actor_role_text(owner.role()),
+        ],
+    )?;
+    Ok(())
+}
+
+fn save_session_root(
+    connection: &Connection,
+    store: &TimelineStore,
+    session: SessionId,
+    root: BranchId,
+) -> Result<(), TimelineError> {
+    save_branch(connection, store, root)?;
+    for owner in store.owners(session) {
+        insert_actor(connection, *owner)?;
+    }
+    Ok(())
+}
+
+fn migrate_template_sessions_to_actors(connection: &Connection) -> Result<(), TimelineError> {
+    for row in connection.query(
+        "SELECT session_id FROM timeline_branches WHERE parent_id IS NULL ORDER BY session_id",
+        &[],
+    )? {
+        let session = SessionId(parse_uuid(&row[0])?);
+        for template in CharacterId::ALL {
+            let key = ActorKey::new(session, ActorId::new());
+            insert_actor(connection, CharacterOwner::primary(key, template))?;
+        }
+    }
+    Ok(())
+}
+
 fn revision(connection: &Connection) -> Result<u64, TimelineError> {
     let rows = connection.query("SELECT revision FROM timeline_revision WHERE slot=1", &[])?;
     let [row] = rows.as_slice() else {
@@ -733,7 +900,7 @@ fn branch_info(connection: &Connection, branch: BranchId) -> Result<BranchInfo, 
 }
 
 fn checked_asset_snapshot(connection: &Connection) -> Result<TimelineStore, TimelineError> {
-    if connection.query("SELECT version FROM timeline_schema", &[])? != [vec!["2".to_owned()]] {
+    if connection.query("SELECT version FROM timeline_schema", &[])? != [vec![SCHEMA_VERSION.to_owned()]] {
         return Err(storage("unsupported timeline schema version"));
     }
     backup::verify_sqlite_integrity(connection)?;
@@ -772,7 +939,16 @@ fn load(connection: &Connection) -> Result<TimelineStore, TimelineError> {
             decode::<SessionProvenance>(&row[1])?,
         ));
     }
-    TimelineStore::load_persisted_with_provenance(branches, provenance)
+    let mut store = TimelineStore::load_persisted_with_provenance(branches, provenance)?;
+    for row in connection.query(
+        "SELECT actor_id, session_id, template, role FROM timeline_actors ORDER BY ordinal",
+        &[],
+    )? {
+        let session = SessionId(parse_uuid(&row[1])?);
+        let actor = actor_from_row(session, &[row[0].clone(), row[2].clone(), row[3].clone()])?;
+        store.bind_owner(actor)?;
+    }
+    Ok(store)
 }
 
 /// Materialized *facts*, not domain decisions. These indexes are derived from
@@ -965,9 +1141,13 @@ impl<'a> IndexedWorld<'a> {
             for row in self.connection.query(
                 "SELECT fact_json FROM timeline_events
                  WHERE branch_id=?1 AND sequence<=?2 AND sequence>?4
-                   AND json_extract(fact_json,'$.draft.actor')=?3
-                   AND json_extract(fact_json,'$.draft.actor') IS NOT NULL
-                   AND json_extract(fact_json,'$.draft.kind')='CharacterStateChanged'",
+                   AND (
+                     (json_extract(fact_json,'$.draft.actor')=?3
+                      AND json_extract(fact_json,'$.draft.kind')='CharacterStateChanged')
+                     OR (json_extract(fact_json,'$.draft.kind')='CharacterContextReset'
+                      AND json_extract(fact_json,'$.draft.payload.hardcore_death_id') IS NOT NULL
+                      AND EXISTS(SELECT 1 FROM json_each(fact_json,'$.draft.observers') WHERE value=?3))
+                   )",
                 &[&branch.0.to_string(), &cutoff.to_string(), character.as_str(), &after.to_string()],
             )? {
                 facts.push(decode::<TimelineFact>(&row[0])?);
@@ -1079,37 +1259,9 @@ impl WorldLookup for IndexedWorld<'_> {
         &self,
         character: CharacterId,
     ) -> Result<crate::memory::CharacterMemories, TimelineError> {
-        let mut book = crate::memory::CharacterMemories::default();
         let (branch, through) = self.lineage.first().ok_or(TimelineError::NotFound)?;
-        for fact in read_page(
-            self.connection,
-            *branch,
-            0,
-            Some(*through),
-            i64::MAX as usize,
-            None,
-        )? {
-            if fact.draft.kind == EventKind::CharacterMemoryChanged
-                && fact
-                    .draft
-                    .actor
-                    .as_deref()
-                    .and_then(crate::identity::CharacterId::parse)
-                    == Some(character)
-            {
-                let change = serde_json::from_value::<crate::memory::MemoryChange>(
-                    fact.draft
-                        .payload
-                        .get("change")
-                        .cloned()
-                        .ok_or(TimelineError::Invalid("missing memory change"))?,
-                )
-                .map_err(|_| TimelineError::Invalid("invalid memory change"))?;
-                book.apply_committed(&change)
-                    .map_err(TimelineError::Invalid)?;
-            }
-        }
-        Ok(book)
+        let facts = read_page(self.connection, *branch, 0, Some(*through), i64::MAX as usize, None)?;
+        crate::timeline::character_projection::character_memories_at(&facts, character)
     }
     fn kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError> {
         for (branch, cutoff) in &self.lineage {
@@ -1323,6 +1475,7 @@ impl SqliteTimelineRepository {
             let current_revision = revision(&connection)?;
             let info = branch_info(&connection, branch)?;
             if let Some(guard) = guard {
+                unity_sessions::guard_gameplay(&connection)?;
                 let current = read_selection(&connection)?;
                 if current
                     != Some(TimelineSelection {
@@ -1447,9 +1600,35 @@ impl TimelineRepository for SqliteTimelineRepository {
             let already_exists = store.branch(root).is_ok();
             let info = store.create_session(session, root)?;
             if !already_exists {
-                save_branch(connection, store, root)?;
+                save_session_root(connection, store, session, root)?;
             }
             Ok(info)
+        })
+    }
+    fn owners(&self, session: SessionId) -> Result<Vec<CharacterOwner>, TimelineError> {
+        self.read_snapshot(|connection| read_actors(connection, session))
+    }
+    fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError> {
+        self.with_write(|connection, _store| {
+            insert_actor(connection, owner)?;
+            match read_actor(connection, owner.actor())? {
+                Some(stored) if stored == owner => Ok(()),
+                _ => Err(TimelineError::Conflict),
+            }
+        })
+    }
+    fn ensure_primary_owner(
+        &mut self,
+        session: SessionId,
+        template: CharacterId,
+    ) -> Result<CharacterOwner, TimelineError> {
+        self.with_write(|connection, _store| {
+            if let Some(owner) = read_primary_actor(connection, session, template)? {
+                return Ok(owner);
+            }
+            let owner = CharacterOwner::primary(ActorKey::new(session, ActorId::new()), template);
+            insert_actor(connection, owner)?;
+            Ok(owner)
         })
     }
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError> {
@@ -2962,6 +3141,317 @@ mod tests {
             Err(TimelineError::ConcurrentWrite),
         );
         assert_eq!(repo.world(branch).unwrap(), stored);
+    }
+
+    #[test]
+    fn persisted_actor_identity_is_global_across_sessions() {
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let first = SessionId::new();
+        repo.create_session(first, BranchId::new()).unwrap();
+        let owners = repo.owners(first).unwrap();
+        assert_eq!(
+            owners.iter().filter(|owner| owner.is_primary()).count(),
+            CharacterId::ALL.len()
+        );
+        let second = SessionId::new();
+        repo.create_session(second, BranchId::new()).unwrap();
+        let stolen = CharacterOwner::instance(
+            ActorKey::new(second, owners[0].actor()),
+            owners[0].template(),
+        );
+        assert_eq!(repo.bind_owner(stolen), Err(TimelineError::Conflict));
+        drop(repo);
+        let reopened = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(reopened.owners(first).unwrap(), owners);
+        assert_eq!(
+            reopened.owners(second).unwrap().len(),
+            CharacterId::ALL.len()
+        );
+    }
+
+    #[test]
+    fn unity_new_sandbox_story_copies_history_but_owns_its_session_and_requests() {
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (source_session, source) = repo.open_or_create_session().unwrap();
+        repo.select_branch(source, None).unwrap();
+        let request = Uuid::new_v4();
+        let mut input = EventDraft::new(EventKind::PlayerMessage);
+        input.actor = Some("player".into());
+        input.observers.insert(CharacterId::Kind);
+        input.payload.insert("content".into(), json!("Remember this"));
+        input.payload.insert("request_id".into(), json!(request));
+        let mut reply = EventDraft::new(EventKind::CharacterMessage);
+        reply.actor = Some("Kind".into());
+        reply.observers.insert(CharacterId::Kind);
+        reply.payload.insert("content".into(), json!([{"text":"I remember"}]));
+        reply.payload.insert("request_id".into(), json!(request));
+        reply.links.push(crate::timeline::domain::CausalLink { relation: crate::timeline::domain::CausalRelation::ReplyTo, event_id: input.id });
+        repo.append(source, 0, "turn", json!({}), vec![input, reply]).unwrap();
+        let operation = Uuid::new_v4();
+        let prepared = repo.unity_session_command("prepare", json!({
+            "command":"prepare","operation_id":operation,"kind":"new_session",
+            "expected_branch_id":source.0,"name":"Copied story",
+            "snapshot":{"snapshot_id":Uuid::new_v4(),"version":1,"sha256":"a".repeat(64),"scene":"KindHouse"},
+        })).unwrap();
+        let root = BranchId(Uuid::parse_str(prepared["target_branch_id"].as_str().unwrap()).unwrap());
+        let session = SessionId(Uuid::parse_str(prepared["target_session_id"].as_str().unwrap()).unwrap());
+        let source_facts = repo.world(source).unwrap();
+        assert_ne!(session, source_session);
+        for command in ["commit", "ack"] {
+            repo.unity_session_command(command, json!({"operation_id":operation})).unwrap();
+        }
+        assert_eq!(repo.world(source).unwrap(), source_facts);
+        assert!(repo.branch(root).unwrap().parent.is_none());
+        let facts = repo.world(root).unwrap();
+        assert_eq!(facts[0].draft.payload["content"], "Remember this");
+        assert_eq!(facts[1].draft.payload["content"], json!([{"text":"I remember"}]));
+        assert_ne!(facts[0].draft.payload["request_id"], json!(request));
+        assert_eq!(facts[0].draft.payload["request_id"], facts[1].draft.payload["request_id"]);
+        assert_eq!(repo.owners(session).unwrap().len(), CharacterId::ALL.len());
+        assert_eq!(repo.selection().unwrap().unwrap().branch_id, root);
+        drop(repo);
+        let repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(repo.world(root).unwrap(), facts);
+    }
+
+    #[test]
+    fn unity_player_delivery_receipts_survive_restart_and_reject_stale_scope() {
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (_, branch) = repo.open_or_create_session().unwrap();
+        let selection = repo.select_branch(branch, None).unwrap();
+        let request = Uuid::new_v4();
+        assert_eq!(repo.unity_player_task(request, CharacterId::Kind, selection, 0, "fingerprint").unwrap(), None);
+        assert!(repo.unity_player_task(request, CharacterId::Kind, selection, 0, "different").is_err());
+        let terminal = json!({"type":"task_update", "status":"SUCCESS"});
+        repo.finish_unity_player_task(request, &terminal).unwrap();
+        drop(repo);
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(repo.unity_player_task(request, CharacterId::Kind, selection, 0, "fingerprint").unwrap(), Some(terminal));
+        let mut reset = EventDraft::new(EventKind::CharacterContextReset);
+        reset.observers.insert(CharacterId::Kind);
+        repo.append(branch, 0, "reset", json!({}), vec![reset]).unwrap();
+        assert!(repo.unity_player_task(request, CharacterId::Kind, selection, 0, "fingerprint").is_err());
+        let epoch = repo.context_epoch(branch, CharacterId::Kind).unwrap();
+        assert!(repo.unity_player_task(request, CharacterId::Kind, selection, epoch, "fingerprint").is_err());
+    }
+
+    #[test]
+    fn hardcore_run_end_and_actor_epoch_are_isolated_from_sandbox_selection() {
+        use crate::game_context::HardcoreTurnScope;
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (sandbox_session, sandbox) = repo.open_or_create_session().unwrap();
+        repo.select_branch(sandbox, None).unwrap();
+
+        let snapshot = |sha: &str| json!({
+            "version":1,"snapshot_id":Uuid::new_v4(),"sha256":sha.repeat(64),"scene":"KindHouse"
+        });
+        let operation = Uuid::new_v4();
+        let prepared = repo.unity_session_command("prepare", json!({
+            "command":"prepare","operation_id":operation,"kind":"hardcore_new",
+            "expected_branch_id":sandbox.0,"snapshot":snapshot("a"),"initial_world":snapshot("b"),
+        })).unwrap();
+        let ironman = BranchId(Uuid::parse_str(prepared["target_branch_id"].as_str().unwrap()).unwrap());
+        let session = SessionId(Uuid::parse_str(prepared["target_session_id"].as_str().unwrap()).unwrap());
+        assert_ne!(session, sandbox_session);
+        assert!(repo.unity_gameplay_ready().is_err());
+        let committed = repo.unity_session_command("commit", json!({"operation_id":operation})).unwrap();
+        repo.unity_session_command("ack", json!({"operation_id":operation})).unwrap();
+        assert_eq!(repo.selection().unwrap().unwrap().branch_id, ironman);
+        assert_eq!(repo.owners(session).unwrap().len(), CharacterId::ALL.len());
+        let checkpoint = committed["target"]["snapshot"].clone();
+
+        let mut scope = HardcoreTurnScope {
+            session_id:session,branch_id:ironman,actor_instance_id:"kind_actor".into(),
+            character_id:CharacterId::Kind,epoch:0,
+        };
+        let request = json!({
+            "session_id":session.0,"expected_branch_id":ironman.0,
+            "actor_id":"kind_actor","template_id":"Kind",
+        });
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_err());
+        repo.unity_session_command("hardcore_actor_bind", request.clone()).unwrap();
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, None).is_err());
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_ok());
+        let mut wrong = request.clone();
+        wrong["actor_id"] = json!("kind_duplicate");
+        assert!(repo.unity_session_command("hardcore_actor_bind", wrong).is_err());
+        let mut death = request;
+        death["operation_id"] = json!(Uuid::new_v4());
+        let receipt = repo.unity_session_command("hardcore_actor_death", death.clone()).unwrap();
+        assert_eq!(receipt["epoch"], 1);
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_err());
+        scope.epoch = 1;
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_ok());
+        drop(repo);
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(repo.unity_session_command("hardcore_actor_death", death).unwrap(), receipt);
+
+        let before_resume = repo.world(ironman).unwrap();
+        let resume = Uuid::new_v4();
+        repo.unity_session_command("reconnect", json!({
+            "command":"reconnect","operation_id":resume,"kind":"resume", "expected_branch_id":ironman.0,
+            "snapshot":checkpoint.clone(),
+        })).unwrap();
+        for command in ["commit", "ack"] {
+            repo.unity_session_command(command, json!({"operation_id":resume})).unwrap();
+        }
+        assert_eq!(repo.world(ironman).unwrap(), before_resume);
+        assert!(repo.unity_sandbox_write().is_err());
+
+        let back = Uuid::new_v4();
+        repo.unity_session_command("prepare", json!({
+            "command":"prepare","operation_id":back,"kind":"select_branch",
+            "expected_branch_id":ironman.0,"snapshot":snapshot("c"),
+            "target_branch_id":sandbox.0,"expected_target_session_id":sandbox_session.0,
+        })).unwrap();
+        for command in ["commit", "ack"] {
+            repo.unity_session_command(command, json!({"operation_id":back})).unwrap();
+        }
+        let sandbox_facts = repo.world(sandbox).unwrap();
+        let ironman_facts = repo.world(ironman).unwrap();
+        let end_id = Uuid::new_v4().simple().to_string();
+        let ended = json!({"session_id":session.0,"expected_branch_id":ironman.0,"operation_id":end_id});
+        let end_receipt = repo.unity_session_command("hardcore_end", ended.clone()).unwrap();
+        assert_eq!(repo.unity_session_command("hardcore_end", ended).unwrap(), end_receipt);
+        assert_eq!(repo.world(sandbox).unwrap(), sandbox_facts);
+        assert_eq!(repo.world(ironman).unwrap(), ironman_facts);
+        assert_eq!(repo.selection().unwrap().unwrap().branch_id, sandbox);
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, None).is_ok());
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_err());
+        assert!(repo.unity_session_command("prepare", json!({
+            "command":"prepare","operation_id":Uuid::new_v4(),"kind":"resume",
+            "expected_branch_id":sandbox.0,"target_branch_id":ironman.0,"snapshot":checkpoint,
+        })).is_err());
+    }
+
+    #[test]
+    fn unity_fork_recovers_across_restarts_without_discarding_the_parent_future() {
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (session, root) = repo.open_or_create_session().unwrap();
+        repo.select_branch(root, None).unwrap();
+        let first = Uuid::new_v4();
+        let snapshot = |label: &str| json!({
+            "version": 1, "snapshot_id": Uuid::new_v4(), "sha256": "a".repeat(64), "scene": label,
+        });
+        let sandbox = snapshot("KindHouse");
+        let checkpoint = repo.unity_session_command("prepare", json!({
+            "command":"prepare", "operation_id":first, "kind":"checkpoint",
+            "expected_branch_id":root.0, "snapshot":sandbox,
+        })).unwrap();
+        for command in ["commit", "ack"] {
+            repo.unity_session_command(command, json!({"operation_id":first})).unwrap();
+        }
+        let later = EventDraft::new(EventKind::UnityEvent);
+        let later_id = later.id;
+        let head = repo.branch(root).unwrap().head_sequence;
+        repo.append(root, head, "future", json!({}), vec![later]).unwrap();
+
+        let fork = Uuid::new_v4();
+        let intent = json!({
+            "command":"prepare", "operation_id":fork, "kind":"fork",
+            "expected_branch_id":root.0, "snapshot":snapshot("KindHouse"),
+            "checkpoint_id":checkpoint["target"]["checkpoint_id"],
+        });
+        let prepared = repo.unity_session_command("prepare", intent.clone()).unwrap();
+        let child = BranchId(Uuid::parse_str(prepared["target_branch_id"].as_str().unwrap()).unwrap());
+        assert_eq!(repo.branch(root).unwrap().head_sequence, head + 2);
+        assert!(repo.unity_gameplay_ready().is_err());
+        drop(repo);
+
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(repo.unity_session_command("prepare", intent).unwrap(), prepared);
+        let committed = repo.unity_session_command("commit", json!({"operation_id":fork})).unwrap();
+        assert_eq!(committed["state"], "committed");
+        assert_eq!(repo.selection().unwrap().unwrap().branch_id, child);
+        assert!(repo.event(child, later_id).is_err());
+        assert!(repo.event(root, later_id).is_ok());
+        assert!(repo.unity_gameplay_ready().is_err());
+        let child_head = repo.branch(child).unwrap().head_sequence;
+        drop(repo);
+
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(repo.unity_session_command("status", json!({"operation_id":fork})).unwrap(), committed);
+        assert_eq!(repo.unity_session_command("commit", json!({"operation_id":fork})).unwrap(), committed);
+        assert_eq!(repo.branch(child).unwrap().head_sequence, child_head);
+        repo.unity_session_command("ack", json!({"operation_id":fork})).unwrap();
+        assert!(repo.unity_gameplay_ready().is_ok());
+
+        let select = Uuid::new_v4();
+        let parent_head = repo.branch(root).unwrap().head_sequence;
+        let selecting = repo.unity_session_command("prepare", json!({
+            "command":"prepare", "operation_id":select, "kind":"select_branch",
+            "expected_branch_id":child.0, "target_branch_id":root.0,
+            "expected_target_session_id":session.0, "snapshot":snapshot("KindHouse"),
+        })).unwrap();
+        assert_eq!(selecting["unity_world"], "preserve");
+        for command in ["commit", "ack"] {
+            repo.unity_session_command(command, json!({"operation_id":select})).unwrap();
+        }
+        assert_eq!(repo.selection().unwrap().unwrap().branch_id, root);
+        assert_eq!(repo.branch(root).unwrap().head_sequence, parent_head);
+        assert!(repo.event(root, later_id).is_ok());
+    }
+
+    #[test]
+    fn opening_pre_actor_database_preserves_facts_and_assigns_stable_primary_actors() {
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (session, root) = repo.open_or_create_session().unwrap();
+        assert_eq!(repo.owners(session).unwrap().len(), CharacterId::ALL.len());
+        let selection = repo.select_branch(root, None).unwrap();
+        let facts = repo.append(
+            root, 0, "legacy",
+            json!({}), vec![EventDraft::new(EventKind::UnityEvent)],
+        ).unwrap();
+        let previous_revision = revision(&Connection::open(&db.0).unwrap()).unwrap();
+        drop(repo);
+        Connection::open(&db.0).unwrap().exec(
+            "BEGIN; DROP TABLE timeline_actors; UPDATE timeline_schema SET version=2; COMMIT;",
+        ).unwrap();
+
+        let repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(repo.world(root).unwrap(), facts);
+        assert_eq!(repo.selection().unwrap(), Some(selection));
+        assert_eq!(revision(&Connection::open(&db.0).unwrap()).unwrap(), previous_revision);
+        let owners = repo.owners(session).unwrap();
+        assert_eq!(owners.len(), CharacterId::ALL.len());
+        assert!(owners.iter().all(|owner| owner.is_primary()));
+        drop(repo);
+
+        let reopened = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(reopened.owners(session).unwrap(), owners);
+    }
+
+    #[test]
+    fn reopening_a_session_without_primary_actors_is_rejected() {
+        use crate::timeline::{SessionTimeline, TimelineConfig};
+        let db = TestDb::new();
+        let session = SessionId::new();
+        let root = BranchId::new();
+        SqliteTimelineRepository::open(&db.0)
+            .unwrap()
+            .create_session(session, root)
+            .unwrap();
+        Connection::open(&db.0)
+            .unwrap()
+            .write(
+                "DELETE FROM timeline_actors WHERE session_id=? AND role='primary'",
+                &[&session.0.to_string()],
+            )
+            .unwrap();
+        assert!(matches!(
+            SessionTimeline::from_config(TimelineConfig::Sqlite {
+                database: db.0.clone(),
+                session,
+                root,
+            }),
+            Err(TimelineError::Storage(_))
+        ));
     }
 }
 
