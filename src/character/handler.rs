@@ -9,7 +9,10 @@ use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     task::JoinHandle,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+#[cfg(test)]
+use crate::timeline::domain::ActorKey;
 
 use super::{
     CharacterContext, CharacterConversationView, CharacterId, CharacterState, CharacterView,
@@ -30,12 +33,12 @@ use crate::{
         GameError, GameExpectation, GameId, GamePolicy, GameReceipt, GameReply, GameSlot, InviteCause, PendingInvite,
         ReactionInvite, UserGameCommand, seabattle::Side as GameSide,
     },
-    identity::RequestId,
+    identity::{RequestId, SessionId},
     interaction::{TurnIntent, UserInput},
     memory::MemoryCommand,
     timeline::reminder::{ReminderProjection, resolve_requests, prompt_reminders_at},
     settings::{RemindersSettings, SettingsOwner},
-    timeline::domain::{ActorKey, AppliedEffect, CharacterBehavior, CharacterOwner},
+    timeline::domain::{AppliedEffect, CharacterBehavior, CharacterOwner},
     timeline::{
         ContextAnchor, ContextCaptureError, ContextPosition, EventId, GeneratedReply,
         SessionTimeline,
@@ -437,8 +440,21 @@ impl CharacterHandle {
 
 #[derive(Clone)]
 pub(crate) struct CharacterRegistry {
-    handles: HashMap<ActorKey, CharacterHandle>,
-    primary: HashMap<CharacterId, ActorKey>,
+    timeline: Arc<Mutex<SessionTimeline>>,
+    active: Arc<Mutex<PrimaryHandles>>,
+    runtime: tokio::runtime::Handle,
+    tasks: TaskTracker,
+    stop: CancellationToken,
+    capacity: usize,
+    reminders: Option<ReminderBridge>,
+    policy: GamePolicy,
+    game_start: Option<GameStartGate>,
+}
+
+#[derive(Default)]
+struct PrimaryHandles {
+    session: Option<SessionId>,
+    by_template: HashMap<CharacterId, CharacterHandle>,
 }
 
 impl CharacterRegistry {
@@ -519,56 +535,20 @@ impl CharacterRegistry {
             Self::maintenance_pass(&mut locked, Self::now_unix_ms())
                 .expect("memory expiration maintenance must commit at startup");
         }
-        let owners = {
-            let timeline = timeline.lock().expect("timeline lock poisoned");
-            let existing = timeline.owners().expect("actor bindings must load");
-            let mut owners = HashMap::new();
-            for id in CharacterId::ALL {
-                let owner = existing
-                    .iter()
-                    .find(|owner| owner.is_primary() && owner.template() == id)
-                    .copied()
-                    .expect("session must own a primary actor for every template");
-                owners.insert(id, owner);
-            }
-            owners
+        let registry = Self {
+            timeline: Arc::clone(&timeline),
+            active: Arc::new(Mutex::new(PrimaryHandles::default())),
+            runtime: tokio::runtime::Handle::current(),
+            tasks: TaskTracker::new(),
+            stop: stop.clone(),
+            capacity,
+            reminders,
+            policy,
+            game_start,
         };
-        let mut handles = HashMap::new();
-        let mut primary = HashMap::new();
-        let mut tasks = Vec::new();
-        for id in CharacterId::ALL {
-            let owner = owners[&id];
-            let (send, receive) = mpsc::channel(capacity);
-            let mut character = Character::create(id);
-            character.state = {
-                let timeline = timeline.lock().expect("timeline lock poisoned");
-                state_at(&timeline, id, timeline.anchor()).expect("owned timeline is readable")
-            };
-            let handler = CharacterHandler::new(
-                owner,
-                character,
-                Arc::clone(&timeline),
-                policy,
-                game_start.clone(),
-                reminders.clone(),
-            );
-            let memory_updates = timeline
-                .lock()
-                .expect("timeline lock poisoned")
-                .observe_memory_changes(id);
-            handles.insert(
-                owner.key(),
-                CharacterHandle {
-                    owner,
-                    commands: send,
-                    memory_updates,
-                },
-            );
-            primary.insert(id, owner.key());
-            tasks.push(tokio::spawn(handler.run(receive, stop.clone())));
-        }
-        let maintenance_timeline = Arc::clone(&timeline);
-        tasks.push(tokio::spawn(async move {
+        drop(registry.refresh().expect("the active session must have primary actors"));
+        let character_tasks = registry.tasks.clone();
+        let maintenance = tokio::spawn(async move {
             let mut timer = tokio::time::interval(interval);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             timer.tick().await;
@@ -578,7 +558,7 @@ impl CharacterRegistry {
                     _ = stop.cancelled() => break,
                     _ = timer.tick() => {
                         let result = {
-                            let mut timeline = maintenance_timeline.lock().expect("timeline lock poisoned");
+                            let mut timeline = timeline.lock().expect("timeline lock poisoned");
                             Self::maintenance_pass(&mut timeline, Self::now_unix_ms())
                         };
                         if let Err(error) = result {
@@ -587,19 +567,50 @@ impl CharacterRegistry {
                     }
                 }
             }
-        }));
-        (Self { handles, primary }, tasks)
+            character_tasks.close();
+            character_tasks.wait().await;
+        });
+        (registry, vec![maintenance])
+    }
+
+    fn refresh(&self) -> Result<std::sync::MutexGuard<'_, PrimaryHandles>, CharacterError> {
+        let timeline = self.timeline.lock().map_err(|_| CharacterError::Unavailable)?;
+        let mut active = self.active.lock().map_err(|_| CharacterError::Unavailable)?;
+        if self.stop.is_cancelled() {
+            return Err(CharacterError::Unavailable);
+        }
+        let session = timeline.session();
+        if active.session != Some(session) {
+            let owners = timeline.owners().map_err(|error| CharacterError::Internal(error.to_string()))?;
+            let mut by_template = HashMap::new();
+            for id in CharacterId::ALL {
+                let owner = owners.iter().find(|owner| owner.is_primary() && owner.template() == id)
+                    .copied().ok_or(CharacterError::OwnerMismatch)?;
+                let (commands, receive) = mpsc::channel(self.capacity);
+                let mut character = Character::create(id);
+                character.state = state_at(&timeline, id, timeline.anchor())?;
+                let handler = CharacterHandler::new(
+                    owner, character, Arc::clone(&self.timeline), self.policy,
+                    self.game_start.clone(), self.reminders.clone(),
+                );
+                let memory_updates = timeline.observe_memory_changes(id);
+                by_template.insert(id, CharacterHandle { owner, commands, memory_updates });
+                self.tasks.spawn_on(handler.run(receive, self.stop.clone()), &self.runtime);
+            }
+            *active = PrimaryHandles { session: Some(session), by_template };
+        }
+        Ok(active)
     }
 
     pub(crate) fn get(&self, id: CharacterId) -> Option<CharacterHandle> {
-        let key = *self.primary.get(&id)?;
-        let handle = self.get_by_key(key)?;
+        let handle = self.refresh().ok()?.by_template.get(&id).cloned()?;
         debug_assert_eq!(handle.owner().template(), id);
         Some(handle)
     }
 
-    pub(crate) fn get_by_key(&self, key: ActorKey) -> Option<CharacterHandle> {
-        self.handles.get(&key).cloned()
+    #[cfg(test)]
+    pub(crate) fn get_by_key(&self, key: crate::timeline::domain::ActorKey) -> Option<CharacterHandle> {
+        self.refresh().ok()?.by_template.values().find(|handle| handle.owner().key() == key).cloned()
     }
 }
 
@@ -716,6 +727,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|timeline| {
+                            self.assert_owner(&timeline)?;
                             read_memory_snapshot(&timeline, self.character.id)
                                 .map_err(|error| CharacterError::Internal(error.to_string()))
                         });
@@ -727,6 +739,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|timeline| {
+                            self.assert_owner(&timeline)?;
                             read_variables_snapshot(&timeline, self.character.id)
                                 .map_err(|error| CharacterError::Internal(error.to_string()))
                         });
@@ -738,6 +751,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|timeline| {
+                            self.assert_owner(&timeline)?;
                             read_portable_snapshot(&timeline, self.character.id)
                                 .map_err(|error| CharacterError::Internal(error.to_string()))
                         });
@@ -754,6 +768,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|mut timeline| {
+                            self.assert_owner(&timeline)?;
                             import_portable_snapshot(
                                 &mut timeline,
                                 self.character.id,
@@ -783,6 +798,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|mut timeline| {
+                            self.assert_owner(&timeline)?;
                             edit_variables_snapshot(
                                 &mut timeline,
                                 self.character.id,
@@ -811,6 +827,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|mut timeline| {
+                            self.assert_owner(&timeline)?;
                             edit_memory_snapshot(
                                 &mut timeline,
                                 self.character.id,
@@ -849,6 +866,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|timeline| {
+                            self.assert_owner(&timeline)?;
                             timeline
                                 .character_debug_variables(self.character.id)
                                 .map_err(|error| CharacterError::Internal(error.to_string()))
@@ -861,6 +879,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|timeline| {
+                            self.assert_owner(&timeline)?;
                             state_at(&timeline, self.character.id, timeline.anchor())
                         });
                     if let Ok(ref state) = state {
@@ -874,7 +893,10 @@ impl CharacterHandler {
                 Command::ConversationView { at, reply } => {
                     let result = self.timeline.lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
-                        .and_then(|timeline| timeline.inspect_conversation_at(self.character.id, at).map_err(CharacterError::Internal));
+                        .and_then(|timeline| {
+                            self.assert_owner(&timeline)?;
+                            timeline.inspect_conversation_at(self.character.id, at).map_err(CharacterError::Internal)
+                        });
                     let _ = reply.send(result);
                 }
                 Command::Observe { input, reply } => {
@@ -883,6 +905,7 @@ impl CharacterHandler {
                         .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|mut timeline| {
+                            self.assert_owner(&timeline)?;
                             timeline
                                 .observe(
                                     self.character.id,

@@ -13,6 +13,16 @@ pub enum GameExecutor {
     Unity,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HardcoreTurnScope {
+    pub(crate) session_id: crate::identity::SessionId,
+    pub(crate) branch_id: crate::identity::BranchId,
+    pub(crate) actor_instance_id: String,
+    pub(crate) character_id: crate::identity::CharacterId,
+    pub(crate) epoch: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GameRuntimeContext {
@@ -24,6 +34,8 @@ pub struct GameRuntimeContext {
     pub skills: GameSkills,
     #[serde(skip)]
     pub executor: GameExecutor,
+    #[serde(skip)]
+    pub(crate) hardcore_scope: Option<HardcoreTurnScope>,
 }
 
 impl GameRuntimeContext {
@@ -48,6 +60,11 @@ impl GameRuntimeContext {
     }
 
     pub fn render(&self) -> Arc<str> {
+        if self.hardcore_scope.is_some()
+            && let Some(prompt) = self.world.get("exact_gameplay_context").and_then(Value::as_str)
+        {
+            return Arc::from(prompt);
+        }
         Arc::from(serde_json::to_string(self).expect("validated runtime context is serializable"))
     }
 }

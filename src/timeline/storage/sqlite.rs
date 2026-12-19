@@ -1141,9 +1141,13 @@ impl<'a> IndexedWorld<'a> {
             for row in self.connection.query(
                 "SELECT fact_json FROM timeline_events
                  WHERE branch_id=?1 AND sequence<=?2 AND sequence>?4
-                   AND json_extract(fact_json,'$.draft.actor')=?3
-                   AND json_extract(fact_json,'$.draft.actor') IS NOT NULL
-                   AND json_extract(fact_json,'$.draft.kind')='CharacterStateChanged'",
+                   AND (
+                     (json_extract(fact_json,'$.draft.actor')=?3
+                      AND json_extract(fact_json,'$.draft.kind')='CharacterStateChanged')
+                     OR (json_extract(fact_json,'$.draft.kind')='CharacterContextReset'
+                      AND json_extract(fact_json,'$.draft.payload.hardcore_death_id') IS NOT NULL
+                      AND EXISTS(SELECT 1 FROM json_each(fact_json,'$.draft.observers') WHERE value=?3))
+                   )",
                 &[&branch.0.to_string(), &cutoff.to_string(), character.as_str(), &after.to_string()],
             )? {
                 facts.push(decode::<TimelineFact>(&row[0])?);
@@ -1255,37 +1259,9 @@ impl WorldLookup for IndexedWorld<'_> {
         &self,
         character: CharacterId,
     ) -> Result<crate::memory::CharacterMemories, TimelineError> {
-        let mut book = crate::memory::CharacterMemories::default();
         let (branch, through) = self.lineage.first().ok_or(TimelineError::NotFound)?;
-        for fact in read_page(
-            self.connection,
-            *branch,
-            0,
-            Some(*through),
-            i64::MAX as usize,
-            None,
-        )? {
-            if fact.draft.kind == EventKind::CharacterMemoryChanged
-                && fact
-                    .draft
-                    .actor
-                    .as_deref()
-                    .and_then(crate::identity::CharacterId::parse)
-                    == Some(character)
-            {
-                let change = serde_json::from_value::<crate::memory::MemoryChange>(
-                    fact.draft
-                        .payload
-                        .get("change")
-                        .cloned()
-                        .ok_or(TimelineError::Invalid("missing memory change"))?,
-                )
-                .map_err(|_| TimelineError::Invalid("invalid memory change"))?;
-                book.apply_committed(&change)
-                    .map_err(TimelineError::Invalid)?;
-            }
-        }
-        Ok(book)
+        let facts = read_page(self.connection, *branch, 0, Some(*through), i64::MAX as usize, None)?;
+        crate::timeline::character_projection::character_memories_at(&facts, character)
     }
     fn kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError> {
         for (branch, cutoff) in &self.lineage {
@@ -3192,6 +3168,84 @@ mod tests {
             reopened.owners(second).unwrap().len(),
             CharacterId::ALL.len()
         );
+    }
+
+    #[test]
+    fn hardcore_run_end_and_actor_epoch_are_isolated_from_sandbox_selection() {
+        use crate::game_context::HardcoreTurnScope;
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (sandbox_session, sandbox) = repo.open_or_create_session().unwrap();
+        repo.select_branch(sandbox, None).unwrap();
+
+        let snapshot = |sha: &str| json!({
+            "version":1,"snapshot_id":Uuid::new_v4(),"sha256":sha.repeat(64),"scene":"KindHouse"
+        });
+        let operation = Uuid::new_v4();
+        let prepared = repo.unity_session_command("prepare", json!({
+            "command":"prepare","operation_id":operation,"kind":"hardcore_new",
+            "expected_branch_id":sandbox.0,"snapshot":snapshot("a"),"initial_world":snapshot("b"),
+        })).unwrap();
+        let ironman = BranchId(Uuid::parse_str(prepared["target_branch_id"].as_str().unwrap()).unwrap());
+        let session = SessionId(Uuid::parse_str(prepared["target_session_id"].as_str().unwrap()).unwrap());
+        assert_ne!(session, sandbox_session);
+        assert!(repo.unity_gameplay_ready().is_err());
+        let committed = repo.unity_session_command("commit", json!({"operation_id":operation})).unwrap();
+        repo.unity_session_command("ack", json!({"operation_id":operation})).unwrap();
+        assert_eq!(repo.selection().unwrap().unwrap().branch_id, ironman);
+        assert_eq!(repo.owners(session).unwrap().len(), CharacterId::ALL.len());
+        let checkpoint = committed["target"]["snapshot"].clone();
+
+        let mut scope = HardcoreTurnScope {
+            session_id:session,branch_id:ironman,actor_instance_id:"kind_actor".into(),
+            character_id:CharacterId::Kind,epoch:0,
+        };
+        let request = json!({
+            "session_id":session.0,"expected_branch_id":ironman.0,
+            "actor_id":"kind_actor","template_id":"Kind",
+        });
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_err());
+        repo.unity_session_command("hardcore_actor_bind", request.clone()).unwrap();
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, None).is_err());
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_ok());
+        let mut wrong = request.clone();
+        wrong["actor_id"] = json!("kind_duplicate");
+        assert!(repo.unity_session_command("hardcore_actor_bind", wrong).is_err());
+        let mut death = request;
+        death["operation_id"] = json!(Uuid::new_v4());
+        let receipt = repo.unity_session_command("hardcore_actor_death", death.clone()).unwrap();
+        assert_eq!(receipt["epoch"], 1);
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_err());
+        scope.epoch = 1;
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_ok());
+        drop(repo);
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(repo.unity_session_command("hardcore_actor_death", death).unwrap(), receipt);
+
+        let back = Uuid::new_v4();
+        repo.unity_session_command("prepare", json!({
+            "command":"prepare","operation_id":back,"kind":"select_branch",
+            "expected_branch_id":ironman.0,"snapshot":snapshot("c"),
+            "target_branch_id":sandbox.0,"expected_target_session_id":sandbox_session.0,
+        })).unwrap();
+        for command in ["commit", "ack"] {
+            repo.unity_session_command(command, json!({"operation_id":back})).unwrap();
+        }
+        let sandbox_facts = repo.world(sandbox).unwrap();
+        let ironman_facts = repo.world(ironman).unwrap();
+        let end_id = Uuid::new_v4().simple().to_string();
+        let ended = json!({"session_id":session.0,"expected_branch_id":ironman.0,"operation_id":end_id});
+        let end_receipt = repo.unity_session_command("hardcore_end", ended.clone()).unwrap();
+        assert_eq!(repo.unity_session_command("hardcore_end", ended).unwrap(), end_receipt);
+        assert_eq!(repo.world(sandbox).unwrap(), sandbox_facts);
+        assert_eq!(repo.world(ironman).unwrap(), ironman_facts);
+        assert_eq!(repo.selection().unwrap().unwrap().branch_id, sandbox);
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, None).is_ok());
+        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_err());
+        assert!(repo.unity_session_command("prepare", json!({
+            "command":"prepare","operation_id":Uuid::new_v4(),"kind":"resume",
+            "expected_branch_id":sandbox.0,"target_branch_id":ironman.0,"snapshot":checkpoint,
+        })).is_err());
     }
 
     #[test]

@@ -289,13 +289,32 @@ impl SessionTimeline {
         #[cfg(feature = "sqlite-system")]
         if let Some(repository) = &mut self.selection_repository {
             let response = repository.unity_session_command(command, intent)?;
-            if matches!(command, "prepare" | "reconnect" | "commit") {
+            if matches!(command, "prepare" | "reconnect" | "commit" | "hardcore_end" | "hardcore_reset" | "hardcore_actor_death") {
                 self.refresh_persistent_timeline(None)?;
+            }
+            if command == "hardcore_actor_death" {
+                if let Some(character) = response["template_id"].as_str().and_then(CharacterId::parse) {
+                    self.notify_memory_changed(character);
+                }
             }
             return Ok(response);
         }
         let _ = (command, intent);
         Err(domain::TimelineError::Invalid("Unity joint sessions require persistent Timeline storage"))
+    }
+
+    pub(crate) fn assert_game_scope(
+        &self, character: CharacterId, scope: Option<&crate::game_context::HardcoreTurnScope>,
+    ) -> Result<(), domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.unity_admit_game_scope(character, scope);
+        }
+        let _ = character;
+        if scope.is_some() {
+            return Err(domain::TimelineError::Invalid("exact game turns require persistent storage"));
+        }
+        Ok(())
     }
 
     pub(crate) fn assert_gameplay_ready(&self) -> Result<(), domain::TimelineError> {
@@ -317,7 +336,11 @@ impl SessionTimeline {
     /// Every session must have a persisted primary instance per template.
     /// Pre-actor SQLite databases are upgraded before the workspace is opened.
     fn require_primary_owners(&self) -> Result<(), domain::TimelineError> {
-        let owners = self.store.owners(self.session)?;
+        self.require_session_primary_owners(self.session)
+    }
+
+    fn require_session_primary_owners(&self, session: SessionId) -> Result<(), domain::TimelineError> {
+        let owners = self.store.owners(session)?;
         let missing = CharacterId::ALL
             .into_iter()
             .find(|template| !owners.iter().any(|owner| owner.is_primary() && owner.template() == *template));
@@ -658,10 +681,10 @@ impl SessionTimeline {
             return Ok(None);
         };
         if observed.selection != self.selection() {
-            if self.store.branch(observed.selection.branch_id)?.session_id
-                != self.session
-            {
-                return Err(domain::TimelineError::Conflict);
+            let session = self.store.branch(observed.selection.branch_id)?.session_id;
+            if session != self.session {
+                self.require_session_primary_owners(session)?;
+                self.session = session;
             }
             self.branch = observed.selection.branch_id;
             self.workspace.install_selection(observed.selection);

@@ -152,7 +152,7 @@ fn context_uses_one_prefix_read_for_history_state_and_memory() {
     let mut timeline = SessionTimeline::new();
     let branch = timeline.branch;
     let mut inner = TimelineStore::new();
-    inner.create_session(SessionId::new(), branch).unwrap();
+    inner.create_session(timeline.session(), branch).unwrap();
     let mut observed = EventDraft::new(EventKind::CharacterObservation);
     observed.actor = Some("Crazy".into());
     observed.observers.insert(CharacterId::Crazy);

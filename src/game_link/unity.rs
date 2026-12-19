@@ -3,7 +3,7 @@
 use super::{ConnectionLease, GameLinkConfig, GameLinkServices, Receipt, SessionProtocol, error};
 use crate::{
     character::{AcceptedResponse, CharacterId},
-    game_context::{GameExecutor, GameRuntimeContext, GameSkills},
+    game_context::{GameExecutor, GameRuntimeContext, GameSkills, HardcoreTurnScope},
     identity::EventId,
     request::{
         InitiateRequest, ReactRequest, ReplyRequest, RequestHandle, RequestOutcome,
@@ -174,11 +174,18 @@ impl Connection {
         config: &GameLinkConfig,
         tx: &mpsc::Sender<Value>,
     ) -> io::Result<()> {
-        let route = TaskRoute::new(
+        let mut route = TaskRoute::new(
             wire["req_id"].as_str().expect("decoded task id"),
             task.character.as_str(),
             &task.kind,
         );
+        let scope = match task.exact_scope() {
+            Ok(scope) => scope,
+            Err(error) => return send(tx, route.rejected(error)).await,
+        };
+        if scope.is_some() {
+            route.data["hardcore_actor_memory"] = task.context["hardcore_actor_memory"].clone();
+        }
         let Some(session) = lease.session else {
             return send(tx, route.rejected("Unity game hello is required")).await;
         };
@@ -198,7 +205,7 @@ impl Connection {
         {
             return send(tx, route.rejected(reason)).await;
         }
-        let handle = match task.submit(api, session) {
+        let handle = match task.submit(api, session, scope) {
             Ok(handle) => handle,
             Err(error) => return send(tx, route.rejected(error)).await,
         };
@@ -271,7 +278,34 @@ impl Task {
         audience
     }
 
-    fn game_context(&self) -> Result<Arc<GameRuntimeContext>, String> {
+    fn exact_scope(&self) -> Result<Option<HardcoreTurnScope>, String> {
+        let Some(stamp) = self.context.get("hardcore_actor_memory") else {
+            return Ok(None);
+        };
+        let scope = HardcoreTurnScope::deserialize(stamp)
+            .map_err(|_| "invalid exact Hardcore actor scope")?;
+        let dialogue = self.context.get("dialogue").ok_or("missing exact Hardcore recipient")?;
+        let participants = dialogue["participants"].as_array().ok_or("missing exact Hardcore participant")?;
+        if !matches!(self.kind.as_str(), "answer" | "react")
+            || self.sender != "Player"
+            || self.origin_message_id.is_some()
+            || !self.participants.is_empty()
+            || dialogue["speaker_actor_id"] != "Player"
+            || dialogue["responder_actor_id"].as_str() != Some(&scope.actor_instance_id)
+            || participants.len() != 1
+            || participants[0]["actor_id"].as_str() != Some(&scope.actor_instance_id)
+            || participants[0]["character_id"] != scope.character_id.as_str()
+            || scope.character_id != self.character
+            || self.context.get("image_base64_list").is_some_and(|images| images.as_array().is_none_or(|images| !images.is_empty()))
+            || self.context.get("exact_gameplay_context").and_then(Value::as_str)
+                .is_none_or(|value| value.trim().is_empty() || value.chars().count() > 131_072)
+        {
+            return Err("Hardcore dialogue does not match the exact recipient".into());
+        }
+        Ok(Some(scope))
+    }
+
+    fn game_context(&self, scope: Option<HardcoreTurnScope>) -> Result<Arc<GameRuntimeContext>, String> {
         let scene = self
             .context
             .get("worldMita")
@@ -288,6 +322,7 @@ impl Task {
             "runtime_capabilities",
             "intent_rules",
             "runtime_events",
+            "exact_gameplay_context",
         ]
         .into_iter()
         .filter_map(|name| {
@@ -302,6 +337,7 @@ impl Task {
             world,
             capabilities: Vec::new(),
             executor: GameExecutor::Unity,
+            hardcore_scope: scope,
             skills: self
                 .context
                 .get("skills_catalog")
@@ -324,18 +360,17 @@ impl Task {
         })
     }
 
-    fn submit(&self, api: &GameLinkServices, session: Uuid) -> Result<RequestHandle, String> {
-        if self.context.contains_key("hardcore_actor_memory") {
-            return Err("exact Hardcore dialogue is unavailable".into());
-        }
-        api.timeline
-            .lock()
-            .map_err(|_| "timeline poisoned")?
-            .assert_gameplay_ready()
-            .map_err(|error| error.to_string())?;
+    fn submit(
+        &self, api: &GameLinkServices, session: Uuid, scope: Option<HardcoreTurnScope>,
+    ) -> Result<RequestHandle, String> {
+        let context = self.game_context(scope)?;
         let source = RequestSource::Game(session);
         let audience = self.audience();
-        let context = self.game_context()?;
+        {
+            let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+            timeline.assert_game_scope(self.character, context.hardcore_scope.as_ref()).map_err(|error| error.to_string())?;
+            timeline.assert_gameplay_ready().map_err(|error| error.to_string())?;
+        }
         match self.kind.as_str() {
             "answer" if self.sender.eq_ignore_ascii_case("Player") => {
                 let text = self.text(&["message"]).ok_or("player message is empty")?;
@@ -382,6 +417,7 @@ impl Task {
                 let event_id = event.id;
                 {
                     let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+                    timeline.assert_game_scope(self.character, context.hardcore_scope.as_ref()).map_err(|error| error.to_string())?;
                     let expected = timeline.selection();
                     timeline
                         .ingest_semantic_events(
@@ -447,7 +483,7 @@ impl TaskRoute {
     }
 
     fn update(&self, snapshot: &RequestSnapshot) -> Value {
-        let (status, result, error) = match &snapshot.state {
+        let (status, mut result, mut error) = match &snapshot.state {
             RequestState::Pending | RequestState::Processing(_) => ("PENDING", json!({}), None),
             RequestState::Cancelled => ("CANCELLED", json!({}), None),
             RequestState::Finished(RequestOutcome::Success(response)) => {
@@ -462,9 +498,25 @@ impl TaskRoute {
                 ("FAILED_ON_GENERATION", json!({}), Some(error.to_string()))
             }
             RequestState::Finished(RequestOutcome::InternalError(error)) => {
-                ("FAILED", json!({}), Some(error.to_string()))
+                ("FAILED_ON_GENERATION", json!({}), Some(error.to_string()))
             }
         };
+        if self.data["hardcore_actor_memory"].is_object() {
+            if let Some(segments) = result.get_mut("segments").and_then(Value::as_array_mut) {
+                for segment in segments {
+                    if let Some(fields) = segment.as_object_mut() {
+                        fields.remove("target");
+                        fields.remove("commands");
+                        fields.remove("start_game");
+                        fields.remove("end_game");
+                    }
+                }
+            }
+            if matches!(snapshot.state, RequestState::Finished(RequestOutcome::TextGenerationFailed(_))) {
+                result["hardcore_provider_failure"] = json!(true);
+            }
+            error = error.map(|_| "Hardcore dialogue could not finish".into());
+        }
         self.frame(
             snapshot.metadata.id.0,
             snapshot.revision,

@@ -267,7 +267,7 @@ async fn b83_run_real_message_handler_provider(change: Option<B82ForeignKnowledg
         )
     };
     let worker = crate::request::MessageHandler {
-        character: characters.get(CharacterId::Crazy).unwrap(),
+        characters: characters.clone(),
         registry: Arc::clone(&fixture.api.registry),
         generator: Arc::new(generator),
         knowledge: Arc::new(crate::knowledge::runtime::KnowledgeRuntime::for_test(

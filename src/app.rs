@@ -624,6 +624,7 @@ impl RequestIngress for TimelineRequestIngress {
         character: CharacterId,
         intent: TurnIntent,
         fence: Option<crate::request::TimelineFence>,
+        scope: Option<&crate::game_context::HardcoreTurnScope>,
     ) -> Result<TimelineAdmission, SubmitError> {
         let timeline = self
             .timeline
@@ -638,6 +639,7 @@ impl RequestIngress for TimelineRequestIngress {
         }) {
             return Err(SubmitError::StaleTimeline);
         }
+        timeline.assert_game_scope(character, scope).map_err(|_| SubmitError::StaleTimeline)?;
         if let TurnIntent::Reply(_) | TurnIntent::React(_) = intent {
             timeline
                 .reaction_cause_at(character, intent, timeline.anchor())
@@ -653,10 +655,15 @@ impl RequestIngress for TimelineRequestIngress {
         character: CharacterId,
         message: ConversationMessage,
         fence: crate::request::TimelineFence,
+        scope: Option<&crate::game_context::HardcoreTurnScope>,
     ) -> Result<TimelineAdmission, SubmitError> {
         use crate::timeline::conversation::{ConversationAudience, ConversationSpeaker};
+        let expected = ConversationAudience::player_to(character);
         if message.speaker != ConversationSpeaker::Player
-            || message.audience != ConversationAudience::player_to(character)
+            || message.audience.targets != expected.targets
+            || !message.audience.participants.is_superset(&expected.participants)
+            || !message.audience.seen_by.contains(&character)
+            || (scope.is_some() && message.audience != expected)
             || message.request_id.is_some() || message.reply_to.is_some()
         {
             return Err(SubmitError::InvalidTargetEvent);
@@ -665,6 +672,7 @@ impl RequestIngress for TimelineRequestIngress {
         if timeline.selection() != fence.selection || timeline.anchor() != fence.at {
             return Err(SubmitError::StaleTimeline);
         }
+        timeline.assert_game_scope(character, scope).map_err(|_| SubmitError::StaleTimeline)?;
         let admission = timeline.admission(character, fence.selection)
             .map_err(|_| SubmitError::TimelineUnavailable)?;
         timeline.publish_conversation_message(fence.selection, message)
@@ -1111,7 +1119,7 @@ impl ApplicationLifecycle {
                 .expect("timeline lock poisoned")
                 .observe_context_epoch(id);
             let worker = MessageHandler {
-                character: characters.get(id).expect("hardcoded character exists"),
+                characters: characters.clone(),
                 registry: Arc::clone(&api.registry),
                 generator: Arc::clone(&generator),
                 knowledge: Arc::clone(&knowledge),

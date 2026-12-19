@@ -10,6 +10,7 @@ use super::{
     RequestHandle, RequestRegistry, SubmitError, record::AdmittedConfiguration,
 };
 use crate::{
+    game_context::HardcoreTurnScope,
     generation::PresetCatalog,
     identity::{CharacterId, EventId, RequestId},
     interaction::{TurnIntent, UserInput},
@@ -85,6 +86,7 @@ pub(crate) trait RequestIngress: RegenerateCancellation {
         character: CharacterId,
         intent: TurnIntent,
         fence: Option<TimelineFence>,
+        scope: Option<&HardcoreTurnScope>,
     ) -> Result<TimelineAdmission, SubmitError>;
 
     fn publish_and_admit_reply(
@@ -92,6 +94,7 @@ pub(crate) trait RequestIngress: RegenerateCancellation {
         character: CharacterId,
         message: ConversationMessage,
         fence: TimelineFence,
+        scope: Option<&HardcoreTurnScope>,
     ) -> Result<TimelineAdmission, SubmitError>;
 
     fn admit_regenerate(
@@ -336,6 +339,7 @@ impl ChatApiState {
             provider_model: preset.template().model().to_owned(),
             prompt_set: prompt.as_ref().map(|snapshot| snapshot.name().to_owned()),
         };
+        let scope = request.game_context().and_then(|context| context.hardcore_scope.as_ref());
         let mut protocol = None;
         let admission = match submission {
             Submission::Regenerate(regeneration) => {
@@ -379,10 +383,10 @@ impl ChatApiState {
                 if request.intent() != TurnIntent::Reply(message.id) {
                     return Err(SubmitError::InvalidTargetEvent);
                 }
-                self.ingress.publish_and_admit_reply(request.character_id(), message, fence)?
+                self.ingress.publish_and_admit_reply(request.character_id(), message, fence, scope)?
             }
             Submission::Existing => self.ingress.admit(
-                request.character_id(), request.intent(), request.timeline_fence(),
+                request.character_id(), request.intent(), request.timeline_fence(), scope,
             )?,
         };
         let handle = self.registry.register_with_regenerate_protocol(
