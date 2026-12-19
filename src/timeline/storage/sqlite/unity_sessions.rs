@@ -27,6 +27,14 @@ CREATE TABLE IF NOT EXISTS timeline_unity_legacy_saves(
     save_id TEXT PRIMARY KEY,
     branch_id TEXT NOT NULL REFERENCES timeline_branches(branch_id)
 );
+CREATE TABLE IF NOT EXISTS timeline_unity_player_tasks(
+    request_id TEXT PRIMARY KEY,
+    branch_id TEXT NOT NULL REFERENCES timeline_branches(branch_id),
+    character_id TEXT NOT NULL,
+    epoch TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    terminal_json TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS timeline_unity_hardcore_runs(
     session_id TEXT PRIMARY KEY,
     branch_id TEXT NOT NULL UNIQUE REFERENCES timeline_branches(branch_id),
@@ -106,6 +114,7 @@ enum Kind {
     Fork,
     Resume,
     SelectBranch,
+    NewSession,
     HardcoreNew,
 }
 
@@ -535,6 +544,88 @@ fn bind_legacy(connection: &Connection, save: &str, branch: BranchId) -> Result<
 }
 
 impl SqliteTimelineRepository {
+    pub(in crate::timeline) fn unity_player_task(
+        &self, request: Uuid, character: CharacterId, selection: TimelineSelection,
+        epoch: u64, fingerprint: &str,
+    ) -> Result<Option<Value>, TimelineError> {
+        let connection = self.connection()?;
+        connection.exec("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            guard_gameplay(&connection)?;
+            if current_selection(&connection)? != selection
+                || IndexedWorld::new(&connection, selection.branch_id)?.latest_reset(character)? != epoch
+            {
+                return Err(TimelineError::ConcurrentWrite);
+            }
+            let active = branch_info(&connection, selection.branch_id)?;
+            if hardcore_run(&connection, active.session_id)?.is_some() {
+                return Err(invalid("Hardcore does not use the Sandbox delivery journal"));
+            }
+            let branch = selection.branch_id.0.to_string();
+            let character = character.to_string();
+            let epoch = epoch.to_string();
+            let rows = connection.query(
+                "SELECT branch_id, character_id, epoch, fingerprint, terminal_json
+                 FROM timeline_unity_player_tasks WHERE request_id=?", &[&request.to_string()],
+            )?;
+            match rows.as_slice() {
+                [] => {
+                    connection.write(
+                        "INSERT INTO timeline_unity_player_tasks(request_id,branch_id,character_id,epoch,fingerprint)
+                         VALUES(?,?,?,?,?)", &[&request.to_string(), &branch, &character, &epoch, fingerprint],
+                    )?;
+                    Ok(None)
+                }
+                [row] if row[0] == branch && row[1] == character && row[2] == epoch && row[3] == fingerprint => {
+                    if row[4].is_empty() { Ok(None) } else { decode(&row[4]).map(Some) }
+                }
+                _ => Err(TimelineError::Conflict),
+            }
+        })();
+        match result {
+            Ok(value) => { connection.exec("COMMIT")?; Ok(value) }
+            Err(error) => { connection.exec("ROLLBACK")?; Err(error) }
+        }
+    }
+
+    pub(in crate::timeline) fn pending_unity_player_replies(&self) -> Result<Vec<(Uuid, CharacterId, super::TimelineFact)>, TimelineError> {
+        self.read_snapshot(|connection| {
+            let rows = connection.query(
+                "SELECT t.request_id,t.character_id,e.fact_json FROM timeline_unity_player_tasks t
+                 JOIN timeline_events e ON e.branch_id=t.branch_id
+                    AND json_extract(e.fact_json,'$.draft.payload.request_id')=t.request_id
+                    AND json_extract(e.fact_json,'$.draft.kind')='CharacterMessage'
+                    AND json_extract(e.fact_json,'$.draft.actor')=t.character_id
+                 WHERE t.terminal_json=''", &[],
+            )?;
+            rows.into_iter().map(|row| Ok((
+                super::parse_uuid(&row[0])?,
+                CharacterId::parse(&row[1]).ok_or_else(|| invalid("invalid stored Unity recipient"))?,
+                decode(&row[2])?,
+            ))).collect()
+        })
+    }
+
+    pub(in crate::timeline) fn finish_unity_player_task(
+        &self, request: Uuid, terminal: &Value,
+    ) -> Result<(), TimelineError> {
+        self.connection()?.write(
+            "UPDATE timeline_unity_player_tasks SET terminal_json=? WHERE request_id=? AND terminal_json=''",
+            &[&encode(terminal)?, &request.to_string()],
+        )
+    }
+
+    pub(in crate::timeline) fn unity_sandbox_write(&self) -> Result<(), TimelineError> {
+        self.read_snapshot(|connection| {
+            guard_gameplay(connection)?;
+            let active = branch_info(connection, current_selection(connection)?.branch_id)?;
+            if hardcore_run(connection, active.session_id)?.is_some() {
+                return Err(invalid("Hardcore history is read-only outside exact gameplay"));
+            }
+            Ok(())
+        })
+    }
+
     pub(in crate::timeline) fn unity_gameplay_ready(&self) -> Result<(), TimelineError> {
         self.read_snapshot(guard_gameplay)
     }
@@ -735,11 +826,14 @@ fn prepare(
     }
     let active_run = hardcore_run(connection, active.session_id)?;
     let active_ended = active_run.as_ref().is_some_and(|run| run.ended.is_some());
-    if active_run.is_some() && (request.kind == Kind::Fork || !request.runtime_events.is_empty()) {
+    if active_run.is_some() && (matches!(request.kind, Kind::Fork | Kind::NewSession) || !request.runtime_events.is_empty()) {
         return Err(invalid("an Ironman run cannot fork or ingest template-scoped events"));
     }
     if active_ended && !matches!(request.kind, Kind::HardcoreNew | Kind::Resume | Kind::SelectBranch) {
         return Err(invalid("the Ironman run has ended"));
+    }
+    if request.kind == Kind::NewSession && (reconnect || request.target_branch_id.is_some() || request.checkpoint_id.is_some()) {
+        return Err(invalid("a new Sandbox story starts from the current joint checkpoint"));
     }
     let initial_world = if request.kind == Kind::HardcoreNew {
         if reconnect || request.target_branch_id.is_some() || request.checkpoint_id.is_some()
@@ -852,6 +946,7 @@ fn prepare(
         return Err(invalid("target does not match the requested session or mode"));
     }
     let target = match request.kind {
+        Kind::NewSession => source.clone(),
         Kind::HardcoreNew => Checkpoint {
             snapshot: initial_world.expect("initial world validated"),
             ..source.clone()
@@ -890,7 +985,13 @@ fn prepare(
     };
     let target_head = branch_info(connection, target.branch)?.head_sequence;
     let source_head = branch_info(connection, active.id)?.head_sequence;
-    if request.kind == Kind::Resume
+    let target_hardcore = hardcore_run(connection, selected.session_id)?.is_some();
+    if request.kind == Kind::Resume && target_hardcore
+        && newest_checkpoint(connection, target.branch)?.event != target.event
+    {
+        return Err(invalid("Ironman can only continue from its latest joint checkpoint"));
+    }
+    if request.kind == Kind::Resume && !target_hardcore
         && read_page(
             connection,
             target.branch,
@@ -907,7 +1008,7 @@ fn prepare(
         ));
     }
     let (target_branch, target_session) = match request.kind {
-        Kind::HardcoreNew => (BranchId::new(), SessionId::new()),
+        Kind::HardcoreNew | Kind::NewSession => (BranchId::new(), SessionId::new()),
         Kind::Fork => (BranchId::new(), selected.session_id),
         _ => (target.branch, selected.session_id),
     };
@@ -927,6 +1028,53 @@ fn prepare(
     };
     save_operation(connection, &operation)?;
     Ok((operation.wire(), true))
+}
+
+/// Materialize a new independent Sandbox root from the confirmed source prefix.
+/// Preserve historical facts and witness knowledge at their original positions,
+/// namespace generation identities, and leave the source's transition receipts
+/// and branch/checkpoint controls in its own session.
+fn copy_sandbox_checkpoint(
+    store: &mut TimelineStore, source: &Checkpoint, session: SessionId, root: BranchId,
+) -> Result<(), TimelineError> {
+    let mut requests = BTreeMap::<Uuid, Uuid>::new();
+    let mut drafts = Vec::new();
+    for fact in store.world(source.branch)?.into_iter().take_while(|fact| fact.sequence <= source.sequence) {
+        let mut draft = fact.draft;
+        if matches!(draft.kind, EventKind::Checkpoint | EventKind::BranchCreated | EventKind::RegenerateAdmitted
+            | EventKind::RegenerateAbandoned | EventKind::RegenerateMayHaveDispatched)
+        {
+            let original_kind = draft.kind;
+            draft.kind = EventKind::SessionNote;
+            draft.actor = None;
+            draft.links.clear();
+            draft.external_message_id = None;
+            draft.payload.clear();
+            draft.payload.insert("copied_control".into(), json!({"kind": original_kind, "source_branch": fact.branch_id, "sequence": fact.sequence}));
+        } else {
+            if let Some(request) = draft.payload.get("request_id").and_then(Value::as_str).and_then(|value| Uuid::parse_str(value).ok()) {
+                let copied = requests.entry(request).or_insert_with(Uuid::new_v4);
+                draft.payload.insert("request_id".into(), json!(copied));
+            }
+            if let Some(context) = draft.payload.get_mut("context").and_then(Value::as_object_mut) {
+                if context.contains_key("branch_id") {
+                    context.insert("branch_id".into(), json!(root.0));
+                }
+            }
+            if draft.kind == EventKind::GameStateCaptured {
+                let data = draft.payload.get_mut("game_state").ok_or_else(|| invalid("copied game state is missing"))?;
+                let mut slot = crate::games::GameSlot::deserialize(&*data).map_err(|_| invalid("invalid copied game state"))?;
+                slot.bind_branch(root);
+                *data = serde_json::to_value(slot).map_err(|_| invalid("cannot serialize copied game state"))?;
+            }
+        }
+        drafts.push(draft);
+    }
+    store.create_session(session, root)?;
+    if !drafts.is_empty() {
+        store.append(root, 0, "unity:sandbox-story-origin", json!({"source_branch":source.branch, "source_checkpoint":source.event}), drafts)?;
+    }
+    Ok(())
 }
 
 fn advance(
@@ -968,24 +1116,31 @@ fn advance(
                 let name = operation.intent["name"].as_str().unwrap_or("Ответвление");
                 set_name(connection, operation.target_branch.0, name)?;
             }
-            if operation.kind == Kind::HardcoreNew {
+            if matches!(operation.kind, Kind::HardcoreNew | Kind::NewSession) {
                 let mut store = super::load(connection)?;
                 let session = SessionId(operation.target_session);
-                store.create_session(session, operation.target_branch)?;
+                let hardcore = operation.kind == Kind::HardcoreNew;
+                if hardcore {
+                    store.create_session(session, operation.target_branch)?;
+                } else {
+                    copy_sandbox_checkpoint(&mut store, &operation.target, session, operation.target_branch)?;
+                }
                 save_session_root(connection, &store, session, operation.target_branch)?;
-                connection.write(
-                    "INSERT INTO timeline_unity_hardcore_runs(session_id,branch_id) VALUES(?,?)",
-                    &[&session.0.to_string(), &operation.target_branch.0.to_string()],
-                )?;
+                if hardcore {
+                    connection.write(
+                        "INSERT INTO timeline_unity_hardcore_runs(session_id,branch_id) VALUES(?,?)",
+                        &[&session.0.to_string(), &operation.target_branch.0.to_string()],
+                    )?;
+                }
                 operation.target = write_checkpoint(
                     connection,
                     operation.target_branch,
-                    "Начало прохождения".into(),
+                    if hardcore { "Начало прохождения" } else { "Начало ветки" }.into(),
                     operation.target.snapshot.clone(),
                     BTreeMap::new(),
                     &format!("unity:target:{identity}"),
                 )?;
-                let name = operation.intent["name"].as_str().unwrap_or("Хардкор");
+                let name = operation.intent["name"].as_str().unwrap_or(if hardcore { "Хардкор" } else { "Новая история" });
                 set_name(connection, session.0, name)?;
                 set_name(connection, operation.target_branch.0, name)?;
             }

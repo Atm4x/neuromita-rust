@@ -3171,6 +3171,74 @@ mod tests {
     }
 
     #[test]
+    fn unity_new_sandbox_story_copies_history_but_owns_its_session_and_requests() {
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (source_session, source) = repo.open_or_create_session().unwrap();
+        repo.select_branch(source, None).unwrap();
+        let request = Uuid::new_v4();
+        let mut input = EventDraft::new(EventKind::PlayerMessage);
+        input.actor = Some("player".into());
+        input.observers.insert(CharacterId::Kind);
+        input.payload.insert("content".into(), json!("Remember this"));
+        input.payload.insert("request_id".into(), json!(request));
+        let mut reply = EventDraft::new(EventKind::CharacterMessage);
+        reply.actor = Some("Kind".into());
+        reply.observers.insert(CharacterId::Kind);
+        reply.payload.insert("content".into(), json!([{"text":"I remember"}]));
+        reply.payload.insert("request_id".into(), json!(request));
+        reply.links.push(crate::timeline::domain::CausalLink { relation: crate::timeline::domain::CausalRelation::ReplyTo, event_id: input.id });
+        repo.append(source, 0, "turn", json!({}), vec![input, reply]).unwrap();
+        let operation = Uuid::new_v4();
+        let prepared = repo.unity_session_command("prepare", json!({
+            "command":"prepare","operation_id":operation,"kind":"new_session",
+            "expected_branch_id":source.0,"name":"Copied story",
+            "snapshot":{"snapshot_id":Uuid::new_v4(),"version":1,"sha256":"a".repeat(64),"scene":"KindHouse"},
+        })).unwrap();
+        let root = BranchId(Uuid::parse_str(prepared["target_branch_id"].as_str().unwrap()).unwrap());
+        let session = SessionId(Uuid::parse_str(prepared["target_session_id"].as_str().unwrap()).unwrap());
+        let source_facts = repo.world(source).unwrap();
+        assert_ne!(session, source_session);
+        for command in ["commit", "ack"] {
+            repo.unity_session_command(command, json!({"operation_id":operation})).unwrap();
+        }
+        assert_eq!(repo.world(source).unwrap(), source_facts);
+        assert!(repo.branch(root).unwrap().parent.is_none());
+        let facts = repo.world(root).unwrap();
+        assert_eq!(facts[0].draft.payload["content"], "Remember this");
+        assert_eq!(facts[1].draft.payload["content"], json!([{"text":"I remember"}]));
+        assert_ne!(facts[0].draft.payload["request_id"], json!(request));
+        assert_eq!(facts[0].draft.payload["request_id"], facts[1].draft.payload["request_id"]);
+        assert_eq!(repo.owners(session).unwrap().len(), CharacterId::ALL.len());
+        assert_eq!(repo.selection().unwrap().unwrap().branch_id, root);
+        drop(repo);
+        let repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(repo.world(root).unwrap(), facts);
+    }
+
+    #[test]
+    fn unity_player_delivery_receipts_survive_restart_and_reject_stale_scope() {
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (_, branch) = repo.open_or_create_session().unwrap();
+        let selection = repo.select_branch(branch, None).unwrap();
+        let request = Uuid::new_v4();
+        assert_eq!(repo.unity_player_task(request, CharacterId::Kind, selection, 0, "fingerprint").unwrap(), None);
+        assert!(repo.unity_player_task(request, CharacterId::Kind, selection, 0, "different").is_err());
+        let terminal = json!({"type":"task_update", "status":"SUCCESS"});
+        repo.finish_unity_player_task(request, &terminal).unwrap();
+        drop(repo);
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(repo.unity_player_task(request, CharacterId::Kind, selection, 0, "fingerprint").unwrap(), Some(terminal));
+        let mut reset = EventDraft::new(EventKind::CharacterContextReset);
+        reset.observers.insert(CharacterId::Kind);
+        repo.append(branch, 0, "reset", json!({}), vec![reset]).unwrap();
+        assert!(repo.unity_player_task(request, CharacterId::Kind, selection, 0, "fingerprint").is_err());
+        let epoch = repo.context_epoch(branch, CharacterId::Kind).unwrap();
+        assert!(repo.unity_player_task(request, CharacterId::Kind, selection, epoch, "fingerprint").is_err());
+    }
+
+    #[test]
     fn hardcore_run_end_and_actor_epoch_are_isolated_from_sandbox_selection() {
         use crate::game_context::HardcoreTurnScope;
         let db = TestDb::new();
@@ -3221,6 +3289,18 @@ mod tests {
         drop(repo);
         let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
         assert_eq!(repo.unity_session_command("hardcore_actor_death", death).unwrap(), receipt);
+
+        let before_resume = repo.world(ironman).unwrap();
+        let resume = Uuid::new_v4();
+        repo.unity_session_command("reconnect", json!({
+            "command":"reconnect","operation_id":resume,"kind":"resume", "expected_branch_id":ironman.0,
+            "snapshot":checkpoint.clone(),
+        })).unwrap();
+        for command in ["commit", "ack"] {
+            repo.unity_session_command(command, json!({"operation_id":resume})).unwrap();
+        }
+        assert_eq!(repo.world(ironman).unwrap(), before_resume);
+        assert!(repo.unity_sandbox_write().is_err());
 
         let back = Uuid::new_v4();
         repo.unity_session_command("prepare", json!({

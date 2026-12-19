@@ -220,7 +220,11 @@ impl State {
     }
 
     pub fn sandbox_live(&self) -> bool {
-        self.sandbox_connected() && !self.all_mitas_history()
+        self.sandbox_connected() && !self.all_mitas_history() && !self.game_history_read_only()
+    }
+
+    pub(in crate::desktop) fn game_history_read_only(&self) -> bool {
+        self.chat.conversation().snapshot().is_some_and(|snapshot| snapshot.read_only)
     }
 
     pub(in crate::desktop) fn all_mitas_history(&self) -> bool {

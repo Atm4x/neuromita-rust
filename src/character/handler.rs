@@ -799,6 +799,7 @@ impl CharacterHandler {
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|mut timeline| {
                             self.assert_owner(&timeline)?;
+                            timeline.assert_sandbox_write().map_err(|error| CharacterError::Internal(error.to_string()))?;
                             edit_variables_snapshot(
                                 &mut timeline,
                                 self.character.id,
@@ -828,6 +829,7 @@ impl CharacterHandler {
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|mut timeline| {
                             self.assert_owner(&timeline)?;
+                            timeline.assert_sandbox_write().map_err(|error| CharacterError::Internal(error.to_string()))?;
                             edit_memory_snapshot(
                                 &mut timeline,
                                 self.character.id,

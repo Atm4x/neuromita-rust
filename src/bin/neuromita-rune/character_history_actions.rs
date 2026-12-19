@@ -26,7 +26,7 @@ impl State {
         if let Some(h) = self.history_at(scope) { h.select(id); }
     }
     fn character_history_request(&mut self, intent: HistoryIntent) {
-        if !self.characters_live() { return; }
+        if !self.characters_live() || (self.game_history_read_only() && !matches!(&intent, HistoryIntent::Export(..))) { return; }
         let Some(h) = self.characters_ui.data.history().filter(|h| h.pending().is_none() && h.character() == self.characters_ui.profile().selected()) else { return; };
         let character = h.character();
         let ticket = self.next_history_ticket();
@@ -78,6 +78,7 @@ pub(super) fn view(s: &State) -> El {
     let scope = s.history_scope().expect("history view scope");
     let idle = h.pending().is_none() && s.characters_live();
     let browse = idle && h.browse();
+    let writable = !s.game_history_read_only();
     let mut body = col().key("characters-history-actions").w_full().gap(8.0);
     if let Some(content) = h.content() {
         let revision = content.content_revision();
@@ -101,8 +102,8 @@ pub(super) fn view(s: &State) -> El {
                             .min_h(24.0)
                             .wrap_anywhere()
                             .color(c(TEXT))
-                            .focusable(idle && h.can_revise() && h.preview().is_none())
-                            .disabled(!idle || !h.can_revise() || h.preview().is_some())
+                            .focusable(writable && idle && h.can_revise() && h.preview().is_none())
+                            .disabled(!writable || !idle || !h.can_revise() || h.preview().is_some())
                             .on_edit_opt(move |s: &mut State| s.history_at(scope)?.content_mut(scope.epoch)),
                     ),
             )
@@ -116,7 +117,7 @@ pub(super) fn view(s: &State) -> El {
                             s.t(tr::api_save()),
                             None,
                             true,
-                            idle && h.can_revise()
+                            writable && idle && h.can_revise()
                                 && h.dirty()
                                 && h.preview().is_none()
                                 && !content.text.trim().is_empty(), std::convert::identity)
@@ -128,7 +129,7 @@ pub(super) fn view(s: &State) -> El {
                             s.t(tr::history_hide()),
                             None,
                             false,
-                            browse, std::convert::identity)
+                            writable && browse, std::convert::identity)
                         .on_press(move |s: &mut State| s.history_hide(scope)).build(),
                     )
                     .child(
@@ -199,7 +200,7 @@ pub(super) fn view(s: &State) -> El {
                     s.t(tr::history_clear()),
                     None,
                     false,
-                    browse && h.page().is_some_and(|p| p.total > 0), std::convert::identity)
+                    writable && browse && h.page().is_some_and(|p| p.total > 0), std::convert::identity)
                 .on_press(move |s: &mut State| { if let Some(intent) = s.history_at(scope).and_then(|h| h.clear_intent()) { s.character_history_request(intent); } }).build(),
             ),
     );

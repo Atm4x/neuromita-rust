@@ -2,6 +2,7 @@
 //! the lifetime of the application; request state is owned by RequestHandle.
 mod camera;
 mod unity;
+pub(crate) use unity::recover_committed_deliveries;
 
 use crate::{
     character::CharacterId,

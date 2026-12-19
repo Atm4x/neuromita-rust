@@ -303,6 +303,40 @@ impl SessionTimeline {
         Err(domain::TimelineError::Invalid("Unity joint sessions require persistent Timeline storage"))
     }
 
+    /// Receipt state is transport metadata. Canonical input and accepted replies
+    /// remain the source of truth if a process stops between commit and delivery.
+    pub(crate) fn unity_player_task(
+        &self, request: crate::identity::RequestId, character: CharacterId, fingerprint: &str,
+    ) -> Result<Option<serde_json::Value>, domain::TimelineError> {
+        let admission = self.admission(character, self.selection())?;
+        self.assert_game_scope(character, None)?;
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.unity_player_task(request.0, character, admission.selection, admission.context_epoch, fingerprint);
+        }
+        let _ = (request, fingerprint, admission);
+        Ok(None)
+    }
+
+    pub(crate) fn pending_unity_player_replies(&self) -> Result<Vec<(uuid::Uuid, CharacterId, domain::TimelineFact)>, domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.pending_unity_player_replies();
+        }
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn finish_unity_player_task(
+        &self, request: crate::identity::RequestId, terminal: &serde_json::Value,
+    ) -> Result<(), domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.finish_unity_player_task(request.0, terminal);
+        }
+        let _ = (request, terminal);
+        Ok(())
+    }
+
     pub(crate) fn assert_game_scope(
         &self, character: CharacterId, scope: Option<&crate::game_context::HardcoreTurnScope>,
     ) -> Result<(), domain::TimelineError> {
@@ -313,6 +347,48 @@ impl SessionTimeline {
         let _ = character;
         if scope.is_some() {
             return Err(domain::TimelineError::Invalid("exact game turns require persistent storage"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_unity_action_receipt(
+        &mut self, character: CharacterId, request: crate::identity::RequestId, receipt: serde_json::Value,
+    ) -> Result<bool, domain::TimelineError> {
+        self.assert_sandbox_write()?;
+        let at = self.anchor();
+        let reply = self.accepted_reply_at(character, request, at)?.ok_or(domain::TimelineError::NotFound)?;
+        self.reaction_cause_at(character, TurnIntent::Reply(reply.draft.id), at)?;
+        let key = format!("{}:{}:{}:{}:{}", request, receipt["segment"], receipt["field"], receipt["index"], receipt["seq"]);
+        let hash = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&hash.as_ref()[..16]);
+        let mut draft = EventDraft::new(EventKind::CharacterObservation);
+        draft.id = EventId(uuid::Uuid::from_bytes(bytes));
+        draft.actor = Some(character.to_string());
+        draft.observers.insert(character);
+        draft.links.push(domain::CausalLink { relation: domain::CausalRelation::CausedBy, event_id: reply.draft.id });
+        draft.payload.insert("content".into(), json!(format!("Unity action execution receipt (higher seq is newer): {receipt}")));
+        draft.payload.insert("unity_action_receipt".into(), receipt);
+        match self.store.event(self.branch, draft.id) {
+            Ok(old) if old.draft.same_intent(&draft) => return Ok(false),
+            Ok(_) => return Err(domain::TimelineError::Conflict),
+            Err(domain::TimelineError::NotFound) => {},
+            Err(error) => return Err(error),
+        }
+        let selection = self.selection();
+        let admission = self.admission(character, selection)?;
+        self.store.append_guarded(self.branch, at.through, &format!("unity-receipt:{key}"), json!({"request": request}), vec![draft], AppendGuard {
+            selection_generation: selection.generation,
+            context: Some((character, admission.context_epoch, Some(reply.draft.id))),
+            accepted_reply_revision: None,
+        })?;
+        Ok(true)
+    }
+
+    pub(crate) fn assert_sandbox_write(&self) -> Result<(), domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.unity_sandbox_write();
         }
         Ok(())
     }
@@ -589,6 +665,7 @@ impl SessionTimeline {
         id: EventId,
     ) -> Result<EventId, domain::TimelineError> {
         self.assert_selection(expected)?;
+        self.assert_sandbox_write()?;
         let mut reset = EventDraft::new(EventKind::CharacterContextReset);
         reset.id = id;
         reset.observers.insert(character);
@@ -2555,6 +2632,7 @@ impl SessionTimeline {
         operation: EventId, action: MessageAction,
     ) -> Result<domain::TimelineFact, domain::TimelineError> {
         self.assert_selection(expected)?;
+        self.assert_sandbox_write()?;
         let observers: std::collections::BTreeSet<_> = observers.into_iter().collect();
         let character = *observers.first().ok_or(domain::TimelineError::Invalid("message action requires observers"))?;
         let mut draft = action.into_draft(operation, character);

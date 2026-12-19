@@ -356,7 +356,7 @@ fn actions(s: &State) -> El {
     let live=s.sandbox_live();
     let can_change=live && !s.group_busy() && s.chat().conversation().snapshot().is_some() && s.media_idle() && s.staged_file().is_none();
     col().w_full().gap(6.0)
-        .child(action(s,"sandbox-history",local(s,"История диалога","Conversation history"),Some('\u{f1c0}'),live && !s.group_mode(),InspectorIntent::History))
+        .child(action(s,"sandbox-history",local(s,"История диалога","Conversation history"),Some('\u{f1c0}'),s.sandbox_connected() && !s.group_mode(),InspectorIntent::History))
         .child(action(s,"sandbox-refresh",local(s,"Обновить диалог","Refresh conversation"),Some('\u{f021}'),s.sandbox_connected(),InspectorIntent::Refresh))
         .child(action(s,"sandbox-last-request",local(s,"Последний запрос","Last request"),Some('\u{f188}'),live,InspectorIntent::Diagnostics))
         .child(action(s,"sandbox-header-guide",s.t(super::super::super::strings::ref_sandbox_header_guide()),Some('\u{f05a}'),live && !s.guide_pending(),InspectorIntent::Guide))

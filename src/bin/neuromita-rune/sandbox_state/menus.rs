@@ -116,7 +116,7 @@ impl State {
             InspectorIntent::Close if view.open => self.sandbox_ui.set_inspector_open(false),
             InspectorIntent::Select(tab) if view.open => self.sandbox_ui.set_inspector_tab(tab),
             InspectorIntent::CharacterSettings if view.open && view.tab == InspectorTab::Session && self.selection.is_some() => self.sandbox_open_character_settings(false),
-            InspectorIntent::History if view.open && view.tab == InspectorTab::Actions && self.sandbox_live() && !self.group_mode() => self.sandbox_open_character_settings(true),
+            InspectorIntent::History if view.open && view.tab == InspectorTab::Actions && self.sandbox_connected() && !self.group_mode() => self.sandbox_open_character_settings(true),
             InspectorIntent::Refresh if view.open && view.tab == InspectorTab::Actions && self.sandbox_connected() => {
                 if self.dispatch(Command::Refresh) {
                     self.set_hidden_chat_through(None);

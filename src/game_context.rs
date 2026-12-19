@@ -35,14 +35,14 @@ pub struct GameRuntimeContext {
     #[serde(skip)]
     pub executor: GameExecutor,
     #[serde(skip)]
-    pub(crate) hardcore_scope: Option<HardcoreTurnScope>,
+    pub hardcore_scope: Option<HardcoreTurnScope>,
 }
 
 impl GameRuntimeContext {
     pub fn validate(&self) -> Result<(), &'static str> {
         let world_limit = match self.executor {
             GameExecutor::Native => 32 * 1024,
-            GameExecutor::Unity => 192 * 1024,
+            GameExecutor::Unity => 512 * 1024,
         };
         if self.scene.as_ref().is_some_and(|s| s.len() > 256)
             || self.capabilities.len() > 64
