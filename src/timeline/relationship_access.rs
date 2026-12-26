@@ -25,9 +25,54 @@ enum Phase {
 struct Transition {
     owner: ActorKey,
     grant: EventId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    life_epoch: Option<u64>,
     interaction: String,
     operation: Uuid,
     phase: Phase,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum SocialResult {
+    HandChain {
+        leader: relationships::Peer,
+        partner: relationships::Peer,
+    },
+    ForcedFollow {
+        follower: relationships::Peer,
+    },
+    SawFollow {
+        follower: relationships::Peer,
+    },
+}
+
+impl SocialResult {
+    fn participants(&self) -> Vec<&relationships::Peer> {
+        match self {
+            Self::HandChain { leader, partner } => vec![leader, partner],
+            Self::ForcedFollow { follower } | Self::SawFollow { follower } => vec![follower],
+        }
+    }
+
+    fn observation(&self) -> String {
+        fn name(p: &relationships::Peer) -> String {
+            let life = p.epoch.map(|n| format!(", life={n}")).unwrap_or_default();
+            format!("{} [actor_id={}{life}]", p.character, p.actor_id)
+        }
+        match self {
+            Self::HandChain { leader, partner } => {
+                format!("{} joined hands with {}.", name(leader), name(partner))
+            }
+            Self::ForcedFollow { follower } => format!(
+                "The player compelled {} to follow under mind control. This was not voluntary consent.",
+                name(follower)
+            ),
+            Self::SawFollow { follower } => {
+                format!("{} started following the player.", name(follower))
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -35,6 +80,7 @@ struct Request {
     session: Uuid,
     branch: Uuid,
     character: CharacterId,
+    hardcore_actor_memory: Option<crate::identity::HardcoreTurnScope>,
     operation: Option<Uuid>,
     owner: Option<Uuid>,
     generation: Option<u64>,
@@ -42,6 +88,8 @@ struct Request {
     relationship_time_ms: Option<u64>,
     interaction: Option<String>,
     phase: Option<Phase>,
+    outcome: Option<SocialResult>,
+    occurred_ms: Option<u64>,
 }
 
 impl SessionTimeline {
@@ -99,7 +147,48 @@ impl SessionTimeline {
     pub(crate) fn player_access_command(&mut self, wire: &Value) -> Result<Value, TimelineError> {
         let req: Request = serde_json::from_value(wire.clone())
             .map_err(|_| TimelineError::Invalid("invalid player access command"))?;
-        self.assert_sandbox_write()?;
+        if let Some(outcome) = &req.outcome {
+            let participants = outcome.participants();
+            if req.phase.is_some()
+                || participants.iter().any(|p| !p.valid())
+                || participants.len() == 2 && participants[0].actor_id == participants[1].actor_id
+            {
+                return Err(TimelineError::Invalid("invalid social outcome"));
+            }
+            let mut involved = false;
+            for participant in participants {
+                if let Some(scope) = &req.hardcore_actor_memory {
+                    let stamp = crate::identity::HardcoreTurnScope {
+                        actor_instance_id: participant.actor_id.clone(),
+                        character_id: participant.character,
+                        epoch: participant.epoch.ok_or(TimelineError::Conflict)?,
+                        ..scope.clone()
+                    };
+                    self.for_game_scope(participant.character, Some(&stamp))?;
+                    involved |= &stamp == scope;
+                } else {
+                    if participant.epoch.is_some() {
+                        return Err(TimelineError::Conflict);
+                    }
+                    involved |= participant.character == req.character;
+                }
+            }
+            if matches!(outcome, SocialResult::ForcedFollow { .. }) && !involved {
+                return Err(TimelineError::Conflict);
+            }
+        }
+        if let Some(scope) = &req.hardcore_actor_memory {
+            if let Some((_, mut private)) = self.for_game_scope(req.character, Some(scope))? {
+                return private.bound_player_access(req);
+            }
+            self.assert_game_scope(req.character, Some(scope))?;
+        } else {
+            self.assert_sandbox_write()?;
+        }
+        self.bound_player_access(req)
+    }
+
+    fn bound_player_access(&mut self, req: Request) -> Result<Value, TimelineError> {
         self.assert_gameplay_ready()?;
         if req.character == CharacterId::GameMaster
             || req.session != self.session.0
@@ -114,6 +203,34 @@ impl SessionTimeline {
         }
         let same_owner = req.owner == Some(turn.owner.actor.0)
             && req.generation == Some(turn.selection.generation);
+        if let Some(outcome) = req.outcome {
+            use super::ingress::{SemanticBatch, SemanticEvent, append_semantic_batch};
+            let (Some(operation), Some(occurred)) = (req.operation, req.occurred_ms) else {
+                return Err(TimelineError::Invalid("missing social operation"));
+            };
+            if !same_owner || operation.is_nil() || occurred == 0 || occurred > i64::MAX as u64 {
+                return Err(TimelineError::Conflict);
+            }
+            // One receipt per observing actor. The exact repository also covers a same-template sibling.
+            let mut event = SemanticEvent::new(EventKind::UnityEvent, [req.character]);
+            event.id = EventId(operation);
+            event.occurred_at_unix_ms = occurred;
+            event
+                .payload
+                .insert("text".into(), json!(outcome.observation()));
+            append_semantic_batch(
+                self.store.as_mut(),
+                self.branch,
+                at.through,
+                AppendGuard {
+                    selection_generation: turn.selection.generation,
+                    context: Some((req.character, turn.context_epoch, None)),
+                    accepted_reply_revision: None,
+                },
+                SemanticBatch::new(format!("unity:react:{operation}"), vec![event]),
+            )?;
+            return Ok(json!({"operation":operation,"recorded":true}));
+        }
         if req.phase.is_none() && same_owner && req.revision == Some(at.through) {
             return Ok(json!({"unchanged":true}));
         }
@@ -127,6 +244,7 @@ impl SessionTimeline {
             IslandSource::active(&current.memories, CharacterRegistry::now_unix_ms()),
         )?;
         projection.time_ms = req.relationship_time_ms;
+        projection.life = req.hardcore_actor_memory.clone();
         let Some(phase) = req.phase else {
             self.settle_player_projection(&mut projection, turn.owner, at.through)?;
             let access = PlayerAccess::accepted(turn, at.through, projection, None);
@@ -141,7 +259,9 @@ impl SessionTimeline {
         let history = self.transitions(turn.owner, at.through)?;
         let previous = history.iter().rev().find(|s| s.operation == operation);
         if let Some(prior) = previous {
-            if prior.interaction != interaction {
+            if prior.interaction != interaction
+                || prior.life_epoch != req.hardcore_actor_memory.as_ref().map(|s| s.epoch)
+            {
                 return Err(TimelineError::Conflict);
             }
             if prior.phase == phase {
@@ -177,6 +297,7 @@ impl SessionTimeline {
         };
         let step = Transition {
             owner: turn.owner,
+            life_epoch: req.hardcore_actor_memory.as_ref().map(|s| s.epoch),
             grant,
             interaction,
             operation,
@@ -184,25 +305,42 @@ impl SessionTimeline {
         };
         let mut draft = EventDraft::new(EventKind::PlayerPermissionTransition);
         draft.payload.insert("permission".into(), json!(step));
-        self.store.append_sandbox(
-            self.branch,
-            at.through,
-            &format!(
-                "permission:{operation}:{}",
-                if phase == Phase::Reserve {
-                    "reserve"
-                } else {
-                    "finish"
-                }
-            ),
-            json!(step),
-            vec![draft],
-            AppendGuard {
-                selection_generation: turn.selection.generation,
-                context: Some((req.character, turn.context_epoch, None)),
-                accepted_reply_revision: None,
-            },
-        )?;
+        if req.hardcore_actor_memory.is_some() {
+            draft.actor = Some(req.character.to_string());
+            draft.observers.insert(req.character);
+        }
+        let key = format!(
+            "permission:{operation}:{}",
+            if phase == Phase::Reserve {
+                "reserve"
+            } else {
+                "finish"
+            }
+        );
+        let guard = AppendGuard {
+            selection_generation: turn.selection.generation,
+            context: Some((req.character, turn.context_epoch, None)),
+            accepted_reply_revision: None,
+        };
+        if req.hardcore_actor_memory.is_some() {
+            self.store.append_guarded(
+                self.branch,
+                at.through,
+                &key,
+                json!(step),
+                vec![draft],
+                guard,
+            )?;
+        } else {
+            self.store.append_sandbox(
+                self.branch,
+                at.through,
+                &key,
+                json!(step),
+                vec![draft],
+                guard,
+            )?;
+        }
         Ok(json!({"operation":operation,"phase":phase,"duplicate":false}))
     }
 }

@@ -285,6 +285,8 @@ impl Connection {
                         "relationship_version": 1,
                         "relationship_sync_version": 1,
             "relationship_clock_version": 1,
+            "relationship_social_version": 1,
+            "relationship_hardcore_version": 1,
                         "novel_protocol_version": crate::game_context::novel::VERSION,
                     }),
                 )
@@ -993,7 +995,12 @@ impl Task {
             );
             scene.map(str::to_owned)
         };
-        let relationships = scope.is_none()
+        let relationships = (scope.is_none()
+            || self
+                .context
+                .get("relationship_hardcore_version")
+                .and_then(Value::as_u64)
+                == Some(1))
             && self.kind == "answer"
             && self.is_player_reply()
             && self
@@ -1013,8 +1020,22 @@ impl Task {
         } else {
             None
         };
+        let relationship_social = if relationships {
+            self.context
+                .get("relationship_social")
+                .map(crate::relationships::SocialInput::deserialize)
+                .transpose()
+                .map_err(|_| "invalid social input")?
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        if !relationship_social.validate(self.character, scope.as_ref()) {
+            return Err("invalid social participants".into());
+        }
         let context = GameRuntimeContext {
             revision: 1,
+            relationship_social,
             relationship_time_ms,
             scene_directives: if scope.is_none() {
                 self.directives
@@ -1456,6 +1477,19 @@ impl Task {
                 {
                     return Err("relationship scope is stale".into());
                 }
+                if let Some(scope) = &context.hardcore_scope {
+                    for peer in &context.relationship_social.nearby {
+                        let stamp = HardcoreTurnScope {
+                            actor_instance_id: peer.actor_id.clone(),
+                            character_id: peer.character,
+                            epoch: peer.epoch.ok_or("missing peer epoch")?,
+                            ..scope.clone()
+                        };
+                        timeline
+                            .for_game_scope(peer.character, Some(&stamp))
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
             }
             if matches!(self.kind.as_str(), "answer" | "react")
                 && context.executor == GameExecutor::Unity
@@ -1710,15 +1744,19 @@ impl TaskRoute {
             result,
             error.as_deref(),
         );
-        if !self.data["hardcore_actor_memory"].is_object()
-            && snapshot.metadata.character_id != CharacterId::GameMaster
+        if snapshot.metadata.character_id != CharacterId::GameMaster
             && let RequestState::Finished(
                 RequestOutcome::Success(response)
                 | RequestOutcome::VoiceGenerationFailed { response, .. },
             ) = &snapshot.state
         {
-            frame["body"]["data"]["character_stats"] = character_stats(&response.state_after);
-            if let Some(access) = &response.player_access {
+            let stamp = &self.data["hardcore_actor_memory"];
+            if !stamp.is_object() {
+                frame["body"]["data"]["character_stats"] = character_stats(&response.state_after);
+            }
+            if let Some(access) = &response.player_access
+                && access.matches_life(stamp)
+            {
                 frame["body"]["result"]["player_access"] = json!(access);
             }
         }
@@ -1991,6 +2029,19 @@ mod tests {
         assert_eq!(runtime.world.len(), 1);
         assert!(runtime.scene.is_none());
         assert_eq!(&*runtime.render(), "ExactMarker");
+        task.kind = "answer".into();
+        task.context.insert("relationship_version".into(), json!(1));
+        assert!(
+            task.game_context(task.exact_scope().unwrap())
+                .unwrap()
+                .capabilities
+                .is_empty()
+        );
+        task.context
+            .insert("relationship_hardcore_version".into(), json!(1));
+        let enabled = task.game_context(task.exact_scope().unwrap()).unwrap();
+        assert_eq!(enabled.capabilities, vec![crate::relationships::CAPABILITY]);
+        assert!(enabled.hardcore_scope.is_some());
         task.context.get_mut("dialogue").unwrap()["responder_actor_id"] = json!(Uuid::new_v4());
         assert!(task.exact_scope().is_err());
     }

@@ -171,9 +171,95 @@ pub(crate) struct PlayerProjection {
     pub(crate) grants: BTreeMap<String, EventId>,
     pub(crate) time_ms: Option<u64>,
     windows: BTreeMap<String, Window>,
+    pub(crate) social: SocialInput,
+    pub(crate) life: Option<crate::identity::HardcoreTurnScope>,
+    peers: Vec<PeerState>,
 }
 
 impl PlayerProjection {
+    fn apply_peer(&mut self, change: &PeerState) {
+        if let Some(state) = self.peers.iter_mut().find(|p| p.target == change.target) {
+            if let Some(label) = &change.label {
+                state.label = Some(label.clone());
+            }
+            if change.hand_chain.is_some() {
+                state.hand_chain = change.hand_chain;
+            }
+            if change.invite_walk.is_some() {
+                state.invite_walk = change.invite_walk;
+            }
+        } else {
+            self.peers.push(change.clone());
+        }
+    }
+
+    pub(crate) fn permits(&self, update: &RelationshipUpdate) -> bool {
+        update.valid()
+            && (update.player.temporary.is_empty() || self.time_ms.is_some())
+            && update
+                .peer
+                .as_ref()
+                .is_none_or(|peer| self.resolve_peer(peer).is_some())
+            && (!self.social.controlled
+                || (update.peer.is_none()
+                    && update.player.label.is_none()
+                    && update.player.summary.is_none()
+                    && update
+                        .player
+                        .decisions()
+                        .all(|(_, d)| matches!(d, Permission::Deny | Permission::Ask))
+                    && update
+                        .player
+                        .temporary
+                        .values()
+                        .all(|r| r.decision != Permission::Allow)))
+    }
+
+    fn resolve_peer(&self, peer: &PeerPatch) -> Option<PeerState> {
+        let target = self
+            .social
+            .nearby
+            .get(usize::from(peer.target.checked_sub(1)?))?
+            .clone();
+        Some(PeerState {
+            target,
+            label: peer.label.clone(),
+            hand_chain: peer.hand_chain,
+            invite_walk: peer.invite_walk,
+        })
+    }
+
+    pub(crate) fn social_prompt(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.social.controlled {
+            parts.push("Under mind control. Forced acts are not consent or closeness. Only deny/ask may change.".to_owned());
+        }
+        if let Some(action) = &self.social.ask {
+            parts.push(format!(
+                "Consent requested for {action}. Answer explicitly. Do not start it."
+            ));
+        }
+        if let Some(mood) = &self.social.mood {
+            parts.push(format!("Current feeling: {mood}. Temporary only."));
+        }
+        if !self.social.controlled && !self.social.nearby.is_empty() {
+            parts.push("Optional state_update.relationships.peer: target (slot), label, hand_chain (allow/deny/ask), invite_walk (your intent).".into());
+            for (i, target) in self.social.nearby.iter().enumerate() {
+                let state = self.peers.iter().find(|p| &p.target == target);
+                let label = state.and_then(|s| s.label.as_deref()).unwrap_or("");
+                let hand = state.and_then(|s| s.hand_chain).unwrap_or_default();
+                let invite = state.and_then(|s| s.invite_walk).unwrap_or(false);
+                parts.push(format!(
+                    "{} {} [{}] {label:?} {hand:?} invite={invite}",
+                    i + 1,
+                    target.character,
+                    target.actor_id
+                ));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+
     fn apply(&mut self, patch: &PlayerPatch, started: Option<u64>) {
         self.state.apply(patch);
         for (key, _) in patch.decisions() {
@@ -222,6 +308,12 @@ impl PlayerProjection {
             .then(|| format!("[Temporary decisions remaining] {}", remaining.join(", ")))
     }
 
+    pub(crate) fn fit_participants(&mut self) {
+        while !self.social.nearby.is_empty() && self.prompt().chars().count() > 800 {
+            self.social.nearby.pop();
+        }
+    }
+
     pub(crate) fn prompt(&self) -> String {
         let initial = if self.initial_source.is_some() {
             "First import: player facts from relationship island only. Never infer consent."
@@ -233,10 +325,16 @@ impl PlayerProjection {
         } else {
             ""
         };
-        let instructions = format!(
-            "[Persistent State] {initial} Optional state_update.relationships.player: label (public,{LABEL_LIMIT}), summary (private,{SUMMARY_LIMIT}), carry (pickup), permissions ({}). allow/deny/ask/once (single use).{timed} Scores/coercion never grant consent. Current data: ",
-            ACTIONS.join(",")
-        );
+        let instructions = if let Some(social) = self.social_prompt() {
+            format!(
+                "[Persistent State] {initial} {social} Optional state_update.relationships.player: label, summary, carry, permissions. allow/deny/ask/once.{timed} Data: "
+            )
+        } else {
+            format!(
+                "[Persistent State] {initial} Optional state_update.relationships.player: label (public,{LABEL_LIMIT}), summary (private,{SUMMARY_LIMIT}), carry (pickup), permissions ({}). allow/deny/ask/once (single use).{timed} Scores/coercion never grant consent. Current data: ",
+                ACTIONS.join(",")
+            )
+        };
         let mut state = self.effective();
         let mut data = serde_json::to_string(&state).expect("serializable player relationship");
         if instructions.chars().count() + data.chars().count() > 800 {
@@ -269,8 +367,127 @@ pub struct StateUpdate {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Peer {
+    pub(crate) actor_id: String,
+    pub(crate) character: CharacterId,
+    pub(crate) epoch: Option<u64>,
+}
+
+impl Peer {
+    pub(crate) fn valid(&self) -> bool {
+        self.character != CharacterId::GameMaster
+            && !self.actor_id.trim().is_empty()
+            && self.actor_id.len() <= 128
+            && !self.actor_id.contains(['<', '>', '[', ']'])
+            && !self.actor_id.chars().any(char::is_control)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SocialInput {
+    pub(crate) nearby: Vec<Peer>,
+    pub(crate) controlled: bool,
+    ask: Option<String>,
+    mood: Option<String>,
+}
+
+impl SocialInput {
+    pub(crate) fn validate(
+        &self,
+        owner: CharacterId,
+        scope: Option<&crate::identity::HardcoreTurnScope>,
+    ) -> bool {
+        self.nearby.len() <= 4
+            && self.nearby.iter().enumerate().all(|(i, p)| {
+                p.valid()
+                    && self.nearby[..i]
+                        .iter()
+                        .all(|other| other.actor_id != p.actor_id)
+                    && match scope {
+                        Some(s) => p.epoch.is_some() && p.actor_id != s.actor_instance_id,
+                        None => p.epoch.is_none() && p.character != owner,
+                    }
+            })
+            && self
+                .ask
+                .as_deref()
+                .is_none_or(|k| k == "carry" || ACTIONS.contains(&k))
+            && self.mood.as_deref().is_none_or(|m| {
+                matches!(
+                    m,
+                    "bored" | "restless" | "afraid of player" | "afraid of threat" | "engaged"
+                )
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerPatch {
+    target: u8,
+    label: Option<String>,
+    hand_chain: Option<Permission>,
+    invite_walk: Option<bool>,
+}
+
+fn valid_peer_change(
+    label: &Option<String>,
+    hand: Option<Permission>,
+    invite: Option<bool>,
+) -> bool {
+    (label.is_some() || hand.is_some() || invite.is_some())
+        && hand != Some(Permission::Once)
+        && label.as_ref().is_none_or(|l| {
+            PlayerPatch {
+                label: Some(l.clone()),
+                ..Default::default()
+            }
+            .valid()
+        })
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerState {
+    target: Peer,
+    label: Option<String>,
+    hand_chain: Option<Permission>,
+    invite_walk: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelationshipUpdate {
+    #[serde(default)]
     pub player: PlayerPatch,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerPatch>,
+}
+
+impl RelationshipUpdate {
+    pub(crate) fn valid(&self) -> bool {
+        (self.player.valid() || self.peer.is_some() && self.player == PlayerPatch::default())
+            && self.peer.as_ref().is_none_or(|p| {
+                (1..=4).contains(&p.target)
+                    && valid_peer_change(&p.label, p.hand_chain, p.invite_walk)
+            })
+    }
+}
+
+pub(crate) fn turn_schema(timed: bool, peer_count: usize) -> Value {
+    let mut result = schema(timed);
+    if peer_count > 0 {
+        let rel = &mut result["properties"]["relationships"];
+        rel.as_object_mut().unwrap().remove("required");
+        rel["properties"]["peer"] = json!({"type":"object","required":["target"],"properties":{
+            "target":{"type":"integer","minimum":1,"maximum":peer_count},
+            "label":{"type":"string","maxLength":LABEL_LIMIT},
+            "hand_chain":{"type":"string","enum":["allow","deny","ask"]},
+            "invite_walk":{"type":"boolean"}
+        }});
+    }
+    result
 }
 
 pub(crate) fn schema(timed: bool) -> Value {
@@ -310,7 +527,6 @@ pub(crate) fn enabled(context: &CharacterContext) -> bool {
     context.character_id != CharacterId::GameMaster
         && context.runtime_context.as_ref().is_some_and(|runtime| {
             runtime.executor == crate::game_context::GameExecutor::Unity
-                && runtime.hardcore_scope.is_none()
                 && runtime.capabilities.iter().any(|c| c == CAPABILITY)
         })
         && matches!(context.focus.intent, crate::interaction::TurnIntent::Reply(id)
@@ -327,6 +543,8 @@ pub struct RelationshipChange {
     source: Option<IslandSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     started_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer: Option<PeerState>,
     player: PlayerPatch,
 }
 
@@ -334,17 +552,22 @@ impl RelationshipChange {
     pub(crate) fn player(
         owner: ActorKey,
         cause: EventId,
-        player: PlayerPatch,
-        source: Option<IslandSource>,
-        time_ms: Option<u64>,
+        update: RelationshipUpdate,
+        projection: &PlayerProjection,
     ) -> Self {
         Self {
             version: 1,
             owner,
             cause,
-            source,
-            started_ms: time_ms.filter(|_| !player.temporary.is_empty()),
-            player,
+            source: projection.initial_source,
+            started_ms: projection
+                .time_ms
+                .filter(|_| !update.player.temporary.is_empty()),
+            peer: update
+                .peer
+                .as_ref()
+                .and_then(|p| projection.resolve_peer(p)),
+            player: update.player,
         }
     }
 
@@ -355,7 +578,11 @@ impl RelationshipChange {
                 .started_ms
                 .is_some_and(|ms| ms > i64::MAX as u64 - 1000 * u64::from(u16::MAX))
             || !(self.player.valid()
-                || self.source.is_some() && self.player == PlayerPatch::default())
+                || (self.source.is_some() || self.peer.is_some())
+                    && self.player == PlayerPatch::default())
+            || self.peer.as_ref().is_some_and(|p| {
+                !p.target.valid() || !valid_peer_change(&p.label, p.hand_chain, p.invite_walk)
+            })
         {
             return Err(TimelineError::Invalid("invalid relationship change"));
         }
@@ -461,10 +688,13 @@ pub(crate) fn project(
     let mut projection = PlayerProjection::default();
     let mut initialized = false;
     for (_, grant, change) in changes {
+        if let Some(peer) = &change.peer {
+            projection.apply_peer(peer);
+        }
         if change.source.is_some() && change.source != source {
             continue;
         }
-        initialized = true;
+        initialized |= change.source.is_some() || change.player != PlayerPatch::default();
         for (key, value) in change.player.decisions() {
             if value == Permission::Once {
                 projection.grants.insert(key.to_owned(), grant);
@@ -492,17 +722,41 @@ pub struct PlayerAccess {
     permissions: BTreeMap<String, Permission>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     timed: BTreeMap<String, Window>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hardcore_actor_memory: Option<crate::identity::HardcoreTurnScope>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    peers: Vec<PeerAccess>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct PeerAccess {
+    target: Peer,
+    hand_chain: Permission,
+    invite_walk: bool,
 }
 
 impl PlayerAccess {
+    pub(crate) fn matches_life(&self, stamp: &Value) -> bool {
+        self.hardcore_actor_memory
+            .as_ref()
+            .map_or_else(|| stamp.is_null(), |scope| json!(scope) == *stamp)
+    }
+
     pub(crate) fn accepted(
         turn: TimelineTurn,
         revision: u64,
         mut projection: PlayerProjection,
-        patch: Option<&PlayerPatch>,
+        patch: Option<&RelationshipUpdate>,
     ) -> Self {
         if let Some(change) = patch {
-            projection.apply(change, projection.time_ms);
+            projection.apply(&change.player, projection.time_ms);
+            if let Some(peer) = change
+                .peer
+                .as_ref()
+                .and_then(|p| projection.resolve_peer(p))
+            {
+                projection.apply_peer(&peer);
+            }
         }
         // Old clients cannot enforce deadlines. Never expose an underlying grant to them.
         let (state, timed) = if projection.time_ms.is_some() {
@@ -521,6 +775,16 @@ impl PlayerAccess {
             carry: state.carry.unwrap_or_default(),
             permissions: state.permissions,
             timed,
+            hardcore_actor_memory: projection.life,
+            peers: projection
+                .peers
+                .into_iter()
+                .map(|p| PeerAccess {
+                    target: p.target,
+                    hand_chain: p.hand_chain.unwrap_or_default(),
+                    invite_walk: p.invite_walk.unwrap_or(false),
+                })
+                .collect(),
         }
     }
 }

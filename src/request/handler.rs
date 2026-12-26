@@ -245,10 +245,12 @@ impl MessageHandler {
             }
             Arc::new(runtime)
         });
-        context.player_relationship.time_ms = context
-            .runtime_context
-            .as_ref()
-            .and_then(|r| r.relationship_time_ms);
+        if let Some(runtime) = context.runtime_context.as_ref() {
+            context.player_relationship.time_ms = runtime.relationship_time_ms;
+            context.player_relationship.life = runtime.hardcore_scope.clone();
+            context.player_relationship.social = runtime.relationship_social.clone();
+            context.player_relationship.fit_participants();
+        }
         let voice_options = destination.options(&settings, actor);
         let turn = context.turn;
         let mut acceptance = AcceptanceContext {

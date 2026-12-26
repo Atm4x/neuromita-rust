@@ -138,7 +138,7 @@ impl StructuredResponse {
         if let Some(update) = &self.state_update
             && (mode == ResponseMode::GameMasterObservation
                 || self.tool_call.is_some()
-                || !update.relationships.player.valid())
+                || !update.relationships.valid())
         {
             return Err(GenerationError::Response(
                 "invalid relationship update".into(),
@@ -446,15 +446,14 @@ impl StructuredResponse {
             effects.push(ResponseEffect::ReplaceWorkingState(state.clone()));
         }
         if let Some(update) = &self.state_update {
-            if executor != crate::game_context::GameExecutor::Unity
-                || !update.relationships.player.valid()
+            if executor != crate::game_context::GameExecutor::Unity || !update.relationships.valid()
             {
                 return Err(GenerationError::Response(
                     "unsupported relationship update".into(),
                 ));
             }
             effects.push(ResponseEffect::UpdatePlayerRelationship(
-                update.relationships.player.clone(),
+                update.relationships.clone(),
             ));
         }
         let memory = self.memory_commands_with_policy(policy, links)?;

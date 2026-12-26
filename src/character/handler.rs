@@ -1533,15 +1533,11 @@ impl CharacterHandler {
                     let TurnIntent::Reply(cause) = context.intent else {
                         return Err(stale("relationship_cause"));
                     };
-                    if context.player_relationship.is_none()
-                        || relationship_patch.is_some()
-                        || !patch.valid()
-                        || (!patch.temporary.is_empty()
-                            && context
-                                .player_relationship
-                                .as_ref()
-                                .and_then(|p| p.time_ms)
-                                .is_none())
+                    if relationship_patch.is_some()
+                        || !context
+                            .player_relationship
+                            .as_ref()
+                            .is_some_and(|p| p.permits(patch))
                         || !current.view.message_by_event(cause).is_some_and(|m| {
                             m.kind == crate::timeline::domain::EventKind::PlayerMessage
                         })
@@ -1653,8 +1649,7 @@ impl CharacterHandler {
                     context.turn.owner,
                     cause,
                     relationship_patch.cloned().unwrap_or_default(),
-                    projection.initial_source,
-                    projection.time_ms,
+                    projection,
                 ),
             ));
         }

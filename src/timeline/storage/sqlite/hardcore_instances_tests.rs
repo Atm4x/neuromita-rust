@@ -1031,3 +1031,123 @@ fn scoped_head_death_and_selection_fences() {
     assert_ne!(resumed.selection(), sel);
     assert_eq!(resumed.anchor().through, 3);
 }
+
+#[test]
+fn relationships_hardcore_lives_do_not_share_access_or_refund_reservations() {
+    use crate::relationships::{PlayerProjection, RelationshipChange, RelationshipUpdate};
+    let (run, mut repo) = start();
+    bind(&mut repo, &run.a);
+    bind(&mut repo, &run.b);
+    let id = CharacterId::Kind;
+    let query = |s: &HardcoreTurnScope| json!({"character":id,"session":s.session_id.0,"branch":s.branch_id.0,"hardcore_actor_memory":s});
+    let mut main = open_session(&run);
+    for scope in [&run.a, &run.b] {
+        let mut instance = main.for_game_scope(id, Some(scope)).unwrap();
+        let timeline = match &mut instance {
+            Some((_, t)) => t,
+            None => &mut main,
+        };
+        let trigger = EventId::new();
+        timeline
+            .publish_player_message(id, trigger, "can I?".into())
+            .unwrap();
+        let turn = timeline
+            .capture_turn(id, Some(trigger), timeline.anchor())
+            .unwrap();
+        let update: RelationshipUpdate = serde_json::from_value(
+            json!({"player":{"label":scope.actor_instance_id,"carry":"once"}}),
+        )
+        .unwrap();
+        let change =
+            RelationshipChange::player(turn.owner, trigger, update, &PlayerProjection::default());
+        timeline
+            .append_reply(GeneratedReply {
+                request: RequestId::new(),
+                intent: TurnIntent::Reply(trigger),
+                turn,
+                expected_revision: 0,
+                content: json!("once"),
+                audience: ConversationAudience::private_to(id),
+                effects: vec![crate::timeline::domain::AppliedEffect::RelationshipChanged(
+                    change,
+                )],
+            })
+            .unwrap();
+    }
+    drop(main);
+    let mut main = open_session(&run);
+    let mut unbound = query(&run.b);
+    unbound
+        .as_object_mut()
+        .unwrap()
+        .remove("hardcore_actor_memory");
+    assert!(main.player_access_command(&unbound).is_err());
+    let mut previous = None;
+    for scope in [&run.a, &run.b] {
+        let a = main.player_access_command(&query(scope)).unwrap()["player_access"].clone();
+        assert_eq!(a["label"], scope.actor_instance_id);
+        assert_eq!(a["hardcore_actor_memory"], json!(scope));
+        assert_eq!(a["carry"], "once");
+        let mut op = query(scope);
+        for key in ["generation", "revision", "owner"] {
+            op[key] = a[key].clone();
+        }
+        op["phase"] = json!("reserve");
+        op["operation"] = json!(Uuid::new_v4());
+        op["interaction"] = json!("carry");
+        main.player_access_command(&op).unwrap();
+        let mut result = op.clone();
+        result.as_object_mut().unwrap().remove("phase");
+        result["operation"] = json!(Uuid::new_v4());
+        result["occurred_ms"] = json!(1000);
+        result["outcome"] = json!({"action":"hand_chain",
+            "leader":{"actor_id":run.a.actor_instance_id,"character":id,"epoch":0},
+            "partner":{"actor_id":run.b.actor_instance_id,"character":id,"epoch":0}});
+        main.player_access_command(&result).unwrap();
+        main.player_access_command(&result).unwrap();
+        previous = Some(op);
+    }
+    repo.unity_session_command("hardcore_actor_death", death(&run.b, Uuid::new_v4()))
+        .unwrap();
+    let mut main = open_session(&run);
+    assert!(main.player_access_command(&query(&run.b)).is_err());
+    let next = HardcoreTurnScope {
+        epoch: 1,
+        ..run.b.clone()
+    };
+    let new = main.player_access_command(&query(&next)).unwrap();
+    assert!(new["player_access"]["label"].is_null());
+    assert_eq!(new["player_access"]["carry"], "ask");
+    let mut stale = previous.unwrap();
+    stale["phase"] = json!("confirm");
+    stale["hardcore_actor_memory"] = json!(next);
+    assert!(main.player_access_command(&stale).is_err());
+    let witness = main.player_access_command(&query(&run.a)).unwrap();
+    assert_eq!(witness["player_access"]["label"], run.a.actor_instance_id);
+    assert_eq!(witness["player_access"]["carry"], "ask");
+    let known = main.inspect_context_at(id, main.anchor()).unwrap();
+    assert_eq!(
+        known
+            .known
+            .iter()
+            .filter(|e| e
+                .fact
+                .draft
+                .payload
+                .get("text")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("joined hands")))
+            .count(),
+        1
+    );
+    repo.unity_session_command("hardcore_actor_death", death(&run.a, Uuid::new_v4()))
+        .unwrap();
+    let next = HardcoreTurnScope {
+        epoch: 1,
+        ..run.a.clone()
+    };
+    let mut main = open_session(&run);
+    let fresh = main.player_access_command(&query(&next)).unwrap();
+    assert!(fresh["player_access"]["label"].is_null());
+    assert_eq!(fresh["player_access"]["carry"], "ask");
+}

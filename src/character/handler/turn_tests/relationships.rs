@@ -654,6 +654,8 @@ fn all_timed_actions_fit_both_prompt_budgets_and_fork_discards_newer_changes() {
     timed_update(&mut h, 500, json!(rules));
     let (_, mut ctx) = prepare(&mut h);
     ctx.player_relationship.time_ms = Some(500);
+    ctx.player_relationship.social=serde_json::from_value(json!({"nearby":[{"actor_id":"kind-a","character":"Kind"},{"actor_id":"b".repeat(128),"character":"Kind"}],"ask":"walk_hand_player","mood":"bored"})).unwrap();
+    ctx.player_relationship.fit_participants();
     assert!(ctx.player_relationship.prompt().chars().count() <= 800);
     assert!(
         ctx.player_relationship
@@ -674,4 +676,152 @@ fn all_timed_actions_fit_both_prompt_budgets_and_fork_discards_newer_changes() {
         clock_snapshot(&mut t, 1000)["timed"]["carry"]["until_ms"],
         65535500
     );
+}
+
+#[test]
+fn peer_updates_are_directed_private_and_replay_only_with_their_cause() {
+    use serde_json::json;
+    let mut h = handler();
+    let (request, mut ctx) = prepare(&mut h);
+    ctx.player_relationship.social =
+        serde_json::from_value(json!({"nearby":[{"actor_id":"kind-a","character":"Kind"}]}))
+            .unwrap();
+    let cause = ctx.turn.trigger.unwrap();
+    let patch = json!({"peer":{"target":1,"label":"private peer view","hand_chain":"allow","invite_walk":true}});
+    let response = StructuredResponse::parse(
+        &json!({"segments":[{"text":"answer"}],"state_update":{"relationships":patch}}).to_string(),
+    )
+    .unwrap();
+    let effects = response
+        .proposed_effects_for(ModelMemoryAddPolicy::Ordinary, GameExecutor::Unity, &[])
+        .unwrap();
+    let proposed = TurnProposal::validated(Arc::from("answer"), response.segments, effects);
+    let reply = h
+        .accept(
+            request,
+            negotiated(&mut ctx),
+            proposed,
+            ConversationAudience::private_to(CharacterId::Crazy),
+        )
+        .unwrap();
+    let packet = json!(reply.player_access);
+    assert_eq!(packet["peers"][0]["target"]["actor_id"], "kind-a");
+    assert_eq!(packet["peers"][0]["hand_chain"], "allow");
+    assert!(!packet.to_string().contains("private peer view"));
+    assert_eq!(packet["carry"], "ask");
+    let (_, mut later) = prepare(&mut h);
+    later.player_relationship.social = ctx.player_relationship.social.clone();
+    assert!(
+        later
+            .player_relationship
+            .social_prompt()
+            .unwrap()
+            .contains("private peer view")
+    );
+    later.player_relationship.social.nearby[0].epoch = Some(1);
+    assert!(
+        !later
+            .player_relationship
+            .social_prompt()
+            .unwrap()
+            .contains("private peer view")
+    );
+    let mut t = h.timeline.lock().unwrap();
+    assert_eq!(snapshot(&mut t)["peers"][0]["invite_walk"], true);
+    let selection = t.selection();
+    t.change_character_knowledge(
+        selection,
+        CharacterId::Crazy,
+        EventId::new(),
+        false,
+        vec![cause],
+    )
+    .unwrap();
+    assert!(snapshot(&mut t).get("peers").is_none());
+}
+
+#[test]
+fn mind_control_never_manufactures_consent_or_peer_intent() {
+    use serde_json::json;
+    let mut projection = crate::relationships::PlayerProjection::default();
+    projection.social.controlled = true;
+    projection.time_ms = Some(1);
+    let permits = |patch| projection.permits(&serde_json::from_value(patch).unwrap());
+    assert!(permits(json!({"player":{"carry":"deny"}})));
+    assert!(!permits(json!({"player":{"carry":"once"}})));
+    assert!(!permits(json!({"player":{"permissions":{"hug":"allow"}}})));
+    assert!(!permits(
+        json!({"player":{"temporary":{"meal":{"decision":"allow","seconds":5}}}})
+    ));
+    assert!(!permits(json!({"peer":{"target":1,"invite_walk":true}})));
+    assert!(!permits(json!({"player":{"label":"Best friend"}})));
+}
+
+#[test]
+fn social_participants_require_distinct_lives_and_in_range_targets() {
+    use crate::relationships::{PlayerProjection, SocialInput};
+    use serde_json::json;
+    let peer = json!({"actor_id":"k","character":"Kind"});
+    let input = |value| serde_json::from_value::<SocialInput>(value).unwrap();
+    assert!(!input(json!({"nearby":[peer,peer]})).validate(CharacterId::Crazy, None));
+    assert!(!input(json!({"nearby":[peer]})).validate(CharacterId::Kind, None));
+    let mut p = PlayerProjection::default();
+    p.social = input(json!({"nearby":[peer]}));
+    assert!(p.social.validate(CharacterId::Crazy, None));
+    for patch in [
+        json!({"target":0,"invite_walk":true}),
+        json!({"target":2,"hand_chain":"allow"}),
+        json!({"target":1,"hand_chain":"once"}),
+        json!({"target":1,"label":"<bad>"}),
+    ] {
+        assert!(!p.permits(&serde_json::from_value(json!({"peer":patch})).unwrap()));
+    }
+}
+
+#[test]
+fn observed_social_results_are_private_idempotent_and_do_not_grant_access() {
+    use serde_json::json;
+    let h = handler();
+    let mut t = h.timeline.lock().unwrap();
+    let access = snapshot(&mut t);
+    let mut request = operation(&access, "follow_player");
+    request.as_object_mut().unwrap().remove("phase");
+    request["occurred_ms"] = json!(1234);
+    request["outcome"] =
+        json!({"action":"forced_follow","follower":{"actor_id":"a","character":"Kind"}});
+    assert!(t.player_access_command(&request).is_err());
+    request["outcome"]["follower"]["character"] = json!("Crazy");
+    assert_eq!(t.player_access_command(&request).unwrap()["recorded"], true);
+    let at = t.anchor();
+    t.player_access_command(&request).unwrap();
+    assert_eq!(at, t.anchor());
+    let mine = t.inspect_context_at(CharacterId::Crazy, at).unwrap();
+    assert!(mine.known.iter().any(|event| {
+        event
+            .fact
+            .draft
+            .payload
+            .get("text")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains("mind control"))
+    }));
+    let other = t.inspect_context_at(CharacterId::Kind, at).unwrap();
+    assert!(
+        !other
+            .known
+            .iter()
+            .any(|event| event.fact.draft.kind == crate::timeline::domain::EventKind::UnityEvent)
+    );
+    assert_eq!(snapshot(&mut t)["carry"], "ask");
+    request["outcome"]["action"] = json!("saw_follow");
+    assert!(t.player_access_command(&request).is_err());
+    request["operation"] = json!(uuid::Uuid::new_v4());
+    assert!(t.player_access_command(&request).is_ok());
+    let seen = t
+        .inspect_context_at(CharacterId::Crazy, t.anchor())
+        .unwrap();
+    let last = seen.known.last().unwrap().fact.draft.payload["text"]
+        .as_str()
+        .unwrap();
+    assert!(last.contains("started following") && !last.contains("mind control"));
 }
