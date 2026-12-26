@@ -40,7 +40,11 @@ fn e1_restarted_index_reuses_only_completed_files_under_a_new_request() {
         let samples = (0..96_000)
             .map(|i| if i > 0 && i % period < 160 { 20_000 } else { 0 })
             .collect();
-        fs::write(input.join(name), SpeechSegment { samples }.as_wav().unwrap()).unwrap();
+        fs::write(
+            input.join(name),
+            SpeechSegment { samples }.as_wav().unwrap(),
+        )
+        .unwrap();
     }
     let job = MusicJob {
         request_id: "first",

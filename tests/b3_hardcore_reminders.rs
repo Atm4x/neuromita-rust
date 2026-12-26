@@ -149,9 +149,7 @@ impl Game {
 
     async fn pair(&mut self) -> [Value; 2] {
         let ready = self.timeline("hardcore_readiness", json!({})).await;
-        let save = |hex: &str| {
-            json!({"snapshot_id":uid(),"version":1,"sha256":hex.repeat(64),"scene":"KindHouse"})
-        };
+        let save = |hex: &str| json!({"snapshot_id":uid(),"version":1,"sha256":hex.repeat(64),"scene":"KindHouse"});
         let op = uid();
         let run = self
             .timeline(
@@ -191,7 +189,8 @@ impl Game {
                     "character_id":"Kind","epoch":0},
                 "dialogue":{"speaker_actor_id":"Player","responder_actor_id":id,
                     "participants":[{"actor_id":id,"character_id":"Kind"}]}}
-        })).await;
+        }))
+        .await;
         let pending = self.receive("task_update").await;
         assert_eq!(pending["status"], "PENDING", "{pending}");
         let call = next(calls).await;

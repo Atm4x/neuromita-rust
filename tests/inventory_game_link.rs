@@ -9,7 +9,7 @@ use neuromita::{
     generation::{
         GenerationError, GenerationInput, GenerationPreset, GenerationProvider, ProviderFuture,
         ProviderKind, ProviderTemplate, ResponseGenerator, StructuredResponse,
-        gemini::{GenerationSettings, GeminiTemplate},
+        gemini::{GeminiTemplate, GenerationSettings},
     },
     timeline::TimelineConfig,
 };
@@ -175,9 +175,7 @@ impl Game {
 
     async fn hardcore(&mut self) -> Value {
         let ready = self.timeline("hardcore_readiness", json!({})).await;
-        let save = |hex: &str| {
-            json!({"snapshot_id":id(),"version":1,"sha256":hex.repeat(64),"scene":"KindHouse"})
-        };
+        let save = |hex: &str| json!({"snapshot_id":id(),"version":1,"sha256":hex.repeat(64),"scene":"KindHouse"});
         let op = id();
         let run = self
             .timeline(
@@ -340,7 +338,10 @@ async fn hardcore_gift_retry_is_single_use_and_bound_to_the_exact_instance() {
     game.send(&retry).await;
     let attempt = game.update("PENDING").await;
     assert_ne!(attempt["uid"], retry["failed"]);
-    assert_eq!(attempt["body"]["data"]["hardcore_retry_of"], retry["failed"]);
+    assert_eq!(
+        attempt["body"]["data"]["hardcore_retry_of"],
+        retry["failed"]
+    );
     game.reject_retry(&retry).await;
     fixture.answer(&task, std::slice::from_ref(&action)).await;
     let done = game.update("SUCCESS").await;

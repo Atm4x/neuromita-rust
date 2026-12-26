@@ -3357,7 +3357,11 @@ impl AiHubNativeService {
         let (plan, model) = self.verified_registered_worker(&record, &observed).await?;
         let preference = observed
             .profile()
-            .and_then(|profile| profile.native_workers.for_package(&record.request.package_id))
+            .and_then(|profile| {
+                profile
+                    .native_workers
+                    .for_package(&record.request.package_id)
+            })
             .and_then(|models| models.get(&record.request.model_id))
             .copied()
             .ok_or("Save a backend and optional GPU for this model in AI Hub")?;

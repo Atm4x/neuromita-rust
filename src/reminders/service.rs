@@ -634,13 +634,7 @@ impl ReminderService {
         Ok(())
     }
 
-    fn monitor(
-        &mut self,
-        route: Route,
-        fired: EventId,
-        generation: u32,
-        handle: RequestHandle,
-    ) {
+    fn monitor(&mut self, route: Route, fired: EventId, generation: u32, handle: RequestHandle) {
         let events = self.events_tx.clone();
         self.monitors.spawn(async move {
             let Ok(snapshot) = handle.wait().await else {
@@ -768,23 +762,24 @@ impl ReminderService {
             let branch = route.branch;
             let mut private = route.open(&timeline)?;
             let historical;
-            let (head, projection) = if private.is_none() && timeline.selection().branch_id == branch {
-                let (head, views) = self.index.refresh(&timeline)?;
-                let view = views
-                    .values()
-                    .find(|view| view.delivery_by_event(fired).is_some())
-                    .ok_or(ReminderError::DeliveryNotFound(DeliveryId(fired)))?;
-                (head, view)
-            } else {
-                // Private journals and historical branches must never feed the live index.
-                let (head, facts) = private
-                    .as_ref()
-                    .unwrap_or(&timeline)
-                    .reminder_snapshot_on(branch)
-                    .map_err(timeline_error)?;
-                historical = find_delivery(branch, &facts, fired)?;
-                (head, &historical)
-            };
+            let (head, projection) =
+                if private.is_none() && timeline.selection().branch_id == branch {
+                    let (head, views) = self.index.refresh(&timeline)?;
+                    let view = views
+                        .values()
+                        .find(|view| view.delivery_by_event(fired).is_some())
+                        .ok_or(ReminderError::DeliveryNotFound(DeliveryId(fired)))?;
+                    (head, view)
+                } else {
+                    // Private journals and historical branches must never feed the live index.
+                    let (head, facts) = private
+                        .as_ref()
+                        .unwrap_or(&timeline)
+                        .reminder_snapshot_on(branch)
+                        .map_err(timeline_error)?;
+                    historical = find_delivery(branch, &facts, fired)?;
+                    (head, &historical)
+                };
             let view = projection
                 .delivery_by_event(fired)
                 .ok_or(ReminderError::DeliveryNotFound(DeliveryId(fired)))?;
@@ -805,12 +800,9 @@ impl ReminderService {
             }
             let (key, draft) = build(projection.character, projection)?;
             let result = match &mut private {
-                Some(journal) => journal.append_reminder_facts(
-                    journal.selection(),
-                    head,
-                    &key,
-                    vec![draft],
-                ),
+                Some(journal) => {
+                    journal.append_reminder_facts(journal.selection(), head, &key, vec![draft])
+                }
                 None => timeline.append_delivery_transition(branch, head, &key, draft),
             };
             match result {

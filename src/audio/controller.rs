@@ -1397,7 +1397,9 @@ mod tests {
                 start_fixture_with_config(&mut owner, hold, fixture_config_with_mode(mode)).await;
             let listening = owner.observation().stamp();
             device
-                .send(super::super::device::DeviceError::Stopped("unplugged".into()))
+                .send(super::super::device::DeviceError::Stopped(
+                    "unplugged".into(),
+                ))
                 .await
                 .unwrap();
             let failed = tokio::time::timeout(
@@ -1413,12 +1415,9 @@ mod tests {
             assert!(failed.snapshot.last_error.unwrap().contains("unplugged"));
             assert!(owner.suspend().await.is_none());
             assert!(owner.require_stamp(listening).await.is_err());
-            let next = start_fixture_with_config(
-                &mut owner,
-                None,
-                fixture_config_with_mode("continuous"),
-            )
-            .await;
+            let next =
+                start_fixture_with_config(&mut owner, None, fixture_config_with_mode("continuous"))
+                    .await;
             if let Some(id) = hold {
                 owner.end_hold(id).await;
             }

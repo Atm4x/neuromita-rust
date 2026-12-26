@@ -158,7 +158,11 @@ fn e2_profile_refuses_paths_and_ambiguous_model_maps_before_publication() {
     value.settings.speech.tts.default_voice_id = r"\\server\shared\sample.wav".into();
     let local = SettingsTransfer::new(value).unwrap();
     assert!(local.encode_store().is_ok());
-    assert!(local.save_profile_copy(&directory.path("bad.json")).is_err());
+    assert!(
+        local
+            .save_profile_copy(&directory.path("bad.json"))
+            .is_err()
+    );
     assert!(!directory.path("bad.json").exists());
 
     let bytes = SettingsTransfer::with_requirements(stored(1, 42))
@@ -208,7 +212,11 @@ fn e2_ambiguous_local_model_bindings_stop_migration_before_backup() {
     assert!(destination.import_python(source).is_err());
     assert_eq!(fs::read_to_string(path).unwrap(), original);
     assert!(!fs::read_dir(&directory.path).unwrap().any(|entry| {
-        entry.unwrap().path().extension().is_some_and(|ext| ext == "bak")
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "bak")
     }));
 }
 
@@ -221,7 +229,8 @@ fn e2_python_review_pins_skipped_external_resources_and_preserves_backup() {
     let destination = JsonSettingsRepository::new(path.clone());
     let mut local = stored(8, 61);
     local.settings.speech.tts_model = Some(neuromita::settings::SpeechModelReference::rust(
-        "existing", "installed",
+        "existing",
+        "installed",
     ));
     destination.save(&local).unwrap();
     let original = fs::read(&path).unwrap();
@@ -233,7 +242,11 @@ fn e2_python_review_pins_skipped_external_resources_and_preserves_backup() {
     assert_eq!(preview.skipped_keys, ["MODEL_PATH"]);
     assert!(destination.import_python(&bytes).is_err());
     let changed = br#"{"VOICEOVER_LOCAL_VOLUME":40,"MODEL_PATH":"other.bin"}"#;
-    assert!(destination.import_python_reviewed(changed, &review).is_err());
+    assert!(
+        destination
+            .import_python_reviewed(changed, &review)
+            .is_err()
+    );
     assert_eq!(fs::read(&path).unwrap(), original);
     let imported = destination.import_python_reviewed(&bytes, &review).unwrap();
     let backup = fs::read(imported.backup_path.unwrap()).unwrap();

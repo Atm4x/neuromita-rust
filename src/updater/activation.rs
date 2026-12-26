@@ -1378,7 +1378,9 @@ mod tests {
             let required = crate::portable::space::total(sizes)?;
             crate::portable::space::check(required, required - 1)
         };
-        let result = f.activation.prepare_with_probe(&f.asset, &f.artifact, probe);
+        let result = f
+            .activation
+            .prepare_with_probe(&f.asset, &f.artifact, probe);
         assert!(matches!(
             result,
             Err(ActivationError::Io(error)) if error.kind() == io::ErrorKind::StorageFull
@@ -1424,7 +1426,9 @@ mod tests {
         let f = Fixture::new();
         let candidate = f.workspace().join(CANDIDATE);
         let occupy = |path: &Path, _: [u64; 2]| fs::write(path, b"unrelated");
-        let result = f.activation.prepare_with_probe(&f.asset, &f.artifact, occupy);
+        let result = f
+            .activation
+            .prepare_with_probe(&f.asset, &f.artifact, occupy);
         assert!(result.is_err());
         assert_eq!(fs::read(&candidate).unwrap(), b"unrelated");
         assert!(move_new(&f.target(), &candidate).is_err());

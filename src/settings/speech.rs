@@ -282,7 +282,12 @@ impl SpeechSettings {
 
     pub(super) fn inactive_conversions(
         &self,
-    ) -> impl Iterator<Item = (&SpeechModelReference, Option<&super::InstalledWorkerReference>)> {
+    ) -> impl Iterator<
+        Item = (
+            &SpeechModelReference,
+            Option<&super::InstalledWorkerReference>,
+        ),
+    > {
         self.inactive_voices
             .iter()
             .map(|profile| (&profile.model, profile.rvc_model.as_ref()))

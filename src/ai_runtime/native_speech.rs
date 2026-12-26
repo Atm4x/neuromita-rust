@@ -580,7 +580,9 @@ impl RoutedSpeechTranscriber {
         }
     }
 
-    fn active_settings(&self) -> Result<Arc<crate::settings::SettingsSnapshot>, SpeechSessionError> {
+    fn active_settings(
+        &self,
+    ) -> Result<Arc<crate::settings::SettingsSnapshot>, SpeechSessionError> {
         let snapshot = self
             .settings
             .snapshot_all()
@@ -602,7 +604,9 @@ impl RoutedSpeechTranscriber {
             || !saved.speech.asr.same_capture_input(speech)
             || !same_execution(saved, &current.values, model)
         {
-            return Err(SpeechSessionError::Asr("ASR capture profile changed".into()));
+            return Err(SpeechSessionError::Asr(
+                "ASR capture profile changed".into(),
+            ));
         }
         Ok(())
     }

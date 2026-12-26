@@ -25,7 +25,10 @@ impl Route {
     }
 
     pub fn key(&self, fired: EventId) -> DeliveryKey {
-        let private = self.actor.as_ref().filter(|actor| !actor.owner.is_primary());
+        let private = self
+            .actor
+            .as_ref()
+            .filter(|actor| !actor.owner.is_primary());
         (private.map(|actor| actor.owner.key()), fired)
     }
 

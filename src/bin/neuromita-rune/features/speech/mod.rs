@@ -748,9 +748,8 @@ mod tests {
             chunk_size: 384,
             ..Default::default()
         };
-        let enabled = |p: &AsrPreferences, ready| {
-            SpeechFeature::number_enabled(Number::Chunk, p, ready)
-        };
+        let enabled =
+            |p: &AsrPreferences, ready| SpeechFeature::number_enabled(Number::Chunk, p, ready);
         assert!(!enabled(&preferences, true));
         preferences.recognition_mode = AsrRecognitionMode::Streaming;
         assert!(!enabled(&preferences, false));

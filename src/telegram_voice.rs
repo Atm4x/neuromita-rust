@@ -734,10 +734,10 @@ mod tests {
             TelegramError::Timeout
         );
         fake.ids.lock().await.push_back(12);
-        fake.replies.lock().await.extend([
-            vec![audio(13, "@silero_voice_bot")],
-            vec![reply(14, 12)],
-        ]);
+        fake.replies
+            .lock()
+            .await
+            .extend([vec![audio(13, "@silero_voice_bot")], vec![reply(14, 12)]]);
         service.speak("new", "").await.unwrap();
         assert_eq!(*fake.downloads.lock().await, [14]);
     }
