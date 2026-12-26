@@ -22,6 +22,9 @@ pub(crate) struct ToolAvailability<'a> {
     executor: GameExecutor,
     allows_memory_search: bool,
     secret_pending: bool,
+    player_relationship: bool,
+    timed_relationship: bool,
+    peer_count: usize,
     pub(super) inline_graph: bool,
     pub(super) image_description: bool,
 }
@@ -30,6 +33,13 @@ impl<'a> ToolAvailability<'a> {
     pub(crate) fn for_context(settings: &'a ToolSettings, context: &'a CharacterContext) -> Self {
         Self {
             secret_pending: context.secret_pending(),
+            player_relationship: crate::relationships::enabled(context),
+            timed_relationship: context.player_relationship.time_ms.is_some(),
+            peer_count: if context.player_relationship.social.controlled {
+                0
+            } else {
+                context.player_relationship.social.nearby.len()
+            },
             ..Self::for_turn(
                 settings,
                 context.character_id,
@@ -51,6 +61,9 @@ impl<'a> ToolAvailability<'a> {
             inline_graph: false,
             image_description: false,
             secret_pending: false,
+            player_relationship: false,
+            timed_relationship: false,
+            peer_count: 0,
             allows_memory_search: character != CharacterId::GameMaster
                 && runtime.is_none_or(|runtime| runtime.hardcore_scope.is_none()),
             skill_runtime: runtime.filter(|runtime| {
@@ -135,6 +148,10 @@ pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
         }});
     }
     let mut schema = super::structured::gemini_message_schema();
+    if settings.player_relationship {
+        schema["properties"]["state_update"] =
+            crate::relationships::turn_schema(settings.timed_relationship, settings.peer_count);
+    }
     if settings.secret_pending {
         schema["properties"]["secret_exposed"] = serde_json::json!({
             "type": "boolean",

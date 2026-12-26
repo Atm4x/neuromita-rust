@@ -199,6 +199,9 @@ impl MessageHandler {
         } else {
             VoiceDestination::Launcher
         };
+        let qualitative_relationships = message
+            .game_context()
+            .is_some_and(|game| game.qualitative_relationships);
         let prepared = tokio::select! {
             biased;
             _ = record.cancellation.cancelled() => { record.finish_cancelled(); return; }
@@ -215,6 +218,7 @@ impl MessageHandler {
                 message.at(),
                 record.admission(),
                 roleplay,
+                qualitative_relationships,
                 record.admitted_prompt(),
             ) => result,
         };
@@ -245,6 +249,12 @@ impl MessageHandler {
             }
             Arc::new(runtime)
         });
+        if let Some(runtime) = context.runtime_context.as_ref() {
+            context.player_relationship.time_ms = runtime.relationship_time_ms;
+            context.player_relationship.life = runtime.hardcore_scope.clone();
+            context.player_relationship.social = runtime.relationship_social.clone();
+            context.player_relationship.fit_participants();
+        }
         let voice_options = destination.options(&settings, actor);
         let turn = context.turn;
         let mut acceptance = AcceptanceContext {
@@ -256,6 +266,9 @@ impl MessageHandler {
             game: context.game_key,
             game_guard: context.game_guard,
             memory_capacity: settings.values.memory.eviction_policy(),
+            qualitative_relationships,
+            player_relationship: crate::relationships::enabled(&context)
+                .then(|| context.player_relationship.clone()),
             require_current_history: settings.values.history_generation.mode
                 != HistoryGenerationMode::Off
                 || settings.values.history_generation.limit_without_retrieval,

@@ -3,7 +3,9 @@ mod expression;
 mod portable_bundle;
 mod portable_upgrades;
 mod post_dsl;
+mod selection;
 pub use post_dsl::{PostDslProgram, PostDslResult};
+pub use selection::RelationshipMode;
 
 use std::{
     collections::BTreeMap,
@@ -78,6 +80,7 @@ const MAX_SNAPSHOT_FILE_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct PromptSetSnapshot {
     character: CharacterId,
+    pub relationship_mode: RelationshipMode,
     root: PathBuf,
     base: PathBuf,
     set_name: String,
@@ -191,7 +194,15 @@ impl PromptCatalog {
             if validate_set_name(&name).is_err() || name == "System" || name == "__pycache__" {
                 continue;
             }
-            if !entry.file_type()?.is_dir() || !entry.path().join("main_template.txt").is_file() {
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let policy = self.policy(character, &name)?;
+            let source = self
+                .root
+                .join(character.as_str())
+                .join(policy.source(&name));
+            if !source.join("main_template.txt").is_file() || source.is_symlink() {
                 continue;
             }
             let mut author = String::new();
@@ -272,10 +283,11 @@ impl PromptCatalog {
             return Ok(None);
         }
         let name = self.resolve_set(character, selected)?;
+        let policy = self.policy(character, &name)?;
         let root = self.root.canonicalize()?;
         let base = root
             .join(character.to_string())
-            .join(&name)
+            .join(policy.source(&name))
             .canonicalize()?;
         if !base.starts_with(root.join(character.to_string())) {
             return Err(PromptError::InvalidSelection(name));
@@ -310,6 +322,8 @@ impl PromptCatalog {
             .expect("prompt cache poisoned")
             .get(&key)
             .and_then(Weak::upgrade)
+            && previous.base == base
+            && previous.relationship_mode == policy.relationship_mode
             && previous.files.as_ref() == &files
         {
             return Ok(Some(previous));
@@ -336,6 +350,7 @@ impl PromptCatalog {
         };
         let snapshot = Arc::new(PromptSetSnapshot {
             character,
+            relationship_mode: policy.relationship_mode,
             root,
             base,
             set_name: name,
@@ -356,7 +371,11 @@ impl PromptCatalog {
         set_name: &str,
     ) -> Result<Option<PostDslProgram>, PromptError> {
         validate_set_name(set_name)?;
-        let dir = self.root.join(character.to_string()).join(set_name);
+        let policy = self.policy(character, set_name)?;
+        let dir = self
+            .root
+            .join(character.to_string())
+            .join(policy.source(set_name));
         let path = dir.join("PostScripts/main_rules.postscript");
         let script = match fs::read_to_string(path) {
             Ok(script) => Some(script),
@@ -408,7 +427,11 @@ impl PromptCatalog {
                 .render(context_variables, template);
         }
         let set_name = self.resolve_set(character, selected)?;
-        let dir = self.root.join(character.to_string()).join(&set_name);
+        let policy = self.policy(character, &set_name)?;
+        let dir = self
+            .root
+            .join(character.to_string())
+            .join(policy.source(&set_name));
         let mut vars = self.read_defaults(&dir)?;
         vars.extend(context_variables);
         for feature in [
@@ -553,6 +576,31 @@ mod tests {
         .unwrap();
         root
     }
+    #[test]
+    fn negotiated_bundled_prompts_are_independent_of_attitude() {
+        let catalog = PromptCatalog::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+        for speaker in [CharacterId::Crazy, CharacterId::Kind] {
+            for preset in ["Default", "DefaultJson", "Lite", "LiteJson"] {
+                let Some(snapshot) = catalog.capture(speaker, Some(preset)).unwrap() else {
+                    continue;
+                };
+                let render = |score: i32| {
+                    let variables = BTreeMap::from([
+                        ("relationships_enabled".into(), Value::Bool(true)),
+                        ("attitude".into(), Value::from(score)),
+                    ]);
+                    snapshot
+                        .render_turn(variables, "main_template.txt", Default::default())
+                        .unwrap()
+                        .0
+                        .system_text()
+                        .to_string()
+                };
+                assert!(render(1) == render(99), "{speaker} {preset}");
+            }
+        }
+    }
+
     #[test]
     fn roleplay_off_filters_before_post_rules_and_excludes_director() {
         use crate::{generation_contract::ResponseSegment, settings::RoleplayMode};

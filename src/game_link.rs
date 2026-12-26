@@ -1,6 +1,8 @@
 //! Game-origin command and result channel. A session survives TCP reconnects for
 //! the lifetime of the application; request state is owned by RequestHandle.
 mod camera;
+mod prompt_modes;
+pub(crate) use prompt_modes::PromptModes;
 pub(crate) mod desktop;
 mod unity;
 mod unity_music;
@@ -550,6 +552,26 @@ impl Sessions {
         session.receipts.insert(command, (fingerprint, result));
         Ok(())
     }
+    async fn broadcast_prompt_modes(&self, modes: &prompt_modes::Snapshot) {
+        let ids: Vec<_> = self
+            .0
+            .lock()
+            .expect("game sessions poisoned")
+            .iter()
+            .filter(|(_, s)| s.protocol == SessionProtocol::Unity && s.connection.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.push(
+                id,
+                json!({
+                    "type": "prompt_modes", "session_id": id.simple().to_string(),
+                    "prompt_revision": modes.revision, "personal_relationships": modes.personal,
+                }),
+            )
+            .await;
+        }
+    }
     async fn broadcast_settings(&self, settings: &crate::settings::SettingsSnapshot) {
         let sessions: Vec<_> = self
             .0
@@ -1007,6 +1029,7 @@ impl Drop for GameLinkLifecycle {
     }
 }
 pub(crate) struct GameLinkServices {
+    pub(crate) prompt_modes: PromptModes,
     pub(crate) presets: Arc<crate::generation::PresetCatalog>,
     pub(crate) generator: Arc<crate::generation::ResponseGenerator>,
     pub(crate) desktop: desktop::Hub,
@@ -1077,6 +1100,10 @@ impl GameLinkLifecycle {
         api: Arc<GameLinkServices>,
     ) -> io::Result<()> {
         let mut settings_updates = api.settings.observe().map_err(io::Error::other)?;
+        let mut presets = api.presets.observe();
+        let initial_presets = presets.borrow_and_update().clone();
+        let mut selected = initial_presets.assignments.prompt_sets.clone();
+        api.prompt_modes.refresh(initial_presets).await?;
         let mut connection_epoch = self.lifetime.child_token();
         let mut settings_revision = {
             let initial = settings_updates.borrow_and_update();
@@ -1093,6 +1120,15 @@ impl GameLinkLifecycle {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
+                changed = presets.changed() => {
+                    if changed.is_err() { break; }
+                    let next = presets.borrow_and_update().clone();
+                    if selected != next.assignments.prompt_sets {
+                        selected.clone_from(&next.assignments.prompt_sets);
+                        let modes = api.prompt_modes.refresh(next).await?;
+                        self.sessions.broadcast_prompt_modes(&modes).await;
+                    }
+                },
                 changed = settings_updates.changed() => {
                     if changed.is_err() { break; }
                     let settings = settings_updates.borrow_and_update().clone();

@@ -381,6 +381,17 @@ impl ChatApiState {
         }
         let (preset_id, preset, prompt) =
             self.capture_model(request.character_id(), request.intent())?;
+        if let Some(game) = request.game_context()
+            && game.executor == crate::game_context::GameExecutor::Unity
+            && game.qualitative_relationships
+                != prompt.as_ref().is_some_and(|set| {
+                    set.relationship_mode == crate::prompts::RelationshipMode::Personal
+                })
+        {
+            return Err(SubmitError::PromptUnavailable(
+                "relationship mode changed during admission".into(),
+            ));
+        }
         let accepting = self.accepting.lock().expect("admission mutex poisoned");
         if !*accepting {
             return Err(SubmitError::Stopped);

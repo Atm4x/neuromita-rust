@@ -198,6 +198,8 @@ pub(super) fn validate_resume(
             | EventKind::CharacterVariablesChanged
             | EventKind::CharacterMemoryChanged
             | EventKind::CharacterWorkingStateReplaced
+            | EventKind::CharacterRelationshipChanged
+            | EventKind::PlayerPermissionTransition
             | EventKind::ReminderScheduled
             | EventKind::ReminderUpdated
             | EventKind::ReminderDeleted

@@ -235,6 +235,8 @@ fn allowed(draft: &EventDraft, template: CharacterId, reset: bool) -> bool {
         | EventKind::CharacterObservation
         | EventKind::CharacterStateChanged
         | EventKind::CharacterVariablesChanged
+        | EventKind::CharacterRelationshipChanged
+        | EventKind::PlayerPermissionTransition
         | EventKind::CharacterWorkingStateReplaced => actor == Some(template.as_str()),
         _ => false,
     }

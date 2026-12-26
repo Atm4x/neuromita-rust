@@ -1,0 +1,7 @@
+{
+  "character": "Kind",
+  "version": "1",
+  "description": "Персональные отношения. Решения по действиям и память о событиях вместо общего показателя отношения.",
+  "relationship_mode": "personal",
+  "template_set": "Default"
+}

@@ -57,6 +57,22 @@ fn seed_missing_characters(data_directory: &Path, root: &Path) -> io::Result<()>
     for character in CharacterId::ALL {
         let destination = root.join(character.as_str());
         match fs::symlink_metadata(&destination) {
+            Ok(metadata) if metadata.is_dir() => {
+                let variant = destination.join("Personal");
+                if variant.try_exists()? || !destination.join("Default/main_template.txt").is_file()
+                {
+                    continue;
+                }
+                let relative = Path::new(character.as_str()).join("Personal");
+                let files = BUNDLED_PROMPTS.iter().filter_map(|(name, bytes)| {
+                    Path::new(name)
+                        .strip_prefix(&relative)
+                        .ok()
+                        .map(|name| (name, *bytes))
+                });
+                install_bundle(data_directory, &variant, files)?;
+                continue;
+            }
             Ok(_) => continue,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -113,6 +129,15 @@ mod tests {
         assert_eq!(catalog.root(), profile.join("Prompts"));
         let relative = Path::new("Cappie/DefaultJson/react_template.txt");
         let reaction = catalog.root().join(relative);
+        let variant = catalog.root().join("Kind/Personal/info.json");
+        fs::remove_dir_all(variant.parent().unwrap()).unwrap();
+        PromptCatalog::open_portable(&profile).unwrap();
+        assert!(variant.exists());
+        fs::write(
+            &variant,
+            r#"{"relationship_mode":"classic","template_set":"Default"}"#,
+        )
+        .unwrap();
         assert_eq!(
             fs::read(&reaction).unwrap(),
             include_bytes!("../../Prompts/Cappie/DefaultJson/react_template.txt")
@@ -121,6 +146,12 @@ mod tests {
         let novel_dir = catalog.root().join("TwoD");
         fs::remove_dir_all(&novel_dir).unwrap();
         let reopened = PromptCatalog::open_portable(&profile).unwrap();
+        assert_eq!(
+            reopened
+                .relationship_mode(CharacterId::Kind, Some("Personal"))
+                .unwrap(),
+            crate::prompts::RelationshipMode::Classic
+        );
         let novel = reopened
             .root()
             .join("TwoD/Default/Structural/novel_commands.txt");

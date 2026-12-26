@@ -1,6 +1,7 @@
 // ===== ОБРАБОТКА ОТНОШЕНИЙ =====
 SET LOCAL relation_text = ""
 
+IF relationships_enabled != True THEN
 SET relation_text = relation_text + "Применяй поведение согласно текущему уровню отношений: "
 SET LOCAL attitude_str = str(attitude)
 SET relation_text = relation_text + attitude_str
@@ -15,6 +16,7 @@ ELSE
 ENDIF
 
 SET relation_text = relation_text + "\n\n"
+ENDIF
 
 // ===== ОБРАБОТКА СКУКИ =====
 SET relation_text = relation_text + "Применяй поведение согласно текущему уровню скуки: "

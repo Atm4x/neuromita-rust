@@ -1467,6 +1467,7 @@ impl ApplicationLifecycle {
             owner.game_link_task = Some(tokio::spawn(lifecycle.run_with_api(
                 owner.server_stop.clone(),
                 Arc::new(crate::game_link::GameLinkServices {
+                    prompt_modes: crate::game_link::PromptModes::new(prompts.clone()),
                     presets: Arc::clone(&bindings.presets),
                     generator: Arc::clone(&generator),
                     desktop: crate::game_link::desktop::Hub::new(video_capture.clone()),
