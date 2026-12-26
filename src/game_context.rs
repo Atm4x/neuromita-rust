@@ -103,6 +103,8 @@ pub struct GameRuntimeContext {
     #[serde(skip)]
     pub relationship_time_ms: Option<u64>,
     #[serde(skip)]
+    pub qualitative_relationships: bool,
+    #[serde(skip)]
     pub relationship_social: crate::relationships::SocialInput,
     #[serde(skip)]
     pub scene_directives: Option<Box<SceneDirectives>>,

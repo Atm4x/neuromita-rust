@@ -39,6 +39,15 @@ enum SocialResult {
         leader: relationships::Peer,
         partner: relationships::Peer,
     },
+    GameStarted {
+        leader: relationships::Peer,
+        partner: relationships::Peer,
+        game: String,
+    },
+    ForcedAction {
+        recipient: relationships::Peer,
+        interaction: String,
+    },
     ForcedFollow {
         follower: relationships::Peer,
     },
@@ -50,7 +59,11 @@ enum SocialResult {
 impl SocialResult {
     fn participants(&self) -> Vec<&relationships::Peer> {
         match self {
-            Self::HandChain { leader, partner } => vec![leader, partner],
+            Self::HandChain { leader, partner }
+            | Self::GameStarted {
+                leader, partner, ..
+            } => vec![leader, partner],
+            Self::ForcedAction { recipient, .. } => vec![recipient],
             Self::ForcedFollow { follower } | Self::SawFollow { follower } => vec![follower],
         }
     }
@@ -64,6 +77,22 @@ impl SocialResult {
             Self::HandChain { leader, partner } => {
                 format!("{} joined hands with {}.", name(leader), name(partner))
             }
+            Self::GameStarted {
+                leader,
+                partner,
+                game,
+            } => format!(
+                "{} started a game of {game} with {}.",
+                name(leader),
+                name(partner)
+            ),
+            Self::ForcedAction {
+                recipient,
+                interaction,
+            } => format!(
+                "The player compelled {} to participate in {interaction} under mind control. This implied no consent or affection.",
+                name(recipient)
+            ),
             Self::ForcedFollow { follower } => format!(
                 "The player compelled {} to follow under mind control. This was not voluntary consent.",
                 name(follower)
@@ -173,8 +202,25 @@ impl SessionTimeline {
                     involved |= participant.character == req.character;
                 }
             }
-            if matches!(outcome, SocialResult::ForcedFollow { .. }) && !involved {
-                return Err(TimelineError::Conflict);
+            match outcome {
+                SocialResult::ForcedFollow { .. } | SocialResult::ForcedAction { .. }
+                    if !involved =>
+                {
+                    return Err(TimelineError::Conflict);
+                }
+                SocialResult::ForcedAction { interaction, .. }
+                    if !relationships::player_action(interaction)
+                        && !relationships::PAIR_GAMES.contains(&interaction.as_str())
+                        && interaction != "dance" =>
+                {
+                    return Err(TimelineError::Invalid("unknown controlled action"));
+                }
+                SocialResult::GameStarted { game, .. }
+                    if !relationships::PAIR_GAMES.contains(&game.as_str()) =>
+                {
+                    return Err(TimelineError::Invalid("unknown pair game"));
+                }
+                _ => {}
             }
         }
         if let Some(scope) = &req.hardcore_actor_memory {

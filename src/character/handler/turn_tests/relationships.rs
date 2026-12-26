@@ -687,7 +687,7 @@ fn peer_updates_are_directed_private_and_replay_only_with_their_cause() {
         serde_json::from_value(json!({"nearby":[{"actor_id":"kind-a","character":"Kind"}]}))
             .unwrap();
     let cause = ctx.turn.trigger.unwrap();
-    let patch = json!({"peer":{"target":1,"label":"private peer view","hand_chain":"allow","invite_walk":true}});
+    let patch = json!({"peer":{"target":1,"label":"private peer view","hand_chain":"allow","invite_walk":true,"games":{"cards":"allow","hammer":"deny"},"invite_game":"cards"}});
     let response = StructuredResponse::parse(
         &json!({"segments":[{"text":"answer"}],"state_update":{"relationships":patch}}).to_string(),
     )
@@ -707,6 +707,9 @@ fn peer_updates_are_directed_private_and_replay_only_with_their_cause() {
     let packet = json!(reply.player_access);
     assert_eq!(packet["peers"][0]["target"]["actor_id"], "kind-a");
     assert_eq!(packet["peers"][0]["hand_chain"], "allow");
+    assert_eq!(packet["peers"][0]["games"]["cards"], "allow");
+    assert_eq!(packet["peers"][0]["games"]["hammer"], "deny");
+    assert_eq!(packet["peers"][0]["invite_game"], "cards");
     assert!(!packet.to_string().contains("private peer view"));
     assert_eq!(packet["carry"], "ask");
     let (_, mut later) = prepare(&mut h);
@@ -772,6 +775,9 @@ fn social_participants_require_distinct_lives_and_in_range_targets() {
         json!({"target":0,"invite_walk":true}),
         json!({"target":2,"hand_chain":"allow"}),
         json!({"target":1,"hand_chain":"once"}),
+        json!({"target":1,"games":{"cards":"once"}}),
+        json!({"target":1,"games":{"unknown":"allow"}}),
+        json!({"target":1,"invite_game":"invalid"}),
         json!({"target":1,"label":"<bad>"}),
     ] {
         assert!(!p.permits(&serde_json::from_value(json!({"peer":patch})).unwrap()));
@@ -824,4 +830,83 @@ fn observed_social_results_are_private_idempotent_and_do_not_grant_access() {
         .as_str()
         .unwrap();
     assert!(last.contains("started following") && !last.contains("mind control"));
+}
+
+#[test]
+fn controlled_actions_are_private_and_game_ids_are_checked() {
+    use serde_json::json;
+    let h = handler();
+    let mut t = h.timeline.lock().unwrap();
+    let mut req = operation(&snapshot(&mut t), "give_item");
+    req.as_object_mut().unwrap().remove("phase");
+    req["occurred_ms"] = json!(1234);
+    let me = json!({"actor_id":"a","character":"Crazy"});
+    let other = json!({"actor_id":"b","character":"Kind"});
+    req["outcome"] = json!({"action":"forced_action","recipient":other,"interaction":"give_item"});
+    assert!(t.player_access_command(&req).is_err());
+    req["outcome"]["recipient"] = me.clone();
+    req["outcome"]["interaction"] = json!("unknown");
+    assert!(t.player_access_command(&req).is_err());
+    for name in [
+        "give_item",
+        "hug",
+        "patting",
+        "carry",
+        "meal",
+        "hand_chain",
+        "hold_hands",
+        "walk_hand_player",
+        "walk_hand_mita",
+        "walk_arm_player",
+        "follow_player",
+        "cards",
+        "hammer",
+        "tv.fight",
+        "tv.pinguin",
+        "dance",
+    ] {
+        req["operation"] = json!(uuid::Uuid::new_v4());
+        req["outcome"]["interaction"] = json!(name);
+        assert!(t.player_access_command(&req).is_ok(), "{name}");
+    }
+    req["operation"] = json!(uuid::Uuid::new_v4());
+    req["outcome"] = json!({"action":"game_started","leader":other,"partner":me,"game":"unlisted"});
+    assert!(t.player_access_command(&req).is_err());
+    req["outcome"]["game"] = json!("cards");
+    assert!(t.player_access_command(&req).is_ok());
+    assert_eq!(snapshot(&mut t)["carry"], "ask");
+}
+
+#[test]
+fn negotiated_reply_ignores_attitude_but_keeps_stress() {
+    for direct in [true, false] {
+        let mut h = handler();
+        let (request, mut ctx) = prepare(&mut h);
+        let before = (ctx.state.attitude, ctx.state.stress);
+        let response = StructuredResponse::parse(
+            r#"{"segments":[{"text":"answer"}],"attitude_change":2,"stress_change":1}"#,
+        )
+        .unwrap();
+        let effects = response
+            .proposed_effects_for(ModelMemoryAddPolicy::Ordinary, GameExecutor::Unity, &[])
+            .unwrap();
+        let proposed = TurnProposal::validated(Arc::from("answer"), response.segments, effects);
+        let token = if direct {
+            negotiated(&mut ctx)
+        } else {
+            let mut token = acceptance(&ctx);
+            token.qualitative_relationships = true;
+            token
+        };
+        let result = h
+            .accept(
+                request,
+                token,
+                proposed,
+                ConversationAudience::private_to(CharacterId::Crazy),
+            )
+            .unwrap();
+        assert_eq!(result.state_after.attitude, before.0);
+        assert_eq!(result.state_after.stress, before.1 + 1.0);
+    }
 }

@@ -133,6 +133,7 @@ pub(crate) struct AcceptanceContext {
     pub game_guard: Option<EventId>,
     /// Reject changes to the evidence available to this observer during generation.
     pub require_current_history: bool,
+    pub qualitative_relationships: bool,
     pub player_relationship: Option<crate::relationships::PlayerProjection>,
     pub memory_capacity: Option<crate::memory::EvictionPolicy>,
 }
@@ -1519,7 +1520,14 @@ impl CharacterHandler {
                     }
                 }
                 ResponseEffect::ChangeCharacterState(delta) => {
-                    let state = current_behavior.apply(*delta).ok_or_else(|| {
+                    let mut delta = *delta;
+                    if context.qualitative_relationships || context.player_relationship.is_some() {
+                        delta.attitude = 0.0;
+                        if delta.is_empty() {
+                            continue;
+                        }
+                    }
+                    let state = current_behavior.apply(delta).ok_or_else(|| {
                         CharacterError::Internal("invalid character state change".into())
                     })?;
                     effects.push(AppliedEffect::CharacterStateChanged(state));
@@ -2075,6 +2083,7 @@ mod turn_tests {
             game: context.game_key,
             game_guard: context.game_guard,
             require_current_history: false,
+            qualitative_relationships: false,
             player_relationship: None,
             memory_capacity: None,
             retrieved_facts: Vec::new(),

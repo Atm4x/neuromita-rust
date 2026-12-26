@@ -16,6 +16,12 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub(crate) const PAIR_GAMES: &[&str] = &["cards", "hammer", "tv.fight", "tv.pinguin"];
+
+pub(crate) fn player_action(id: &str) -> bool {
+    id == "carry" || ACTIONS.contains(&id)
+}
+
 const ACTIONS: &[&str] = &[
     "hug",
     "patting",
@@ -185,6 +191,10 @@ impl PlayerProjection {
             if change.hand_chain.is_some() {
                 state.hand_chain = change.hand_chain;
             }
+            state.games.extend(change.games.clone());
+            if change.invite_game.is_some() {
+                state.invite_game.clone_from(&change.invite_game);
+            }
             if change.invite_walk.is_some() {
                 state.invite_walk = change.invite_walk;
             }
@@ -226,6 +236,8 @@ impl PlayerProjection {
             label: peer.label.clone(),
             hand_chain: peer.hand_chain,
             invite_walk: peer.invite_walk,
+            games: peer.games.clone(),
+            invite_game: peer.invite_game.clone(),
         })
     }
 
@@ -243,14 +255,23 @@ impl PlayerProjection {
             parts.push(format!("Current feeling: {mood}. Temporary only."));
         }
         if !self.social.controlled && !self.social.nearby.is_empty() {
-            parts.push("Optional state_update.relationships.peer: target (slot), label, hand_chain (allow/deny/ask), invite_walk (your intent).".into());
+            parts.push("state_update.relationships.peer: target (slot), label, hand_chain or games[id] (allow/deny/ask), invite_walk, invite_game (cards/hammer/tv.fight/tv.pinguin/none).".into());
             for (i, target) in self.social.nearby.iter().enumerate() {
                 let state = self.peers.iter().find(|p| &p.target == target);
                 let label = state.and_then(|s| s.label.as_deref()).unwrap_or("");
                 let hand = state.and_then(|s| s.hand_chain).unwrap_or_default();
                 let invite = state.and_then(|s| s.invite_walk).unwrap_or(false);
+                let mut play = String::new();
+                if let Some(state) = state {
+                    for (id, permission) in &state.games {
+                        play.push_str(&format!(" {id}={permission:?}"));
+                    }
+                    if let Some(id) = &state.invite_game {
+                        play.push_str(&format!(" invite_game={id}"));
+                    }
+                }
                 parts.push(format!(
-                    "{} {} [{}] {label:?} {hand:?} invite={invite}",
+                    "{} {} [{}] {label:?} {hand:?} invite={invite}{play}",
                     i + 1,
                     target.character,
                     target.actor_id
@@ -409,10 +430,7 @@ impl SocialInput {
                         None => p.epoch.is_none() && p.character != owner,
                     }
             })
-            && self
-                .ask
-                .as_deref()
-                .is_none_or(|k| k == "carry" || ACTIONS.contains(&k))
+            && self.ask.as_deref().is_none_or(|k| player_action(k))
             && self.mood.as_deref().is_none_or(|m| {
                 matches!(
                     m,
@@ -429,14 +447,28 @@ pub struct PeerPatch {
     label: Option<String>,
     hand_chain: Option<Permission>,
     invite_walk: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    games: BTreeMap<String, Permission>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invite_game: Option<String>,
 }
 
 fn valid_peer_change(
     label: &Option<String>,
     hand: Option<Permission>,
     invite: Option<bool>,
+    games: &BTreeMap<String, Permission>,
+    invite_game: Option<&str>,
 ) -> bool {
-    (label.is_some() || hand.is_some() || invite.is_some())
+    (label.is_some()
+        || hand.is_some()
+        || invite.is_some()
+        || !games.is_empty()
+        || invite_game.is_some())
+        && games.iter().all(|(id, decision)| {
+            PAIR_GAMES.contains(&id.as_str()) && *decision != Permission::Once
+        })
+        && invite_game.is_none_or(|id| id == "none" || PAIR_GAMES.contains(&id))
         && hand != Some(Permission::Once)
         && label.as_ref().is_none_or(|l| {
             PlayerPatch {
@@ -454,6 +486,10 @@ struct PeerState {
     label: Option<String>,
     hand_chain: Option<Permission>,
     invite_walk: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    games: BTreeMap<String, Permission>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invite_game: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -470,7 +506,13 @@ impl RelationshipUpdate {
         (self.player.valid() || self.peer.is_some() && self.player == PlayerPatch::default())
             && self.peer.as_ref().is_none_or(|p| {
                 (1..=4).contains(&p.target)
-                    && valid_peer_change(&p.label, p.hand_chain, p.invite_walk)
+                    && valid_peer_change(
+                        &p.label,
+                        p.hand_chain,
+                        p.invite_walk,
+                        &p.games,
+                        p.invite_game.as_deref(),
+                    )
             })
     }
 }
@@ -480,11 +522,23 @@ pub(crate) fn turn_schema(timed: bool, peer_count: usize) -> Value {
     if peer_count > 0 {
         let rel = &mut result["properties"]["relationships"];
         rel.as_object_mut().unwrap().remove("required");
+        let games: serde_json::Map<String, Value> = PAIR_GAMES
+            .iter()
+            .map(|id| {
+                (
+                    id.to_string(),
+                    json!({"type":"string","enum":["allow","deny","ask"]}),
+                )
+            })
+            .collect();
+        let invites: Vec<_> = PAIR_GAMES.iter().copied().chain(["none"]).collect();
         rel["properties"]["peer"] = json!({"type":"object","required":["target"],"properties":{
             "target":{"type":"integer","minimum":1,"maximum":peer_count},
             "label":{"type":"string","maxLength":LABEL_LIMIT},
             "hand_chain":{"type":"string","enum":["allow","deny","ask"]},
-            "invite_walk":{"type":"boolean"}
+            "invite_walk":{"type":"boolean"},
+            "games":{"type":"object","properties":games,"additionalProperties":false},
+            "invite_game":{"type":"string","enum":invites}
         }});
     }
     result
@@ -581,7 +635,14 @@ impl RelationshipChange {
                 || (self.source.is_some() || self.peer.is_some())
                     && self.player == PlayerPatch::default())
             || self.peer.as_ref().is_some_and(|p| {
-                !p.target.valid() || !valid_peer_change(&p.label, p.hand_chain, p.invite_walk)
+                !p.target.valid()
+                    || !valid_peer_change(
+                        &p.label,
+                        p.hand_chain,
+                        p.invite_walk,
+                        &p.games,
+                        p.invite_game.as_deref(),
+                    )
             })
         {
             return Err(TimelineError::Invalid("invalid relationship change"));
@@ -733,6 +794,10 @@ struct PeerAccess {
     target: Peer,
     hand_chain: Permission,
     invite_walk: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    games: BTreeMap<String, Permission>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invite_game: Option<String>,
 }
 
 impl PlayerAccess {
@@ -783,6 +848,8 @@ impl PlayerAccess {
                     target: p.target,
                     hand_chain: p.hand_chain.unwrap_or_default(),
                     invite_walk: p.invite_walk.unwrap_or(false),
+                    games: p.games,
+                    invite_game: p.invite_game.filter(|id| id != "none"),
                 })
                 .collect(),
         }

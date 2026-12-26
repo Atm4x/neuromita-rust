@@ -199,6 +199,9 @@ impl MessageHandler {
         } else {
             VoiceDestination::Launcher
         };
+        let qualitative_relationships = message
+            .game_context()
+            .is_some_and(|game| game.qualitative_relationships);
         let prepared = tokio::select! {
             biased;
             _ = record.cancellation.cancelled() => { record.finish_cancelled(); return; }
@@ -215,6 +218,7 @@ impl MessageHandler {
                 message.at(),
                 record.admission(),
                 roleplay,
+                qualitative_relationships,
                 record.admitted_prompt(),
             ) => result,
         };
@@ -262,6 +266,7 @@ impl MessageHandler {
             game: context.game_key,
             game_guard: context.game_guard,
             memory_capacity: settings.values.memory.eviction_policy(),
+            qualitative_relationships,
             player_relationship: crate::relationships::enabled(&context)
                 .then(|| context.player_relationship.clone()),
             require_current_history: settings.values.history_generation.mode

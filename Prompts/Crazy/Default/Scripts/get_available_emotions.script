@@ -2,6 +2,9 @@ LOG "GetAvailableEmotions: Script started. attitude=" + attitude
 
 SET base_emotions = "none\noff\nsleep\nhalfsleep\ndeactiveEmotion"
 
+IF relationships_enabled == True THEN
+    RETURN base_emotions + "\nangry\nsmilestrange\nemptiness\ndiscontent\narrogance\nsuspicion\nquest\nsmileteeth\ntrytoque\najar\ncatchQuest\nsmilecringe\nsmile\nsad\nshy\nsmileobvi\nsmiletonque\nsurprise\nsurpriseo"
+ENDIF
 IF attitude <= 20 THEN
     LOG "GetAvailableEmotions: Low attitude. Aggressive/cold emotions."
     SET specific_emotions = "angry\nsmilestrange\nemptiness\ndiscontent\narrogance\nsuspicion"

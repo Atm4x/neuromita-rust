@@ -995,12 +995,13 @@ impl Task {
             );
             scene.map(str::to_owned)
         };
-        let relationships = (scope.is_none()
+        let valid_scope = scope.is_none()
             || self
                 .context
                 .get("relationship_hardcore_version")
                 .and_then(Value::as_u64)
-                == Some(1))
+                == Some(1);
+        let relationships = valid_scope
             && self.kind == "answer"
             && self.is_player_reply()
             && self
@@ -1037,6 +1038,14 @@ impl Task {
             revision: 1,
             relationship_social,
             relationship_time_ms,
+            qualitative_relationships: self.character != CharacterId::GameMaster
+                && valid_scope
+                && (relationships
+                    || self
+                        .context
+                        .get("relationship_mode")
+                        .and_then(Value::as_u64)
+                        == Some(1)),
             scene_directives: if scope.is_none() {
                 self.directives
                     .for_turn(self.req_id, self.character, scene.as_deref())
@@ -1946,6 +1955,11 @@ mod tests {
         task.sender = "Player".into();
         task.kind = "react".into();
         assert!(task.game_context(None).unwrap().capabilities.is_empty());
+        task.context.insert("relationship_mode".into(), json!(1));
+        let reaction = task.game_context(None).unwrap();
+        assert!(reaction.qualitative_relationships);
+        assert!(reaction.capabilities.is_empty());
+        assert_eq!(reaction.relationship_time_ms, None);
     }
 
     #[test]

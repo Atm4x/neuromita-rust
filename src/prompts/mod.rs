@@ -554,6 +554,31 @@ mod tests {
         root
     }
     #[test]
+    fn negotiated_bundled_prompts_are_independent_of_attitude() {
+        let catalog = PromptCatalog::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+        for speaker in [CharacterId::Crazy, CharacterId::Kind] {
+            for preset in ["Default", "DefaultJson", "Lite", "LiteJson"] {
+                let Some(snapshot) = catalog.capture(speaker, Some(preset)).unwrap() else {
+                    continue;
+                };
+                let render = |score: i32| {
+                    let variables = BTreeMap::from([
+                        ("relationships_enabled".into(), Value::Bool(true)),
+                        ("attitude".into(), Value::from(score)),
+                    ]);
+                    snapshot
+                        .render_turn(variables, "main_template.txt", Default::default())
+                        .unwrap()
+                        .0
+                        .system_text()
+                        .to_string()
+                };
+                assert!(render(1) == render(99), "{speaker} {preset}");
+            }
+        }
+    }
+
+    #[test]
     fn roleplay_off_filters_before_post_rules_and_excludes_director() {
         use crate::{generation_contract::ResponseSegment, settings::RoleplayMode};
         let catalog = PromptCatalog::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));

@@ -57,6 +57,7 @@ impl PromptPreparation {
         at: ContextPosition,
         admission: TimelineAdmission,
         roleplay: crate::settings::RoleplayMode,
+        relationships: bool,
         captured: Option<Arc<PromptSetSnapshot>>,
     ) -> Result<PreparedCharacterTurn, PromptPreparationError> {
         let mut context = character
@@ -72,7 +73,8 @@ impl PromptPreparation {
                 variable_updates: BTreeMap::new(),
             });
         };
-        let variables = context.variables.clone();
+        let mut variables = context.variables.clone();
+        variables.insert("relationships_enabled".into(), Value::Bool(relationships));
         let (rendered, post_dsl) = tokio::task::spawn_blocking(move || {
             captured.render_turn(variables, "main_template.txt", roleplay)
         })
@@ -162,6 +164,7 @@ mod tests {
                     ContextPosition::Latest,
                     admission,
                     Default::default(),
+                    false,
                     PromptCatalog::new(&root)
                         .capture(CharacterId::Crazy, Some("Imported"))
                         .unwrap(),
@@ -227,6 +230,7 @@ mod tests {
                 ContextPosition::Latest,
                 admission,
                 Default::default(),
+                false,
                 PromptCatalog::new(&root)
                     .capture(CharacterId::Crazy, None)
                     .unwrap(),
@@ -286,6 +290,7 @@ mod tests {
                 ContextPosition::Latest,
                 admission,
                 Default::default(),
+                false,
                 PromptCatalog::new(&root)
                     .capture(CharacterId::Crazy, Some("Default"))
                     .unwrap(),
@@ -334,6 +339,7 @@ mod tests {
                 at,
                 admission,
                 Default::default(),
+                false,
                 PromptCatalog::new(&root)
                     .capture(CharacterId::Crazy, None)
                     .unwrap(),
@@ -385,6 +391,7 @@ mod tests {
                 ContextPosition::Latest,
                 admission,
                 Default::default(),
+                false,
                 PromptCatalog::new(&root)
                     .capture(CharacterId::Crazy, None)
                     .unwrap(),
@@ -433,6 +440,7 @@ mod tests {
                 ContextPosition::Latest,
                 admission,
                 Default::default(),
+                false,
                 PromptCatalog::new(&root)
                     .capture(CharacterId::Crazy, None)
                     .unwrap(),
