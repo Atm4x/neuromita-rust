@@ -33,6 +33,7 @@ pub mod ingress;
 #[cfg(test)]
 mod knowledge_revision_tests;
 mod legacy;
+pub(crate) mod maintenance;
 #[cfg(test)]
 mod memory_maintenance_tests;
 mod memory_operations;
@@ -2495,7 +2496,13 @@ impl SessionTimeline {
         let facts = self.store.world(self.branch)?;
         let memories =
             crate::timeline::character_projection::character_memories_at(&facts, character)?;
-        self.commit_expirations(expected, head, character, as_of_unix_ms, &memories)
+        self.commit_expirations(
+            expected,
+            head,
+            character,
+            as_of_unix_ms,
+            memories.resolve_expirations(as_of_unix_ms),
+        )
     }
 
     fn commit_expirations(
@@ -2504,9 +2511,8 @@ impl SessionTimeline {
         head: u64,
         character: CharacterId,
         as_of_unix_ms: u64,
-        memories: &crate::memory::CharacterMemories,
+        changes: Vec<crate::memory::MemoryChange>,
     ) -> Result<usize, domain::TimelineError> {
-        let changes = memories.resolve_expirations(as_of_unix_ms);
         if changes.is_empty() {
             return Ok(0);
         }

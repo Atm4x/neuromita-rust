@@ -21,7 +21,7 @@ use super::activation::{
     ActivationError, RecoveryOutcome, SingleFileActivator, prepared_target_name,
 };
 use super::reboot_guard;
-use crate::portable::PortableDataRoot;
+use crate::portable::{PortableDataRoot, redirected};
 
 pub const HELPER_COMMAND: &str = "--internal-apply-update";
 pub const RECOVER_COMMAND: &str = "--recover-interrupted-update";
@@ -158,7 +158,7 @@ pub fn validate_handoff_environment(activator: &SingleFileActivator) -> Result<(
     let default_data = activator.install_root().join("UserData");
     let default_metadata = fs::symlink_metadata(&default_data)?;
     if !default_metadata.is_dir()
-        || default_metadata.file_type().is_symlink()
+        || redirected(&default_metadata)
         || fs::canonicalize(activator.data_root())? != fs::canonicalize(default_data)?
     {
         return Err(HandoffError::NonPortableDataRoot);
@@ -174,7 +174,7 @@ fn prepare_helper(activator: &SingleFileActivator) -> Result<PathBuf, HandoffErr
         Err(error) => return Err(error.into()),
     }
     let metadata = fs::symlink_metadata(&directory)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    if !metadata.is_dir() || redirected(&metadata) {
         return Err(HandoffError::UnsafeHelper);
     }
     let helper = directory.join(HELPER_NAME);
@@ -184,15 +184,16 @@ fn prepare_helper(activator: &SingleFileActivator) -> Result<PathBuf, HandoffErr
         Err(error) => return Err(error.into()),
     }
     let temporary = directory.join(format!("{}.tmp", Uuid::new_v4()));
+    let source = fs::File::open(activator.target_path())?;
+    let metadata = source.metadata()?;
+    crate::portable::space::require(&directory, metadata.len())?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
     let copied = (|| -> io::Result<()> {
-        let mut source = fs::File::open(activator.target_path())?;
-        crate::portable::space::require(&directory, source.metadata()?.len())?;
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        io::copy(&mut source, &mut output)?;
-        output.set_permissions(source.metadata()?.permissions())?;
+        super::copy_exact(source, &mut output, metadata.len())?;
+        output.set_permissions(metadata.permissions())?;
         output.sync_all()?;
         drop(output);
         fs::rename(&temporary, &helper)
@@ -209,7 +210,7 @@ fn helper_install_root(executable: &Path) -> Result<&Path, HandoffError> {
     let metadata = fs::symlink_metadata(directory)?;
     if directory.file_name() != Some(OsStr::new(HELPER_DIRECTORY))
         || !metadata.is_dir()
-        || metadata.file_type().is_symlink()
+        || redirected(&metadata)
     {
         return Err(HandoffError::UnsafeHelper);
     }
@@ -374,7 +375,7 @@ fn abort_failed_schedule(
 ) -> HandoffError {
     let cleanup = (|| -> Result<(), HandoffError> {
         match fs::symlink_metadata(intent_path) {
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            Ok(metadata) if metadata.is_file() && !redirected(&metadata) => {
                 fs::remove_file(intent_path)?;
             }
             Ok(_) => return Err(HandoffError::UnsafeHelper),
@@ -465,7 +466,7 @@ fn run_apply_helper(
     fs::remove_file(&intent_path)?;
     let data_directory = install_root.join("UserData");
     let metadata = fs::symlink_metadata(&data_directory)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    if !metadata.is_dir() || redirected(&metadata) {
         return Err(HandoffError::NonPortableDataRoot);
     }
     let data_root = PortableDataRoot::from_executable(executable, Some(&data_directory), None)?;
@@ -569,7 +570,7 @@ fn recover_stopped_installation() -> Result<(), HandoffError> {
     }
     let data_path = install.join("UserData");
     let metadata = fs::symlink_metadata(&data_path)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    if !metadata.is_dir() || redirected(&metadata) {
         return Err(HandoffError::NonPortableDataRoot);
     }
     let data_root = PortableDataRoot::from_executable(&executable, Some(&data_path), None)?;
@@ -578,7 +579,7 @@ fn recover_stopped_installation() -> Result<(), HandoffError> {
     let residual_path = install.join(".neuromita-update").join(HANDOFF_NAME);
     let residual = match fs::symlink_metadata(&residual_path) {
         Ok(metadata) => {
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
+            if !metadata.is_file() || redirected(&metadata) {
                 return Err(HandoffError::InvalidInvocation);
             }
             let bytes = fs::read(&residual_path)?;
@@ -660,7 +661,7 @@ fn ensure_no_running_linux_inodes(activator: &SingleFileActivator) -> Result<(),
         workspace.join("backup"),
     ] {
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            Ok(meta) if meta.is_file() && !redirected(&meta) => {
                 tracked.push((meta.dev(), meta.ino()));
             }
             Ok(_) => return Err(HandoffError::UnsafeHelper),
@@ -719,7 +720,7 @@ pub fn acknowledge_gui_ready() -> Result<bool, HandoffError> {
     let install_root = executable.parent().ok_or(HandoffError::WrongCaller)?;
     let data_path = install_root.join("UserData");
     let meta = fs::symlink_metadata(&data_path)?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
+    if !meta.is_dir() || redirected(&meta) {
         return Err(HandoffError::NonPortableDataRoot);
     }
     let data_root = PortableDataRoot::from_executable(&executable, Some(&data_path), None)?;
@@ -756,7 +757,7 @@ fn wait_for_readiness(
         }
         match fs::symlink_metadata(path) {
             Ok(meta) => {
-                if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 1024 {
+                if !meta.is_file() || redirected(&meta) || meta.len() > 1024 {
                     return Err(HandoffError::NotReady);
                 }
                 let receipt: ReadyReceipt = serde_json::from_slice(&fs::read(path)?)?;
@@ -850,7 +851,7 @@ fn child_process_identity(_pid: u32) -> Result<u64, HandoffError> {
 
 fn require_regular_file(path: &Path) -> Result<(), HandoffError> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+    if !metadata.is_file() || redirected(&metadata) {
         return Err(HandoffError::UnsafeHelper);
     }
     Ok(())
@@ -865,7 +866,7 @@ fn write_report(
     let directory = root.path().join("updates");
     fs::create_dir_all(&directory)?;
     let metadata = fs::symlink_metadata(&directory)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    if !metadata.is_dir() || redirected(&metadata) {
         return Err(HandoffError::UnsafeHelper);
     }
     let pending = directory.join(format!(".activation-{}.tmp", Uuid::new_v4()));

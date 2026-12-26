@@ -67,6 +67,186 @@ fn temporary_files(directory: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn e2_shared_models_are_listed_once_and_external_files_stay_local() {
+    use neuromita::{
+        ai_contract::VoiceSetReference,
+        settings::{InstalledWorkerReference, SpeechModelReference},
+    };
+
+    let directory = TempDir::new();
+    let weights = directory.path("общие веса.bin");
+    fs::write(&weights, b"private model bytes").unwrap();
+    let local_profile = |revision, volume, worker: &str| {
+        let mut profile = stored(revision, volume);
+        let speech = &mut profile.settings.speech;
+        let model = SpeechModelReference::rust("shared", worker);
+        speech.tts_model = Some(model.clone());
+        speech.asr_model = Some(model);
+        speech.rvc_model = Some(InstalledWorkerReference {
+            package_id: worker.into(),
+            model_id: "group/converter".into(),
+        });
+        speech.voice_set = Some(VoiceSetReference {
+            id: worker.into(),
+            revision: "c".repeat(64),
+        });
+        speech.asr.device_id = format!("mic-{worker}");
+        let mut document = serde_json::to_value(profile).unwrap();
+        document["settings"]["speech"]["tts_model_options"] =
+            serde_json::json!({"shared": {"weights": weights}});
+        serde_json::from_value::<StoredSettings>(document).unwrap()
+    };
+    let source = local_profile(5, 37, "first");
+    let local = local_profile(8, 63, "second");
+    let destination = JsonSettingsRepository::new(directory.path("local.json"));
+    destination.save(&local).unwrap();
+    let copy = directory.path("перенос.json");
+    SettingsTransfer::with_requirements(source)
+        .unwrap()
+        .save_profile_copy(&copy)
+        .unwrap();
+    let data = fs::read(&copy).unwrap();
+    let text = std::str::from_utf8(&data).unwrap();
+    for excluded in ["общие веса.bin", "private model bytes", "mic-first"] {
+        assert!(!text.contains(excluded));
+    }
+    let decoded = SettingsTransfer::decode(&data).unwrap();
+    let list = decoded.requirements().unwrap();
+    assert_eq!(list.voice_set.as_deref(), Some("first"));
+    assert_eq!(list.models.len(), 2);
+    assert_eq!(list.models[0].worker, "first");
+    assert_eq!(list.models[0].model, "shared");
+    assert_eq!(list.models[1].model, "group/converter");
+    let rollback = SettingsTransfer::portable(local.clone())
+        .unwrap()
+        .encode()
+        .unwrap();
+    destination.import(&data).unwrap();
+    let migrated = destination.load().unwrap();
+    assert_eq!(migrated.settings.speech, local.settings.speech);
+    assert_eq!(migrated.settings.voice.volume, Volume::new(37).unwrap());
+    destination.import(&rollback).unwrap();
+    assert_eq!(destination.load().unwrap().settings, local.settings);
+    assert_eq!(fs::read(weights).unwrap(), b"private model bytes");
+}
+
+#[test]
+fn e2_unrepresentable_models_never_produce_a_false_empty_inventory() {
+    use neuromita::settings::SpeechModelReference;
+    for model in [
+        SpeechModelReference::python("external"),
+        SpeechModelReference::rust("external", "a".repeat(64)),
+    ] {
+        let mut profile = stored(1, 42);
+        profile.settings.speech.tts_model = Some(model);
+        assert!(SettingsTransfer::with_requirements(profile.clone()).is_err());
+        let ordinary = SettingsTransfer::portable(profile).unwrap();
+        assert!(ordinary.requirements().is_none());
+        assert!(ordinary.stored().settings.speech.tts_model.is_none());
+    }
+}
+
+#[test]
+fn e2_profile_refuses_paths_and_ambiguous_model_maps_before_publication() {
+    use serde_json::json;
+    let directory = TempDir::new();
+    let path = directory.path("settings.json");
+    let destination = JsonSettingsRepository::new(path.clone());
+    destination.save(&stored(4, 33)).unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut value = stored(1, 48);
+    value.settings.speech.tts.default_voice_id = r"\\server\shared\sample.wav".into();
+    let local = SettingsTransfer::new(value).unwrap();
+    assert!(local.encode_store().is_ok());
+    assert!(local.save_profile_copy(&directory.path("bad.json")).is_err());
+    assert!(!directory.path("bad.json").exists());
+
+    let bytes = SettingsTransfer::with_requirements(stored(1, 42))
+        .unwrap()
+        .encode()
+        .unwrap();
+    let profile: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for model in ["../other", "team/NUL.bin", "team/model.", "C:\\weights"] {
+        let mut bad = profile.clone();
+        bad["requirements"]["models"] = json!([{"worker": "worker", "model": model}]);
+        let bytes = serde_json::to_vec(&bad).unwrap();
+        assert!(destination.import(&bytes).is_err());
+    }
+    for (field, injected) in [
+        ("default_voice_id", json!("/mnt/shared/voice.wav")),
+        ("model_languages", json!({"../weights": "en"})),
+        ("model_languages", json!({"external": "file://secret"})),
+    ] {
+        let mut bad = profile.clone();
+        bad["preferences"][field] = injected;
+        let bytes = serde_json::to_vec(&bad).unwrap();
+        assert!(destination.import(&bytes).is_err());
+    }
+    let ambiguous = profile.to_string().replace(
+        r#""model_languages":{}"#,
+        r#""model_languages":{"shared":"ru","shared":"en"}"#,
+    );
+    assert_ne!(ambiguous, profile.to_string());
+    assert!(destination.import(ambiguous.as_bytes()).is_err());
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert!(temporary_files(&directory.path).is_empty());
+}
+
+#[test]
+fn e2_ambiguous_local_model_bindings_stop_migration_before_backup() {
+    let directory = TempDir::new();
+    let path = directory.path("settings.json");
+    let destination = JsonSettingsRepository::new(path.clone());
+    let original = complete(0, 3).replace(
+        r#""model_languages":{}"#,
+        r#""model_languages":{"shared":"ru","shared":"en"}"#,
+    );
+    assert_ne!(original, complete(0, 3));
+    fs::write(&path, &original).unwrap();
+    let source = br#"{"VOICEOVER_LOCAL_VOLUME":40}"#;
+    assert!(destination.review_python(source).is_err());
+    assert!(destination.import_python(source).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+    assert!(!fs::read_dir(&directory.path).unwrap().any(|entry| {
+        entry.unwrap().path().extension().is_some_and(|ext| ext == "bak")
+    }));
+}
+
+#[test]
+fn e2_python_review_pins_skipped_external_resources_and_preserves_backup() {
+    let directory = TempDir::new();
+    let shared = directory.path("shared.bin");
+    fs::write(&shared, b"local weights").unwrap();
+    let path = directory.path("settings.json");
+    let destination = JsonSettingsRepository::new(path.clone());
+    let mut local = stored(8, 61);
+    local.settings.speech.tts_model = Some(neuromita::settings::SpeechModelReference::rust(
+        "existing", "installed",
+    ));
+    destination.save(&local).unwrap();
+    let original = fs::read(&path).unwrap();
+    let source = serde_json::json!({"VOICEOVER_LOCAL_VOLUME": 40, "MODEL_PATH": shared});
+    let bytes = serde_json::to_vec(&source).unwrap();
+    let duplicate = br#"{"VOICEOVER_LOCAL_VOLUME":40,"MODELS":{"a":1,"a":2}}"#;
+    assert!(destination.review_python(duplicate).is_err());
+    let (preview, review) = destination.review_python(&bytes).unwrap();
+    assert_eq!(preview.skipped_keys, ["MODEL_PATH"]);
+    assert!(destination.import_python(&bytes).is_err());
+    let changed = br#"{"VOICEOVER_LOCAL_VOLUME":40,"MODEL_PATH":"other.bin"}"#;
+    assert!(destination.import_python_reviewed(changed, &review).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let imported = destination.import_python_reviewed(&bytes, &review).unwrap();
+    let backup = fs::read(imported.backup_path.unwrap()).unwrap();
+    assert_eq!(backup, original);
+    let recovered = SettingsTransfer::decode_store(&backup).unwrap();
+    assert_eq!(recovered.stored(), &local);
+    let after = destination.load().unwrap();
+    assert_eq!(after.settings.speech, local.settings.speech);
+    assert_eq!(after.settings.voice.volume, Volume::new(40).unwrap());
+    assert_eq!(fs::read(shared).unwrap(), b"local weights");
+}
+
+#[test]
 fn profile_copy_preserves_an_existing_destination_and_retries_in_a_new_file() {
     let directory = TempDir::new();
     let existing = directory.path("existing.json");

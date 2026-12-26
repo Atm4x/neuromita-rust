@@ -689,10 +689,12 @@ impl SpeechFeature {
     }
 
     pub fn number_enabled(n: Number, preferences: &AsrPreferences, model_ready: bool) -> bool {
-        if n == Number::Delay {
-            preferences.delayed_send
-        } else {
-            model_ready
+        match n {
+            Number::Delay => preferences.delayed_send,
+            Number::Chunk => {
+                model_ready && preferences.recognition_mode == AsrRecognitionMode::Streaming
+            }
+            _ => model_ready,
         }
     }
 
@@ -738,6 +740,24 @@ impl SpeechFeature {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_profile_chunk_control_requires_streaming_recognition() {
+        let mut preferences = AsrPreferences {
+            recognition_mode: AsrRecognitionMode::Batch,
+            chunk_size: 384,
+            ..Default::default()
+        };
+        let enabled = |p: &AsrPreferences, ready| {
+            SpeechFeature::number_enabled(Number::Chunk, p, ready)
+        };
+        assert!(!enabled(&preferences, true));
+        preferences.recognition_mode = AsrRecognitionMode::Streaming;
+        assert!(!enabled(&preferences, false));
+        assert!(enabled(&preferences, true));
+        assert_eq!(Number::Chunk.get(&preferences), 384);
+    }
+
     #[test]
     fn numeric_contract_preserves_milliseconds_and_bounds() {
         assert_eq!(Number::Delay.parse("3,5"), Some(3500));

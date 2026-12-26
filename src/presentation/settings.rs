@@ -1602,6 +1602,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_profile_merges_with_dedup_and_search_but_invalidates_whole_drafts() {
+        use crate::lifecycle::Lifecycle;
+        use crate::settings::{MemoryProfile, SettingsRepository};
+        use tokio_util::sync::CancellationToken;
+
+        let repository = Arc::new(MemorySettingsRepository::new());
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: repository.clone(),
+        })
+        .await
+        .unwrap();
+        let presenter = SettingsPresenter::for_test(lifecycle.owner());
+        let stop = CancellationToken::new();
+        let cancelled = stop.clone();
+        let task = tokio::spawn(async move { lifecycle.run(cancelled).await });
+        let base = presenter.snapshot().unwrap();
+        presenter.set_memory_dedup_threshold(920).unwrap();
+        let mut history = base.values.history_generation;
+        history.search_memory = !history.search_memory;
+        presenter
+            .save_standard(base.revision, StandardSettingsEdit::History(history))
+            .await
+            .unwrap();
+        let draft = presenter.snapshot().unwrap();
+        presenter
+            .save_standard(
+                base.revision,
+                StandardSettingsEdit::MemoryProfile(MemoryProfile::Large),
+            )
+            .await
+            .unwrap();
+        let saved = repository.load().unwrap();
+        assert_eq!(saved.revision, draft.revision + 1);
+        assert_eq!(
+            MemoryProfile::detect(&saved.settings),
+            Some(MemoryProfile::Large)
+        );
+        assert_eq!(saved.settings.memory.threshold_per_mille, 920);
+        assert_eq!(
+            saved.settings.history_generation.search_memory,
+            history.search_memory
+        );
+        for edit in [
+            StandardSettingsEdit::History(history),
+            StandardSettingsEdit::Memory(draft.values.memory),
+        ] {
+            assert!(matches!(
+                presenter.save_standard(draft.revision, edit).await,
+                Err(SettingsError::Conflict { .. })
+            ));
+        }
+        assert_eq!(presenter.snapshot().unwrap().values, saved.settings);
+        stop.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn concurrent_field_edits_preserve_unrelated_values_and_fence_section_drafts() {
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
             source: SettingsSource::initial(AppSettings::initial_profile()),

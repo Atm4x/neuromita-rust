@@ -15,6 +15,9 @@ use crate::voice::{AudioArtifact, AudioFormat};
 
 use super::vad::{FRAME_SAMPLES, MonoPcm16Frame};
 
+pub(super) const FIRST_PCM_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const NEXT_PCM_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Error)]
 pub enum DeviceError {
     #[error("invalid audio device configuration: {0}")]
@@ -172,7 +175,7 @@ impl FfmpegCapture {
             child,
             stdout: Pcm16Frames::new(stdout),
             live_deadline: (backend != CaptureBackend::Lavfi)
-                .then(|| Instant::now() + Duration::from_secs(8)),
+                .then(|| Instant::now() + FIRST_PCM_TIMEOUT),
         })
     }
 }
@@ -182,7 +185,7 @@ impl AudioCapture for FfmpegCapture {
         Box::pin(async move {
             if let Some(deadline) = self.live_deadline {
                 if let Some(frame) = self.stdout.next_before(deadline).await? {
-                    self.live_deadline = Some(Instant::now() + Duration::from_secs(5));
+                    self.live_deadline = Some(Instant::now() + NEXT_PCM_TIMEOUT);
                     return Ok(Some(frame));
                 }
                 let reason = self.child.try_wait()?.map_or_else(

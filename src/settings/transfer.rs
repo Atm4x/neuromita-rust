@@ -50,8 +50,42 @@ use super::{
     profile::{Profile, UserPreferences},
 };
 
+fn validate_portable_resources(settings: &AppSettings) -> Result<(), SettingsTransferError> {
+    let speech = &settings.speech;
+    let mut labels = [&settings.voice.voice, &speech.tts.default_voice_id]
+        .into_iter()
+        .chain(speech.tts.character_voice_ids.values())
+        .chain(speech.asr.model_languages.values());
+    if labels.any(|id| id.contains(['/', '\\', ':']) || id.chars().any(char::is_control))
+        || speech
+            .asr
+            .model_languages
+            .keys()
+            .any(|model| !crate::ai_contract::valid_identifier(model))
+    {
+        return Err(SettingsTransferError::InvalidValue(
+            "portable speech preferences require model and voice IDs without paths".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_requirements(list: &ProfileRequirements) -> Result<(), SettingsTransferError> {
+    use crate::ai_contract::portable_component;
+    list.validate()?;
+    if list.models.iter().any(|item| {
+        !portable_component(&item.worker) || !item.model.split('/').all(portable_component)
+    }) {
+        return Err(SettingsTransferError::InvalidEnvelope(
+            "non-portable worker or model identifier".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl SettingsTransfer {
     pub fn portable(stored: StoredSettings) -> Result<Self, SettingsTransferError> {
+        validate_portable_resources(&stored.settings)?;
         let mut settings = AppSettings::initial_profile();
         UserPreferences::read(&stored.settings).apply(&mut settings);
         Self::new(StoredSettings {
@@ -61,8 +95,18 @@ impl SettingsTransfer {
     }
 
     pub fn with_requirements(stored: StoredSettings) -> Result<Self, SettingsTransferError> {
+        let speech = &stored.settings.speech;
+        if [&speech.tts_model, &speech.asr_model]
+            .into_iter()
+            .flatten()
+            .any(|model| model.worker_id().is_none())
+        {
+            return Err(SettingsTransferError::InvalidValue(
+                "component list cannot represent standalone or Python speech models; export preferences without requirements".into(),
+            ));
+        }
         let requirements = ProfileRequirements::from_settings(&stored.settings);
-        requirements.validate()?;
+        validate_requirements(&requirements)?;
         let mut transfer = Self::portable(stored)?;
         transfer.requirements = Some(requirements);
         Ok(transfer)
@@ -106,13 +150,16 @@ impl SettingsTransfer {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, SettingsTransferError> {
-        let profile: Profile = serde_json::from_slice(bytes)
+        let document = crate::import_json::parse_unique_json(bytes)
+            .map_err(|error| SettingsTransferError::InvalidEnvelope(error.0))?;
+        let profile: Profile = serde_json::from_value(document)
             .map_err(|e| SettingsTransferError::InvalidEnvelope(e.to_string()))?;
         if let Some(requirements) = &profile.requirements {
-            requirements.validate()?;
+            validate_requirements(requirements)?;
         }
         let mut settings = AppSettings::initial_profile();
         profile.preferences.apply(&mut settings);
+        validate_portable_resources(&settings)?;
         let mut result = Self::new(StoredSettings {
             revision: profile.revision,
             settings,
@@ -126,6 +173,7 @@ impl SettingsTransfer {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, SettingsTransferError> {
+        validate_portable_resources(&self.stored.settings)?;
         Self::serialize(&Profile {
             revision: self.stored.revision,
             preferences: UserPreferences::read(&self.stored.settings),

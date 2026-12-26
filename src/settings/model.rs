@@ -374,6 +374,16 @@ impl MemoryProfile {
         values.memory.apply_python_capacity(capacity.into());
     }
 
+    pub(super) fn same_limits(before: &AppSettings, after: &AppSettings) -> bool {
+        let (a, b) = (&before.history_generation, &after.history_generation);
+        a.active_messages == b.active_messages
+            && a.limit_without_retrieval == b.limit_without_retrieval
+            && a.max_results == b.max_results
+            && before.memory.active_capacity == after.memory.active_capacity
+            && before.memory.prompt_fact_limit == after.memory.prompt_fact_limit
+            && before.memory.prompt_char_limit == after.memory.prompt_char_limit
+    }
+
     pub fn detect(values: &AppSettings) -> Option<Self> {
         let history = values.history_generation;
         [Self::Optimized, Self::Balanced, Self::Large]
@@ -1334,6 +1344,7 @@ macro_rules! sections {
         )*
         impl SectionVersions {
             pub(super) fn record(&mut self, before: &AppSettings, after: &AppSettings, revision: u64) {
+                let AppSettings { $($field: _,)* } = after;
                 $(if before.$field != after.$field {
                     self.0.insert(std::any::TypeId::of::<$ty>(), revision);
                 })*

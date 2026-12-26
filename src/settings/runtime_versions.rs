@@ -1,6 +1,6 @@
 use super::*;
 use crate::ai_contract::AiService;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub(super) enum RuntimeEdit<'a> {
     Worker {
@@ -23,8 +23,11 @@ pub(super) struct RuntimeVersions {
     workers: BTreeMap<String, BTreeMap<String, u64>>,
     tts: u64,
     asr: u64,
+    asr_enabled: u64,
     voice_set: u64,
+    local_voice: u64,
     rvc: u64,
+    inactive_rvc: HashMap<SpeechModelReference, u64>,
 }
 
 impl RuntimeVersions {
@@ -41,16 +44,8 @@ impl RuntimeVersions {
             self.worker(&model.package_id, &model.model_id)
                 .max(state.section_revision::<TensorRtSettings>())
         };
-        let active = state.snapshot.values.speech.tts_model.as_ref();
-        let conversion = |inactive: bool, engine: &InstalledWorkerReference| {
-            let profile = if inactive {
-                // Creating an inactive profile copies private voice settings from the live profile.
-                state.section_revision::<SpeechSettings>()
-            } else {
-                self.tts.max(self.rvc)
-            };
-            profile.max(installed(engine))
-        };
+        let speech = &state.snapshot.values.speech;
+        let active = speech.tts_model.as_ref();
         let binding = |model: &SpeechModelReference| {
             model.worker_id().map_or(0, |package| {
                 self.worker(package, &model.model_id)
@@ -67,15 +62,17 @@ impl RuntimeVersions {
                     .worker(package, model)
                     .max(state.section_revision::<TensorRtSettings>());
                 if let Some(engine) = engine {
-                    let inactive = active
-                        .is_none_or(|m| m.worker_id() != Some(package) || m.model_id != model);
-                    last = last.max(conversion(inactive, engine));
+                    let target = SpeechModelReference::rust(model, package);
+                    last = last
+                        .max(self.conversion_revision(speech, Some(&target)))
+                        .max(installed(engine));
                 }
                 last
             }
             RuntimeEdit::Selection(service, target) => {
                 let selected = match service {
                     AiService::Tts => self.tts,
+                    AiService::Asr if target.is_none() => self.asr.max(self.asr_enabled),
                     AiService::Asr => self.asr,
                     _ => return state.snapshot.revision,
                 };
@@ -83,10 +80,10 @@ impl RuntimeVersions {
             }
             RuntimeEdit::VoiceSet => self.tts.max(self.voice_set),
             RuntimeEdit::Conversion(target) => self.tts.max(binding(target)),
-            RuntimeEdit::Rvc { target, engine } => {
-                let inactive = target.is_some() && target != active;
-                conversion(inactive, engine).max(target.or(active).map_or(0, binding))
-            }
+            RuntimeEdit::Rvc { target, engine } => self
+                .conversion_revision(speech, target)
+                .max(installed(engine))
+                .max(target.or(active).map_or(0, binding)),
             RuntimeEdit::Knowledge(next) => {
                 let mut last = state.section_revision::<NativeKnowledgeSettings>();
                 if let Some(selection) = next {
@@ -99,6 +96,38 @@ impl RuntimeVersions {
             }
         };
         last.max(state.initial_revision)
+    }
+
+    fn conversion_revision(
+        &self,
+        speech: &SpeechSettings,
+        target: Option<&SpeechModelReference>,
+    ) -> u64 {
+        let active = self.tts.max(self.rvc);
+        let Some(model) = target.filter(|m| Some(*m) != speech.tts_model.as_ref()) else {
+            return active;
+        };
+        let last = self.inactive_rvc.get(model).copied().unwrap_or_default();
+        if speech.inactive_conversions().any(|(id, _)| id == model) {
+            return last;
+        }
+        // Only the first assignment inherits the live local voice and its default engine.
+        last.max(active).max(self.voice_set).max(self.local_voice)
+    }
+
+    fn record_inactive(&mut self, old: &SpeechSettings, new: &SpeechSettings, revision: u64) {
+        if old.inactive_conversions().eq(new.inactive_conversions()) {
+            return;
+        }
+        let mut previous: HashMap<_, _> = old.inactive_conversions().collect();
+        for (model, engine) in new.inactive_conversions() {
+            if previous.remove(model) != Some(engine) {
+                self.inactive_rvc.insert(model.clone(), revision);
+            }
+        }
+        for model in previous.into_keys() {
+            self.inactive_rvc.insert(model.clone(), revision);
+        }
     }
 
     fn mark(&mut self, package: &str, model: &str, revision: u64) {
@@ -145,6 +174,19 @@ impl RuntimeVersions {
             );
         }
         let (old, new) = (&before.speech, &after.speech);
+        if old == new && before.native_knowledge == after.native_knowledge {
+            return;
+        }
+        self.record_inactive(old, new, revision);
+        if old.asr.enabled != new.asr.enabled {
+            self.asr_enabled = revision;
+        }
+        if old.tts.local_language != new.tts.local_language
+            || old.tts.default_voice_id != new.tts.default_voice_id
+            || old.tts.character_voice_ids != new.tts.character_voice_ids
+        {
+            self.local_voice = revision;
+        }
         for service in [AiService::Tts, AiService::Asr] {
             let (previous, next) = (old.model_ref(service), new.model_ref(service));
             if previous != next {

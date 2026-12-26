@@ -207,12 +207,16 @@ fn save_operation(connection: &Connection, operation: &Operation) -> Result<(), 
     )
 }
 
-pub(super) fn ensure_ready(connection: &Connection) -> Result<(), TimelineError> {
+fn transition_pending(connection: &Connection) -> Result<bool, TimelineError> {
     let rows = connection.query(
         "SELECT 1 FROM timeline_unity_transitions WHERE pending=1",
         &[],
     )?;
-    if rows.is_empty() {
+    Ok(!rows.is_empty())
+}
+
+pub(super) fn ensure_ready(connection: &Connection) -> Result<(), TimelineError> {
+    if !transition_pending(connection)? {
         Ok(())
     } else {
         Err(invalid("Unity session transition requires reconciliation"))

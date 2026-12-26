@@ -124,6 +124,10 @@ impl ReminderProjection {
         if !fact.draft.observers.contains(&self.character) {
             return Ok(false);
         }
+        if crate::timeline::character_projection::resets_hardcore_actor(fact, self.character) {
+            *self = Self::empty(fact.branch_id, self.character);
+            return Ok(true);
+        }
         match fact.draft.kind {
             EventKind::ReminderScheduled | EventKind::ReminderUpdated => {
                 let record: ReminderRecord = payload(&fact.draft.payload, "reminder")?;

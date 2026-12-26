@@ -1,6 +1,7 @@
 use super::*;
 use crate::identity::EventId;
 use crate::timeline::domain::{AppendGuard, BranchInfo, KnownEvent, TimelineRepository};
+use crate::timeline::maintenance::{MaintenanceActor, MaintenanceTargets};
 use crate::timeline::{RegenerateAdmissionReceipt, TimelineSelection};
 
 struct PrivateRepository {
@@ -14,6 +15,45 @@ struct PrivateRepository {
 type ScopedStore = (CharacterOwner, Box<dyn TimelineRepository + Send>);
 
 impl SqliteTimelineRepository {
+    pub(in crate::timeline) fn maintenance_targets(
+        &self,
+        session: SessionId,
+        selection: TimelineSelection,
+    ) -> Result<MaintenanceTargets, TimelineError> {
+        self.read_snapshot(|db| {
+            if current_selection(db)? != selection
+                || super::super::branch_info(db, selection.branch_id)?.session_id != session
+            {
+                return Err(TimelineError::ConcurrentWrite);
+            }
+            if super::super::transition_pending(db)? {
+                return Ok(MaintenanceTargets::Paused);
+            }
+            let Some(run) = super::super::hardcore_run(db, session)? else {
+                return Ok(MaintenanceTargets::Shared);
+            };
+            if run.ended.is_some() || run.branch != selection.branch_id {
+                return Ok(MaintenanceTargets::Paused);
+            }
+            let actors = validated_bindings(db, session)?
+                .into_iter()
+                .map(|binding| MaintenanceActor {
+                    selection,
+                    owner: binding.owner,
+                    private_head: binding.head,
+                    scope: HardcoreTurnScope {
+                        session_id: session,
+                        branch_id: selection.branch_id,
+                        character_id: binding.owner.template(),
+                        actor_instance_id: binding.actor,
+                        epoch: binding.epoch,
+                    },
+                })
+                .collect();
+            Ok(MaintenanceTargets::Hardcore(actors))
+        })
+    }
+
     fn game_binding(
         &self,
         db: &Connection,
@@ -176,7 +216,7 @@ impl TimelineRepository for PrivateRepository {
         if key.starts_with("unity:death:")
             || !command.is_object()
             || drafts.is_empty()
-            || drafts.iter().any(|d| !allowed(d, character, false))
+            || drafts.iter().any(|d| !journal_event(d, character, false))
         {
             return Err(invalid("invalid private Hardcore actor event"));
         }

@@ -1,4 +1,6 @@
 //! PyQt MessageWidget, BubbleFrame and StructuredOutputPanel presentation.
+mod brief;
+
 use super::{character_avatar, letter_avatar, message_media};
 use crate::desktop::{
     sandbox_messages::{MessageMenuIntent, MessageScope, segments, speech_groups},
@@ -740,23 +742,40 @@ fn structured(
     );
     if expanded {
         let request = message.diagnostic_request();
-        let body = match s
-            .message_reply(message)
-            .and_then(|entry| entry.result.as_ref())
-        {
-            Some(Some(text)) => text.clone(),
-            None if request.is_some() => s.t(i18n("rune.chat.loading_answer", "Загрузка ответа…")),
-            _ => s.t(i18n(
-                "rune.chat.missing_answer",
-                "Полный ответ модели недоступен в архиве этого запроса.",
-            )),
+        let reply = s.message_reply(message);
+        let result = reply.and_then(|entry| entry.result.as_ref());
+        let body_key = format!("sandbox-structured-body-{key}");
+        let detail = if mode == StructuredDisplayMode::Brief
+            && let Some(ticket) = reply.map(|entry| entry.ticket)
+            && let Some(cards) = brief::panel(
+                s,
+                size,
+                format!("sandbox-structured-copy-{key}"),
+                move |s| {
+                    let entry = s.message_reply(scope.message(s, id)?)?;
+                    (entry.ticket == ticket).then_some(())?;
+                    entry.result.as_ref()?.as_deref()
+                },
+            ) {
+            cards.key(body_key)
+        } else {
+            let body = match result {
+                Some(Some(text)) => text.clone(),
+                None if request.is_some() => {
+                    s.t(i18n("rune.chat.loading_answer", "Загрузка ответа…"))
+                }
+                _ => s.t(i18n(
+                    "rune.chat.missing_answer",
+                    "Полный ответ модели недоступен в архиве этого запроса.",
+                )),
+            };
+            json_section(
+                s.t(i18n("rune.chat.original_answer", "Исходный ответ")),
+                body,
+                size,
+                body_key,
+            )
         };
-        let detail = json_section(
-            s.t(i18n("rune.chat.original_answer", "Исходный ответ")),
-            body,
-            size,
-            format!("sandbox-structured-body-{key}"),
-        );
         content = content.child(detail.on_visible(move |s: &mut State, visible, _| {
             if visible {
                 s.load_message_reply(scope, id, request, expansion);

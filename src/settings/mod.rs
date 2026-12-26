@@ -10,6 +10,8 @@ mod runtime_selection;
 #[cfg(test)]
 mod runtime_version_tests;
 mod runtime_versions;
+#[cfg(test)]
+mod section_version_tests;
 use runtime_versions::{RuntimeEdit, RuntimeVersions};
 mod speech;
 pub(crate) mod speech_input;
@@ -142,6 +144,7 @@ struct State {
     runtime: RuntimeVersions,
     font_size_revision: u64,
     chat_presentation_revision: u64,
+    memory_profile_revision: u64,
     snapshot: Arc<SettingsSnapshot>,
     closed: bool,
     save_generation: u64,
@@ -187,9 +190,7 @@ impl State {
             RevisionScope::Section(key) => self.sections.last(key.0, self.initial_revision),
             RevisionScope::FontSize => self.font_size_revision,
             RevisionScope::ChatPresentation => self.chat_presentation_revision,
-            RevisionScope::MemoryProfile => self
-                .section_revision::<MemorySettings>()
-                .max(self.section_revision::<HistoryGenerationSettings>()),
+            RevisionScope::MemoryProfile => self.memory_profile_revision,
             RevisionScope::Runtime(edit) => self.runtime.last_change(edit, self),
             RevisionScope::WorkerRecipe => self
                 .section_revision::<NativeWorkerSettings>()
@@ -546,6 +547,9 @@ impl SettingsOwner {
         {
             state.chat_presentation_revision = revision;
         }
+        if !MemoryProfile::same_limits(&before.values, &snapshot.values) {
+            state.memory_profile_revision = revision;
+        }
         state.save_generation = generation;
         state.asr_policy_epoch = asr_policy_epoch;
         state.snapshot = Arc::clone(&snapshot);
@@ -621,6 +625,7 @@ impl SettingsLifecycle {
                     runtime: Default::default(),
                     font_size_revision: stored.revision,
                     chat_presentation_revision: stored.revision,
+                    memory_profile_revision: stored.revision,
                     snapshot,
                     closed: false,
                     save_generation: 0,

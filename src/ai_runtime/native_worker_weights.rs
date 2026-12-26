@@ -513,6 +513,51 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn speech_profile_reuses_only_verified_weights_for_the_selected_model() {
+        let stage = DownloadStage::new(&std::env::temp_dir(), "profiles").unwrap();
+        let stop = CancellationToken::new();
+        let (progress, _) = mpsc::unbounded_channel();
+        let input = stage.root.join("checkpoint.pt");
+        for (family, id, bytes, reuse) in [
+            ("silero-tts", "v5_ru", b"ru", false),
+            ("silero-tts", "v3_en", b"en", false),
+            ("f5-tts", "f5_tts_ru", b"f5", false),
+            ("silero-tts", "v5_ru", b"ru", true),
+        ] {
+            let root = stage.package.join(family);
+            std::fs::write(&input, bytes).unwrap();
+            let artifact = LocalWorkerArtifact::fingerprint(input.clone(), None, 1024, &stop)
+                .await
+                .unwrap();
+            let argument = "--checkpoint".to_owned();
+            let plan = WorkerWeightsPlan {
+                model_id: id.into(),
+                source_revision: "a".repeat(40),
+                launch_arguments: Vec::new(),
+                downloads: vec![ModelArtifact {
+                    argument: argument.clone(),
+                    role: "checkpoint".into(),
+                    file: artifact.file.clone(),
+                    url: None,
+                }],
+            };
+            let path = plan.directory(&root).unwrap().join("checkpoint.pt");
+            let sources = if reuse {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([(argument, artifact)])
+            };
+            let receipt = plan
+                .install(&root, &stage.root, &sources, &stop, &progress)
+                .await
+                .unwrap();
+            assert_eq!(receipt.model_id, id);
+            assert_eq!(receipt.reused_package, reuse);
+            assert_eq!(std::fs::read(path).unwrap().as_slice(), bytes);
+        }
+    }
+
+    #[tokio::test]
     async fn local_weights_are_usable_but_cannot_be_reused_as_official_files() {
         let stage = DownloadStage::new(&std::env::temp_dir(), "inventory").unwrap();
         let root = &stage.package;

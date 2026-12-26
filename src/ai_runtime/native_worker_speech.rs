@@ -1,7 +1,10 @@
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, watch};
 
-use crate::voice::{AudioArtifact, AudioFormat};
+use crate::{
+    settings::{WorkerExecutionPreference, WorkerGpuIdentity},
+    voice::{AudioArtifact, AudioFormat},
+};
 
 use super::{
     native_model::NativeModelSnapshot,
@@ -111,6 +114,7 @@ pub(super) struct IndexedSpeechSession {
     worker: Mutex<Option<IndexedWorkerSession>>,
     choice: NativeRevisionChoice,
     family: String,
+    gpu: Option<WorkerGpuIdentity>,
     asr_capabilities: Option<super::speech::AsrCapabilities>,
     observed: watch::Sender<NativeModelSnapshot>,
     recovery: std::sync::Mutex<Option<super::runtime_status::RecoveryAttempts>>,
@@ -228,6 +232,7 @@ impl IndexedSpeechSession {
         worker: IndexedWorkerSession,
         choice: NativeRevisionChoice,
         family: String,
+        gpu: Option<WorkerGpuIdentity>,
         claim: WorkerClaim,
     ) -> Self {
         Self {
@@ -237,6 +242,7 @@ impl IndexedSpeechSession {
             worker: Mutex::new(Some(worker)),
             choice,
             family,
+            gpu,
             _claim: claim,
         }
     }
@@ -261,6 +267,22 @@ impl IndexedSpeechSession {
             worker: Some(worker),
             recovery,
         }
+    }
+
+    pub fn execution(&self) -> WorkerExecutionPreference {
+        WorkerExecutionPreference {
+            backend: self.choice.backend,
+            gpu: self.gpu,
+        }
+    }
+
+    pub fn matches_execution(&self, settings: &crate::settings::AppSettings) -> bool {
+        settings
+            .native_workers
+            .for_package(&self.family)
+            .and_then(|models| models.get(&self.choice.model_id))
+            .copied()
+            == Some(self.execution())
     }
 
     pub fn check(&self, model_id: &str, worker_id: &str) -> Result<(), String> {

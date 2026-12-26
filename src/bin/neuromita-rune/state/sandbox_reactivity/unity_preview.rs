@@ -24,6 +24,14 @@ const ANSWER: &str = "Ответ до окончания озвучки.";
 
 struct Model;
 
+struct OfflineReleases;
+
+impl neuromita::releases::ReleaseFeed for OfflineReleases {
+    fn fetch(&self) -> neuromita::releases::ReleaseFuture<'_> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 impl GenerationProvider for Model {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Gemini
@@ -93,6 +101,15 @@ async fn check_unity_reply(cancel_voice: bool) {
         },
         "127.0.0.1:0".parse().unwrap(),
     );
+    let directory = std::env::temp_dir().join(format!("rune-voice-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    config = config.with_ai_hub_install_root(directory.clone());
+    config.releases = Arc::new(OfflineReleases);
+    config.telegram_admin = Some(Arc::new(neuromita::telegram_admin::TelegramAdmin::new(
+        directory.clone(),
+        Arc::new(neuromita::telegram_voice::DynamicTelegramVoice::default()),
+    )));
+    config.remote_voice_store = Some(directory.join("remote_voice.rust.json"));
     config.voice = voice.clone();
     config.game_link = Some(GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
     let app = ApplicationLifecycle::start(config).await.unwrap();
@@ -117,130 +134,159 @@ async fn check_unity_reply(cancel_voice: bool) {
     rt.add_font(
         include_bytes!("../../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice(),
     );
-    let initial = api.conversation.snapshot_scope(scope, None).await.unwrap();
-    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, Box::new(initial)), tx));
-    rt.update(|s, _| s.sandbox_ui.set_all_mitas_history(true));
-    frame(&mut rt);
-    let mut requests = api.conversation.observe_requests();
-    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address())
-        .await
-        .unwrap()
-        .into_split();
-    let mut lines = BufReader::new(read).lines();
-    let task = json!({
-        "action":"create_task","req_id":uuid::Uuid::new_v4(),"type":"answer",
-        "character":"Kind","sender":"Player","participants":["Kind"],
-        "data":{"message":"Ты меня слышишь?"},"context":{}
-    });
-    write
-        .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
-        .await
-        .unwrap();
-    write
-        .write_all(format!("{task}\n").as_bytes())
-        .await
-        .unwrap();
-    timeout(deadline, voice.started.notified()).await.unwrap();
-    let pending = timeout(deadline, async {
-        requests
-            .wait_for(|model| {
-                model.requests.iter().any(|r| {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let observe = Box::pin(crate::desktop_common::runtime::observe_test_app(
+        &app,
+        &directory,
+        &stop,
+        |u| {
+            if matches!(u, Update::Snapshot(..) | Update::ChatError(..)) {
+                tx.send(u).unwrap();
+            }
+        },
+    ));
+    let exercise = async {
+        let initial = rx.recv().await.unwrap();
+        assert!(matches!(initial, Update::Snapshot(..)));
+        rt.update_if(|s, tx| s.apply_rendered(initial, tx));
+        rt.update(|s, _| s.sandbox_ui.set_all_mitas_history(true));
+        frame(&mut rt);
+        let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address())
+            .await
+            .unwrap()
+            .into_split();
+        let mut lines = BufReader::new(read).lines();
+        let task = json!({
+            "action":"create_task","req_id":uuid::Uuid::new_v4(),"type":"answer",
+            "character":"Kind","sender":"Player","participants":["Kind"],
+            "data":{"message":"Ты меня слышишь?"},"context":{}
+        });
+        write
+            .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
+            .await
+            .unwrap();
+        write
+            .write_all(format!("{task}\n").as_bytes())
+            .await
+            .unwrap();
+        timeout(deadline, voice.started.notified()).await.unwrap();
+        let pending = timeout(deadline, async {
+            loop {
+                let Update::Snapshot(from, snapshot) = rx.recv().await.unwrap() else {
+                    panic!("Desktop failed to publish the conversation");
+                };
+                assert_eq!(from, origin);
+                if snapshot.requests.requests.iter().any(|r| {
                     matches!(r.metadata.source, RequestSource::Game(_))
                         && matches!(
                             r.snapshot.state,
                             RequestState::Processing(ProcessingStage::GeneratingVoice { .. })
                         )
-                })
-            })
-            .await
-            .unwrap();
-        api.conversation.snapshot_scope(scope, None).await.unwrap()
-    })
-    .await
-    .expect("Rune must receive the request without waiting for TTS");
-    let row = pending
-        .requests
-        .requests
-        .iter()
-        .find(|r| matches!(r.metadata.source, RequestSource::Game(_)))
-        .unwrap();
-    let id = row.metadata.id;
-    assert!(row.snapshot.can_cancel());
-    let RequestState::Processing(ProcessingStage::GeneratingVoice { text, event_id }) =
-        &row.snapshot.state
-    else {
-        panic!("expected blocked synthesis");
-    };
-    assert_eq!(text.as_ref(), ANSWER);
-    let event_id = *event_id;
-    assert!(pending.messages.iter().any(|m| {
-        m.event_id == event_id && m.role == MessageRole::Assistant && m.content == ANSWER
-    }));
-
-    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, Box::new(pending)), tx));
-    frame(&mut rt);
-    rt.settle_all();
-    frame(&mut rt);
-    assert!(rt.presented(&pending_text_key(id)).is_none());
-    assert_eq!(visible_answers(&rt), 1);
-
-    let expected_status = if cancel_voice {
-        api.conversation.cancel(id).unwrap();
-        "SUCCESS"
-    } else {
-        voice.release.notify_one();
-        "FAILED_ON_VOICEOVER"
-    };
-    timeout(deadline, async {
-        while let Some(line) = lines.next_line().await.unwrap() {
-            let frame: Value = serde_json::from_str(&line).unwrap();
-            if frame["type"] == "task_update" && frame["status"] != "PENDING" {
-                assert_eq!(frame["status"], expected_status);
-                assert_eq!(frame["body"]["result"]["response"], ANSWER);
-                return;
+                }) {
+                    break snapshot;
+                }
             }
-        }
-        panic!("missing final Unity response");
-    })
-    .await
-    .unwrap();
-    timeout(
-        deadline,
-        requests.wait_for(|model| {
-            model
-                .requests
-                .iter()
-                .any(|r| r.metadata.id == id && r.snapshot.is_resolved())
-        }),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let done = api.conversation.snapshot_scope(scope, None).await.unwrap();
-    if cancel_voice {
-        let row = done
+        })
+        .await
+        .expect("Rune must receive the request without waiting for TTS");
+        let row = pending
             .requests
             .requests
             .iter()
-            .find(|r| r.metadata.id == id)
+            .find(|r| matches!(r.metadata.source, RequestSource::Game(_)))
             .unwrap();
-        assert!(matches!(
-            &row.snapshot.state,
-            RequestState::Finished(RequestOutcome::Success(response))
-                if response.event_id == event_id && response.audio.is_none()
-        ));
-    }
-    assert_eq!(
-        done.messages.iter().filter(|m| m.content == ANSWER).count(),
-        1
-    );
-    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, Box::new(done)), tx));
-    frame(&mut rt);
-    rt.settle_all();
-    frame(&mut rt);
-    assert!(rt.presented(&pending_text_key(id)).is_none());
-    assert_eq!(visible_answers(&rt), 1);
+        let id = row.metadata.id;
+        assert!(row.snapshot.can_cancel());
+        let RequestState::Processing(ProcessingStage::GeneratingVoice { text, event_id }) =
+            &row.snapshot.state
+        else {
+            panic!("expected blocked synthesis");
+        };
+        assert_eq!(text.as_ref(), ANSWER);
+        let event_id = *event_id;
+        assert!(pending.messages.iter().any(|m| {
+            m.event_id == event_id && m.role == MessageRole::Assistant && m.content == ANSWER
+        }));
+
+        rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, pending), tx));
+        frame(&mut rt);
+        rt.settle_all();
+        frame(&mut rt);
+        assert!(rt.presented(&pending_text_key(id)).is_none());
+        assert_eq!(visible_answers(&rt), 1);
+
+        let expected_status = if cancel_voice {
+            api.conversation.cancel(id).unwrap();
+            "SUCCESS"
+        } else {
+            voice.release.notify_one();
+            "FAILED_ON_VOICEOVER"
+        };
+        timeout(deadline, async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                if frame["type"] == "task_update" && frame["status"] != "PENDING" {
+                    assert_eq!(frame["status"], expected_status);
+                    assert_eq!(frame["body"]["result"]["response"], ANSWER);
+                    return;
+                }
+            }
+            panic!("missing final Unity response");
+        })
+        .await
+        .unwrap();
+        let done = timeout(deadline, async {
+            loop {
+                let Update::Snapshot(from, snapshot) = rx.recv().await.unwrap() else {
+                    panic!("Desktop lost the conversation after synthesis");
+                };
+                assert_eq!(from, origin);
+                if snapshot
+                    .requests
+                    .requests
+                    .iter()
+                    .any(|r| r.metadata.id == id && r.snapshot.is_resolved())
+                {
+                    break snapshot;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if cancel_voice {
+            let row = done
+                .requests
+                .requests
+                .iter()
+                .find(|r| r.metadata.id == id)
+                .unwrap();
+            assert!(matches!(
+                &row.snapshot.state,
+                RequestState::Finished(RequestOutcome::Success(response))
+                    if response.event_id == event_id && response.audio.is_none()
+            ));
+        }
+        assert_eq!(
+            done.messages.iter().filter(|m| m.content == ANSWER).count(),
+            1
+        );
+        rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, done), tx));
+        frame(&mut rt);
+        rt.settle_all();
+        frame(&mut rt);
+        assert!(rt.presented(&pending_text_key(id)).is_none());
+        assert_eq!(visible_answers(&rt), 1);
+        stop.cancel();
+    };
+    let (observed, ()) = timeout(Duration::from_secs(45), async {
+        tokio::join!(observe, exercise)
+    })
+    .await
+    .expect("desktop observer timed out");
+    observed.unwrap();
     app.shutdown().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

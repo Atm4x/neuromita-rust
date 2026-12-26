@@ -90,3 +90,55 @@ impl State {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neuromita::updater::check::NativeUpdateResult;
+    use uuid::Uuid;
+
+    #[test]
+    fn e1_interruption_retires_tickets_and_rejects_late_receipts() {
+        let mut state = State::fixture();
+        let check = Uuid::new_v4();
+        let update = Uuid::new_v4();
+        let export = Uuid::new_v4();
+        let beat = Uuid::new_v4();
+        assert!(state.update_ui.begin_check(check));
+        assert!(state.update_ui.observe_checked(
+            check,
+            Ok(NativeUpdateResult::Available {
+                tag: "v2".into(),
+                asset_name: "test.exe".into(),
+            })
+        ));
+        assert!(state.update_ui.begin_download(update));
+        assert!(state.dataset_ui.begin_export(export));
+        assert!(state.beat_ui.begin(beat, true));
+        assert!(state.beat_ui.cancellation_requested(beat));
+        for activity in [Activity::Update, Activity::Export, Activity::StoppingBeats] {
+            assert!(state.activities().contains(&Some(activity)));
+        }
+
+        state.interrupt_connection("interrupted");
+        assert_eq!(state.activities(), [None; 5]);
+        assert!(matches!(state.update_ui.download(), Some(Err(e)) if e == "interrupted"));
+        assert!(matches!(state.dataset_ui.export(), Some(Err(e)) if e == "interrupted"));
+        assert!(state.beat_ui.ticket().is_none());
+        assert!(
+            !state
+                .update_ui
+                .observe_downloaded(update, Err("late".into()))
+        );
+        assert!(!state.dataset_ui.observe_export(export, Err("late".into())));
+        assert!(
+            !state
+                .beat_ui
+                .finish(beat, Some(Ok(Default::default())), Err("late".into()))
+        );
+        assert!(state.beat_ui.result().is_none());
+        let mut restarted = State::fixture();
+        assert!(!restarted.finish_profile(Uuid::new_v4(), Err("late".into())));
+        assert_eq!(restarted.activities(), [None; 5]);
+    }
+}

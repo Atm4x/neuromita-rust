@@ -783,6 +783,88 @@ fn direct_selection_and_fork_cannot_bypass_joint_hardcore_transition() {
 }
 
 #[test]
+fn b3_expiry_follows_each_kind_journal_across_restart_and_death() {
+    use crate::memory::{MemoryChange, MemoryId, MemoryPriority, MemoryRecord, MemoryState};
+    use crate::timeline::memory_expiry::SharedMemoryProjection;
+
+    let (run, mut repo) = start();
+    bind(&mut repo, &run.a);
+    bind(&mut repo, &run.b);
+    let common = MemoryId::new();
+    let protected = MemoryId::new();
+    let note = |id, text: &str, deadline| {
+        let mut record = MemoryRecord::fact(id, MemoryPriority::Normal, text);
+        record.expires_at_unix_ms = Some(deadline);
+        record.protected = id == protected;
+        let mut draft = memory(text);
+        draft
+            .payload
+            .insert("change".into(), json!(MemoryChange::Upsert(record)));
+        draft
+    };
+    let primary = repo.hardcore_actor_view(&run.a).unwrap();
+    repo.append_guarded(
+        run.a.branch_id,
+        primary.head,
+        "notes",
+        json!({}),
+        vec![note(common, "alpha", 200)],
+        AppendGuard {
+            selection_generation: primary.selection.generation,
+            context: None,
+            accepted_reply_revision: None,
+        },
+    )
+    .unwrap();
+    let secondary = repo.hardcore_actor_view(&run.b).unwrap();
+    repo.append_hardcore_instance(
+        &secondary,
+        "notes",
+        vec![note(common, "beta", 100), note(protected, "protected", 100)],
+    )
+    .unwrap();
+    let mut timeline = open_session(&run);
+    let cache = SharedMemoryProjection::default();
+    let head = timeline.anchor();
+    assert_eq!(cache.expire(&mut timeline, 99), Ok(0));
+    assert_eq!(cache.expire(&mut timeline, 100), Ok(1));
+    assert_eq!(timeline.anchor(), head);
+    let b = repo.hardcore_actor_view(&run.b).unwrap();
+    assert_eq!(b.head, 3);
+    let expired = b.memories().get(common).unwrap();
+    assert_eq!(expired.state, MemoryState::Forgotten);
+    assert_eq!(expired.content, "beta");
+    assert_eq!(
+        b.memories().get(protected).unwrap().state,
+        MemoryState::Active
+    );
+    assert_eq!(memories(&repo, &run.a), ["alpha"]);
+    let mut reopened = open_session(&run);
+    let cache = SharedMemoryProjection::default();
+    assert_eq!(cache.expire(&mut reopened, 100), Ok(0));
+    repo.unity_session_command("hardcore_actor_death", death(&run.b, Uuid::new_v4()))
+        .unwrap();
+    let reborn = HardcoreTurnScope {
+        epoch: 1,
+        ..run.b.clone()
+    };
+    let fresh = repo.hardcore_actor_view(&reborn).unwrap();
+    repo.append_hardcore_instance(&fresh, "reborn", vec![note(common, "new life", 300)])
+        .unwrap();
+    assert_eq!(cache.expire(&mut reopened, 200), Ok(1));
+    assert_eq!(memories(&repo, &reborn), ["new life"]);
+    assert_eq!(cache.expire(&mut reopened, 300), Ok(1));
+    assert_eq!(cache.expire(&mut reopened, 301), Ok(0));
+    for actor in [&run.a, &reborn] {
+        let view = repo.hardcore_actor_view(actor).unwrap();
+        assert_eq!(
+            view.memories().get(common).unwrap().state,
+            MemoryState::Forgotten
+        );
+    }
+}
+
+#[test]
 fn private_memory_projection_distinguishes_siblings_with_identical_event_boundaries() {
     use crate::timeline::memory_expiry::SharedMemoryProjection;
 

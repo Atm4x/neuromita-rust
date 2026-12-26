@@ -223,7 +223,7 @@ struct StreamFeed {
 }
 
 struct CaptureDispatch {
-    capability: Option<AsrStreamingCapability>,
+    packet_samples: Option<usize>,
     minimum: usize,
     active: Option<StreamFeed>,
     silent_prefix: usize,
@@ -236,10 +236,12 @@ impl CaptureDispatch {
         capability: Option<AsrStreamingCapability>,
         bounds: (usize, usize),
         pre_roll: usize,
+        chunk_samples: usize,
     ) -> Result<Self, SpeechSessionError> {
         if let Some(cap) = capability
             && (cap.sample_rate_hz != super::vad::SAMPLE_RATE_HZ
                 || cap.max_packet_samples == 0
+                || chunk_samples == 0
                 || bounds.1 > cap.max_utterance_samples)
         {
             return Err(SpeechSessionError::Asr(
@@ -247,7 +249,7 @@ impl CaptureDispatch {
             ));
         }
         Ok(Self {
-            capability,
+            packet_samples: capability.map(|cap| cap.max_packet_samples.min(chunk_samples)),
             minimum: bounds.0,
             active: None,
             silent_prefix: 0,
@@ -306,7 +308,7 @@ impl CaptureDispatch {
                 })
                 .map_err(queue_error);
         }
-        let Some(cap) = self.capability else {
+        let Some(packet) = self.packet_samples else {
             if let Some(segment) = completed
                 && segment.samples.iter().any(|&s| s != 0)
             {
@@ -330,7 +332,6 @@ impl CaptureDispatch {
             }
             return Ok(());
         }
-        let packet = cap.max_packet_samples.min(1024);
         if self.active.is_none() {
             if !finished && samples.len() < self.minimum {
                 return Ok(());
@@ -478,6 +479,7 @@ pub(crate) const STREAM_RECOVERY_ATTEMPT_LIMIT: u8 = 1;
 #[derive(Clone)]
 pub struct SpeechInputHandler {
     input: Option<InputGuard>,
+    chunk_samples: usize,
     transcriber: Arc<dyn SpeechTranscriber>,
     conversation: Arc<dyn SpeechConversation>,
     playback: Arc<dyn AudioPlayback>,
@@ -491,10 +493,16 @@ impl SpeechInputHandler {
     ) -> Self {
         Self {
             input: None,
+            chunk_samples: crate::settings::AsrPreferences::default().chunk_size as usize,
             transcriber,
             conversation,
             playback,
         }
+    }
+
+    pub(super) fn with_chunk_samples(mut self, samples: usize) -> Self {
+        self.chunk_samples = samples;
+        self
     }
 
     pub(super) fn with_input(mut self, current: InputGuard) -> Self {
@@ -543,6 +551,7 @@ impl SpeechInputHandler {
             capability,
             segmenter.streaming_bounds(),
             segmenter.pre_roll_samples(),
+            self.chunk_samples,
         )?;
         let stream = SpeechStream::with_input(stop.clone(), self.input);
         let (send, mut receive) = mpsc::channel::<QueuedSegment>(2);
@@ -856,13 +865,41 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
+    fn speech_profile_packets_follow_chunk_and_worker_limit_and_flush_tail() {
+        for (chunk, limit, expected) in [(384, 16000, 384), (2048, 16000, 2048), (4096, 512, 512)] {
+            let cap = AsrStreamingCapability {
+                sample_rate_hz: super::super::vad::SAMPLE_RATE_HZ,
+                max_packet_samples: limit,
+                max_utterance_samples: 16000,
+            };
+            let mut dispatch = CaptureDispatch::new(Some(cap), (1, 16000), 0, chunk).unwrap();
+            let stream = SpeechStream::new(CancellationToken::new());
+            let (send, mut receive) = mpsc::channel(1);
+            let samples = vec![1; expected + 17];
+            dispatch.step(None, &samples, &send, &stream).unwrap();
+            let RecognitionInput::Streaming(mut pcm) = receive.try_recv().unwrap().input else {
+                panic!("expected streaming input");
+            };
+            assert!(
+                matches!(pcm.try_recv(), Ok(AsrStreamInput::Samples(v)) if v.len() == expected)
+            );
+            assert!(pcm.try_recv().is_err());
+            dispatch
+                .step(Some(SpeechSegment { samples }), &[], &send, &stream)
+                .unwrap();
+            assert!(matches!(pcm.try_recv(), Ok(AsrStreamInput::Samples(v)) if v == [1; 17]));
+            assert!(matches!(pcm.try_recv(), Ok(AsrStreamInput::Finish)));
+        }
+    }
+
+    #[test]
     fn streaming_silence_gate_preserves_quiet_onset_and_tail_after_empty_rollover() {
         let cap = AsrStreamingCapability {
             sample_rate_hz: super::super::vad::SAMPLE_RATE_HZ,
             max_packet_samples: 4,
             max_utterance_samples: 16,
         };
-        let mut dispatch = CaptureDispatch::new(Some(cap), (4, 16), 4).unwrap();
+        let mut dispatch = CaptureDispatch::new(Some(cap), (4, 16), 4, 4).unwrap();
         let stream = SpeechStream::new(CancellationToken::new());
         let (send, mut receive) = mpsc::channel(8);
 
@@ -940,7 +977,7 @@ mod tests {
             max_packet_samples: 4,
             max_utterance_samples: 1024,
         };
-        let mut dispatch = CaptureDispatch::new(Some(cap), (4, 1024), 4).unwrap();
+        let mut dispatch = CaptureDispatch::new(Some(cap), (4, 1024), 4, 4).unwrap();
         let stream = SpeechStream::new(CancellationToken::new());
         let (send, mut receive) = mpsc::channel(8);
         let mut samples = vec![0; 1000];
@@ -961,7 +998,7 @@ mod tests {
 
     #[test]
     fn batch_silence_gate_rejects_only_exact_zero() {
-        let mut dispatch = CaptureDispatch::new(None, (4, 16), 4).unwrap();
+        let mut dispatch = CaptureDispatch::new(None, (4, 16), 4, 4).unwrap();
         let stream = SpeechStream::new(CancellationToken::new());
         let (send, mut receive) = mpsc::channel(8);
         dispatch

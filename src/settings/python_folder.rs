@@ -50,12 +50,8 @@ fn entry(path: &Path, directory: bool) -> Result<(), SettingsError> {
     let meta = fs::symlink_metadata(path).map_err(|_| {
         invalid("Python Settings directory or requested file is missing or inaccessible")
     })?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err(invalid("Python profile cannot use reparse points"));
-        }
+    if crate::portable::redirected(&meta) {
+        return Err(invalid("Python profile cannot use links or reparse points"));
     }
     if if directory {
         !meta.is_dir()

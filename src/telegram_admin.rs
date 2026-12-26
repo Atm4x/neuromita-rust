@@ -2,6 +2,7 @@
 //! Credentials and authentication responses never enter observable snapshots.
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -12,8 +13,8 @@ use crate::{
     settings::{TtsBackend, TtsPreferences},
     telegram_sidecar::TelethonSession,
     telegram_voice::{
-        DynamicTelegramVoice, FfmpegTelegramDecoder, TelegramConfig, TelegramError,
-        TelegramVoiceService,
+        Conversation, DynamicTelegramVoice, FfmpegTelegramDecoder, TelegramConfig, TelegramError,
+        TelegramTransport, TelegramVoiceService,
     },
 };
 
@@ -39,8 +40,10 @@ pub struct TelegramAdminSnapshot {
     pub voice_active: bool,
 }
 
+#[derive(Default)]
 struct SessionState {
     session: Option<Arc<TelethonSession>>,
+    conversations: HashMap<String, Arc<Mutex<Conversation>>>,
 }
 
 pub struct TelegramAdmin {
@@ -63,7 +66,7 @@ impl TelegramAdmin {
         Self {
             directory,
             router,
-            state: Mutex::new(SessionState { session: None }),
+            state: Mutex::new(SessionState::default()),
             status,
         }
     }
@@ -182,7 +185,7 @@ impl TelegramAdmin {
 
     async fn apply_voice(
         &self,
-        session: &Arc<TelethonSession>,
+        state: &mut SessionState,
         prefs: &TtsPreferences,
     ) -> Result<bool, String> {
         if !Self::settings_enabled(prefs) {
@@ -196,8 +199,9 @@ impl TelegramAdmin {
                 "ffmpeg".into()
             }
         });
-        let provider = TelegramVoiceService::new(
-            session.clone() as Arc<dyn crate::telegram_voice::TelegramTransport>,
+        let session = state.session.as_ref().ok_or("no_session")?;
+        let provider = TelegramVoiceService::with_conversation(
+            session.clone() as Arc<dyn TelegramTransport>,
             Arc::new(FfmpegTelegramDecoder::new(ffmpeg)),
             TelegramConfig {
                 peer: prefs.telegram_service.clone(),
@@ -206,10 +210,30 @@ impl TelegramAdmin {
                 poll: Duration::from_millis(330),
                 max_media_bytes: 32 * 1024 * 1024,
             },
+            state
+                .conversations
+                .entry(prefs.telegram_service.to_ascii_lowercase())
+                .or_default()
+                .clone(),
         )
         .map_err(|error| error.to_string())?;
         self.router.install(Arc::new(provider)).await;
         Ok(true)
+    }
+
+    async fn authorized(
+        &self,
+        state: &mut SessionState,
+        prefs: &TtsPreferences,
+    ) -> Result<TelegramAdminSnapshot, String> {
+        match self.apply_voice(state, prefs).await {
+            Ok(active) => Ok(self.update(3, "connected", true, active)),
+            Err(error) => {
+                self.router.clear().await;
+                self.update(3, "voice_activation_failed", true, false);
+                Err(error)
+            }
+        }
     }
 
     pub async fn connect(
@@ -221,35 +245,22 @@ impl TelegramAdmin {
     ) -> Result<TelegramAdminSnapshot, String> {
         let mut guard = self.state.lock().await;
         self.router.clear().await;
-        if let Some(old) = guard.session.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), old.disconnect()).await;
-        }
         self.update(0, "connecting", false, false);
+        if let Some(old) = &guard.session
+            && let Err(error) = old.close().await
+        {
+            self.update(0, "connect_failed", false, false);
+            return Err(error.to_string());
+        }
+        guard.session = None;
         match self.open(api_id, api_hash, phone).await {
             Ok((session, authorized)) => {
-                let active = if authorized {
-                    match self.apply_voice(&session, prefs).await {
-                        Ok(active) => active,
-                        Err(error) => {
-                            guard.session = Some(session);
-                            self.update(3, "voice_activation_failed", true, false);
-                            return Err(error);
-                        }
-                    }
-                } else {
-                    false
-                };
                 guard.session = Some(session);
-                Ok(self.update(
-                    if authorized { 3 } else { 1 },
-                    if authorized {
-                        "connected"
-                    } else {
-                        "code_required"
-                    },
-                    authorized,
-                    active,
-                ))
+                if authorized {
+                    self.authorized(&mut guard, prefs).await
+                } else {
+                    Ok(self.update(1, "code_required", false, false))
+                }
             }
             Err((runtime, error)) => {
                 self.publish(0, "connect_failed", false, false, runtime);
@@ -266,23 +277,27 @@ impl TelegramAdmin {
         if code.is_empty() || code.len() > 32 {
             return Err("invalid_code".into());
         }
-        let guard = self.state.lock().await;
+        let mut guard = self.state.lock().await;
         let session = guard.session.as_ref().ok_or("no_session")?;
+        if self.snapshot().phase != 1 {
+            return Err("code_not_requested".into());
+        }
         match session.sign_in_code(code).await {
             Ok(true) => Ok(self.update(2, "password_required", false, false)),
-            Ok(false) => {
-                let active = self.apply_voice(session, prefs).await?;
-                Ok(self.update(3, "connected", true, active))
-            }
+            Ok(false) => self.authorized(&mut guard, prefs).await,
             Err(TelegramError::ExpiredCode) => {
-                session
-                    .request_code()
-                    .await
-                    .map_err(|error| error.to_string())?;
+                if let Err(error) = session.request_code().await {
+                    self.update(0, "connect_failed", false, false);
+                    return Err(error.to_string());
+                }
                 Ok(self.update(1, "code_expired_retry", false, false))
             }
             Err(error) => {
-                self.update(1, "code_rejected", false, false);
+                if matches!(error, TelegramError::Disconnected | TelegramError::Timeout) {
+                    self.update(0, "disconnected", false, false);
+                } else {
+                    self.update(1, "code_rejected", false, false);
+                }
                 Err(error.to_string())
             }
         }
@@ -296,15 +311,19 @@ impl TelegramAdmin {
         if password.is_empty() || password.len() > 1024 {
             return Err("invalid_password".into());
         }
-        let guard = self.state.lock().await;
+        let mut guard = self.state.lock().await;
         let session = guard.session.as_ref().ok_or("no_session")?;
+        if self.snapshot().phase != 2 {
+            return Err("password_not_requested".into());
+        }
         match session.sign_in_password(password).await {
-            Ok(()) => {
-                let active = self.apply_voice(session, prefs).await?;
-                Ok(self.update(3, "connected", true, active))
-            }
+            Ok(()) => self.authorized(&mut guard, prefs).await,
             Err(error) => {
-                self.update(2, "password_rejected", false, false);
+                if matches!(error, TelegramError::Disconnected | TelegramError::Timeout) {
+                    self.update(0, "disconnected", false, false);
+                } else {
+                    self.update(2, "password_rejected", false, false);
+                }
                 Err(error.to_string())
             }
         }
@@ -314,7 +333,7 @@ impl TelegramAdmin {
         &self,
         prefs: &TtsPreferences,
     ) -> Result<TelegramAdminSnapshot, String> {
-        let guard = self.state.lock().await;
+        let mut guard = self.state.lock().await;
         let previous = self.snapshot();
         let Some(session) = guard.session.as_ref() else {
             self.router.clear().await;
@@ -324,17 +343,25 @@ impl TelegramAdmin {
             self.router.clear().await;
             return Ok(previous);
         }
-        let active = self.apply_voice(session, prefs).await?;
-        Ok(self.update(3, "connected", true, active))
+        if Self::settings_enabled(prefs)
+            && let Err(error) = session.ready().await
+        {
+            self.router.clear().await;
+            self.update(0, "disconnected", false, false);
+            return Err(error.to_string());
+        }
+        self.authorized(&mut guard, prefs).await
     }
 
     pub async fn disconnect(&self) -> TelegramAdminSnapshot {
         let mut guard = self.state.lock().await;
         self.router.clear().await;
-        if let Some(session) = guard.session.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), session.disconnect()).await;
+        let snapshot = self.update(0, "disconnected", false, false);
+        if let Some(session) = &guard.session {
+            let _ = session.close().await;
         }
-        self.update(0, "disconnected", false, false)
+        guard.session = None;
+        snapshot
     }
 
     pub async fn auto_connect(

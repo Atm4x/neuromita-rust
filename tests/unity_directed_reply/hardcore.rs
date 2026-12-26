@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 #[path = "instances.rs"]
 mod instances;
+#[path = "sandbox_observations.rs"]
+mod sandbox_observations;
 pub(super) use instances::death_while_pending;
 
 pub(super) struct Database(PathBuf);

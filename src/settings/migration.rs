@@ -15,8 +15,14 @@ impl Migration<&[u8]> for RustSettingsMigration {
     type Output = StoredSettings;
     type Error = SettingsTransferError;
     fn migrate(&self, bytes: &[u8]) -> Result<StoredSettings, SettingsTransferError> {
-        let document: serde_json::Value = serde_json::from_slice(bytes)
-            .map_err(|e| SettingsTransferError::MalformedJson(e.to_string()))?;
+        let UniqueJson(mut document) =
+            serde_json::from_slice(bytes).map_err(|error: serde_json::Error| {
+                if error.is_data() {
+                    SettingsTransferError::InvalidEnvelope(error.to_string())
+                } else {
+                    SettingsTransferError::MalformedJson(error.to_string())
+                }
+            })?;
         let object = document.as_object().ok_or_else(|| {
             SettingsTransferError::NotFullSettingsTransfer("expected an envelope object".into())
         })?;
@@ -31,8 +37,6 @@ impl Migration<&[u8]> for RustSettingsMigration {
         let has_retired_ids = speech["tts"].get("local_model_id").is_some()
             || speech["asr"].get("recognizer_id").is_some();
         let stored: StoredSettings = if has_retired_ids {
-            let UniqueJson(mut document) = serde_json::from_slice(bytes)
-                .map_err(|e| SettingsTransferError::InvalidEnvelope(e.to_string()))?;
             normalize_speech_ids(&mut document)?;
             serde_json::from_value(document)
         } else {
@@ -81,7 +85,7 @@ fn normalize_speech_ids(document: &mut serde_json::Value) -> Result<(), Settings
     Ok(())
 }
 
-/// The boundary rewrite must not hide duplicate fields that the typed decoder would reject.
+/// Map deserialization can silently replace a model binding before review.
 struct UniqueJson(serde_json::Value);
 impl<'de> Deserialize<'de> for UniqueJson {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -123,10 +127,8 @@ impl<'de> Deserialize<'de> for UniqueJson {
                 while let Some((key, UniqueJson(value))) =
                     access.next_entry::<String, UniqueJson>()?
                 {
-                    if values.insert(key.clone(), value).is_some() {
-                        return Err(serde::de::Error::custom(format!(
-                            "duplicate JSON field {key}"
-                        )));
+                    if values.insert(key, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate JSON field"));
                     }
                 }
                 Ok(UniqueJson(Value::Object(values)))
@@ -618,7 +620,9 @@ impl<'de> Deserialize<'de> for PythonSettingsObject {
             }
             fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Self::Value, M::Error> {
                 let mut values = BTreeMap::new();
-                while let Some((key, value)) = access.next_entry::<String, serde_json::Value>()? {
+                while let Some((key, UniqueJson(value))) =
+                    access.next_entry::<String, UniqueJson>()?
+                {
                     if values.insert(key.clone(), value).is_some() {
                         return Err(serde::de::Error::custom(format!(
                             "duplicate Python setting {key}"

@@ -10,6 +10,7 @@ use crate::{
     settings::McpSettings,
 };
 
+mod e1_operations;
 mod offline_speech;
 
 struct McpClient {
@@ -74,6 +75,12 @@ impl McpClient {
     }
 
     async fn call(&mut self, name: &str, arguments: Value) -> Value {
+        let result = self.call_result(name, arguments).await;
+        assert_ne!(result["isError"], true, "{name}: {result}");
+        result["structuredContent"].clone()
+    }
+
+    async fn call_result(&mut self, name: &str, arguments: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
         let response = self
@@ -96,8 +103,7 @@ impl McpClient {
         let response = Self::json(response).await;
         assert_eq!(response["id"], id);
         assert!(response.get("error").is_none(), "{name}: {response}");
-        assert_ne!(response["result"]["isError"], true, "{name}: {response}");
-        response["result"]["structuredContent"].clone()
+        response["result"].clone()
     }
 }
 

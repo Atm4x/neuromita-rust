@@ -1,6 +1,7 @@
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod beat_this_acceptance;
 mod handler;
+mod installation_journal;
 
 pub use handler::run_stdio;
 use http_body_util::BodyExt;
@@ -32,12 +33,14 @@ impl McpRuntime {
     pub(crate) fn start(
         mut local_control: watch::Receiver<Arc<crate::server::ServerSnapshot>>,
         diagnostic_key: uuid::Uuid,
+        install_journal: Option<Arc<crate::presentation::AiInstallOperationPresenter>>,
         mut settings: watch::Receiver<Arc<crate::settings::SettingsSnapshot>>,
         stop: CancellationToken,
     ) -> Self {
         let (send, status) = watch::channel(McpStatus::default());
         let stop = stop.child_token();
         let token = stop.clone();
+        let install_journal = install_journal.map(installation_journal::Reader::new);
         let task = tokio::spawn(async move {
             let mut current = None;
             let mut listener_task: Option<(
@@ -75,6 +78,7 @@ impl McpRuntime {
                                             path,
                                             core,
                                             diagnostic_key,
+                                            install_journal.clone(),
                                             configured.clone(),
                                             worker_stop,
                                         )),
@@ -159,6 +163,7 @@ async fn serve(
     path: String,
     core: std::net::SocketAddr,
     diagnostic_key: uuid::Uuid,
+    install_journal: Option<installation_journal::Reader>,
     settings: crate::settings::McpSettings,
     stop: CancellationToken,
 ) -> std::io::Result<()> {
@@ -172,6 +177,7 @@ async fn serve(
                 allow_write: settings.allow_write,
                 allow_content: settings.allow_content,
                 diagnostic_key: settings.allow_content.then_some(diagnostic_key),
+                install_journal: install_journal.clone(),
                 core_debug: true,
                 timeout: Duration::from_secs(60),
             })

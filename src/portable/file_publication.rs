@@ -194,6 +194,39 @@ fn publish_name(temporary: &Path, path: &Path, replace: bool) -> std::io::Result
     Ok(())
 }
 
+/// Move an existing file without replacing a competing directory entry.
+#[cfg(windows)]
+pub(crate) fn move_new(source: &Path, target: &Path) -> std::io::Result<()> {
+    publish_name(source, target, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn move_new(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(source.as_os_str().as_bytes())?;
+    let to = CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: both C strings are valid through the call.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn move_new(_source: &Path, _target: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(windows)]
 fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;

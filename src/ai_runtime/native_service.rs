@@ -132,6 +132,7 @@ struct PreparedIndexedWorker {
     model: IndexedWorkerModel,
     request: WorkerModelRequest,
     execution: SavedWorkerExecution,
+    preference: WorkerExecutionPreference,
 }
 
 pub(crate) const INDEXED_WORKER_START_DEADLINE: Duration = Duration::from_secs(270);
@@ -3179,7 +3180,13 @@ impl AiHubNativeService {
             manifest_sha256: digest,
             backend: prepared.execution.backend,
         };
-        let active = IndexedSpeechSession::new(worker, choice, prepared.request.package_id, claim);
+        let active = IndexedSpeechSession::new(
+            worker,
+            choice,
+            prepared.request.package_id,
+            prepared.preference.gpu,
+            claim,
+        );
         self.state
             .lock()
             .await
@@ -3221,7 +3228,8 @@ impl AiHubNativeService {
             self.validate_speech_selection(service, model).await?;
             return Ok(None);
         };
-        let (plan, _) = self.verified_registered_worker(&record).await?;
+        let observed = self.observe_catalog().await?;
+        let (plan, _) = self.verified_registered_worker(&record, &observed).await?;
         if let Some(execution) = plan.saved_execution.get(&record.request.model_id) {
             if plan.execution_facts(Some(execution)) != (true, true) {
                 return Err("Saved backend or required runtime is unavailable; configure the model in AI Hub".into());
@@ -3311,6 +3319,7 @@ impl AiHubNativeService {
     async fn verified_registered_worker(
         &self,
         record: &InstalledWorkerResource,
+        observed: &CatalogObservation,
     ) -> Result<(WorkerPackagePlan, IndexedWorkerModel), String> {
         if !record.package.is_official() {
             return Err("Unsupported worker family; use an external API for custom engines".into());
@@ -3321,7 +3330,6 @@ impl AiHubNativeService {
                 "Reinstall the exact worker package in AI Hub before using this model".into(),
             );
         }
-        let observed = self.observe_catalog().await?;
         let (mut plan, metadata) = native_worker_package::catalog_plan(
             &self.sources.workers,
             &packages,
@@ -3345,12 +3353,19 @@ impl AiHubNativeService {
         &self,
         mut record: InstalledWorkerResource,
     ) -> Result<PreparedIndexedWorker, String> {
-        let (plan, model) = self.verified_registered_worker(&record).await?;
+        let observed = self.observe_catalog().await?;
+        let (plan, model) = self.verified_registered_worker(&record, &observed).await?;
+        let preference = observed
+            .profile()
+            .and_then(|profile| profile.native_workers.for_package(&record.request.package_id))
+            .and_then(|models| models.get(&record.request.model_id))
+            .copied()
+            .ok_or("Save a backend and optional GPU for this model in AI Hub")?;
         let execution = plan
             .saved_execution
             .get(&record.request.model_id)
             .cloned()
-            .ok_or("Save a backend and optional GPU for this model in AI Hub")?;
+            .ok_or("Selected execution is unavailable in the verified worker catalog")?;
         let (execution_configured, dependencies_ready) = plan.execution_facts(Some(&execution));
         if !execution_configured {
             return Err("Saved backend or physical GPU is unavailable for this model".into());
@@ -3365,6 +3380,7 @@ impl AiHubNativeService {
             model,
             request: record.request,
             execution,
+            preference,
         })
     }
 
@@ -4172,6 +4188,19 @@ impl AiHubNativeService {
         Ok(())
     }
 
+    fn check_speech_execution(&self, session: &IndexedSpeechSession) -> Result<(), String> {
+        let current = self
+            .settings
+            .as_ref()
+            .ok_or("Native speech requires profile settings")?
+            .snapshot_all()
+            .map_err(|error| error.to_string())?;
+        if current.closed || !session.matches_execution(&current.values) {
+            return Err("Speech backend or GPU changed; wait for worker activation".into());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn synthesize_speech(
         self: &Arc<Self>,
         permit: &ServiceInferencePermit<'_>,
@@ -4192,6 +4221,7 @@ impl AiHubNativeService {
                 RvcTtsExtension, TtsExtensionContext, Wav2WavTtsExtension,
             };
             use super::voice_set::VoiceSet;
+            self.check_speech_execution(&indexed)?;
             let inference = request
                 .inference
                 .ok_or("No indexed TTS adapter for this package")?;
@@ -4299,6 +4329,7 @@ impl AiHubNativeService {
             .cloned();
         if let Some(session) = indexed {
             session.check(&model.model_id, revision)?;
+            self.check_speech_execution(&session)?;
             if session
                 .snapshot(NativeSpeechKind::Asr)
                 .worker
@@ -4330,12 +4361,16 @@ impl AiHubNativeService {
             .cloned()
             .ok_or("There is no indexed ASR session to recover")?;
         session.check(&model.model_id, revision)?;
+        self.check_speech_execution(&session)?;
         let mut attempt = session.begin_asr_recovery();
         let result = async {
             let prepared = self
                 .prepare_indexed_speech(NativeSpeechKind::Asr, &model.model_id, revision)
                 .await?
                 .ok_or("Selected ASR worker is unavailable for recovery")?;
+            if prepared.preference != session.execution() {
+                return Err("ASR execution changed during recovery".to_owned());
+            }
             let (worker, _) = self
                 .launch_prepared_worker(
                     prepared.model,
@@ -4387,6 +4422,7 @@ impl AiHubNativeService {
             .get(&NativeSpeechKind::Asr)
             .cloned()
             .ok_or_else(|| Error::Asr("No active indexed ASR session".into()))?;
+        self.check_speech_execution(&session).map_err(Error::Asr)?;
         session
             .transcribe_stream(&model.model_id, revision, input, partial, stop)
             .await
@@ -4411,6 +4447,7 @@ impl AiHubNativeService {
             .get(&NativeSpeechKind::Asr)
             .cloned();
         if let Some(indexed) = indexed {
+            self.check_speech_execution(&indexed)?;
             return indexed
                 .transcribe(model_id, manifest_sha256, wav, language)
                 .await;

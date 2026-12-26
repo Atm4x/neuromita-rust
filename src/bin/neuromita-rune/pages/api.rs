@@ -336,6 +336,7 @@ fn preset_card(
         name = name.child(label("•", 14.0, 700.0, ACCENT_HOVER));
     }
     let icon = p.icon;
+    let open_menu = move |s: &mut State| s.api_open_menu(scope, id);
     let actions = Menu::new(format!("api-actions-{}", id.0))
         .trigger(
             Button::new(
@@ -347,7 +348,7 @@ fn preset_card(
             )
             .label(s.t(tr::api_actions()))
             .disabled(s.api_workspace_read().busy)
-            .on_press(move |s: &mut State| s.api_open_menu(scope, id))
+            .on_press(open_menu)
             .build(),
         )
         .min_width(300.0)
@@ -392,6 +393,7 @@ fn preset_card(
         .build(&sk::form_kit(), layer);
     row()
         .key(format!("api-preset-{}", id.0))
+        .on_secondary_press(move |s: &mut State, _, _| open_menu(s))
         .w_full()
         .h(56.0)
         .radius(10.0)
@@ -1353,4 +1355,40 @@ pub fn view(s: &State, layer: &mut Vec<El>) -> El {
         .on_change(move |s: &mut State, ratio| s.api_resize_at(nav, ratio))
         .build(&sk::form_kit())
         .grow(1.0)
+}
+
+#[test]
+fn rune_preset_secondary_click_opens_card_menu_without_selecting() {
+    use crate::desktop::{
+        api_state,
+        settings_state::Tab,
+        state::{Connection, Page},
+    };
+    use neuromita::settings::SettingsArea;
+    let (mut s, _commands) = State::fixture_with_command_channel();
+    s.connection = Connection::Connected("fixture".into());
+    s.api_ui.observe(api_state::fixture());
+    s.navigate(Page::Settings);
+    s.select_settings_tab(Tab::Section(SettingsArea::Api));
+    let mut rt = rune::Runtime::new(
+        s,
+        crate::desktop::view,
+        (1440.0, 900.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    let selected = rt.state.api_workspace_read().selected;
+    let id = if selected == Some(PresetId(2)) {
+        PresetId(1)
+    } else {
+        PresetId(2)
+    };
+    let (x, y) = rt.find(&format!("api-select-{}", id.0)).unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.016);
+    assert_eq!(rt.state.api_workspace_read().menu(), Some(id));
+    assert_eq!(rt.state.api_workspace_read().selected, selected);
 }

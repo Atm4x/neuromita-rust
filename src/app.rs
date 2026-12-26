@@ -945,9 +945,14 @@ impl ApplicationLifecycle {
             .clone()
             .or_else(|| settings.repository.lifecycle_root().map(Path::to_owned));
         let service_workers = ServiceWorkerRegistry::new();
-        let installation = ai_hub_install_root
-            .as_ref()
-            .map(|root| InstallationOwner::new(root.join("AIData")));
+        let ai_data = ai_hub_install_root.as_ref().map(|root| root.join("AIData"));
+        #[cfg(feature = "mcp")]
+        let install_journal = ai_data.as_ref().map(|path| {
+            Arc::new(crate::presentation::AiInstallOperationPresenter::new(
+                path.clone(),
+            ))
+        });
+        let installation = ai_data.map(InstallationOwner::new);
         let finetune = finetune
             .map(|settings| FineTuneCollector::from_settings(&settings))
             .transpose()?;
@@ -1609,6 +1614,7 @@ impl ApplicationLifecycle {
         let mcp = crate::mcp::McpRuntime::start(
             server.observe(),
             diagnostic_key,
+            install_journal,
             presenter.settings.observe()?,
             stop.clone(),
         );

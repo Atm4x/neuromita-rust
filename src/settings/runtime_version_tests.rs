@@ -113,6 +113,124 @@ async fn asr_device_epoch_ignores_unrelated_revisions_and_detects_coalesced_swit
 }
 
 #[tokio::test]
+async fn clearing_asr_fences_enabled_aba_without_blocking_a_model_switch() {
+    let lifecycle = settings().await;
+    let owner = lifecycle.owner();
+    let model = |id: &str| Some(SpeechModelReference::rust(id, "gigaam-v3"));
+    owner
+        .commit_speech_selection_since(0, Asr, model("first"), None)
+        .unwrap();
+    let base = owner.snapshot_all().unwrap().revision;
+    for enabled in [true, false] {
+        owner
+            .edit::<SpeechSettings>(|s| s.asr.enabled = enabled)
+            .unwrap();
+        assert!(matches!(
+            owner.commit_speech_selection_since(base, Asr, None, None),
+            Err(SettingsError::Conflict { .. })
+        ));
+    }
+    owner
+        .commit_speech_selection_since(base, Asr, model("second"), None)
+        .unwrap();
+    let current = owner.snapshot_all().unwrap();
+    assert_eq!(current.values.speech.asr_model, model("second"));
+    assert!(!current.values.speech.asr.enabled);
+}
+
+#[tokio::test]
+async fn inactive_rvc_merges_across_asr_and_other_profiles_but_fences_target_aba() {
+    let lifecycle = settings().await;
+    let owner = lifecycle.owner();
+    let live = SpeechModelReference::rust("live", "silero-tts");
+    let a = SpeechModelReference::rust("voice", "f5-tts");
+    let b = SpeechModelReference::rust("voice", "omnivoice");
+    let engine = |id: &str| InstalledWorkerReference {
+        package_id: "rvc-v2".into(),
+        model_id: id.into(),
+    };
+    let revision = || owner.snapshot_all().unwrap().revision;
+    owner
+        .commit_speech_selection_since(0, Tts, Some(live.clone()), None)
+        .unwrap();
+    let base = revision();
+    owner
+        .edit::<SpeechSettings>(|s| s.asr.device_id = "mic".into())
+        .unwrap();
+    owner
+        .commit_rvc_selection(base, Some(&a), &engine("a"), None)
+        .unwrap();
+    owner
+        .commit_worker_configuration(
+            base,
+            "omnivoice",
+            "voice",
+            None,
+            vec![],
+            WorkerConversionCommit {
+                edits: vec![],
+                rvc_selection: Some((engine("b"), None)),
+            },
+        )
+        .unwrap();
+    let selected = revision();
+    for id in ["other", "a"] {
+        owner
+            .commit_rvc_selection(revision(), Some(&a), &engine(id), None)
+            .unwrap();
+    }
+    assert!(matches!(
+        owner.commit_rvc_selection(selected, Some(&a), &engine("stale"), None),
+        Err(SettingsError::Conflict { .. })
+    ));
+    owner
+        .edit::<SpeechSettings>(|s| s.tts.default_voice_id = "live-voice".into())
+        .unwrap();
+    owner
+        .commit_rvc_selection(selected, Some(&b), &engine("updated"), None)
+        .unwrap();
+    let current = owner.snapshot_all().unwrap();
+    let speech = &current.values.speech;
+    assert_eq!(speech.asr.device_id, "mic");
+    assert_eq!(speech.tts_model, Some(live));
+    assert_eq!(speech.rvc_model, None);
+    assert_eq!(speech.conversion_for(Some(&a)), Some(&engine("a")));
+    assert_eq!(speech.conversion_for(Some(&b)), Some(&engine("updated")));
+}
+
+#[tokio::test]
+async fn new_inactive_rvc_fences_inherited_voice_aba_before_worker_commit() {
+    let lifecycle = settings().await;
+    let owner = lifecycle.owner();
+    let base = owner.snapshot_all().unwrap();
+    let initial = &base.values.speech.tts.default_voice_id;
+    for id in ["other", initial.as_str()] {
+        owner
+            .edit::<SpeechSettings>(|s| s.tts.default_voice_id = id.into())
+            .unwrap();
+    }
+    let engine = InstalledWorkerReference {
+        package_id: "rvc-v2".into(),
+        model_id: "engine".into(),
+    };
+    assert!(matches!(
+        owner.commit_worker_configuration(
+            base.revision,
+            "f5-tts",
+            "voice",
+            Some(gpu(1)),
+            vec![],
+            WorkerConversionCommit {
+                edits: vec![],
+                rvc_selection: Some((engine, None)),
+            },
+        ),
+        Err(SettingsError::Conflict { .. })
+    ));
+    assert_eq!(owner.snapshot_all().unwrap().values, base.values);
+}
+
+#[tokio::test]
 async fn execution_and_inference_only_commits_share_the_target_version() {
     let lifecycle = settings().await;
     let owner = lifecycle.owner();

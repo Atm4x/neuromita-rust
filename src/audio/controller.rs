@@ -195,6 +195,7 @@ pub struct SpeechCaptureConfig {
     pub backend: CaptureBackend,
     pub device: String,
     pub threshold: VoiceThreshold,
+    chunk_samples: usize,
     segment: SegmentConfig<CaptureMode>,
 }
 
@@ -253,6 +254,7 @@ impl SpeechCaptureConfig {
             || self.backend != current.backend
             || self.native_host != current.native_host
             || self.threshold != current.threshold
+            || self.chunk_samples != current.chunk_samples
             || self.segment != current.segment
         {
             return Err(SpeechCaptureError::StaleSession);
@@ -345,6 +347,7 @@ impl SpeechCaptureConfig {
             backend,
             device: preferences.device_id.clone(),
             threshold,
+            chunk_samples: preferences.chunk_size as usize,
             segment,
         })
     }
@@ -697,7 +700,10 @@ impl SpeechSessionController {
             manual_hold: mode == CaptureMode::PushToTalk,
         });
         let sender = self.sender.clone();
-        let handler = restart.handler.clone();
+        let handler = restart
+            .handler
+            .clone()
+            .with_chunk_samples(config.chunk_samples);
         let handler = match (&self.gate, &config.input) {
             (Some(gate), Some(input)) => {
                 handler.with_input(input.clone().guard(gate.settings.clone()))
@@ -1382,6 +1388,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speech_profile_device_loss_revokes_ptt_and_vad_without_reopening() {
+        for mode in ["push_to_talk", "continuous"] {
+            let mut owner = SpeechSessionController::default();
+            let mut observed = owner.observe();
+            let hold = (mode == "push_to_talk").then(uuid::Uuid::new_v4);
+            let device =
+                start_fixture_with_config(&mut owner, hold, fixture_config_with_mode(mode)).await;
+            let listening = owner.observation().stamp();
+            device
+                .send(super::super::device::DeviceError::Stopped("unplugged".into()))
+                .await
+                .unwrap();
+            let failed = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                observed.wait_for(|o| o.snapshot.phase == SpeechSessionPhase::Failed),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .clone();
+            assert_eq!(failed.generation, listening.generation);
+            assert!(!failed.manual_hold);
+            assert!(failed.snapshot.last_error.unwrap().contains("unplugged"));
+            assert!(owner.suspend().await.is_none());
+            assert!(owner.require_stamp(listening).await.is_err());
+            let next = start_fixture_with_config(
+                &mut owner,
+                None,
+                fixture_config_with_mode("continuous"),
+            )
+            .await;
+            if let Some(id) = hold {
+                owner.end_hold(id).await;
+            }
+            assert!(!next.is_closed());
+            assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Listening);
+            owner.stop().await;
+        }
+    }
+
+    #[tokio::test]
     async fn controller_fences_replaced_capture_and_exact_hold_release() {
         let mut owner = SpeechSessionController::default();
         let mut observed = owner.observe();
@@ -1486,8 +1533,9 @@ mod tests {
     #[test]
     fn binding_rejects_stale_mode_threshold_and_segmentation() {
         let initial = fixture_settings();
-        let changes: [fn(&mut AsrPreferences); 3] = [
+        let changes: [fn(&mut AsrPreferences); 4] = [
             |p| p.input_mode = "radio".into(),
+            |p| p.chunk_size += 128,
             |p| p.vad_threshold_milli += 1,
             |p| p.silence_ms += 32,
         ];

@@ -724,7 +724,7 @@ impl CharacterRegistry {
             Arc::new(Mutex::new(timeline)),
             self.policy,
             self.game_start.clone(),
-            None,
+            self.reminders.clone(),
         );
         let (commands, receive) = mpsc::channel(self.capacity);
         self.tasks

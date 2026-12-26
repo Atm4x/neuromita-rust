@@ -280,14 +280,21 @@ impl SpeechSettings {
         self.tts_model = next;
     }
 
+    pub(super) fn inactive_conversions(
+        &self,
+    ) -> impl Iterator<Item = (&SpeechModelReference, Option<&super::InstalledWorkerReference>)> {
+        self.inactive_voices
+            .iter()
+            .map(|profile| (&profile.model, profile.rvc_model.as_ref()))
+    }
+
     pub(crate) fn conversion_for(
         &self,
         target: Option<&SpeechModelReference>,
     ) -> Option<&super::InstalledWorkerReference> {
-        self.inactive_voices
-            .iter()
-            .find(|p| Some(&p.model) == target)
-            .map_or(self.rvc_model.as_ref(), |p| p.rvc_model.as_ref())
+        self.inactive_conversions()
+            .find(|(model, _)| Some(*model) == target)
+            .map_or(self.rvc_model.as_ref(), |(_, engine)| engine)
     }
 
     pub(super) fn select_conversion_for(

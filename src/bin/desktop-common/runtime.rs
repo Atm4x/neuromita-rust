@@ -555,6 +555,22 @@ impl StartupTimings {
 const LIVENESS_INTERVAL: Duration = Duration::from_secs(5);
 const JOB_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+#[cfg(all(test, feature = "rune-ui"))]
+pub(crate) async fn observe_test_app(
+    app: &ApplicationLifecycle,
+    directory: &std::path::Path,
+    stop: &CancellationToken,
+    publish: impl Fn(Update),
+) -> Result<(), String> {
+    let (_commands, mut inboxes) = DesktopCommands::split();
+    let startup = StartupTimings {
+        thread_started: std::time::Instant::now(),
+        runtime_ready: Duration::ZERO,
+        core_ready: Duration::ZERO,
+    };
+    observe(app, directory, &mut inboxes, stop, &publish, startup).await
+}
+
 async fn observe(
     app: &ApplicationLifecycle,
     directory: &std::path::Path,

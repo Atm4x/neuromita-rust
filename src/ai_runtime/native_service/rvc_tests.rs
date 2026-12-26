@@ -208,6 +208,7 @@ async fn explicit_worker_stop_rejects_replaced_session_generation() {
                 backend: NativeBackend::Cpu,
             },
             family.clone(),
+            None,
             registry.claim(expected.clone()).unwrap(),
         ));
         let generation = session
@@ -337,6 +338,7 @@ async fn cancelled_update_waiting_for_inference_keeps_running_worker() {
             backend: NativeBackend::Cpu,
         },
         family.clone(),
+        None,
         claim,
     ));
     native
@@ -430,6 +432,11 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
     initial
         .native_workers
         .set("rvc-v2".into(), rvc.model_id.clone(), execution);
+    for family in ["silero-tts", "fish-speech-1.5", "f5-tts", "omnivoice"] {
+        initial
+            .native_workers
+            .set(family.into(), "fixture".into(), execution);
+    }
     let settings = SettingsLifecycle::prepare(SettingsConfig {
         source: SettingsSource::initial(initial),
         repository: Arc::new(MemorySettingsRepository::new()),
@@ -543,6 +550,7 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
                 backend: NativeBackend::Cpu,
             },
             family.into(),
+            execution.gpu,
             claim,
         );
         native
@@ -551,6 +559,21 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
             .await
             .indexed_speech
             .insert(NativeSpeechKind::Tts, Arc::new(session));
+        let set_backend = |backend| {
+            let revision = owner.worker_recipe_snapshot().unwrap().0;
+            owner
+                .commit_worker_installation(revision, |workers| {
+                    workers.set(
+                        family.into(),
+                        "fixture".into(),
+                        WorkerExecutionPreference { backend, gpu: None },
+                    );
+                })
+                .unwrap();
+        };
+        set_backend(NativeBackend::Cuda);
+        assert!(speak(CharacterId::Crazy).await.is_err());
+        set_backend(execution.backend);
         let converted = speak(CharacterId::Crazy).await.unwrap();
         assert_eq!(
             u32::from_le_bytes(converted.bytes[24..28].try_into().unwrap()),
@@ -743,6 +766,7 @@ async fn manually_initialized_tts_is_retired_when_voice_is_disabled() {
             backend: NativeBackend::Cpu,
         },
         "f5-tts".into(),
+        None,
         claim,
     );
     native

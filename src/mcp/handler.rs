@@ -19,6 +19,7 @@ pub(super) struct NeuroMita {
     pub(super) core_debug: bool,
     pub(super) allow_content: bool,
     pub(super) diagnostic_key: Option<Uuid>,
+    pub(super) install_journal: Option<super::installation_journal::Reader>,
     pub(super) timeout: Duration,
 }
 
@@ -47,7 +48,7 @@ impl ServerHandler for NeuroMita {
         });
         let local_artifacts =
             json!({"type":"object","maxProperties":128,"additionalProperties":local_artifact});
-        Ok(ListToolsResult::with_all_items(vec![
+        let mut tools = vec![
             inspection_tool(
                 "inspect_core",
                 "Read a sanitized Core snapshot.",
@@ -373,7 +374,7 @@ impl ServerHandler for NeuroMita {
                     "model_id":{"type":"string"},"local_artifacts":local_artifacts
                 })),
             admin_write_tool("presenter_worker_model_install",
-                "Start downloading or importing verified model weights. Local paths require content access. Observe native_download for progress.",
+                "Start downloading or importing verified model weights. Local paths require content access. Poll presenter_worker_install_status with the returned operation_id.",
                 &["package_id","archive_sha256","model_id"], json!({
                     "package_id":{"type":"string"},"archive_sha256":{"type":"string","minLength":64,"maxLength":64},
                     "model_id":{"type":"string"},"local_artifacts":local_artifacts
@@ -439,7 +440,7 @@ impl ServerHandler for NeuroMita {
                 "Start installing the exact CUDA runtime revision. Returns an operation ID for presenter_worker_install_status.",
                 &["revision"], json!({"revision":{"type":"string","minLength":64,"maxLength":64}})),
             inspection_tool("presenter_worker_install_status",
-                "Read current or recent native download progress and terminal outcome by operation ID.",
+                "Read current or recent native transfer progress and terminal outcome by operation_id in this process. For durable evidence across restarts use presenter_installation_journal when available.",
                 &["operation_id"], json!({"operation_id":{"type":"string","format":"uuid"}})),
             inspection_tool("presenter_worker_tensorrt_runtime",
                 "Read the pinned NVIDIA TensorRT-RTX plan and the license URL.",
@@ -628,7 +629,16 @@ impl ServerHandler for NeuroMita {
                     })),
                 ]),
             ).with_annotations(ToolAnnotations::new().read_only(false)),
-        ]))
+        ];
+        if self.install_journal.is_some() {
+            tools.push(inspection_tool(
+                "presenter_installation_journal",
+                "Read durable installation evidence by operation_id, including after restart. A recorded completion requires receipt verification. This never resumes work or confirms model readiness.",
+                &["operation_id"],
+                json!({"operation_id":{"type":"string","format":"uuid"}}),
+            ));
+        }
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
@@ -637,6 +647,17 @@ impl ServerHandler for NeuroMita {
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
+        if request.name == "presenter_installation_journal" {
+            let reader = self.install_journal.as_ref().ok_or_else(|| {
+                ErrorData::invalid_params("installation journal unavailable", None)
+            })?;
+            let mut args = args;
+            let id = installation_id(&mut args)?;
+            if !args.is_empty() {
+                return Err(ErrorData::invalid_params("unknown tool arguments", None));
+            }
+            return Ok(reader.read(id).await.into());
+        }
         if matches!(
             request.name.as_ref(),
             "presenter_legacy_models_plan" | "presenter_legacy_models_migrate"
@@ -2053,7 +2074,7 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
             json!({"command":"presenter_action","action":{"action":"native_cuda_runtime_install","revision":revision}})
         }
         "presenter_worker_install_status" => {
-            let operation_id = string(&mut args, "operation_id")?;
+            let operation_id = installation_id(&mut args)?;
             json!({"command":"presenter_admin_read","query":{"query":"native_download_operation","operation_id":operation_id}})
         }
         "presenter_worker_tensorrt_runtime" => json!({
@@ -2256,6 +2277,14 @@ fn uuid_field(args: &mut Map<String, Value>, key: &str) -> Result<Uuid, ErrorDat
         .map_err(|_| ErrorData::invalid_params(format!("invalid {key} UUID"), None))
 }
 
+fn installation_id(args: &mut Map<String, Value>) -> Result<Uuid, ErrorData> {
+    let id = uuid_field(args, "operation_id")?;
+    if id.is_nil() {
+        return Err(ErrorData::invalid_params("nil operation_id", None));
+    }
+    Ok(id)
+}
+
 fn admin_write_tool(
     name: &'static str,
     description: &'static str,
@@ -2330,6 +2359,7 @@ pub async fn run_stdio() -> Result<(), Box<dyn std::error::Error>> {
         core_debug,
         allow_content,
         diagnostic_key: None,
+        install_journal: None,
         timeout,
     }
     .serve(stdio())
@@ -2345,6 +2375,29 @@ mod tests {
 
     fn args(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn e1_install_status_accepts_only_an_exact_non_nil_uid() {
+        let tool = "presenter_worker_install_status";
+        let id = Uuid::new_v4();
+        for value in [id.to_string(), id.simple().to_string()] {
+            let command = command_for_tool(tool, args(json!({"operation_id":value}))).unwrap();
+            assert_eq!(
+                command,
+                json!({"command":"presenter_admin_read",
+                    "query":{"query":"native_download_operation","operation_id":id}})
+            );
+        }
+        for value in [
+            json!({}),
+            json!({"operation_id":null}),
+            json!({"operation_id":"bad"}),
+            json!({"operation_id":Uuid::nil()}),
+            json!({"operation_id":id,"path":"other-profile"}),
+        ] {
+            assert!(command_for_tool(tool, args(value)).is_err());
+        }
     }
 
     #[test]

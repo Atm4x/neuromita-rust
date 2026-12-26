@@ -579,21 +579,42 @@ impl RoutedSpeechTranscriber {
             worker: native.map(|owner| Arc::new(RustAsrWorker(owner)) as Arc<dyn AsrWorker>),
         }
     }
+
+    fn active_settings(&self) -> Result<Arc<crate::settings::SettingsSnapshot>, SpeechSessionError> {
+        let snapshot = self
+            .settings
+            .snapshot_all()
+            .map_err(|error| SpeechSessionError::Asr(error.to_string()))?;
+        if snapshot.closed || !snapshot.values.speech.asr.enabled {
+            return Err(SpeechSessionError::Asr("ASR is disabled or closed".into()));
+        }
+        Ok(snapshot)
+    }
+
+    fn ensure_current(
+        &self,
+        saved: &crate::settings::AppSettings,
+        model: &SpeechModelReference,
+    ) -> Result<(), SpeechSessionError> {
+        let current = self.active_settings()?;
+        let speech = &current.values.speech;
+        if speech.asr_model.as_ref() != Some(model)
+            || !saved.speech.asr.same_capture_input(speech)
+            || !same_execution(saved, &current.values, model)
+        {
+            return Err(SpeechSessionError::Asr("ASR capture profile changed".into()));
+        }
+        Ok(())
+    }
 }
 
 impl SpeechTranscriber for RoutedSpeechTranscriber {
     fn recover_stream(&self) -> SpeechFuture<'_, ()> {
         Box::pin(async move {
             let mut updates = self.settings.subscribe();
-            let saved = self
-                .settings
-                .snapshot_all()
-                .map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            let saved = self.active_settings()?;
             let speech = &saved.values.speech;
-            if saved.closed
-                || !speech.asr.enabled
-                || speech.asr.recognition_mode != crate::settings::AsrRecognitionMode::Streaming
-            {
+            if speech.asr.recognition_mode != crate::settings::AsrRecognitionMode::Streaming {
                 return Err(SpeechSessionError::Asr(
                     "ASR selection changed during recovery".into(),
                 ));
@@ -631,10 +652,7 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
         &self,
     ) -> SpeechFuture<'_, Option<super::speech::AsrStreamingCapability>> {
         Box::pin(async move {
-            let saved = self
-                .settings
-                .snapshot_all()
-                .map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            let saved = self.active_settings()?;
             if saved.values.speech.asr.recognition_mode
                 == crate::settings::AsrRecognitionMode::Batch
             {
@@ -663,10 +681,12 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
                 .begin()
                 .await
                 .map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            self.ensure_current(&saved.values, &model)?;
             let caps = call
                 .dispatch(call.backend().capabilities(&model))
                 .await
                 .map_err(|e| SpeechSessionError::Asr(e.to_string()))??;
+            self.ensure_current(&saved.values, &model)?;
             caps.streaming.map(Some).ok_or_else(|| {
                 SpeechSessionError::Asr(
                     "Selected ASR model does not advertise streaming; choose batch recognition"
@@ -683,10 +703,7 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
         stop: &'a tokio_util::sync::CancellationToken,
     ) -> SpeechFuture<'a, Transcript> {
         Box::pin(async move {
-            let saved = self
-                .settings
-                .snapshot_all()
-                .map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            let saved = self.active_settings()?;
             let speech = &saved.values.speech;
             if speech.asr.recognition_mode != crate::settings::AsrRecognitionMode::Streaming
                 || stop.is_cancelled()
@@ -716,6 +733,7 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
                 .begin()
                 .await
                 .map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            self.ensure_current(&saved.values, &model)?;
             let result = call
                 .dispatch(
                     call.backend()
@@ -723,30 +741,18 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
                 )
                 .await
                 .map_err(|e| SpeechSessionError::Asr(e.to_string()))??;
-            let current = self
-                .settings
-                .snapshot_all()
-                .map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
-            if current.values.speech.asr_model.as_ref() != Some(&model)
-                || !same_execution(&saved.values, &current.values, &model)
-                || current.closed
-                || !speech.asr.same_capture_input(&current.values.speech)
-            {
-                return Err(SpeechSessionError::Asr(
-                    "ASR selection changed during streaming".into(),
-                ));
-            }
+            self.ensure_current(&saved.values, &model)?;
             Ok(result)
         })
     }
 
     fn transcribe<'a>(&'a self, wav: &'a [u8]) -> SpeechFuture<'a, Transcript> {
         Box::pin(async move {
-            let saved = self
-                .settings
-                .snapshot_all()
-                .map_err(|error| SpeechSessionError::Asr(error.to_string()))?;
+            let saved = self.active_settings()?;
             let speech = &saved.values.speech;
+            if speech.asr.recognition_mode != crate::settings::AsrRecognitionMode::Batch {
+                return Err(SpeechSessionError::Asr("Batch ASR is not selected".into()));
+            }
             let selected = speech
                 .model_for(super::AiService::Asr)
                 .ok_or_else(|| SpeechSessionError::Asr("no ASR model selected".into()))?;
@@ -772,6 +778,7 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
                 .begin()
                 .await
                 .map_err(|error| SpeechSessionError::Asr(error.to_string()))?;
+            self.ensure_current(&saved.values, &selected)?;
             let transcript = call
                 .dispatch(
                     call.backend()
@@ -779,20 +786,7 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
                 )
                 .await
                 .map_err(|error| SpeechSessionError::Asr(error.to_string()))??;
-            let current = self
-                .settings
-                .snapshot_all()
-                .map_err(|error| SpeechSessionError::Asr(error.to_string()))?;
-            if current.values.speech.model_for(super::AiService::Asr)
-                != speech.model_for(super::AiService::Asr)
-                || !same_execution(&saved.values, &current.values, &selected)
-                || current.closed
-                || !speech.asr.same_capture_input(&current.values.speech)
-            {
-                return Err(SpeechSessionError::Asr(
-                    "ASR model selection changed during inference".into(),
-                ));
-            }
+            self.ensure_current(&saved.values, &selected)?;
             Ok(transcript)
         })
     }
@@ -809,6 +803,60 @@ mod routing_tests {
         },
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn speech_profile_asr_rechecks_input_after_waiting_for_worker() {
+        struct UnexpectedAsr;
+        impl AsrWorker for UnexpectedAsr {
+            fn transcribe<'a>(
+                &'a self,
+                _: &'a SpeechModelReference,
+                _: &'a SpeechSettings,
+                _: &'a ServiceInferencePermit<'_>,
+                _: &'a [u8],
+            ) -> SpeechFuture<'a, Transcript> {
+                panic!("stale or disabled capture reached batch inference")
+            }
+        }
+
+        let mut settings = AppSettings::initial_profile();
+        let model = SpeechModelReference::rust("whisper_large_v3", "whisper");
+        settings.speech.asr.enabled = true;
+        settings
+            .speech
+            .select_model(AiService::Asr, Some(model.clone()))
+            .unwrap();
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(settings),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let registry = ServiceWorkerRegistry::new();
+        let _claim = registry
+            .claim(ServiceModel {
+                service: AiService::Asr,
+                model,
+            })
+            .unwrap();
+        let mut routed = RoutedSpeechTranscriber::new(owner.clone(), None, registry.clone());
+        routed.worker = Some(Arc::new(UnexpectedAsr));
+        let transition = registry.transition_gate(AiService::Asr).await;
+        let mut queued = routed.transcribe(&[]);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(queued.as_mut().poll(&mut cx).is_pending());
+        owner
+            .edit::<SpeechSettings>(|s| s.asr.device_id = "another microphone".into())
+            .unwrap();
+        drop(transition);
+        assert!(queued.await.is_err());
+        owner
+            .edit::<SpeechSettings>(|s| s.asr.enabled = false)
+            .unwrap();
+        assert!(routed.streaming_capability().await.is_err());
+        assert!(routed.transcribe(&[]).await.is_err());
+    }
 
     #[tokio::test]
     async fn pending_asr_recovery_ignores_other_workers_and_stops_on_model_switch() {
@@ -927,6 +975,128 @@ mod routing_tests {
                     bytes: Arc::from(&b"fixture"[..]),
                 })
             })
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_profile_routes_ru_en_f5_ru_to_exact_worker_and_actor() {
+        use crate::{
+            identity::CharacterId::Kind,
+            settings::{InferenceParameter, SileroVoice, WorkerInferenceEdit},
+        };
+        struct InspectTts;
+        impl TtsWorker for InspectTts {
+            fn synthesize<'a>(
+                &'a self,
+                model: &'a SpeechModelReference,
+                speech: &'a SpeechSettings,
+                inference: Option<&'a TtsInference>,
+                _: &'a ServiceInferencePermit<'_>,
+                _: Arc<str>,
+                options: VoiceOptions,
+            ) -> VoiceFuture<'a> {
+                assert_eq!(options.character, Some(Kind));
+                assert_eq!(speech.tts_model.as_ref(), Some(model));
+                let expected = match (model.worker_id(), model.model_id.as_str()) {
+                    (Some("silero-tts"), "v5_ru") => TtsInference::Silero(SileroVoice {
+                        speaker: "aidar".into(),
+                        pitch: -6,
+                    }),
+                    (Some("silero-tts"), "v3_en") => TtsInference::Silero(SileroVoice {
+                        speaker: "en_33".into(),
+                        pitch: 0,
+                    }),
+                    (Some("f5-tts"), "f5_tts_ru") => TtsInference::Diffusion {
+                        steps: 24,
+                        seed: 81,
+                    },
+                    _ => panic!("unexpected worker"),
+                };
+                assert_eq!(inference, Some(&expected));
+                Box::pin(async {
+                    Ok(AudioArtifact {
+                        format: AudioFormat::Wave,
+                        bytes: Arc::from(&b"fixture"[..]),
+                    })
+                })
+            }
+        }
+
+        let mut saved = AppSettings::initial_profile();
+        saved.speech.tts.enabled = true;
+        saved.speech.tts.backend = TtsBackend::Local;
+        let ru = SpeechModelReference::rust("v5_ru", "silero-tts");
+        let en = SpeechModelReference::rust("v3_en", "silero-tts");
+        let f5 = SpeechModelReference::rust("f5_tts_ru", "f5-tts");
+        for (model, speaker, pitch) in [(&ru, "aidar", -6), (&en, "en_33", 7)] {
+            saved
+                .worker_inference
+                .edit(
+                    "silero-tts",
+                    &model.model_id,
+                    WorkerInferenceEdit::SileroVoice(
+                        Kind,
+                        SileroVoice {
+                            speaker: speaker.into(),
+                            pitch,
+                        },
+                    ),
+                )
+                .unwrap();
+        }
+        saved.speech.set_rvc_enabled(&ru, true).unwrap();
+        saved.speech.set_rvc_enabled(&en, false).unwrap();
+        for (field, value) in [
+            (InferenceParameter::Steps, 24),
+            (InferenceParameter::Seed, 81),
+        ] {
+            saved
+                .worker_inference
+                .edit(
+                    "f5-tts",
+                    &f5.model_id,
+                    WorkerInferenceEdit::Parameter(field, value),
+                )
+                .unwrap();
+        }
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(saved),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let registry = ServiceWorkerRegistry::new();
+        let mut routed = RoutedSpeechVoice::new(
+            owner.clone(),
+            Arc::new(crate::voice::UnavailableVoiceProvider),
+            None,
+            registry.clone(),
+        );
+        routed.worker = Some(Arc::new(InspectTts));
+        for model in [ru.clone(), en, f5, ru] {
+            owner
+                .edit_checked::<SpeechSettings>(|s| {
+                    s.select_model(AiService::Tts, Some(model.clone()))
+                })
+                .unwrap();
+            let _claim = registry
+                .claim(ServiceModel {
+                    service: AiService::Tts,
+                    model,
+                })
+                .unwrap();
+            routed
+                .synthesize(
+                    Arc::from("fixture"),
+                    VoiceOptions {
+                        voice: "fixture".into(),
+                        character: Some(Kind),
+                        volume: crate::settings::Volume::new(50).unwrap(),
+                    },
+                )
+                .await
+                .unwrap();
         }
     }
 

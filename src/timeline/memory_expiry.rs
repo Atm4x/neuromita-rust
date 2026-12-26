@@ -5,8 +5,9 @@ use std::{
 
 use super::{
     ContextAnchor, SessionTimeline,
-    character_projection::extend_memories,
+    character_projection::{character_memories_at, extend_memories},
     domain::{ActorKey, EventKind, TimelineError, TimelineFact},
+    maintenance::{MaintenanceTargets, PrivateProjections},
     prefix::CommittedPrefix,
     selection::TimelineTurn,
 };
@@ -49,6 +50,7 @@ pub(super) struct MemoryProjection {
     prefix: Option<CommittedPrefix>,
     private_owner: Option<ActorKey>,
     books: BTreeMap<CharacterId, CharacterMemories>,
+    private: PrivateProjections<CharacterMemories>,
     #[cfg(test)]
     pub(super) replayed: usize,
 }
@@ -121,6 +123,10 @@ impl MemoryProjection {
         }
         let selected = timeline.selection();
         timeline.assert_selection(selected)?;
+        let targets = timeline.maintenance_targets()?;
+        if matches!(targets, MaintenanceTargets::Paused) {
+            return Ok(0);
+        }
         let at = timeline.anchor();
         self.update(timeline, at)?;
 
@@ -130,10 +136,33 @@ impl MemoryProjection {
         let mut total = 0;
         for character in CharacterId::ALL {
             if let Some(book) = self.books.get(&character) {
-                let count = timeline.commit_expirations(selected, head, character, now, book)?;
+                let count = timeline.commit_expirations(
+                    selected,
+                    head,
+                    character,
+                    now,
+                    book.resolve_expirations(now),
+                )?;
                 head += count as u64;
                 total += count;
             }
+        }
+        let private = self.private.refresh(timeline, &targets, |owner, facts| {
+            character_memories_at(facts, owner.template())
+        })?;
+        for (actor, book) in private {
+            let changes = book.resolve_expirations(now);
+            if changes.is_empty() {
+                continue;
+            }
+            let mut journal = actor.open(timeline)?.ok_or(TimelineError::Conflict)?;
+            total += journal.commit_expirations(
+                selected,
+                actor.private_head,
+                actor.owner.template(),
+                now,
+                changes,
+            )?;
         }
         Ok(total)
     }

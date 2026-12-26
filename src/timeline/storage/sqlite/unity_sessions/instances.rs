@@ -187,8 +187,18 @@ pub(super) fn primary_event(draft: &EventDraft, template: CharacterId) -> bool {
         EventKind::GameStarted
         | EventKind::GameAction
         | EventKind::GameEnded
-        | EventKind::GameStateCaptured
-        | EventKind::ReminderScheduled
+        | EventKind::GameStateCaptured => {
+            draft.actor.as_deref() == Some(template.as_str())
+                && draft.observers.len() == 1
+                && draft.observers.contains(&template)
+        }
+        _ => journal_event(draft, template, false),
+    }
+}
+
+fn journal_event(draft: &EventDraft, template: CharacterId, reset: bool) -> bool {
+    match draft.kind {
+        EventKind::ReminderScheduled
         | EventKind::ReminderUpdated
         | EventKind::ReminderDeleted
         | EventKind::ReminderFired
@@ -200,7 +210,7 @@ pub(super) fn primary_event(draft: &EventDraft, template: CharacterId) -> bool {
                 && draft.observers.len() == 1
                 && draft.observers.contains(&template)
         }
-        _ => allowed(draft, template, false),
+        _ => allowed(draft, template, reset),
     }
 }
 
@@ -335,7 +345,7 @@ fn load_for_append(
             || !r
                 .drafts
                 .iter()
-                .all(|d| allowed(d, b.owner.template(), true))
+                .all(|d| journal_event(d, b.owner.template(), true))
         {
             return Err(bad());
         }
