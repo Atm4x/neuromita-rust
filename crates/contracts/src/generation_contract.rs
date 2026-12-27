@@ -1,6 +1,5 @@
 //! Provider-boundary observation contract. Independent of generation, request and persistence owners.
 
-use reqwest::Url;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::net::IpAddr;
@@ -9,6 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use thiserror::Error;
+use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderKind {
@@ -165,7 +165,7 @@ pub enum ModelMemoryAddPolicy {
 }
 
 impl ModelMemoryAddPolicy {
-    pub(crate) fn validate(self) -> Result<(), GenerationError> {
+    pub fn validate(self) -> Result<(), GenerationError> {
         if let Self::Lexical {
             threshold_per_mille,
         } = self
@@ -304,7 +304,7 @@ impl WebToolSettings {
     }
 }
 
-pub(crate) fn invalid_web_tool(message: &str) -> GenerationError {
+pub fn invalid_web_tool(message: &str) -> GenerationError {
     GenerationError::Response(format!("web tool: {message}"))
 }
 
@@ -340,7 +340,7 @@ fn validate_host(host: &str) -> Result<(), GenerationError> {
     Ok(())
 }
 
-pub(crate) fn validate_web_url(input: &str) -> Result<Url, GenerationError> {
+pub fn validate_web_url(input: &str) -> Result<Url, GenerationError> {
     if input.len() > MAX_URL || input.chars().any(char::is_control) {
         return Err(invalid_web_tool("URL exceeds limits"));
     }
@@ -434,7 +434,7 @@ fn shorthand_payload(kind: &str, payload: Value) -> Map<String, Value> {
     }
 }
 
-pub(crate) fn object_or_json_string<'de, D>(deserializer: D) -> Result<Map<String, Value>, D::Error>
+pub fn object_or_json_string<'de, D>(deserializer: D) -> Result<Map<String, Value>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -496,7 +496,7 @@ impl ResponseSegment {
         }
     }
 
-    pub(crate) fn has_unsupported_non_game_content(&self) -> bool {
+    pub fn has_unsupported_non_game_content(&self) -> bool {
         !self.animations.is_empty()
             || !self.idle_animations.is_empty()
             || !self.movement_modes.is_empty()
@@ -512,7 +512,7 @@ impl ResponseSegment {
     /// Remove executable game fields before the segment is persisted as a
     /// dialogue message. Placement commands would otherwise disclose a fleet
     /// to anyone who can read the accepted message.
-    pub(crate) fn sanitized_for_persistence(&self) -> Self {
+    pub fn sanitized_for_persistence(&self) -> Self {
         let mut segment = self.clone();
         segment.commands.clear();
         segment.start_game = None;

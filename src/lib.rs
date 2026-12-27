@@ -15,7 +15,7 @@ pub mod game_context;
 pub mod game_link;
 pub mod games;
 pub mod generation;
-pub mod generation_contract;
+pub use neuromita_contracts::generation_contract;
 mod identity;
 mod import_json;
 mod interaction;
@@ -27,11 +27,11 @@ pub mod localization;
 pub mod mcp;
 pub mod music;
 pub mod preset_transfer;
-pub mod prompt_contract;
+pub use neuromita_contracts::prompt_contract;
 pub mod prompts;
 pub mod relationships;
 pub mod reminder_contract;
-pub mod retrieval_contract;
+pub use neuromita_contracts::retrieval_contract;
 // Administrative workflows are contract-tested; an authenticated control route is not yet wired.
 #[cfg_attr(not(test), allow(dead_code))]
 mod maintenance;
@@ -39,7 +39,7 @@ pub mod migration;
 pub mod onboarding;
 pub mod portable;
 pub mod presentation;
-pub mod radix_index;
+pub use neuromita_radix::radix_index;
 #[cfg(feature = "sqlite-system")]
 pub mod recovery_inventory;
 #[cfg(feature = "sqlite-system")]
@@ -56,8 +56,8 @@ pub mod telegram_voice;
 pub mod timeline;
 pub mod voice;
 
-pub mod memory;
 pub use interaction::UserInput;
+pub use neuromita_memory::memory;
 pub mod turn;
 pub mod updater;
 

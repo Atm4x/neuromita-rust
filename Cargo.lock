@@ -1200,7 +1200,11 @@ dependencies = [
  "iana-time-zone",
  "image",
  "libc",
+ "neuromita-contracts",
  "neuromita-game-rules",
+ "neuromita-memory",
+ "neuromita-radix",
+ "neuromita-time",
  "regex",
  "reqwest",
  "ring",
@@ -1226,6 +1230,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "neuromita-contracts"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "neuromita-game-rules"
 version = "1.0.0"
 dependencies = [
@@ -1233,6 +1247,32 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "neuromita-memory"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "neuromita-radix"
+version = "1.0.0"
+
+[[package]]
+name = "neuromita-time"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "iana-time-zone",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

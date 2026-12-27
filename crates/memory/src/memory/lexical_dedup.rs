@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn python_reference_golden_fixtures_for_stemming_and_tokenization() {
         let fixtures: Vec<(String, Vec<String>)> = serde_json::from_str(include_str!(
-            "../../tests/fixtures/memory_lexical_python_20261022.json"
+            "../../../../tests/fixtures/memory_lexical_python_20261022.json"
         ))
         .unwrap();
         assert!(fixtures.len() >= 50);

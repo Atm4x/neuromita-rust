@@ -15,3 +15,8 @@ directory = "vendor-rune"
 [alias]
 test-rules = ["test", "--locked", "--offline", "-p", "neuromita-game-rules", "--lib"]
 test-sections = ["test", "--locked", "--offline", "-p", "neuromita", "--test", "timeline_storage", "--test", "preset_import", "--test", "retrieval", "--test", "maintenance_cli"]
+test-memory = ["test", "--locked", "--offline", "-p", "neuromita-memory", "--lib"]
+test-radix = ["test", "--locked", "--offline", "-p", "neuromita-radix", "--lib"]
+test-contracts = ["test", "--locked", "--offline", "-p", "neuromita-contracts", "--lib"]
+test-time = ["test", "--locked", "--offline", "-p", "neuromita-time", "--lib"]
+test-domain = ["test", "--locked", "--offline", "-p", "neuromita-*", "--lib"]

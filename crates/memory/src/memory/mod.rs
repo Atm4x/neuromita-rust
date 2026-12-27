@@ -353,7 +353,7 @@ pub struct MemoryRelation {
 }
 
 impl MemoryRelation {
-    pub(crate) fn parse_triple(text: &str) -> Option<Self> {
+    pub fn parse_triple(text: &str) -> Option<Self> {
         let mut fields = text.split('|').map(str::trim);
         let relation = Self {
             subject: fields.next()?.to_owned(),
@@ -408,7 +408,7 @@ pub enum MemoryChange {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct EvictionPolicy {
+pub struct EvictionPolicy {
     pub limit: u16,
     pub use_retrieval: bool,
 }
@@ -425,14 +425,14 @@ pub struct CharacterMemories {
 }
 
 impl CharacterMemories {
-    pub(crate) fn mark_retrieved(&mut self, id: MemoryId) -> bool {
+    pub fn mark_retrieved(&mut self, id: MemoryId) -> bool {
         self.records
             .get(&id)
             .is_some_and(|r| r.kind == MemoryKind::Fact && r.state == MemoryState::Active)
             && self.retrieved.insert(id)
     }
 
-    pub(crate) fn ensure_unique(&self) -> Result<(), &'static str> {
+    pub fn ensure_unique(&self) -> Result<(), &'static str> {
         let mut facts = BTreeSet::new();
         let mut rag_only = BTreeSet::new();
         let mut islands = BTreeSet::new();
@@ -493,7 +493,7 @@ impl CharacterMemories {
             .collect()
     }
 
-    pub(crate) fn explicit_relations(&self) -> impl Iterator<Item = &MemoryRelation> {
+    pub fn explicit_relations(&self) -> impl Iterator<Item = &MemoryRelation> {
         self.relations.iter()
     }
 
@@ -533,7 +533,7 @@ impl CharacterMemories {
     }
 
     /// Order equal-priority facts by their last committed change on this branch.
-    pub(crate) fn generation_at(&self, as_of_unix_ms: u64) -> Vec<MemoryRecord> {
+    pub fn generation_at(&self, as_of_unix_ms: u64) -> Vec<MemoryRecord> {
         let mut records = self.searchable_at(as_of_unix_ms);
         records.sort_by_cached_key(|record| std::cmp::Reverse(self.source_revision(record.id)));
         records
@@ -593,7 +593,7 @@ impl CharacterMemories {
         self.apply_committed_at(change, None)
     }
 
-    pub(crate) fn apply_committed_at(
+    pub fn apply_committed_at(
         &mut self,
         change: &MemoryChange,
         occurred_at: Option<u64>,
@@ -744,7 +744,7 @@ impl CharacterMemories {
         self.resolve_at_world_start(commands, None)
     }
 
-    pub(crate) fn resolve_at_world_start(
+    fn resolve_at_world_start(
         &self,
         commands: &[MemoryCommand],
         world_start: Option<u64>,
@@ -752,7 +752,7 @@ impl CharacterMemories {
         self.resolve_batch(commands, world_start, None)
     }
 
-    pub(crate) fn resolve_model(
+    pub fn resolve_model(
         &self,
         commands: &[MemoryCommand],
         capacity: Option<EvictionPolicy>,
@@ -862,7 +862,7 @@ impl CharacterMemories {
         Ok(id)
     }
 
-    pub(crate) fn resolve_batch(
+    pub fn resolve_batch(
         &self,
         commands: &[MemoryCommand],
         world_start: Option<u64>,

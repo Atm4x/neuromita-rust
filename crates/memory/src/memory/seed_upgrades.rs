@@ -64,7 +64,7 @@ fn catalogs() -> [(bool, &'static [Entry]); 6] {
 }
 
 impl CharacterMemories {
-    pub(crate) fn resolve_prompt(
+    pub fn resolve_prompt(
         &self,
         commands: &[MemoryCommand],
         start: Option<u64>,
@@ -193,25 +193,26 @@ mod tests {
             record.entities = row.entities.clone();
             book.apply_committed(&MemoryChange::Upsert(record)).unwrap();
         }
-        let commands = include_str!("../../Prompts/Common/InitialMemories/rooms_knowledge.script")
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("//"))
-            .map(|line| {
-                let (content, entities) = line
-                    .strip_prefix("SEED_RAG_MEMORY Normal | ")
-                    .unwrap()
-                    .split_once(" ENTITIES ")
-                    .unwrap();
-                MemoryCommand::SeedFromPrompt {
-                    priority: MemoryPriority::Normal,
-                    content: content.into(),
-                    rag_only: true,
-                    entities: entities.split(',').map(|e| e.trim().to_owned()).collect(),
-                    days_before_start: None,
-                }
-            })
-            .collect();
+        let commands =
+            include_str!("../../../../Prompts/Common/InitialMemories/rooms_knowledge.script")
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with("//"))
+                .map(|line| {
+                    let (content, entities) = line
+                        .strip_prefix("SEED_RAG_MEMORY Normal | ")
+                        .unwrap()
+                        .split_once(" ENTITIES ")
+                        .unwrap();
+                    MemoryCommand::SeedFromPrompt {
+                        priority: MemoryPriority::Normal,
+                        content: content.into(),
+                        rag_only: true,
+                        entities: entities.split(',').map(|e| e.trim().to_owned()).collect(),
+                        days_before_start: None,
+                    }
+                })
+                .collect();
         (book, commands)
     }
 

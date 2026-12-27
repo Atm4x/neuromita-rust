@@ -365,7 +365,7 @@ impl<K: RadixKey, V, M: Measure<V>> MeasuredRadixIndex<K, V, M> {
     pub fn changed(&self, other: &Self, equal: impl Fn(&V, &V) -> bool, mut emit: impl FnMut(K)) {
         difference(self.0.as_ref(), other.0.as_ref(), &equal, &mut emit)
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn count_replaced_nodes(&self, other: &Self) -> usize {
         fn count<K: RadixKey, V, M: Measure<V>>(a: &Link<K, V, M>, b: &Link<K, V, M>) -> usize {
             if Arc::ptr_eq(a, b) {
