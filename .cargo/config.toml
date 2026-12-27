@@ -11,3 +11,7 @@ replace-with = "vendored-rune"
 
 [source.vendored-rune]
 directory = "vendor-rune"
+
+[alias]
+test-rules = ["test", "--locked", "--offline", "-p", "neuromita-game-rules", "--lib"]
+test-sections = ["test", "--locked", "--offline", "-p", "neuromita", "--test", "timeline_storage", "--test", "preset_import", "--test", "retrieval", "--test", "maintenance_cli"]

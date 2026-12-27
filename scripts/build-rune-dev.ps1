@@ -26,7 +26,7 @@ try {
     if ($Linker -eq 'lld') { $flags += '-C', 'linker=rust-lld' }
 
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    & cargo +1.100.0 rustc --locked --offline -j 1 --bin neuromita --timings -- @flags
+    & cargo +1.100.0 rustc --locked --offline -p neuromita -j 1 --bin neuromita --timings -- @flags
     if ($LASTEXITCODE -ne 0) { throw "Cargo failed with exit code $LASTEXITCODE" }
     $timer.Stop()
     $bytes = 0

@@ -12,6 +12,12 @@
 
 Актуальные детали: [контракты](future/minimal-contracts.md), [чеклист](future/implementation-checklist.md), [HANDOFF](HANDOFF.md). Исторический первый срез описан [отдельно](future/first-slice.md).
 
+## Быстрая проверка изменений
+
+Из корня проекта запустите `cargo test-rules` для правил шахмат и морского боя или `cargo test-sections` для четырёх групп интеграционных тестов. Обе команды работают офлайн с зафиксированными зависимостями. Обычный `cargo test --locked --offline` включает оба пакета workspace.
+
+[Команды для отдельных тестов, замеры и ограничения](docs/build-speed.md)
+
 ## Offline-сборка и передача веб-агенту
 
 Выполнять из каталога проекта, чтобы Cargo прочитал .cargo/config.toml:
