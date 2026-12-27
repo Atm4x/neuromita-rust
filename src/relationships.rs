@@ -13,7 +13,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
 pub(crate) const PAIR_GAMES: &[&str] = &["cards", "hammer", "tv.fight", "tv.pinguin"];
@@ -434,7 +434,7 @@ impl SocialInput {
                         None => p.epoch.is_none() && p.character != owner,
                     }
             })
-            && self.ask.as_deref().is_none_or(|k| player_action(k))
+            && self.ask.as_deref().is_none_or(player_action)
             && self.mood.as_deref().is_none_or(|m| {
                 matches!(
                     m,
@@ -774,7 +774,14 @@ pub(crate) fn project(
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(transparent)]
 pub struct PlayerAccess {
+    data: Arc<PlayerAccessData>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename = "PlayerAccess")]
+struct PlayerAccessData {
     version: u8,
     session: Uuid,
     branch: Uuid,
@@ -806,7 +813,8 @@ struct PeerAccess {
 
 impl PlayerAccess {
     pub(crate) fn matches_life(&self, stamp: &Value) -> bool {
-        self.hardcore_actor_memory
+        self.data
+            .hardcore_actor_memory
             .as_ref()
             .map_or_else(|| stamp.is_null(), |scope| json!(scope) == *stamp)
     }
@@ -833,7 +841,7 @@ impl PlayerAccess {
         } else {
             (projection.effective(), BTreeMap::new())
         };
-        Self {
+        let data = PlayerAccessData {
             version: 1,
             session: turn.owner.session.0,
             branch: turn.selection.branch_id.0,
@@ -856,6 +864,9 @@ impl PlayerAccess {
                     invite_game: p.invite_game.filter(|id| id != "none"),
                 })
                 .collect(),
+        };
+        Self {
+            data: Arc::new(data),
         }
     }
 }
