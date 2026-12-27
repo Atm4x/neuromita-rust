@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 #[path = "instances.rs"]
 mod instances;
+#[path = "../support/player_gift.rs"]
+mod player_gift;
 #[path = "sandbox_observations.rs"]
 mod sandbox_observations;
 pub(super) use instances::death_while_pending;
@@ -245,6 +247,23 @@ async fn fail_generation(game: &mut Game, request: &Value) -> (Uuid, Uuid) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_reaction_without_a_gift_token_does_not_grant_manual_retry() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let mut task = player_gift::offer(&uid(), json!({}));
+    task["data"] = json!({
+        "reason_type":"PlayerItemOffer", "reason_content":"An offer without a decision token.",
+        "observer_character_id":"Kind", "react_level":"Answer"
+    });
+    let (session, failed) = fail_generation(&mut game, &task).await;
+    let link = game.app.game_link().unwrap();
+    assert!(link.observe_unity_retry().borrow().is_none());
+    assert!(link.retry_unity_reply(session, failed).is_err());
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sandbox_retry_recovers_undelivered_gift_after_server_restart() {
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();
@@ -276,6 +295,8 @@ async fn sandbox_retry_recovers_undelivered_gift_after_server_restart() {
     game.send(request.clone()).await;
     let reply = receive_unity(&mut game.read, "task_update", false).await;
     assert_eq!(reply["status"], "SUCCESS", "{reply}");
+    assert_eq!(reply["body"]["type"], "react");
+    assert_eq!(reply["body"]["data"]["event_type"], "react");
     assert_ne!(reply["uid"], json!(failed));
     assert_eq!(reply["uid"], json!(attempt));
     assert_eq!(reply["body"]["data"]["req_id"], request["req_id"]);
@@ -288,12 +309,13 @@ async fn sandbox_retry_recovers_undelivered_gift_after_server_restart() {
 
 async fn retry_gift(game: &mut Game) -> (Value, Uuid, Uuid, LlmCall) {
     let token = uid();
-    let request = json!({
-        "action":"create_task","req_id":uid(),"type":"answer",
-        "character":"Kind","sender":"Player","participants":["Kind"],
-        "data":{"message":"Would you like this?", "player_gift_offer_id":token},"context":{}
-    });
+    let request = player_gift::offer(&token, json!({}));
+    let mut speech = request.clone();
+    speech["type"] = json!("answer");
+    speech["data"]["message"] = json!("Would you like this?");
+    game.blocked(speech).await;
     let (session, failed) = fail_generation(game, &request).await;
+    let at = game.app.at();
     let attempt = game
         .app
         .game_link()
@@ -301,11 +323,20 @@ async fn retry_gift(game: &mut Game) -> (Value, Uuid, Uuid, LlmCall) {
         .retry_unity_reply(session, failed)
         .unwrap();
     let pending = receive_unity(&mut game.read, "task_update", false).await;
+    assert_eq!(pending["status"], "PENDING", "{pending}");
+    assert_eq!(pending["body"]["type"], "react");
+    assert!(
+        pending["body"]["data"]
+            .get("unity_retry_message_id")
+            .is_none()
+    );
     assert_eq!(pending["uid"], json!(attempt));
     let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv())
         .await
         .unwrap()
         .unwrap();
+    player_gift::assert_reaction(&call.context, &request);
+    assert_eq!(game.app.at(), at, "retry must reuse the observed offer");
     (request, failed, attempt, call)
 }
 
@@ -1242,9 +1273,9 @@ async fn player_gift_retries_only_the_decision_and_keeps_the_next_turn_independe
     let actor = binding(&run, "kind-1");
     game.ok("hardcore_actor_bind", actor.clone()).await;
     let token = Uuid::new_v4().simple().to_string();
-    let mut frame = turn(&actor, 0);
-    frame["data"]["player_gift_offer_id"] = json!(token);
+    let frame = player_gift::offer(&token, turn(&actor, 0)["context"].take());
     let (id, first) = game.begin(&frame).await;
+    player_gift::assert_reaction(&first.context, &frame);
     let before = first.context.state.clone();
     let mut invalid = neuromita::generation::StructuredResponse::spoken("Already mine");
     invalid.segments[0].hint = Some("Gift received".into());
@@ -1254,6 +1285,7 @@ async fn player_gift_retries_only_the_decision_and_keeps_the_next_turn_independe
         .await
         .unwrap()
         .unwrap();
+    player_gift::assert_reaction(&retry.context, &frame);
     assert!(
         retry
             .context
@@ -1310,14 +1342,15 @@ async fn two_invalid_gift_decisions_fail_without_a_third_call_or_accepted_reply(
     let run = game.ironman().await;
     let actor = binding(&run, "kind-1");
     game.ok("hardcore_actor_bind", actor.clone()).await;
-    let mut frame = turn(&actor, 0);
-    frame["data"]["player_gift_offer_id"] = json!(Uuid::new_v4().simple().to_string());
+    let frame = player_gift::offer(&uid(), turn(&actor, 0)["context"].take());
     let (id, first) = game.begin(&frame).await;
+    player_gift::assert_reaction(&first.context, &frame);
     first.reply.send("Unconfirmed receipt".into()).unwrap();
     let retry = tokio::time::timeout(std::time::Duration::from_secs(8), game.calls.recv())
         .await
         .unwrap()
         .unwrap();
+    player_gift::assert_reaction(&retry.context, &frame);
     let mut stale = neuromita::generation::StructuredResponse::spoken("Wrong offer");
     stale.segments[0].intents.push(
         serde_json::from_value(json!({

@@ -193,7 +193,7 @@ impl Edit {
             | Self::TelegramAuto(_)
             | Self::TelegramService(_)
             | Self::TelegramWait(_)
-            | Self::TelegramInterval(_) => M::Tts(candidate.speech.tts),
+            | Self::TelegramInterval(_) => M::Tts(revision, candidate.speech.tts),
             Self::VoiceInChat(on) => M::VoiceInLauncher(*on),
             Self::VoiceInGame(on) => M::VoiceInGame(*on),
             Self::Volume(n) => M::Volume(*n),
@@ -212,7 +212,8 @@ impl Edit {
                     crate::desktop_common::contracts::SpeechSelector::VoiceSet(reference.clone()),
                 );
             }
-            Self::AsrEnabled(on) => M::AsrEnabled(*on),
+            Self::AsrEnabled(true) => M::EnableAsr(revision),
+            Self::AsrEnabled(false) => M::DisableAsr,
             Self::InputMode(_)
             | Self::RecognitionMode(_)
             | Self::ConfirmStreamedText(_)
@@ -222,8 +223,10 @@ impl Edit {
             | Self::PauseSpeaking(_)
             | Self::AsrDevice(..)
             | Self::AsrBackend(_)
-            | Self::AsrNumbers(_) => M::Asr(candidate.speech.asr, None),
-            Self::AsrLanguage(language) => M::Asr(candidate.speech.asr, Some(language.clone())),
+            | Self::AsrNumbers(_) => M::Asr(revision, candidate.speech.asr, None),
+            Self::AsrLanguage(language) => {
+                M::Asr(revision, candidate.speech.asr, Some(language.clone()))
+            }
         };
         Command::SettingsEdit(ticket, mutation)
     }
@@ -719,6 +722,10 @@ mod tests {
         assert!(edit.observed(&next));
         assert_eq!(next.speech.tts_model, initial.values.speech.tts_model);
         assert_eq!(next.voice, initial.values.voice);
+        assert!(matches!(
+            edit.command(next.clone(), 42, uuid::Uuid::new_v4()),
+            Command::SettingsEdit(_, SettingsMutation::Tts(42, _))
+        ));
         let mut ui = SettingsUi::default();
         let ticket = uuid::Uuid::new_v4();
         ui.begin(ticket);
@@ -785,5 +792,12 @@ mod tests {
     fn asr_cannot_be_enabled_without_a_selected_model() {
         let empty = AppSettings::initial_profile();
         assert!(Edit::AsrEnabled(true).candidate(&empty).is_err());
+        let initial = fixture();
+        let edit = Edit::AsrEnabled(true);
+        let candidate = edit.candidate(&initial.values).unwrap();
+        assert!(matches!(
+            edit.command(candidate, initial.revision, uuid::Uuid::new_v4()),
+            Command::SettingsEdit(_, SettingsMutation::EnableAsr(r)) if r == initial.revision
+        ));
     }
 }

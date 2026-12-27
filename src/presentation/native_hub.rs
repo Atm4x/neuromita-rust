@@ -410,6 +410,22 @@ impl NativeHubApi {
             .await
     }
 
+    pub(crate) async fn install_worker_package_receipt(
+        &self,
+        package_id: &str,
+        archive_sha256: &str,
+        backend: Option<NativeBackend>,
+    ) -> Result<crate::ai_runtime::native_service::NativeTransferReceipt, String> {
+        self.owner
+            .install_worker_package_receipt(
+                package_id,
+                archive_sha256,
+                backend,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+    }
+
     pub fn new(
         owner: std::sync::Arc<crate::ai_runtime::native_service::AiHubNativeService>,
     ) -> Self {

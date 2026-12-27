@@ -1,6 +1,64 @@
 use super::*;
 
 impl SettingsOwner {
+    pub(crate) fn commit_tts_preferences(
+        &self,
+        expected: Option<u64>,
+        mut value: TtsPreferences,
+    ) -> Result<(), SettingsError> {
+        let scope = RevisionScope::Runtime(RuntimeEdit::TtsPreferences);
+        self.try_change_owned(expected, scope, false, |values| {
+            let tts = &mut values.speech.tts;
+            value.default_voice_id = std::mem::take(&mut tts.default_voice_id);
+            value.character_voice_ids = std::mem::take(&mut tts.character_voice_ids);
+            *tts = value;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn enable_asr_at(&self, expected: u64) -> Result<(), SettingsError> {
+        let scope = RevisionScope::Runtime(RuntimeEdit::AsrPreferences);
+        self.try_change_owned(Some(expected), scope, false, |values| {
+            values.speech.asr.enabled = true;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn commit_asr_preferences(
+        &self,
+        expected: Option<u64>,
+        mut value: AsrPreferences,
+        language: Option<String>,
+        enabled: Option<bool>,
+    ) -> Result<(), SettingsError> {
+        if language
+            .as_ref()
+            .is_some_and(|language| language.len() > 32)
+        {
+            return Err(SettingsError::Validation(
+                "invalid ASR model language".into(),
+            ));
+        }
+        let scope = RevisionScope::Runtime(RuntimeEdit::AsrPreferences);
+        self.try_change_owned(expected, scope, false, |values| {
+            let settings = &mut values.speech;
+            value.enabled = enabled.unwrap_or(settings.asr.enabled);
+            value.model_languages = std::mem::take(&mut settings.asr.model_languages);
+            if let Some(language) = language
+                && let Some(model) = settings.model_ref(crate::ai_contract::AiService::Asr)
+            {
+                value
+                    .model_languages
+                    .insert(model.model_id.clone(), language);
+            }
+            settings.asr = value;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn commit_worker_configuration(
         &self,
         expected: u64,

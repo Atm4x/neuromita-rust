@@ -451,6 +451,7 @@ impl Hub {
                 // Startup recovery only knows the internal UUID. The verified
                 // resubmission supplies the original (possibly opaque) wire ID.
                 let mut frame = frame.clone();
+                frame["body"]["type"] = json!(route.kind);
                 let data = &mut frame["body"]["data"];
                 for field in ["req_id", "event_type", "unity_retry_message_id"] {
                     if let Some(value) = route.data.get(field) {
@@ -530,15 +531,19 @@ impl Hub {
         } else {
             None
         };
-        let durable = scope.is_none() && task.is_player_reply();
-        let job = match task.kind.as_str() {
-            "system_info_flush" | "game_master_observe" => {
+        let input = if scope.is_none() {
+            task.sandbox_input()?
+        } else {
+            None
+        };
+        let job = match (task.kind.as_str(), input) {
+            ("system_info_flush" | "game_master_observe", _) => {
                 service::prepare(api, session, access.turn, &task, &self.observation)?
             }
             _ if task.character == CharacterId::GameMaster => {
                 return Err("invalid service task identity".into());
             }
-            _ if durable => match recover_player_task(api, &task, wire, route)? {
+            (_, Some(intent)) => match recover_player_task(api, &task, wire, route, intent)? {
                 PlayerRecovery::Terminal(frame) => Job::Recovered(frame),
                 PlayerRecovery::Running(handle) => Job::Request(handle),
                 PlayerRecovery::Submit { input_exists } => Job::Request(task.submit(
@@ -554,7 +559,7 @@ impl Hub {
         if let Some(stats) = stats {
             route.data["character_stats"] = stats;
         }
-        Ok((Authority::Actor(access), job, durable))
+        Ok((Authority::Actor(access), job, input.is_some()))
     }
 
     fn publish_opener(
@@ -774,10 +779,11 @@ impl Hub {
         let entry = state.requests.get_mut(&id).expect("locked Unity entry");
         let retry = if generation_failed
             && !entry.revoked
-            && route.retry.is_some()
+            && let Some((_, command)) = &route.retry
             && let Authority::Actor(access) = &entry.access
             && let Ok(timeline) = api.timeline.lock()
-            && let Ok(at) = timeline.unity_retry_anchor(access.turn.character, RequestId(id))
+            && let Ok(at) =
+                timeline.unity_retry_anchor(access.turn.character, RequestId(id), command.intent())
         {
             Some(retry::Failure {
                 at,

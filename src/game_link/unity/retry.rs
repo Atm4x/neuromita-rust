@@ -215,8 +215,8 @@ impl Hub {
         let receipt = cartridge_runtime::Receipt::capture(&mut wire).ok()?;
         let mut task = Task::deserialize(&wire).ok()?;
         let id = task.req_id;
-        if task.kind != "answer"
-            || !task.is_player_reply()
+        let intent = task.sandbox_input().ok()??;
+        if !matches!(task.kind.as_str(), "answer" | "react")
             || task.exact_scope().ok()?.is_some()
             || task.character == CharacterId::GameMaster
             || task.character.runtime_profile().visual_novel
@@ -251,7 +251,7 @@ impl Hub {
                 .stored_unity_failure(id, access.turn, &fingerprint)
                 .ok()?;
             let at = timeline
-                .unity_retry_anchor(task.character, RequestId(id))
+                .unity_retry_anchor(task.character, RequestId(id), intent)
                 .ok()?;
             (frame, at)
         };
@@ -275,12 +275,24 @@ impl Hub {
         let completed = Instant::now().checked_sub(age)?;
         let context = task.game_context(None).ok()?;
         context.scene.as_ref()?;
-        let reply = ReplyRequest::new(task.character, EventId(id), RequestSource::Game(recipient))
-            .with_audience(task.response_audience(Some(&task.sender)))
-            .with_game_context(context);
+        let source = RequestSource::Game(recipient);
+        let audience = task.response_audience(Some(&task.sender));
+        let command = match intent {
+            TurnIntent::Reply(event) => SandboxRetry::Reply(
+                ReplyRequest::new(task.character, event, source)
+                    .with_audience(audience)
+                    .with_game_context(retry_context(context)),
+            ),
+            TurnIntent::React(_) => SandboxRetry::ItemOffer(task.reaction_request(
+                source,
+                audience,
+                retry_context(context),
+            )),
+            TurnIntent::Initiate => return None,
+        };
         let mut route = TaskRoute::new(&proof.req_id, task.character.as_str(), &task.kind);
         route.data = frame["body"]["data"].clone();
-        route.retry = Some((proof.origin, reply));
+        route.retry = Some((proof.origin, command));
         let uid = proof.failed;
         state.requests.insert(
             id,
@@ -426,7 +438,7 @@ impl Hub {
             .as_ref()
             .filter(|failure| failure.uid == failed)
             .ok_or("No failed generation for this turn")?;
-        let (_, reply) = failure
+        let (_, command) = failure
             .route
             .retry
             .as_ref()
@@ -453,7 +465,7 @@ impl Hub {
                 return Err("The conversation has advanced".into());
             }
             timeline
-                .begin_unity_retry(id, failed, attempt, access.turn, at)
+                .begin_unity_retry(id, failed, attempt, access.turn, at, command.intent())
                 .map_err(|e| e.to_string())?;
             TimelineFence {
                 at,
@@ -461,11 +473,17 @@ impl Hub {
             }
         };
         // The fence guards admission. This is a live turn and must still run prompt initialization.
-        let request = reply.clone().for_game_retry(session, fence);
-        let handle = match api
-            .chat
-            .unity_player_reply(request, None, RequestId(attempt))
-        {
+        let submitted = match command.clone() {
+            SandboxRetry::Reply(reply) => api.chat.unity_player_reply(
+                reply.for_game_retry(session, fence),
+                None,
+                RequestId(attempt),
+            ),
+            SandboxRetry::ItemOffer(offer) => api
+                .chat
+                .unity_item_offer(offer.for_game_retry(session, fence), RequestId(attempt)),
+        };
+        let handle = match submitted {
             Ok(handle) => handle,
             Err(error) => {
                 finish_player_task(&api.timeline, RequestId(id), &entry.latest)

@@ -153,7 +153,24 @@ impl JsonSettingsRepository {
         } else {
             SettingsTransfer::portable(stored)?
         };
-        atomic_write(destination, &transfer.encode()?)?;
+        let _lock = writer_lock(destination).map_err(storage_error)?;
+        match std::fs::symlink_metadata(destination) {
+            Ok(meta) => {
+                let bytes = transfer.encode()?;
+                if !meta.is_file()
+                    || meta.len() != bytes.len() as u64
+                    || std::fs::read(destination).map_err(storage_error)? != bytes
+                {
+                    return Err(SettingsError::Storage(
+                        "profile destination already exists with different content".into(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                transfer.save_profile_copy(destination)?;
+            }
+            Err(error) => return Err(storage_error(error)),
+        }
         Ok(transfer)
     }
 

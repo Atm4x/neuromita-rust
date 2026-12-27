@@ -136,6 +136,11 @@ pub struct ReactRequest {
     game_context: Option<Arc<GameRuntimeContext>>,
 }
 impl ReactRequest {
+    pub(crate) fn for_game_retry(mut self, session: uuid::Uuid, fence: TimelineFence) -> Self {
+        self.source = RequestSource::Game(session);
+        self.with_admission_fence(fence)
+    }
+
     pub(crate) fn with_admission_fence(mut self, fence: TimelineFence) -> Self {
         self.fence = Some(fence);
         self

@@ -36,7 +36,8 @@ impl VoiceDestination {
         now: &SettingsSnapshot,
     ) -> bool {
         self.enabled(now, actor)
-            && now.values.voice.voice == saved.values.voice.voice
+            && (now.values.voice.voice == saved.values.voice.voice
+                || !saved.values.speech.uses_voice_name(actor))
             && now.values.voice.volume == saved.values.voice.volume
             && (saved.revision == now.revision
                 || (saved
@@ -50,6 +51,50 @@ impl VoiceDestination {
                             actor,
                         ))))
     }
+}
+
+#[test]
+fn queued_audio_tracks_the_voice_name_only_when_it_is_used() {
+    use crate::settings::{AppSettings, PersistenceState, SpeechModelReference, TtsBackend};
+
+    let mut saved = SettingsSnapshot {
+        closed: false,
+        revision: 1,
+        values: AppSettings::initial_profile(),
+        persisted_revision: Some(1),
+        persistence: PersistenceState::Saved(1),
+    };
+    saved.values.voice.in_launcher = true;
+    saved.values.speech.tts.enabled = true;
+    let actor = CharacterId::Kind;
+    let route = VoiceDestination::Launcher;
+    let renamed = |saved: &SettingsSnapshot| {
+        let mut next = saved.clone();
+        next.revision += 1;
+        next.values.voice.voice = "another".into();
+        next
+    };
+    saved.values.speech.tts.backend = TtsBackend::Telegram;
+    assert!(!route.current(actor, &saved, &renamed(&saved)));
+    saved.values.speech.tts.backend = TtsBackend::Api;
+    assert!(route.current(actor, &saved, &renamed(&saved)));
+    saved.values.speech.tts.backend = TtsBackend::Local;
+    saved.values.speech.tts_model = Some(SpeechModelReference::rust("first", "a".repeat(64)));
+    assert!(!route.current(actor, &saved, &renamed(&saved)));
+    saved.values.speech.tts.default_voice_id = "bound".into();
+    assert!(route.current(actor, &saved, &renamed(&saved)));
+    let mut changed = renamed(&saved);
+    changed.values.speech.tts.default_voice_id = "replaced".into();
+    assert!(!route.current(actor, &saved, &changed));
+
+    saved.values.speech.tts_model = Some(SpeechModelReference::rust("v5_ru", "silero-tts"));
+    saved.values.speech.tts.default_voice_id.clear();
+    let mut next = renamed(&saved);
+    next.values.speech.tts.default_voice_id = "unused".into();
+    next.values.speech.tts.local_language = "en".into();
+    assert!(route.current(actor, &saved, &next));
+    next.values.voice.in_launcher = false;
+    assert!(!route.current(actor, &saved, &next));
 }
 
 #[test]

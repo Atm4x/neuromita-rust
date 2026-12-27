@@ -268,12 +268,12 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
                 })
                 .map_err(|e| e.to_string())?;
         }
-        Command::SaveTts(value) => api
+        Command::SaveTts(revision, value) => api
             .settings
             .tts
-            .save_preferences(value)
+            .save_preferences_at(revision, value)
             .map_err(|e| e.to_string())?,
-        Command::SaveAsr(value, language) => {
+        Command::SaveAsr(revision, value, language) => {
             #[cfg(not(feature = "rune-ui"))]
             let value = {
                 let current = api.settings.asr.preferences.get();
@@ -284,7 +284,7 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
             };
             api.settings
                 .asr
-                .save_preferences(value, language, None)
+                .save_preferences_at(revision, value, language)
                 .map_err(|e| e.to_string())?;
         }
         Command::VoiceInLauncher(value) => api

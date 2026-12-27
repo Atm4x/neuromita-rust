@@ -211,6 +211,7 @@ impl State {
         self.cloud_voice_ui.interrupted(error);
         self.retire_voice_surface();
         self.dataset_ui.interrupted(error);
+        self.profile_ui.interrupted(error);
         self.dataset_rating_combo.retire();
         self.update_ui.interrupted(error);
         self.games_ui.interrupted(error);

@@ -152,47 +152,38 @@ impl AsrSettingsPresenter {
     /// The caller explicitly requests an enabled-state edit or leaves it unchanged.
     pub fn save_preferences(
         &self,
-        mut value: AsrPreferences,
+        value: AsrPreferences,
         language: Option<String>,
         enabled: Option<bool>,
     ) -> Result<(), SettingsError> {
-        if language
-            .as_ref()
-            .is_some_and(|language| language.len() > 32)
-        {
-            return Err(SettingsError::Validation(
-                "invalid ASR model language".into(),
-            ));
-        }
         self.preferences
             .owner
-            .edit_checked::<SpeechSettings>(|settings| {
-                value.enabled = enabled.unwrap_or(settings.asr.enabled);
-                value.model_languages = std::mem::take(&mut settings.asr.model_languages);
-                if let Some(language) = language
-                    && let Some(model) = settings.model_ref(crate::ai_contract::AiService::Asr)
-                {
-                    value
-                        .model_languages
-                        .insert(model.model_id.clone(), language);
-                }
-                settings.asr = value;
-                Ok(())
-            })
-            .map(|_| ())
+            .commit_asr_preferences(None, value, language, enabled)
+    }
+
+    pub fn save_preferences_at(
+        &self,
+        expected: u64,
+        value: AsrPreferences,
+        language: Option<String>,
+    ) -> Result<(), SettingsError> {
+        self.preferences
+            .owner
+            .commit_asr_preferences(Some(expected), value, language, None)
     }
 }
 
 impl TtsSettingsPresenter {
-    pub fn save_preferences(&self, mut value: TtsPreferences) -> Result<(), SettingsError> {
-        self.owner
-            .edit_checked::<SpeechSettings>(|settings| {
-                value.default_voice_id = std::mem::take(&mut settings.tts.default_voice_id);
-                value.character_voice_ids = std::mem::take(&mut settings.tts.character_voice_ids);
-                settings.tts = value;
-                Ok(())
-            })
-            .map(|_| ())
+    pub fn save_preferences(&self, value: TtsPreferences) -> Result<(), SettingsError> {
+        self.owner.commit_tts_preferences(None, value)
+    }
+
+    pub fn save_preferences_at(
+        &self,
+        expected: u64,
+        value: TtsPreferences,
+    ) -> Result<(), SettingsError> {
+        self.owner.commit_tts_preferences(Some(expected), value)
     }
 
     pub fn save_character_voice(
@@ -556,6 +547,10 @@ impl SettingsPresenter {
         self.owner
             .edit::<MemorySettings>(|settings| settings.threshold_per_mille = threshold)
             .map(|_| ())
+    }
+
+    pub fn enable_asr_at(&self, expected: u64) -> Result<(), SettingsError> {
+        self.owner.enable_asr_at(expected)
     }
 
     pub fn set_asr_enabled(&self, enabled: bool) -> Result<(), SettingsError> {
@@ -1351,6 +1346,106 @@ mod tests {
             Language::English
         );
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_asr_enable_rejects_replaced_input_but_ignores_tts_edits() {
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
+        let select = |name: &str| {
+            presenter
+                .asr
+                .model
+                .set(Some(SpeechModelReference::rust(name, "gigaam-v3")))
+                .unwrap();
+        };
+        select("first");
+        let base = presenter.snapshot().unwrap().revision;
+        for name in ["second", "first"] {
+            select(name);
+            assert!(matches!(
+                presenter.enable_asr_at(base),
+                Err(SettingsError::Conflict { .. })
+            ));
+            assert!(!presenter.asr.preferences.get().enabled);
+        }
+
+        let before_device = presenter.snapshot().unwrap().revision;
+        let mut asr = presenter.asr.preferences.get();
+        asr.device_id = "another".into();
+        presenter.asr.preferences.set(asr).unwrap();
+        assert!(matches!(
+            presenter.enable_asr_at(before_device),
+            Err(SettingsError::Conflict { .. })
+        ));
+        let current = presenter.snapshot().unwrap().revision;
+        let mut tts = presenter.tts.preferences.get();
+        tts.local_lazy_init = !tts.local_lazy_init;
+        presenter.tts.save_preferences(tts).unwrap();
+        presenter.enable_asr_at(current).unwrap();
+        assert!(presenter.asr.preferences.get().enabled);
+        presenter.set_asr_enabled(false).unwrap();
+        assert!(matches!(
+            presenter.enable_asr_at(current),
+            Err(SettingsError::Conflict { .. })
+        ));
+        assert!(!presenter.asr.preferences.get().enabled);
+    }
+
+    #[tokio::test]
+    async fn speech_drafts_merge_across_services_but_reject_stale_preferences_and_models() {
+        use crate::ai_contract::AiService;
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
+        let base = owner.snapshot_all().unwrap();
+        let mut tts = base.values.speech.tts.clone();
+        let mut asr = base.values.speech.asr.clone();
+        let revision = base.revision;
+        tts.local_lazy_init = !tts.local_lazy_init;
+        asr.device_id = "fixture".into();
+        presenter
+            .tts
+            .save_preferences_at(revision, tts.clone())
+            .unwrap();
+        presenter
+            .asr
+            .save_preferences_at(revision, asr.clone(), None)
+            .unwrap();
+        assert!(matches!(
+            presenter
+                .tts
+                .save_preferences_at(revision, TtsPreferences::default()),
+            Err(SettingsError::Conflict { .. })
+        ));
+        assert_eq!(presenter.tts.preferences.get(), tts);
+        assert_eq!(presenter.asr.preferences.get(), asr);
+
+        let prior = owner.snapshot_all().unwrap().revision;
+        let model = SpeechModelReference::rust("first", "gigaam-v3");
+        for next in [Some(model), None] {
+            owner
+                .edit_checked::<SpeechSettings>(|s| s.select_model(AiService::Asr, next))
+                .unwrap();
+        }
+        assert!(matches!(
+            presenter
+                .asr
+                .save_preferences_at(prior, asr, Some("ru".into())),
+            Err(SettingsError::Conflict { .. })
+        ));
+        presenter.tts.save_preferences_at(prior, tts).unwrap();
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use crate::{
     identity::{EventId, RequestId},
     request::{
         InitiateRequest, ReactRequest, ReplyRequest, RequestHandle, RequestOutcome,
-        RequestSnapshot, RequestSource, RequestState, SubmitError, TimelineFence,
+        RequestSnapshot, RequestSource, RequestState, SubmitError, TimelineFence, TurnIntent,
     },
     settings::{CaptureSettings, GameLinkSettings, SectionKey, SettingsOwner, SettingsSnapshot},
     timeline::{
@@ -600,6 +600,7 @@ fn recover_player_task(
     task: &Task,
     wire: &Value,
     route: &TaskRoute,
+    intent: TurnIntent,
 ) -> Result<PlayerRecovery, String> {
     let id = RequestId(task.req_id);
     let fingerprint = player_fingerprint(wire)?;
@@ -620,8 +621,7 @@ fn recover_player_task(
     }
     if let Some(handle) = active {
         if handle.snapshot().metadata.character_id != task.character
-            || handle.snapshot().metadata.intent
-                != crate::interaction::TurnIntent::Reply(EventId(task.req_id))
+            || handle.snapshot().metadata.intent != intent
         {
             return Err("task request identity belongs to another character".into());
         }
@@ -634,7 +634,7 @@ fn recover_player_task(
         RequestEvidence::NoRecord => Ok(PlayerRecovery::Submit {
             input_exists: false,
         }),
-        RequestEvidence::PlayerInput(fact) if fact.draft.id == EventId(task.req_id) => {
+        RequestEvidence::PlayerInput(fact) if intent == TurnIntent::Reply(fact.draft.id) => {
             Ok(PlayerRecovery::Submit { input_exists: true })
         }
         RequestEvidence::AcceptedReply(fact) => {
@@ -915,6 +915,62 @@ impl Task {
         (player, scene)
     }
 
+    fn player_gift_token(&self) -> Result<Option<&str>, String> {
+        let Some(id) = self.data.get("player_gift_offer_id") else {
+            return Ok(None);
+        };
+        if self.character.runtime_profile().visual_novel
+            || self.kind != "react"
+            || self.sender != "Player"
+            || self.origin_message_id.is_some()
+            || self.data.contains_key("message")
+            || self.data.contains_key("reaction_events")
+            || self.text(&["reason_type"]) != Some("PlayerItemOffer")
+            || self.text(&["reason_content"]).is_none()
+            || self
+                .text(&["observer_character_id"])
+                .and_then(CharacterId::parse)
+                != Some(self.character)
+            || !crate::game_context::unity_prompt::visible_to(&self.data, self.character)
+            || self
+                .participants
+                .iter()
+                .any(|id| CharacterId::parse(id) != Some(self.character))
+        {
+            return Err("player gift requires a private item offer reaction".into());
+        }
+        let token = id
+            .as_str()
+            .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("invalid player gift token")?;
+        Ok(Some(token))
+    }
+
+    fn sandbox_input(&self) -> Result<Option<TurnIntent>, String> {
+        let cause = EventId(self.req_id);
+        if self.player_gift_token()?.is_some() {
+            Ok(Some(TurnIntent::React(cause)))
+        } else {
+            Ok(self.is_player_reply().then_some(TurnIntent::Reply(cause)))
+        }
+    }
+
+    fn reaction_request(
+        &self,
+        source: RequestSource,
+        audience: ConversationAudience,
+        context: Arc<GameRuntimeContext>,
+    ) -> ReactRequest {
+        ReactRequest::new(
+            self.character,
+            EventId(self.req_id),
+            "React naturally to the observed events as one current moment.",
+            source,
+        )
+        .with_audience(audience)
+        .with_game_context(context)
+    }
+
     fn game_context(
         &self,
         scope: Option<HardcoreTurnScope>,
@@ -934,30 +990,7 @@ impl Task {
             return Ok(Arc::new(context));
         }
         let mut world = Map::new();
-        if let Some(id) = self.data.get("player_gift_offer_id") {
-            if self.kind != "react"
-                || self.sender != "Player"
-                || self.origin_message_id.is_some()
-                || self.data.contains_key("message")
-                || self.data.contains_key("reaction_events")
-                || self.text(&["reason_type"]) != Some("PlayerItemOffer")
-                || self.text(&["reason_content"]).is_none()
-                || self
-                    .text(&["observer_character_id"])
-                    .and_then(CharacterId::parse)
-                    != Some(self.character)
-                || !crate::game_context::unity_prompt::visible_to(&self.data, self.character)
-                || self
-                    .participants
-                    .iter()
-                    .any(|id| CharacterId::parse(id) != Some(self.character))
-            {
-                return Err("player gift requires a private item offer reaction".into());
-            }
-            let token = id
-                .as_str()
-                .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or("invalid player gift token")?;
+        if let Some(token) = self.player_gift_token()? {
             world.insert("player_gift_offer_id".into(), Value::from(token));
         }
         let scene = if scope.is_some() {
@@ -1581,11 +1614,9 @@ impl Task {
                     route.hardcore = Some(ExactCommand::Reply(reply.clone()));
                 }
                 if durable.is_some() && !drawing {
-                    let mut retry_context = context;
-                    if retry_context.scene_directives.is_some() {
-                        Arc::make_mut(&mut retry_context).scene_directives = None;
-                    }
-                    route.retry = Some((session, reply.clone().with_game_context(retry_context)));
+                    route.retry = Some((session, SandboxRetry::Reply(
+                        reply.clone().with_game_context(retry_context(context)),
+                    )));
                 }
                 match durable {
                     Some((id, exists)) => api.chat.unity_player_reply(reply, (!exists).then_some((message, fence)), id),
@@ -1620,7 +1651,6 @@ impl Task {
                 api.chat.send(reply)
             }
             "react" => {
-                let event_id = EventId(self.req_id);
                 if let Some(turn) = runtime_turn {
                     let batch = self.sandbox_reaction_batch()?;
                     if batch.has_trigger() {
@@ -1643,11 +1673,18 @@ impl Task {
                         )
                         .map_err(|error| error.to_string())?;
                 }
-                let request = ReactRequest::new(self.character, event_id, "React naturally to the observed events as one current moment.", source)
-                        .with_audience(audience)
-                        .with_game_context(context);
-                if exact { route.hardcore = Some(ExactCommand::React(request.clone())); }
-                api.chat.send(request)
+                let request = self.reaction_request(source, audience, context.clone());
+                if exact {
+                    route.hardcore = Some(ExactCommand::React(request.clone()));
+                }
+                if let Some((id, _)) = durable {
+                    route.retry = Some((session, SandboxRetry::ItemOffer(
+                        request.clone().with_game_context(retry_context(context)),
+                    )));
+                    api.chat.unity_item_offer(request, id)
+                } else {
+                    api.chat.send(request)
+                }
             }
             "camera_snapshot_result" => {
                 Arc::make_mut(&mut context).current_observation =
@@ -1684,6 +1721,29 @@ impl Task {
     }
 }
 
+fn retry_context(mut context: Arc<GameRuntimeContext>) -> Arc<GameRuntimeContext> {
+    if context.scene_directives.is_some() {
+        Arc::make_mut(&mut context).scene_directives = None;
+    }
+    context
+}
+
+#[derive(Clone)]
+enum SandboxRetry {
+    Reply(ReplyRequest),
+    ItemOffer(ReactRequest),
+}
+
+impl SandboxRetry {
+    fn intent(&self) -> TurnIntent {
+        use crate::request::GenerationCommand;
+        match self {
+            Self::Reply(request) => request.intent(),
+            Self::ItemOffer(request) => request.intent(),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum ExactCommand {
     Reply(ReplyRequest),
@@ -1695,7 +1755,7 @@ enum ExactCommand {
 pub(super) struct TaskRoute {
     observation: Option<directives::Observation>,
     hardcore: Option<ExactCommand>,
-    retry: Option<(Uuid, ReplyRequest)>,
+    retry: Option<(Uuid, SandboxRetry)>,
     data: Value,
     kind: &'static str,
 }

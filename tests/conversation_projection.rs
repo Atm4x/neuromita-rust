@@ -146,12 +146,20 @@ async fn launcher_scope_projection_reuses_fence_and_fences_group_and_mutations()
     for _ in 0..8 {
         assert_shared(&before, &p.snapshot_scope(scope, None).await.unwrap());
     }
-    let volume = before.settings.values.voice.in_launcher;
-    api.settings.voice.in_launcher.set(!volume).unwrap();
+    let volume =
+        neuromita::settings::Volume::new((before.settings.values.voice.volume.get() + 1) % 101)
+            .unwrap();
+    api.settings.voice.volume.set(volume).unwrap();
+    let adjusted = p.snapshot_scope(scope, None).await.unwrap();
+    assert_shared(&before, &adjusted);
+    assert_eq!(adjusted.settings.values.voice.volume, volume);
+
+    let in_launcher = adjusted.settings.values.voice.in_launcher;
+    api.settings.voice.in_launcher.set(!in_launcher).unwrap();
     let settings = p.snapshot_scope(scope, None).await.unwrap();
     assert_shared(&before, &settings);
-    assert!(settings.settings.revision > before.settings.revision);
-    assert_eq!(settings.settings.values.voice.in_launcher, !volume);
+    assert!(settings.settings.revision > adjusted.settings.revision);
+    assert_eq!(settings.settings.values.voice.in_launcher, !in_launcher);
 
     let roster = ChatRoster::new([CharacterId::Crazy, CharacterId::Kind]).unwrap();
     let group = api

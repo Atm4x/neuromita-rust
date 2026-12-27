@@ -9,6 +9,8 @@ pub(super) enum RuntimeEdit<'a> {
         engine: Option<&'a InstalledWorkerReference>,
     },
     Selection(AiService, Option<&'a SpeechModelReference>),
+    TtsPreferences,
+    AsrPreferences,
     VoiceSet,
     Conversion(&'a SpeechModelReference),
     Rvc {
@@ -23,6 +25,8 @@ pub(super) struct RuntimeVersions {
     workers: BTreeMap<String, BTreeMap<String, u64>>,
     tts: u64,
     asr: u64,
+    tts_preferences: u64,
+    asr_preferences: u64,
     asr_enabled: u64,
     voice_set: u64,
     local_voice: u64,
@@ -78,6 +82,8 @@ impl RuntimeVersions {
                 };
                 selected.max(target.map_or(0, binding))
             }
+            RuntimeEdit::TtsPreferences => self.tts.max(self.tts_preferences),
+            RuntimeEdit::AsrPreferences => self.asr.max(self.asr_preferences),
             RuntimeEdit::VoiceSet => self.tts.max(self.voice_set),
             RuntimeEdit::Conversion(target) => self.tts.max(binding(target)),
             RuntimeEdit::Rvc { target, engine } => self
@@ -178,6 +184,12 @@ impl RuntimeVersions {
             return;
         }
         self.record_inactive(old, new, revision);
+        if old.tts != new.tts {
+            self.tts_preferences = revision;
+        }
+        if old.asr != new.asr {
+            self.asr_preferences = revision;
+        }
         if old.asr.enabled != new.asr.enabled {
             self.asr_enabled = revision;
         }

@@ -1087,13 +1087,17 @@ async fn indexed_knowledge_workers_match_core_recall_after_restart_through_mcp()
     let archive = &plan["package"]["sha256"];
     let embedding = "sentence-transformers/all-MiniLM-L6-v2";
     let reranker = "cross-encoder/ms-marco-MiniLM-L6-v2";
-    mcp.call(
-        "presenter_worker_package_install",
-        json!({
-            "package_id":"semantic","archive_sha256":archive,"backend":"cpu"
-        }),
-    )
-    .await;
+    let package = mcp
+        .call(
+            "presenter_worker_package_install",
+            json!({
+                "package_id":"semantic","archive_sha256":archive,"backend":"cpu"
+            }),
+        )
+        .await;
+    let package_operation = &package["result"]["result"]["operation_id"];
+    let status = wait_for_native_install(&mut mcp, &package, Duration::from_secs(10)).await;
+    assert_eq!(status["reused"], package["result"]["result"]["reused"]);
     for model in [embedding, reranker] {
         let selection = json!({"package_id":"semantic","archive_sha256":archive,"model_id":model,"backend":"cpu"});
         let mut install = selection.clone();
@@ -1135,6 +1139,15 @@ async fn indexed_knowledge_workers_match_core_recall_after_restart_through_mcp()
     app.shutdown().await.unwrap();
     drop(mcp);
     let (app, mut mcp) = open_worker_acceptance(&root, true).await;
+    let journal = mcp
+        .call(
+            "presenter_installation_journal",
+            json!({"operation_id":package_operation}),
+        )
+        .await;
+    let operation = &journal["snapshot"]["operation"];
+    assert_eq!(&operation["operation_id"], package_operation);
+    assert_eq!(operation["execution"], "recorded_complete");
     let settings = mcp
         .call(
             "presenter_settings_read",

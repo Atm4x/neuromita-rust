@@ -1198,11 +1198,12 @@ impl PresenterProbe {
                     .native
                     .as_ref()
                     .ok_or("native AI Hub is not configured")?;
-                let reused = native
-                    .install_worker_package(&package_id, &archive_sha256, backend)
+                let receipt = native
+                    .install_worker_package_receipt(&package_id, &archive_sha256, backend)
                     .await?;
                 json!({"action":"native_worker_package_install","package_id":package_id,
-                    "archive_sha256":archive_sha256,"backend":backend,"reused":reused})
+                    "archive_sha256":archive_sha256,"backend":backend,
+                    "operation_id":receipt.operation_id,"reused":receipt.reused})
             }
             NativeInstall {
                 model_id,
