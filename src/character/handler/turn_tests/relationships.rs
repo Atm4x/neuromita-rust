@@ -26,7 +26,7 @@ fn negotiated(ctx: &mut CharacterContext) -> AcceptanceContext {
         ..Default::default()
     }));
     let mut token = acceptance(ctx);
-    assert!(crate::relationships::enabled(ctx));
+    assert!(ctx.player_relationship_enabled());
     token.player_relationship = Some(ctx.player_relationship.clone());
     token
 }
@@ -111,7 +111,7 @@ fn rejects_malformed_or_unauthorized_changes_before_acceptance() {
     let mut h = handler();
     let (request, ctx) = prepare(&mut h);
     let head = h.timeline.lock().unwrap().anchor();
-    assert!(!crate::relationships::enabled(&ctx));
+    assert!(!ctx.player_relationship_enabled());
     assert!(
         h.accept(
             request,

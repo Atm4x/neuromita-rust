@@ -33,7 +33,7 @@ impl<'a> ToolAvailability<'a> {
     pub(crate) fn for_context(settings: &'a ToolSettings, context: &'a CharacterContext) -> Self {
         Self {
             secret_pending: context.secret_pending(),
-            player_relationship: crate::relationships::enabled(context),
+            player_relationship: context.player_relationship_enabled(),
             timed_relationship: context.player_relationship.time_ms.is_some(),
             peer_count: if context.player_relationship.social.controlled {
                 0

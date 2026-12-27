@@ -99,35 +99,7 @@ pub fn character_definition(id: CharacterId) -> CharacterDefinition {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CharacterRuntimeProfile {
-    pub voice_enabled: bool,
-    pub knowledge_enabled: bool,
-    pub tools_enabled: bool,
-    pub history_message_limit: Option<usize>,
-    pub visual_novel: bool,
-}
-
-impl CharacterId {
-    pub const fn runtime_profile(self) -> CharacterRuntimeProfile {
-        match self {
-            Self::TwoD => CharacterRuntimeProfile {
-                voice_enabled: false,
-                knowledge_enabled: false,
-                tools_enabled: false,
-                history_message_limit: Some(40),
-                visual_novel: true,
-            },
-            _ => CharacterRuntimeProfile {
-                voice_enabled: true,
-                knowledge_enabled: true,
-                tools_enabled: true,
-                history_message_limit: None,
-                visual_novel: false,
-            },
-        }
-    }
-}
+pub use neuromita_identity::CharacterRuntimeProfile;
 
 pub fn character_catalog() -> impl ExactSizeIterator<Item = CharacterDefinition> {
     CharacterId::ALL.into_iter().map(character_definition)
@@ -195,6 +167,19 @@ pub struct CharacterContext {
 }
 
 impl CharacterContext {
+    pub(crate) fn player_relationship_enabled(&self) -> bool {
+        self.character_id != CharacterId::GameMaster
+            && self.runtime_context.as_ref().is_some_and(|runtime| {
+                runtime.executor == crate::game_context::GameExecutor::Unity
+                    && runtime
+                        .capabilities
+                        .iter()
+                        .any(|c| c == crate::relationships::CAPABILITY)
+            })
+            && matches!(self.focus.intent, TurnIntent::Reply(id)
+            if self.view.message_by_event(id).is_some_and(|message| message.kind == EventKind::PlayerMessage))
+    }
+
     pub(crate) fn game_executor(&self) -> crate::game_context::GameExecutor {
         use crate::game_context::GameExecutor;
 

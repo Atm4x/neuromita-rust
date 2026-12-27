@@ -1,0 +1,11 @@
+[package]
+name = "neuromita-identity"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+serde.workspace = true
+uuid.workspace = true
+neuromita-radix = { workspace = true, optional = true }

@@ -550,15 +550,6 @@ impl CharacterRegistry {
         )
     }
 
-    pub(crate) fn now_unix_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .try_into()
-            .unwrap_or(u64::MAX)
-    }
-
     #[cfg(test)]
     pub(crate) fn spawn_with_maintenance_interval(
         timeline: Arc<Mutex<SessionTimeline>>,
@@ -594,7 +585,7 @@ impl CharacterRegistry {
         {
             let mut locked = timeline.lock().expect("timeline lock poisoned");
             projection
-                .expire(&mut locked, Self::now_unix_ms())
+                .expire(&mut locked, neuromita_time::now_unix_ms())
                 .expect("memory expiration maintenance must commit at startup");
         }
         let registry = Self {
@@ -626,7 +617,7 @@ impl CharacterRegistry {
                     _ = timer.tick() => {
                         let result = {
                             let mut timeline = timeline.lock().expect("timeline lock poisoned");
-                            projection.expire(&mut timeline, Self::now_unix_ms())
+                            projection.expire(&mut timeline, neuromita_time::now_unix_ms())
                         };
                         if let Err(error) = result {
                             tracing::warn!(%error, "periodic memory expiration pass failed");
@@ -1309,7 +1300,7 @@ impl CharacterHandler {
         };
         let state = captured.state;
         let working_state = captured.working_state;
-        let now = CharacterRegistry::now_unix_ms();
+        let now = neuromita_time::now_unix_ms();
         let memories = captured.memories.generation_at(now);
         let memory_relations = captured.memories.relations_at(now);
         let memory_islands = captured.memories.islands_at(now);
@@ -1647,7 +1638,7 @@ impl CharacterHandler {
                 && projection.initial_source
                     != crate::relationships::IslandSource::active(
                         &current_memories,
-                        CharacterRegistry::now_unix_ms(),
+                        neuromita_time::now_unix_ms(),
                     )
             {
                 return Err(stale("relationship_source"));

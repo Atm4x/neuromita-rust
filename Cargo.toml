@@ -16,10 +16,25 @@ resolver = "2"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "serde"] }
 chrono-tz = { version = "0.10.4", default-features = false, features = ["std"] }
 iana-time-zone = "0.1.65"
+libc = "0.2"
+neuromita-contracts = { path = "crates/contracts" }
+neuromita-game-rules = { path = "crates/game-rules" }
+neuromita-generation = { path = "crates/generation" }
+neuromita-identity = { path = "crates/identity" }
+neuromita-knowledge = { path = "crates/knowledge" }
+neuromita-memory = { path = "crates/memory" }
+neuromita-portable = { path = "crates/portable" }
+neuromita-radix = { path = "crates/radix" }
+neuromita-time = { path = "crates/time" }
+neuromita-timeline = { path = "crates/timeline" }
+regex = "1"
+ring = "0.17.14"
+rusqlite = { version = "0.41", default-features = false, features = ["bundled", "libsqlite3-sys"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = "1"
+tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [profile.dev]
@@ -63,53 +78,58 @@ harness = false
 [features]
 default = ["sqlite-system", "rune-ui", "mcp"]
 rune-ui = ["dep:rune", "dep:rune-kit", "dep:rune-core", "mcp"]
-sqlite-system = ["dep:rusqlite"]
+sqlite-system = ["dep:rusqlite", "neuromita-knowledge/sqlite-system"]
 mcp = ["dep:rmcp", "dep:hyper", "dep:hyper-util", "dep:tower-service", "dep:http-body-util", "dep:bytes"]
 
 [dependencies]
-neuromita-contracts = { path = "crates/contracts" }
-neuromita-memory = { path = "crates/memory" }
-neuromita-radix = { path = "crates/radix" }
-neuromita-time = { path = "crates/time" }
 base64 = "0.23"
-zune-core = "0.5.3"
-zune-jpeg = "0.5.15"
-image = { version = "0.25.10", default-features = false, features = ["png", "gif", "webp", "jpeg"] }
+bytes = { version = "1", optional = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
-neuromita-game-rules = { path = "crates/game-rules" }
-iana-time-zone = { workspace = true }
-libc = "0.2"
-rusqlite = { version = "0.41", optional = true, default-features = false, features = ["bundled", "libsqlite3-sys"] }
-ring = "0.17.14"
-rmcp = { version = "=3.10.0", optional = true, default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+cpal = "0.17"
+earshot = "1.2.2"
+http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", optional = true, features = ["server", "http1"] }
 hyper-util = { version = "0.1", optional = true, features = ["tokio"] }
-tower-service = { version = "0.3", optional = true }
-http-body-util = { version = "0.1", optional = true }
-bytes = { version = "1", optional = true }
-regex = "1"
+iana-time-zone = { workspace = true }
+image = { version = "0.25.10", default-features = false, features = ["png", "gif", "webp", "jpeg"] }
+libc.workspace = true
+neuromita-contracts.workspace = true
+neuromita-game-rules.workspace = true
+neuromita-generation.workspace = true
+neuromita-identity.workspace = true
+neuromita-knowledge.workspace = true
+neuromita-memory.workspace = true
+neuromita-portable.workspace = true
+neuromita-radix.workspace = true
+neuromita-time.workspace = true
+neuromita-timeline.workspace = true
+regex.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "system-proxy"] }
+ring.workspace = true
+rmcp = { version = "=3.10.0", optional = true, default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+rusqlite = { workspace = true, optional = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 subtle = "2.6.1"
-thiserror = { workspace = true }
 tar = "0.4.46"
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-uuid = { workspace = true }
-tracing = "0.1"
+tower-service = { version = "0.3", optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "env-filter", "registry", "std"] }
-earshot = "1.2.2"
-cpal = "0.17"
+tracing.workspace = true
+uuid = { workspace = true }
+zune-core = "0.5.3"
+zune-jpeg = "0.5.15"
 
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", optional = true, features = ["tooling", "native-file-dialog"] }
 rune-core = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", optional = true }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", optional = true, features = ["markdown"] }
 
 [dev-dependencies]
-# Timeline's structural sharing test inspects the index across the crate boundary.
-neuromita-radix = { path = "crates/radix", features = ["test-support"] }
+# Synthetic turns are confined to tests. Production captures them from SessionWorkspace.
+neuromita-timeline = { workspace = true, features = ["test-support"] }
 
 [build-dependencies]
 find-msvc-tools = "0.1.15"

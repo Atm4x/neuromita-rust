@@ -7,14 +7,11 @@ use serde_json::{Map, Value};
 use crate::identity::{ActorId, CharacterId, EventId};
 
 use super::{
+    ActorKey, BranchId, BranchInfo, CausalRelation, CharacterMessageProjection, CharacterOwner,
+    EventDraft, EventKind, KnownEvent, SessionId, SessionProvenance, TimelineError, TimelineFact,
+    character_view,
     index::{AppendIndex, WorldIndex, WorldLookup},
-    messages::CharacterMessageProjection,
-    model::{
-        ActorKey, BranchId, BranchInfo, CausalRelation, CharacterOwner, EventDraft, EventKind,
-        KnownEvent, SessionId, TimelineError, TimelineFact,
-    },
-    projection::{character_view, present_characters},
-    provenance::SessionProvenance,
+    present_characters,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1074,7 +1071,7 @@ impl TimelineStore {
                     "knowledge control must be private and system-owned",
                 ));
             }
-            let targets = super::knowledge::knowledge_targets(&draft.payload)
+            let targets = neuromita_timeline::knowledge_targets(&draft.payload)
                 .filter(|ids| !ids.is_empty())
                 .ok_or(TimelineError::Invalid("knowledge control needs event_ids"))?;
             let mut unique = HashSet::new();

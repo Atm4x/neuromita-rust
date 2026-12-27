@@ -267,7 +267,7 @@ async fn periodic_maintenance_expires_after_startup_and_exits_with_owners() {
     let mut timeline = SessionTimeline::new();
     let due = MemoryId::new();
     let protected = MemoryId::new();
-    let now = crate::character::CharacterRegistry::now_unix_ms();
+    let now = neuromita_time::now_unix_ms();
     for (id, protected_flag) in [(due, false), (protected, true)] {
         let mut record = MemoryRecord::fact(id, MemoryPriority::Normal, id.0.to_string());
         record.protected = protected_flag;

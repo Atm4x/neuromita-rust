@@ -2,11 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::identity::{CharacterId, EventId};
 
-use super::model::TimelineError;
-use super::{
-    knowledge::knowledge_change,
-    model::{EventKind, TimelineFact},
-};
+use super::{EventKind, TimelineError, TimelineFact, knowledge_change};
 use crate::{
     character_state::{CharacterBehavior, CharacterWorkingState},
     memory::{CharacterMemories, MemoryChange},

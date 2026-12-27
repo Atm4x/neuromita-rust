@@ -10,8 +10,7 @@ mod live_multimodal;
 pub mod multimodal;
 mod novel;
 pub mod openai;
-pub mod openrouter_routing;
-pub mod parameter_schema;
+pub use neuromita_generation::{openrouter_routing, parameter_schema};
 pub mod preset_probe;
 mod presets;
 mod vision;
@@ -27,7 +26,7 @@ pub mod python_import;
 mod structured;
 mod text_prompt;
 mod tools;
-mod transforms;
+use neuromita_generation::transforms;
 mod web_tools;
 pub use effects::ResponseEffect;
 pub use presets::{

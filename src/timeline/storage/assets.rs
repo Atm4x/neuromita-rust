@@ -30,24 +30,8 @@ use super::super::{
 const CHUNK: usize = 64 * 1024;
 
 pub use super::super::domain::TimelineAssetRef;
-
-#[derive(Debug, Error)]
-pub enum TimelineAssetError {
-    #[error("invalid Timeline asset reference or media type")]
-    InvalidReference,
-    #[error("Timeline asset root must be an absolute path")]
-    InvalidRoot,
-    #[error("Timeline asset exceeds the configured byte limit")]
-    TooLarge,
-    #[error("Timeline asset is missing")]
-    Missing,
-    #[error("Timeline asset integrity check failed")]
-    Corrupt,
-    #[error("attachment is not present in the current visible message")]
-    NotVisible,
-    #[error("Timeline asset I/O failed: {0}")]
-    Io(#[from] io::Error),
-}
+pub use neuromita_timeline::TimelineAssetError;
+use neuromita_timeline::valid_media_type;
 
 #[derive(Debug, Error)]
 pub enum TimelineAttachmentCommitError {
@@ -89,33 +73,6 @@ impl Drop for StagedFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
-}
-
-impl TimelineAssetRef {
-    pub fn validate(&self) -> Result<(), TimelineAssetError> {
-        if self.digest.len() != 64
-            || !self
-                .digest
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            || !valid_media_type(&self.media_type)
-        {
-            return Err(TimelineAssetError::InvalidReference);
-        }
-        Ok(())
-    }
-}
-
-fn valid_media_type(media_type: &str) -> bool {
-    let Some((major, minor)) = media_type.split_once('/') else {
-        return false;
-    };
-    !major.is_empty()
-        && !minor.is_empty()
-        && media_type.len() <= 127
-        && major.bytes().chain(minor.bytes()).all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.')
-        })
 }
 
 fn real_directory(path: &Path) -> Result<(), TimelineAssetError> {

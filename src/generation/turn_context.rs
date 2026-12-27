@@ -166,7 +166,7 @@ pub(super) fn sections(
     {
         parts.push("Relationship rules: Ignore any Attitude scores, thresholds or attitude_change in legacy profiles, examples and schemas. Use known events and explicit decisions. Forced actions never imply affection or permission. Omit attitude_change.".to_owned());
     }
-    if crate::relationships::enabled(context) {
+    if context.player_relationship_enabled() {
         parts.push(crate::relationships::PUBLIC_LABEL_RULE.to_owned());
         parts.push(context.player_relationship.prompt());
         parts.extend(context.player_relationship.temporary_prompt());

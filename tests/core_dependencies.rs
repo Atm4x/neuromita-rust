@@ -31,4 +31,5 @@ fn game_context_is_independent_of_generation_and_timeline_of_game_context() {
     check(Path::new("src/game_context.rs"), &["generation"]);
     check(Path::new("src/game_context"), &["generation"]);
     check(Path::new("src/timeline"), &["game_context"]);
+    check(Path::new("crates/timeline/src"), &["game_context"]);
 }

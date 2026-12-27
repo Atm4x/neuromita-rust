@@ -4,7 +4,6 @@ use super::{
     domain::{ActorKey, AppendGuard, EventDraft, EventKind, TimelineError},
 };
 use crate::{
-    character::CharacterRegistry,
     identity::{CharacterId, EventId},
     relationships::{self, IslandSource, Permission, PlayerAccess, PlayerProjection},
 };
@@ -287,7 +286,7 @@ impl SessionTimeline {
             &current.known,
             &current.view,
             turn.owner,
-            IslandSource::active(&current.memories, CharacterRegistry::now_unix_ms()),
+            IslandSource::active(&current.memories, neuromita_time::now_unix_ms()),
         )?;
         projection.time_ms = req.relationship_time_ms;
         projection.life = req.hardcore_actor_memory.clone();

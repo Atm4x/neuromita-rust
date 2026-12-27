@@ -1,15 +1,11 @@
 //! A private, directed relationship belongs to the accepted reply and its cause.
 use crate::{
-    character::CharacterContext,
     identity::{CharacterId, EventId},
     memory::{CharacterMemories, MemoryId, MemoryIsland, MemoryKind},
-    timeline::{
-        domain::{
-            ActorKey, CausalRelation, EventDraft, EventKind, KnownEvent, MessageRole, TimelineError,
-        },
-        selection::TimelineTurn,
-        view::MitaView,
-    },
+};
+use neuromita_timeline::{
+    ActorKey, CausalLink, CausalRelation, EventDraft, EventKind, KnownEvent, MessageRole,
+    TimelineError, TimelineTurn, accepted_reply_request, view::MitaView,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -581,16 +577,6 @@ pub(crate) fn schema(timed: bool) -> Value {
     schema
 }
 
-pub(crate) fn enabled(context: &CharacterContext) -> bool {
-    context.character_id != CharacterId::GameMaster
-        && context.runtime_context.as_ref().is_some_and(|runtime| {
-            runtime.executor == crate::game_context::GameExecutor::Unity
-                && runtime.capabilities.iter().any(|c| c == CAPABILITY)
-        })
-        && matches!(context.focus.intent, crate::interaction::TurnIntent::Reply(id)
-            if context.view.message_by_event(id).is_some_and(|message| message.kind == EventKind::PlayerMessage))
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelationshipChange {
@@ -666,7 +652,7 @@ impl RelationshipChange {
         let mut draft = EventDraft::new(EventKind::CharacterRelationshipChanged);
         draft.actor = Some(turn.character.to_string());
         draft.observers.insert(turn.character);
-        draft.links.push(crate::timeline::domain::CausalLink {
+        draft.links.push(CausalLink {
             relation: CausalRelation::CausedBy,
             event_id: reply,
         });
@@ -697,8 +683,7 @@ pub(crate) fn project(
         let draft = &item.fact.draft;
         if draft.kind == EventKind::CharacterMessage
             && item.fact.session_id == owner.session
-            && crate::timeline::domain::accepted_reply_request(&item.fact, view.character())
-                .is_some()
+            && accepted_reply_request(&item.fact, view.character()).is_some()
             && let Some(link) = draft
                 .links
                 .iter()

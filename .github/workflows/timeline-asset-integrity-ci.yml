@@ -4,6 +4,10 @@ on:
   pull_request:
     paths:
       - 'src/timeline/**'
+      - 'crates/timeline/**'
+      - 'crates/identity/**'
+      - 'crates/radix/**'
+      - 'crates/portable/**'
       - 'tests/timeline_asset_process_qa.rs'
       - 'tests/timeline_assets.rs'
       - 'tests/timeline_asset_inventory.rs'
@@ -33,7 +37,8 @@ jobs:
           CARGO_INCREMENTAL: '0'
         run: |
           set -euo pipefail
-          cargo test --locked --offline --lib timeline::
+          cargo test-timeline
+          cargo test --locked --offline -p neuromita --lib timeline::
           cargo test --locked --offline --test timeline_asset_process_qa
           cargo test --locked --offline --test timeline_assets
           cargo test --locked --offline --test timeline_asset_inventory

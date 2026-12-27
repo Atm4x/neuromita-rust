@@ -1202,9 +1202,14 @@ dependencies = [
  "libc",
  "neuromita-contracts",
  "neuromita-game-rules",
+ "neuromita-generation",
+ "neuromita-identity",
+ "neuromita-knowledge",
  "neuromita-memory",
+ "neuromita-portable",
  "neuromita-radix",
  "neuromita-time",
+ "neuromita-timeline",
  "regex",
  "reqwest",
  "ring",
@@ -1250,6 +1255,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "neuromita-generation"
+version = "1.0.0"
+dependencies = [
+ "neuromita-contracts",
+ "neuromita-identity",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "neuromita-identity"
+version = "1.0.0"
+dependencies = [
+ "neuromita-radix",
+ "serde",
+ "uuid",
+]
+
+[[package]]
+name = "neuromita-knowledge"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "libc",
+ "neuromita-contracts",
+ "neuromita-identity",
+ "neuromita-memory",
+ "neuromita-portable",
+ "regex",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "neuromita-memory"
 version = "1.0.0"
 dependencies = [
@@ -1257,6 +1302,17 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "neuromita-portable"
+version = "1.0.0"
+dependencies = [
+ "libc",
+ "ring",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1273,6 +1329,18 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "neuromita-timeline"
+version = "1.0.0"
+dependencies = [
+ "neuromita-identity",
+ "neuromita-radix",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
