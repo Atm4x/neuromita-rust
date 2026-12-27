@@ -3625,8 +3625,23 @@ mod api_acceptance {
         rt.frame(0.016);
         tap(&mut rt, "settings-language-folder");
         assert_eq!(*failure.paths.lock().unwrap(), [other]);
+        let error = rt.state.translations_read().error.unwrap().to_string();
+        assert!(error.ends_with("synthetic opener failure"), "{error}");
+        rt.update_if(|_, tx| {
+            tx.scroll_into_view("settings-language-folder-error");
+            true
+        });
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
         assert!(rt.find("settings-language-folder-error").is_some());
-        assert!(rt.a11y_json().contains("synthetic opener failure"));
+        let tree = rt.accessibility_tree();
+        let alert = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("settings-language-folder-error"))
+            .expect("folder error must be accessible");
+        assert!(alert.1.label().is_some_and(|text| text.ends_with(&error)));
     }
 
     #[test]

@@ -2594,7 +2594,13 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
             finish.add_permits(1);
         }
     }
-    let frame = next_dialogue(&mut reader).await;
+    let mut frame = next_dialogue(&mut reader).await;
+    if frame["status"] == "VOICING" {
+        assert!(voiced);
+        assert_eq!(frame["uid"], uid);
+        assert_eq!(frame["body"]["result"], json!({}));
+        frame = next_dialogue(&mut reader).await;
+    }
     assert_eq!(frame["status"], "SUCCESS", "{frame}");
     let result = &frame["body"]["result"];
     if live {

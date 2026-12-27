@@ -677,8 +677,11 @@ fn language(s: &State, layer: &mut Vec<El>) -> El {
                 }))
                 .children(translations.error.map(|error| {
                     let caption = s.t(tr::ref_settings_language_folder_error());
-                    label(format!("{caption}: {error}"), 12.0, 500.0, DANGER)
+                    let message = format!("{caption}: {error}");
+                    label(message.clone(), 12.0, 500.0, DANGER)
                         .key("settings-language-folder-error")
+                        .role("alert")
+                        .label(message)
                         .wrap()
                 })),
         ))

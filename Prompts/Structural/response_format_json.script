@@ -81,7 +81,7 @@ SET LOCAL p_schema_fields = """  "segments": [
 """ + p_intents_schema_field + """
       "face_params": ["param"],""" + p_schema_game_fields + """
       "target": "exact active character identifier",
-      "hint": "hint text",
+      "hint": "optional task for the player",
       "allow_sleep": true/false
     }
   ],
@@ -112,7 +112,7 @@ SET LOCAL p_graph_schema_fields = """  "segments": [
 """ + p_intents_schema_field + """
       "face_params": ["param"],""" + p_schema_game_fields + """
       "target": "exact active character identifier",
-      "hint": "hint text",
+      "hint": "optional task for the player",
       "allow_sleep": true/false
     }
   ],
@@ -259,6 +259,10 @@ Example response:
 }"""
 
 SET LOCAL p_footer = """
+
+"hint" is a short HUD objective addressed only to the player (up to 45 characters), independent of "target". Use an imperative in the player's language for an action the player can take now. Never write instructions or private notes to Mita here. Omit "hint" when there is no player task or only Mita needs to decide.
+Example if the player can open the door: {"text":"Впустишь меня?","hint":"Открой дверь Мите"}
+Example if Mita needs to decide: {"text":"Я подумаю."}
 
 tool_call: Use this TOP-LEVEL field when you need to call an external tool (internet search, calculator, etc.).
 - NEVER put tool names in the "commands" array. commands is ONLY for character game actions.

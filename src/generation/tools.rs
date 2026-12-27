@@ -149,6 +149,9 @@ pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
     }
     let mut schema = super::structured::gemini_message_schema();
     if settings.player_relationship {
+        if let Some(properties) = schema["properties"].as_object_mut() {
+            properties.remove("attitude_change");
+        }
         schema["properties"]["state_update"] =
             crate::relationships::turn_schema(settings.timed_relationship, settings.peer_count);
     }
@@ -219,9 +222,6 @@ pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
         }
         properties.get_mut("text").expect("segment text")["description"] = serde_json::json!(
             "What you say aloud. Answer direct questions naturally. Never use spaces instead of words."
-        );
-        properties.get_mut("hint").expect("segment hint")["description"] = serde_json::json!(
-            "Optional short objective for the player HUD. It is not spoken, does not execute actions and cannot confirm their success."
         );
         properties.insert("allow_sleep".into(), serde_json::json!({"type":"boolean"}));
         properties.insert("intents".into(), serde_json::json!({
@@ -560,6 +560,27 @@ mod piano_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unity_preserves_the_optional_player_hint_contract() {
+        let settings = ToolSettings::default();
+        let base = response_schema(ToolAvailability::for_settings(&settings));
+        let unity = response_schema(ToolAvailability::for_turn(
+            &settings,
+            CharacterId::Crazy,
+            GameExecutor::Unity,
+            None,
+        ));
+        let segment = &unity["properties"]["segments"]["items"];
+        let hint = &segment["properties"]["hint"];
+        let original = &base["properties"]["segments"]["items"]["properties"]["hint"];
+        assert_eq!(hint, original);
+        assert_eq!(segment["required"], serde_json::json!(["text"]));
+        let description = hint["description"].as_str().unwrap();
+        assert!(description.contains("player only"));
+        assert!(description.contains("Omit"));
+        assert!(description.contains("Never give instructions to Mita"));
+    }
 
     #[test]
     fn inline_graph_schema_is_opt_in_and_independent_of_tools() {

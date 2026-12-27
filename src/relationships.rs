@@ -40,6 +40,7 @@ const ACTIONS: &[&str] = &[
 
 pub(crate) const CAPABILITY: &str = "relationships.player.v1";
 const LABEL_LIMIT: usize = 40;
+pub(crate) const PUBLIC_LABEL_RULE: &str = "Until you name the player's role, the HUD shows Stranger (Незнакомец). This default says nothing about your memories. Reconsider state_update.relationships.player.label when asked who the player is to you, at a first clear impression or a lasting change in trust or role. If missing or outdated, write a short public name matching your reply in the dialogue language (max 40 characters). Otherwise omit it. Never repeat the default, mood, score, private reasons or permissions.";
 const SUMMARY_LIMIT: usize = 350;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -556,7 +557,7 @@ pub(crate) fn schema(timed: bool) -> Value {
     let mut schema = json!({"type":"object","required":["relationships"],"properties":{
         "relationships":{"type":"object","required":["player"],"properties":{
             "player":{"type":"object","properties":{
-                "label":{"type":"string","maxLength":LABEL_LIMIT},
+                "label":{"type":"string","maxLength":LABEL_LIMIT,"description":"Public name for the player's role in your eyes. Set only on first meaningful definition or lasting change."},
                 "summary":{"type":"string","maxLength":SUMMARY_LIMIT},
                 "carry":decision,
                 "permissions":{"type":"object","properties":actions}

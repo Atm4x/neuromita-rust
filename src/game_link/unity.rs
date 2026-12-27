@@ -934,10 +934,26 @@ impl Task {
             return Ok(Arc::new(context));
         }
         let mut world = Map::new();
-        if self.kind == "answer"
-            && self.is_player_reply()
-            && let Some(id) = self.data.get("player_gift_offer_id")
-        {
+        if let Some(id) = self.data.get("player_gift_offer_id") {
+            if self.kind != "react"
+                || self.sender != "Player"
+                || self.origin_message_id.is_some()
+                || self.data.contains_key("message")
+                || self.data.contains_key("reaction_events")
+                || self.text(&["reason_type"]) != Some("PlayerItemOffer")
+                || self.text(&["reason_content"]).is_none()
+                || self
+                    .text(&["observer_character_id"])
+                    .and_then(CharacterId::parse)
+                    != Some(self.character)
+                || !crate::game_context::unity_prompt::visible_to(&self.data, self.character)
+                || self
+                    .participants
+                    .iter()
+                    .any(|id| CharacterId::parse(id) != Some(self.character))
+            {
+                return Err("player gift requires a private item offer reaction".into());
+            }
             let token = id
                 .as_str()
                 .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -1712,6 +1728,9 @@ impl TaskRoute {
     pub(super) async fn update(&self, snapshot: &RequestSnapshot) -> (Value, Option<VoiceFile>) {
         let mut staged = None;
         let (status, mut result, mut error) = match &snapshot.state {
+            RequestState::Processing(crate::request::ProcessingStage::GeneratingVoice {
+                ..
+            }) => ("VOICING", json!({}), None),
             RequestState::Pending | RequestState::Processing(_) => ("PENDING", json!({}), None),
             RequestState::Cancelled => ("CANCELLED", json!({}), None),
             RequestState::Finished(RequestOutcome::Success(response)) => {
@@ -1999,6 +2018,77 @@ mod tests {
         }
         assert!(task.response_audience(Some("Kind")).targets.is_empty());
         assert!(task.response_audience(None).targets.is_empty());
+    }
+
+    fn player_gift() -> Task {
+        let token = "6da895d43d0846fcb2b0f6ea3c754681";
+        let mut task = reaction_task(json!({
+            "player_gift_offer_id":token,
+            "observer_character_id":"Kind",
+            "reason_type":"PlayerItemOffer",
+            "reason_content":format!("The player offers you an Arcade blaster. offer_id={token}"),
+            "react_level":"Answer"
+        }));
+        task.participants = vec!["Kind".into()];
+        task
+    }
+
+    #[test]
+    fn player_gift_is_one_private_world_event_even_on_replay() {
+        use crate::timeline::{ContextPosition, SessionTimeline};
+
+        let task = player_gift();
+        assert!(!task.is_player_reply());
+        let context = task.game_context(None).unwrap();
+        assert_eq!(
+            context.world["player_gift_offer_id"],
+            task.data["player_gift_offer_id"]
+        );
+
+        let mut timeline = SessionTimeline::new();
+        for _ in 0..2 {
+            let turn = timeline
+                .capture_turn(task.character, None, timeline.anchor())
+                .unwrap();
+            let batch = task.sandbox_reaction_batch().unwrap();
+            task.record_reaction(&mut timeline, turn, batch).unwrap();
+        }
+        let facts = timeline.read_prefix(timeline.anchor()).unwrap();
+        assert_eq!(facts.len(), 1);
+        let offer = &facts[0].draft;
+        assert_eq!(offer.id, EventId(task.req_id));
+        assert_eq!(offer.observers, [CharacterId::Kind].into());
+        assert_eq!(
+            offer.payload["text"],
+            "[PlayerItemOffer] The player offers you an Arcade blaster. offer_id=6da895d43d0846fcb2b0f6ea3c754681"
+        );
+        for (actor, count) in [(CharacterId::Kind, 1), (CharacterId::Crazy, 0)] {
+            let prompt = timeline
+                .capture_context(actor, ContextPosition::Latest)
+                .ok()
+                .unwrap();
+            assert_eq!(prompt.view.world_events().len(), count);
+        }
+    }
+
+    #[test]
+    fn player_gift_rejects_speech_wrong_recipient_batches_and_invalid_tokens() {
+        let mut speech = player_gift();
+        speech.kind = "answer".into();
+        assert!(speech.game_context(None).is_err());
+        let mut shared = player_gift();
+        shared.participants.push("Crazy".into());
+        assert!(shared.game_context(None).is_err());
+        for (key, value) in [
+            ("message", json!("player speech")),
+            ("observer_character_id", json!("Crazy")),
+            ("reaction_events", json!([])),
+            ("player_gift_offer_id", json!("invalid")),
+        ] {
+            let mut task = player_gift();
+            task.data.insert(key.into(), value);
+            assert!(task.game_context(None).is_err());
+        }
     }
 
     #[test]

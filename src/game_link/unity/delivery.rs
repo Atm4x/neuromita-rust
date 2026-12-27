@@ -634,6 +634,29 @@ impl Hub {
         }
     }
 
+    fn publish_voice_progress(&self, api: &GameLinkServices, id: Uuid, uid: Uuid, frame: Value) {
+        let mut state = self.state();
+        let Some(entry) = state.requests.get_mut(&id) else {
+            return;
+        };
+        if entry.uid != uid
+            || entry.completed.is_some()
+            || entry.latest["status"] != "PENDING"
+            || !entry.available(api)
+        {
+            return;
+        }
+        entry.latest = frame;
+        let session = entry.recipient;
+        let update = entry.frame(session);
+        if let Some(peer) = state.games.last()
+            && peer.session == session
+            && !peer.stop.is_cancelled()
+        {
+            peer.send(update);
+        }
+    }
+
     async fn follow(
         self: Arc<Self>,
         api: Arc<GameLinkServices>,
@@ -671,6 +694,12 @@ impl Hub {
                                     RequestState::Finished(RequestOutcome::TextGenerationFailed(_)));
                                 let (frame, audio) = route.update(&snapshot).await;
                                 return Completion::Reply(frame, audio);
+                            }
+                            if matches!(snapshot.state, RequestState::Processing(
+                                crate::request::ProcessingStage::GeneratingVoice { .. }
+                            )) {
+                                let (frame, _) = route.update(&snapshot).await;
+                                self.publish_voice_progress(&api, id, uid, frame);
                             }
                         }
                     }

@@ -60,6 +60,45 @@ fn answer() -> Value {
     frame
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voicing_is_pushed_and_pollable_only_by_the_owner_before_audio_finishes() {
+    use neuromita::voice::{VoiceError, VoiceFuture, VoiceOptions, VoiceProvider};
+    struct Speech(Arc<tokio::sync::Notify>);
+    impl VoiceProvider for Speech {
+        fn synthesize(&self, _: Arc<str>, _: VoiceOptions) -> VoiceFuture<'_> {
+            Box::pin(async {
+                self.0.notified().await;
+                Err(VoiceError::Unavailable)
+            })
+        }
+    }
+
+    let _lock = TEST_LOCK.lock().await;
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let (app, mut game, mut calls) =
+        start_with(|cfg| cfg.voice = Arc::new(Speech(finish.clone()))).await;
+    crate::enable_fixture_tts();
+    SettingsApi::edit::<neuromita::settings::VoiceSettings>(|s| s.in_game = true).unwrap();
+    game.hello().await;
+    let mut observer = Socket::connect(&app).await;
+    observer.role("observer", "observer", false).await;
+    let pending = game.submit(&answer(), "PENDING").await;
+    let uid = &pending["uid"];
+    let Pending(_, reply) = next(&mut calls).await;
+    reply.send(StructuredResponse::spoken("Hello!")).unwrap();
+    let progress = game.status("VOICING").await;
+    assert_eq!(progress["uid"], *uid);
+    assert_eq!(progress["body"]["result"], json!({}));
+    assert_eq!(game.poll(uid, "VOICING").await["result"], json!({}));
+    observer.poll(uid, "error").await;
+    finish.notify_one();
+    let done = game.status("FAILED_ON_VOICEOVER").await;
+    assert_eq!(done["uid"], *uid);
+    assert_eq!(done["body"]["result"]["response"], "Hello!");
+    game.poll(uid, "FAILED_ON_VOICEOVER").await;
+    app.shutdown().await.unwrap();
+}
+
 async fn wait_for_disconnect(app: &ApplicationLifecycle, count: usize) {
     let link = app.game_link().unwrap();
     let mut changes = link.observe_connections();

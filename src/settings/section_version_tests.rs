@@ -46,7 +46,21 @@ async fn section_drafts_share_a_base_and_fence_only_their_own_aba() {
     round_trip::<ToolSettings>(&owner, |v| v.calculator = !v.calculator);
     round_trip::<CaptureSettings>(&owner, |v| v.screen_allowed = !v.screen_allowed);
     round_trip::<SpeechSettings>(&owner, |v| v.asr.device_id = "fixture".into());
-    round_trip::<BeatSettings>(&owner, |v| v.enabled = !v.enabled);
+    let before_beat = owner.snapshot_all().unwrap();
+    assert!(matches!(
+        owner.edit_section::<BeatSettings>(Some(0), |v| {
+            v.enabled = true;
+            v.media_root = None;
+        }),
+        Err(SettingsError::Validation(_))
+    ));
+    let rejected = owner.snapshot_all().unwrap();
+    assert_eq!(rejected.revision, before_beat.revision);
+    assert_eq!(rejected.values, before_beat.values);
+    round_trip::<BeatSettings>(&owner, |v| {
+        v.media_root = Some(std::env::current_dir().unwrap().join("music"));
+        v.enabled = !v.enabled;
+    });
     round_trip::<DocumentGenerationSettings>(&owner, |v| v.max_results = 2);
     round_trip::<NativeWorkerSettings>(&owner, |v| {
         v.set(

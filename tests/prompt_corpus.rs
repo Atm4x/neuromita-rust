@@ -14,6 +14,31 @@ fn fingerprint(value: &str) -> String {
         .collect()
 }
 
+fn python_stable_fingerprints(name: &str, segments: &[String]) -> Vec<String> {
+    let groups: &[&str] = match name {
+        "Crazy/By_mactep_kot_new_mini" | "Crazy/By_mactep_kot_new_mini_Json" => &["mini"],
+        "Crazy/Default" => &["shared", "crazy_default"],
+        "GameMaster/default" | "GameMaster/DefaultJson" | "GameMaster/Lite" | "TwoD/Default" => &[],
+        _ => &["shared"],
+    };
+    let edits: BTreeMap<String, Vec<[String; 2]>> =
+        serde_json::from_str(include_str!("fixtures/prompt-corpus/sprint3_hint.json")).unwrap();
+    let mut baseline: Vec<_> = segments.iter().map(|s| s.replace("\r\n", "\n")).collect();
+    // Require each Sprint 3 edit before reversing it for the original Python digest.
+    for &group in groups {
+        for [current, original] in &edits[group] {
+            let count: usize = baseline.iter().map(|s| s.matches(current).count()).sum();
+            assert_eq!(count, 1, "{name}: expected one occurrence of {current:?}");
+            for segment in &mut baseline {
+                if segment.contains(current) {
+                    *segment = segment.replace(current, original);
+                }
+            }
+        }
+    }
+    baseline.iter().map(|s| fingerprint(s)).collect()
+}
+
 #[test]
 fn supplied_prompt_corpus_renders_and_matches_python_reference() {
     let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -30,11 +55,10 @@ fn supplied_prompt_corpus_renders_and_matches_python_reference() {
     let catalog = PromptCatalog::new(root);
     let mut total = 0;
     let mut matches = 0;
+    let mut personal = std::collections::BTreeSet::new();
     for character in CharacterId::ALL {
         for info in catalog.list(character).unwrap() {
             let name = format!("{character}/{}", info.name);
-            let expected = &expected[&name];
-            assert!(!expected.is_null(), "unregistered prompt set {name}");
             let snapshot = catalog
                 .capture(character, Some(&info.name))
                 .unwrap()
@@ -42,15 +66,33 @@ fn supplied_prompt_corpus_renders_and_matches_python_reference() {
             let rendered = snapshot
                 .render(BTreeMap::new(), "main_template.txt")
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
+            // Personal shares Default's template. The corpus supplies no relationship variables.
+            if info.name == "Personal" {
+                assert!(personal.insert(character.to_string()), "duplicate {name}");
+                let default = catalog
+                    .capture(character, Some("Default"))
+                    .unwrap()
+                    .unwrap()
+                    .render(BTreeMap::new(), "main_template.txt")
+                    .unwrap();
+                assert_eq!(rendered.set_name, "Personal", "{name}");
+                assert_eq!(rendered.stable, default.stable, "{name}: stable");
+                assert_eq!(rendered.context, default.context, "{name}: context");
+            }
+            let reference_name = if info.name == "Personal" {
+                format!("{character}/Default")
+            } else {
+                name.clone()
+            };
+            let expected = expected
+                .get(&reference_name)
+                .unwrap_or_else(|| panic!("unregistered prompt set {name}"));
+            assert!(!expected.is_null(), "unregistered prompt set {name}");
             assert!(
                 !rendered.stable.is_empty(),
                 "{name} rendered no stable instructions"
             );
-            let stable = rendered
-                .stable
-                .iter()
-                .map(|s| fingerprint(s))
-                .collect::<Vec<_>>();
+            let stable = python_stable_fingerprints(&reference_name, &rendered.stable);
             let context = rendered
                 .context
                 .iter()
@@ -70,7 +112,7 @@ fn supplied_prompt_corpus_renders_and_matches_python_reference() {
                 python_context.len(),
                 "{name}: context segment count"
             );
-            if !differences.contains_key(&name) {
+            if !differences.contains_key(&reference_name) {
                 assert_eq!(stable, python_stable, "{name}: stable segment content");
                 assert_eq!(context, python_context, "{name}: context segment content");
                 matches += 1;
@@ -78,8 +120,9 @@ fn supplied_prompt_corpus_renders_and_matches_python_reference() {
             total += 1;
         }
     }
-    assert_eq!(total, 32, "uploaded corpus set coverage changed");
-    assert_eq!(matches, 22, "Python/Rust exact-match coverage changed");
+    assert_eq!(personal.len(), 8, "Personal character coverage changed");
+    assert_eq!(total, 40, "uploaded corpus set coverage changed");
+    assert_eq!(matches, 26, "Python baseline coverage changed");
 }
 
 #[test]

@@ -11,7 +11,7 @@
             "type": "string"
           },
           "hint": {
-            "description": "Optional player-facing HUD hint accompanying this segment in the game",
+            "description": "Optional HUD task for the player only (up to 45 characters). Address the player directly with an action they can take now. Omit when there is no player task or only Mita must decide. Never give instructions to Mita or write private notes here. This field is not spoken, executes no actions and cannot confirm success.",
             "type": "string"
           },
           "emotions": {

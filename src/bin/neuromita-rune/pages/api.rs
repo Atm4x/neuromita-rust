@@ -1367,6 +1367,7 @@ fn rune_preset_secondary_click_opens_card_menu_without_selecting() {
     use neuromita::settings::SettingsArea;
     let (mut s, _commands) = State::fixture_with_command_channel();
     s.connection = Connection::Connected("fixture".into());
+    s.settings = Some(crate::desktop::settings_state::fixture());
     s.api_ui.observe(api_state::fixture());
     s.navigate(Page::Settings);
     s.select_settings_tab(Tab::Section(SettingsArea::Api));
@@ -1385,7 +1386,15 @@ fn rune_preset_secondary_click_opens_card_menu_without_selecting() {
     } else {
         PresetId(2)
     };
-    let (x, y) = rt.find(&format!("api-select-{}", id.0)).unwrap();
+    let card = format!("api-preset-{}", id.0);
+    rt.update_if(|_, tx| {
+        tx.scroll_into_view(&card);
+        true
+    });
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    let (x, y) = rt.find(&card).unwrap_or_else(|| panic!("missing {card}"));
     rt.secondary_down(x, y);
     rt.secondary_up(x, y);
     rt.frame(0.016);

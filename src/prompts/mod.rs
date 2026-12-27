@@ -635,6 +635,30 @@ mod tests {
     }
 
     #[test]
+    fn crazy_hint_examples_distinguish_player_tasks_from_mita_decisions() {
+        let catalog = PromptCatalog::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+        let snapshot = catalog
+            .capture(CharacterId::Crazy, Some("Default"))
+            .unwrap()
+            .unwrap();
+        for graph in [false, true] {
+            let variables = BTreeMap::from([
+                ("GRAPH_EXTRACTION_ENABLED".into(), Value::Bool(graph)),
+                ("RAG_ENABLED".into(), Value::Bool(true)),
+            ]);
+            let prompt = snapshot
+                .render(variables, "main_template.txt")
+                .unwrap()
+                .system_text();
+            assert!(prompt.contains(r#""hint": "optional task for the player""#));
+            assert!(prompt.contains("Never write instructions or private notes to Mita"));
+            assert!(prompt.contains(r#""hint":"Открой дверь Мите""#));
+            assert!(prompt.contains(r#"{"text":"Я подумаю."}"#));
+            assert!(!prompt.contains(r#""hint": "hint text""#));
+        }
+    }
+
+    #[test]
     fn roleplay_switches_bundled_prompt_post_rules_and_speech_together() {
         use crate::{generation_contract::ResponseSegment, settings::RoleplayMode::*};
         let catalog = PromptCatalog::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
