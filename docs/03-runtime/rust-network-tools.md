@@ -39,6 +39,6 @@ These mitigations are deliberately restrictive. A corporate HTTPS URL pointing t
 
 ## Test evidence and limitations
 
-`src/generation/web_tools.rs` unit tests cover URL/host parsing, private/metadata/IPv6-denial, explicit settings gates, bounded search-result formatting, basic HTML extraction and reader allowlist rejection *before* DNS. `tests/tool_continuation.rs` covers rejection of a private-host tool call through the real request lifecycle, without Timeline acceptance. Existing mock provider tests cover continuation, cancellation and native OpenAI/Gemini paths.
+`src/generation/web_tools.rs` unit tests cover URL/host parsing, private/metadata/IPv6-denial, explicit settings gates, bounded search-result formatting, basic HTML extraction and reader allowlist rejection *before* DNS. `tests/providers/tool_continuation.rs` covers rejection of a private-host tool call through the real request lifecycle, without Timeline acceptance. Existing mock provider tests cover continuation, cancellation and native OpenAI/Gemini paths.
 
 **Not claimed:** real SearXNG server compatibility, live HTTPS request/redirect integration tests with external connectivity, human UI approval flows, page summarization quality, PDF reading, screenshotting, scraping of dynamic content, and multi-call native parallelism. #30 remains open until these scenarios are verified where required.

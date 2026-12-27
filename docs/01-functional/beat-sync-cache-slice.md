@@ -180,9 +180,9 @@ without restarting Core and persist on the existing settings save path.
 
 ### Validation and residual risks
 
-`tests/beat_sync_runtime.rs` generates actual WAV fixtures and checks
+`tests/audio/beat_sync_runtime.rs` generates actual WAV fixtures and checks
 tempo/onsets, cache reuse, error/cancel, source snapshot behavior, streaming
-event payloads and batch indexing. `tests/game_beat_sync.rs` exercises
+event payloads and batch indexing. `tests/audio/game_beat_sync.rs` exercises
 a real GameLink TCP socket (hello, status, request, ready), and rejects a
 path traversal attempt. The CI workflow runs these plus the existing
 cache tests, all-target strict Clippy, rustfmt and the full offline

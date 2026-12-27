@@ -13,6 +13,9 @@ replace-with = "vendored-rune"
 directory = "vendor-rune"
 
 [alias]
+test-integration = ["test", "--locked", "--offline", "--test", "*"]
+test-rune = ["test", "--locked", "--offline", "--test", "rune_*", "--test", "games"]
+test-native = ["test", "--locked", "--offline", "--test", "native_models", "--test", "native_model_process", "--test", "installation"]
 test-rules = ["test", "--locked", "--offline", "-p", "neuromita-game-rules", "--lib"]
 test-sections = ["test", "--locked", "--offline", "-p", "neuromita", "--test", "timeline_storage", "--test", "preset_import", "--test", "retrieval", "--test", "maintenance_cli"]
 test-memory = ["test", "--locked", "--offline", "-p", "neuromita-memory", "--lib"]

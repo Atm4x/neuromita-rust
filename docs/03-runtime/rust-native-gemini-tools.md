@@ -49,6 +49,6 @@ Only the final validated structured answer is considered for effects, memory, re
 
 ## Contract tests
 
-`tests/gemini_native_tools.rs` covers JSON and SSE tool round-trips; with/without optional call IDs; same-event and prior-event thought signatures; disabled tool, mixed text/tool, multiple tool calls, invalid `args`, unsupported partial streamed arguments, and truncated SSE. `tests/native_openai_tools.rs`, `tests/tool_continuation.rs`, and `tests/llm_streaming.rs` protect pre-existing provider paths.
+`tests/providers/gemini_native_tools.rs` covers JSON and SSE tool round-trips; with/without optional call IDs; same-event and prior-event thought signatures; disabled tool, mixed text/tool, multiple tool calls, invalid `args`, unsupported partial streamed arguments, and truncated SSE. `tests/providers/native_openai_tools.rs`, `tests/providers/tool_continuation.rs`, and `tests/providers/llm_streaming.rs` protect pre-existing provider paths.
 
 The contracts use a loopback mock HTTP server. No live Google API credentials were used. Provider-specific behavior on real Gemini model versions, tool schema variations and model-side function-call policies require separate external verification. Related issues: [#17](https://github.com/Atm4x/neuromita-rust/issues/17), [#30](https://github.com/Atm4x/neuromita-rust/issues/30).

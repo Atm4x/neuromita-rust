@@ -92,7 +92,7 @@ python3 tools/prompt_parity/python_reference.py \
   --python-src /path/to/NeuroMita/src \
   --prompts Prompts \
   --output /tmp/prompt-reference
-cargo test --offline --test prompt_corpus
+cargo test --offline --test schema_contracts prompt_corpus::
 ```
 
 Compare the two generated `python_*.json` manifests **as parsed JSON** with

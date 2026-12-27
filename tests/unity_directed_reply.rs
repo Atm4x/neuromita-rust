@@ -38,23 +38,9 @@ mod desktop;
 #[path = "unity_directed_reply/hardcore.rs"]
 mod hardcore;
 
-struct CoreTestLock(tokio::sync::Mutex<()>);
-
-impl CoreTestLock {
-    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        let guard = self.0.lock().await;
-        // A panic drops the test guard before asynchronous Core shutdown completes.
-        timeout(
-            Duration::from_secs(10),
-            ApplicationLifecycle::wait_stopped(),
-        )
-        .await
-        .expect("previous test did not release Core");
-        guard
-    }
-}
-
-static TEST_LOCK: CoreTestLock = CoreTestLock(tokio::sync::Mutex::const_new(()));
+#[path = "support/core_runtime.rs"]
+mod core_runtime;
+use core_runtime::TEST_LOCK;
 
 #[tokio::test]
 async fn interrupted_fixture_releases_core_before_next_test() {

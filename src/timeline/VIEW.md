@@ -44,9 +44,9 @@ Unity / Sandbox / Games ──(typed semantic inputs)──> application operati
 
 ## Тесты
 
-`cargo test --locked --offline --test timeline_mitaview`
+`cargo test --locked --offline --test timeline_storage timeline_mitaview::`
 
-`cargo test --locked --offline --features sqlite-system --test timeline_mitaview`
+`cargo test --locked --offline --features sqlite-system --test timeline_storage timeline_mitaview::`
 
 Проверяются reset и relearn, приватность, поздняя disclosure, edit/hide/restore и metadata, мультимодальный content, несколько страниц источника, fork cutoff и исторические снимки на обоих backends.
 

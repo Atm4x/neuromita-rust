@@ -32,6 +32,6 @@
 
 - `cargo check --offline --all-targets`
 - `cargo test --offline --lib -- --skip ai_runtime::assets::generation::tests::approved_installer_stages_verifies_and_publishes_only_declared_assets`
-- `cargo test --offline --test timeline_conversation --test vertical_slice --test contracts`
+- `cargo test --offline --test timeline_storage --test core_sessions`
 
 The skipped installer test needs an unavailable Python 3.12 executable; its failure does not test PostDSL.
