@@ -2693,7 +2693,7 @@ fn retired_asr_toolbar_cannot_issue_commands() {
     state.toggle_asr_at(current, SettingToggle::Enabled, true);
     assert!(matches!(
         commands.try_recv().unwrap(),
-        Command::SettingsEdit(_, SettingsMutation::AsrEnabled(false))
+        Command::SettingsEdit(_, SettingsMutation::DisableAsr)
     ));
 }
 
@@ -2747,7 +2747,7 @@ fn rune_reactivity_numeric_asr_step_does_not_publish_rejected_rounded_value() {
     assert!(state.asr_number_enabled(field));
     assert_eq!(state.speech.number(field).text, initial);
     state.commit_asr_number_at(epoch, field, 1);
-    let Command::SettingsEdit(ticket, SettingsMutation::Asr(candidate, None)) =
+    let Command::SettingsEdit(ticket, SettingsMutation::Asr(_, candidate, None)) =
         commands.try_recv().unwrap()
     else {
         panic!("expected ASR settings mutation")
@@ -2771,7 +2771,7 @@ fn rune_reactivity_numeric_asr_step_does_not_publish_rejected_rounded_value() {
 
     state.speech.number_mut(field).replace_text("0,345000");
     state.commit_asr_number_at(epoch, field, 1);
-    let Command::SettingsEdit(ticket, SettingsMutation::Asr(candidate, None)) =
+    let Command::SettingsEdit(ticket, SettingsMutation::Asr(_, candidate, None)) =
         commands.try_recv().unwrap()
     else {
         panic!("expected ASR settings mutation")
@@ -2784,7 +2784,7 @@ fn rune_reactivity_numeric_asr_step_does_not_publish_rejected_rounded_value() {
     assert_eq!(state.speech.number(field).text, "0,345000");
 
     state.commit_asr_number_at(epoch, field, 1);
-    let Command::SettingsEdit(ticket, SettingsMutation::Asr(candidate, None)) =
+    let Command::SettingsEdit(ticket, SettingsMutation::Asr(_, candidate, None)) =
         commands.try_recv().unwrap()
     else {
         panic!("expected ASR settings mutation")
@@ -3016,7 +3016,7 @@ fn rune_reactivity_numeric_asr_apply_rejects_fractional_storage_units_atomically
     );
     state.hub = super::super::hub_fixture::fixture();
     state.apply_asr_numbers_at(epoch);
-    let Command::SettingsEdit(ticket, SettingsMutation::Asr(candidate, None)) =
+    let Command::SettingsEdit(ticket, SettingsMutation::Asr(_, candidate, None)) =
         commands.try_recv().unwrap()
     else {
         panic!("expected atomic ASR mutation")
@@ -7366,7 +7366,7 @@ fn speech_pilot_ime_preserves_local_draft_and_scope() {
     rt.update(|s, _| s.apply_asr_numbers_at(s.navigation_epoch()));
     rt.frame(0.016);
     assert!(
-        matches!(commands.try_recv().unwrap(), Command::SettingsEdit(_, SettingsMutation::Asr(candidate, None)) if candidate.min_speech_ms == 455)
+        matches!(commands.try_recv().unwrap(), Command::SettingsEdit(_, SettingsMutation::Asr(_, candidate, None)) if candidate.min_speech_ms == 455)
     );
     assert!(commands.try_recv().is_err());
 }

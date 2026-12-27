@@ -434,12 +434,29 @@ impl SessionTimeline {
         &self,
         character: CharacterId,
         request: crate::identity::RequestId,
+        intent: TurnIntent,
     ) -> Result<ContextAnchor, domain::TimelineError> {
         let at = self.anchor();
-        let domain::RequestEvidence::PlayerInput(fact) =
-            self.request_evidence_at(character, request, at)?
-        else {
-            return Err(domain::TimelineError::Conflict);
+        let fact = match (intent, self.request_evidence_at(character, request, at)?) {
+            (TurnIntent::Reply(id), domain::RequestEvidence::PlayerInput(fact))
+                if fact.draft.id == id =>
+            {
+                fact
+            }
+            (TurnIntent::React(id), domain::RequestEvidence::NoRecord) if id.0 == request.0 => {
+                let fact = self
+                    .reaction_cause_at(character, intent, at)?
+                    .ok_or(domain::TimelineError::Conflict)?;
+                if fact.draft.kind != domain::EventKind::UnityEvent
+                    || fact.draft.actor.is_some()
+                    || fact.draft.observers.len() != 1
+                    || !fact.draft.observers.contains(&character)
+                {
+                    return Err(domain::TimelineError::Conflict);
+                }
+                fact
+            }
+            _ => return Err(domain::TimelineError::Conflict),
         };
         if fact.draft.id.0 != request.0 {
             return Err(domain::TimelineError::Conflict);
@@ -486,10 +503,11 @@ impl SessionTimeline {
         attempt: uuid::Uuid,
         turn: TimelineTurn,
         at: ContextAnchor,
+        intent: TurnIntent,
     ) -> Result<(), domain::TimelineError> {
         self.assert_sandbox_write()?;
         self.assert_turn(turn)?;
-        if self.unity_retry_anchor(turn.character, crate::identity::RequestId(request))? != at {
+        if self.unity_retry_anchor(turn.character, RequestId(request), intent)? != at {
             return Err(domain::TimelineError::Conflict);
         }
         #[cfg(feature = "sqlite-system")]

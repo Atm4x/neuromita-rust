@@ -276,6 +276,30 @@ fn profile_copy_preserves_an_existing_destination_and_retries_in_a_new_file() {
 }
 
 #[test]
+fn e2_offline_export_allows_exact_retries_and_preserves_other_files() {
+    let directory = TempDir::new();
+    let source = JsonSettingsRepository::new(directory.path("source.json"));
+    source.save(&stored(7, 42)).unwrap();
+    let other = directory.path("settings.json");
+    JsonSettingsRepository::new(other.clone())
+        .save(&stored(8, 63))
+        .unwrap();
+    let original = fs::read(&other).unwrap();
+    for requirements in [false, true] {
+        assert!(source.export_profile(&other, requirements).is_err());
+        assert_eq!(fs::read(&other).unwrap(), original);
+    }
+
+    let copy = directory.path("profile.json");
+    let exported = source.export_to(&copy).unwrap();
+    assert_eq!(source.export_to(&copy).unwrap(), exported);
+    source.save(&stored(7, 43)).unwrap();
+    assert!(source.export_to(&copy).is_err());
+    assert_eq!(fs::read(&copy).unwrap(), exported.encode().unwrap());
+    assert!(temporary_files(&directory.path).is_empty());
+}
+
+#[test]
 fn export_is_a_complete_canonical_envelope() {
     let directory = TempDir::new();
     let store_path = directory.path("store.json");

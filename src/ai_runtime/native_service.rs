@@ -152,6 +152,11 @@ pub(crate) struct NativeSynthesisRequest<'a> {
     pub(super) inference: Option<&'a super::native_worker_speech::TtsInference>,
 }
 
+pub(crate) struct NativeTransferReceipt {
+    pub operation_id: Uuid,
+    pub reused: bool,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct NativeDownloadStatus {
     pub revision: u64,
@@ -2080,7 +2085,8 @@ impl AiHubNativeService {
                         false,
                         cancel,
                     )
-                    .await?;
+                    .await?
+                    .reused;
             }
             for model in &entry.models {
                 Self::check_recipe_cancel(cancel)?;
@@ -2570,7 +2576,7 @@ impl AiHubNativeService {
         id: Uuid,
         mut updates: watch::Receiver<NativeDownloadStatus>,
         cancel: &CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<NativeTransferReceipt, String> {
         let mut cancellation_sent = false;
         loop {
             if cancel.is_cancelled() && !cancellation_sent {
@@ -2579,7 +2585,13 @@ impl AiHubNativeService {
             }
             if let Some(status) = self.download_operation(id).await {
                 match status.succeeded {
-                    Some(true) => return Self::check_recipe_cancel(cancel),
+                    Some(true) => {
+                        Self::check_recipe_cancel(cancel)?;
+                        return Ok(NativeTransferReceipt {
+                            operation_id: id,
+                            reused: status.reused.ok_or("Missing transfer reuse status")?,
+                        });
+                    }
                     Some(false) => {
                         return Err(format!(
                             "Installation failed: {}",
@@ -2651,6 +2663,18 @@ impl AiHubNativeService {
         backend: Option<NativeBackend>,
         cancel: &CancellationToken,
     ) -> Result<bool, String> {
+        self.install_worker_package_receipt(package_id, archive_sha256, backend, cancel)
+            .await
+            .map(|receipt| receipt.reused)
+    }
+
+    pub(crate) async fn install_worker_package_receipt(
+        self: &Arc<Self>,
+        package_id: &str,
+        archive_sha256: &str,
+        backend: Option<NativeBackend>,
+        cancel: &CancellationToken,
+    ) -> Result<NativeTransferReceipt, String> {
         let _transaction = self
             .worker_transaction
             .try_lock()
@@ -2677,7 +2701,7 @@ impl AiHubNativeService {
         backend: Option<NativeBackend>,
         discovery: bool,
         cancel: &CancellationToken,
-    ) -> Result<bool, String> {
+    ) -> Result<NativeTransferReceipt, String> {
         Self::check_recipe_cancel(cancel)?;
         let root = self.worker_package_root();
         ensure_storage(&root)?;
@@ -2734,12 +2758,7 @@ impl AiHubNativeService {
                 });
             self.track_download(&mut state, permit, operation, receiver)
         };
-        self.wait_recipe_download(id, updates, cancel).await?;
-        Ok(self
-            .download_operation(id)
-            .await
-            .and_then(|status| status.reused)
-            .unwrap_or(false))
+        self.wait_recipe_download(id, updates, cancel).await
     }
 
     pub fn new(root: PathBuf) -> Arc<Self> {
@@ -4888,6 +4907,42 @@ mod tests {
         speech.select_model(AiService::Tts, Some(a)).unwrap();
         assert_eq!(speech.rvc_model.as_ref(), Some(&saved));
         assert_eq!(choose(&speech, None, Some(&other), ready).unwrap().0, other);
+    }
+
+    #[tokio::test]
+    async fn e1_package_receipt_keeps_original_uid_when_another_transfer_is_current() {
+        let root = std::env::temp_dir().join(format!("package-receipt-{}", Uuid::new_v4()));
+        let owner = AiHubNativeService::new(root);
+        let id = Uuid::new_v4();
+        let completed = NativeDownloadStatus {
+            operation_id: Some(id),
+            phase: "installed",
+            succeeded: Some(true),
+            reused: Some(true),
+            ..Default::default()
+        };
+        owner
+            .state
+            .lock()
+            .await
+            .recent_downloads
+            .push_back(completed);
+        owner.download_status.send_replace(NativeDownloadStatus {
+            operation_id: Some(Uuid::new_v4()),
+            phase: "installed",
+            succeeded: Some(true),
+            reused: Some(false),
+            ..Default::default()
+        });
+        let receipt = tokio::time::timeout(
+            Duration::from_secs(2),
+            owner.wait_recipe_download(id, owner.observe_download(), &CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(receipt.operation_id, id);
+        assert!(receipt.reused);
     }
 
     #[tokio::test]

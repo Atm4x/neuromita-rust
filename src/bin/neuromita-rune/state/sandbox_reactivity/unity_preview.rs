@@ -1,6 +1,6 @@
 use super::*;
 use neuromita::{
-    app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
+    app::{ApplicationConfig, ApplicationLifecycle, ApplicationStatus, RuntimeLimits},
     game_link::GameLinkConfig,
     generation::{
         GenerationInput, GenerationPreset, GenerationProvider, ProviderFuture, ProviderKind,
@@ -81,6 +81,11 @@ async fn check_unity_reply(cancel_voice: bool) {
     let _serial = crate::CORE_TEST_MUTEX.lock().await;
     let limit = NonZeroUsize::new(8).unwrap();
     let deadline = Duration::from_secs(10);
+    if ApplicationLifecycle::status() == ApplicationStatus::Stopping {
+        timeout(deadline, ApplicationLifecycle::wait_stopped())
+            .await
+            .expect("previous Core did not stop");
+    }
     let voice = Arc::new(DelayedVoice::default());
     let mut config = ApplicationConfig::minimal(
         GenerationPreset::new(ProviderTemplate::Gemini(
@@ -216,6 +221,29 @@ async fn check_unity_reply(cancel_voice: bool) {
         assert!(rt.presented(&pending_text_key(id)).is_none());
         assert_eq!(visible_answers(&rt), 1);
 
+        let mut next_update = async |expected: &str| {
+            timeout(deadline, async {
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    if frame["type"] != "task_update" {
+                        continue;
+                    }
+                    let body = &frame["body"];
+                    assert_eq!(frame["uid"], json!(id.0));
+                    assert_eq!(body["uid"], frame["uid"]);
+                    assert_eq!(body["data"]["req_id"], task["req_id"]);
+                    assert_eq!(frame["status"], expected, "{frame}");
+                    assert_eq!(body["status"], expected);
+                    return body["result"].clone();
+                }
+                panic!("missing Unity {expected} update");
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for Unity {expected}"))
+        };
+        assert_eq!(next_update("PENDING").await, json!({}));
+        assert_eq!(next_update("VOICING").await, json!({}));
+
         let expected_status = if cancel_voice {
             api.conversation.cancel(id).unwrap();
             "SUCCESS"
@@ -223,19 +251,10 @@ async fn check_unity_reply(cancel_voice: bool) {
             voice.release.notify_one();
             "FAILED_ON_VOICEOVER"
         };
-        timeout(deadline, async {
-            while let Some(line) = lines.next_line().await.unwrap() {
-                let frame: Value = serde_json::from_str(&line).unwrap();
-                if frame["type"] == "task_update" && frame["status"] != "PENDING" {
-                    assert_eq!(frame["status"], expected_status);
-                    assert_eq!(frame["body"]["result"]["response"], ANSWER);
-                    return;
-                }
-            }
-            panic!("missing final Unity response");
-        })
-        .await
-        .unwrap();
+        let result = next_update(expected_status).await;
+        assert_eq!(result["response"], ANSWER);
+        assert_eq!(result["message_id"], event_id.0.simple().to_string());
+        assert!(result.get("voiceover_path").is_none());
         let done = timeout(deadline, async {
             loop {
                 let Update::Snapshot(from, snapshot) = rx.recv().await.unwrap() else {
@@ -254,19 +273,22 @@ async fn check_unity_reply(cancel_voice: bool) {
         })
         .await
         .unwrap();
-        if cancel_voice {
-            let row = done
-                .requests
-                .requests
-                .iter()
-                .find(|r| r.metadata.id == id)
-                .unwrap();
-            assert!(matches!(
-                &row.snapshot.state,
-                RequestState::Finished(RequestOutcome::Success(response))
-                    if response.event_id == event_id && response.audio.is_none()
-            ));
-        }
+        let row = done
+            .requests
+            .requests
+            .iter()
+            .find(|r| r.metadata.id == id)
+            .unwrap();
+        let response = match (&row.snapshot.state, cancel_voice) {
+            (RequestState::Finished(RequestOutcome::Success(response)), true) => response,
+            (
+                RequestState::Finished(RequestOutcome::VoiceGenerationFailed { response, .. }),
+                false,
+            ) => response,
+            _ => panic!("unexpected voice outcome: {:?}", row.snapshot.state),
+        };
+        assert_eq!(response.event_id, event_id);
+        assert!(response.audio.is_none());
         assert_eq!(
             done.messages.iter().filter(|m| m.content == ANSWER).count(),
             1

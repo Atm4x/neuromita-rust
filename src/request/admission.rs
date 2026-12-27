@@ -266,6 +266,14 @@ impl ChatApiState {
         self.submit(request, submission, Some(id))
     }
 
+    pub(crate) fn unity_item_offer(
+        &self,
+        request: super::ReactRequest,
+        id: RequestId,
+    ) -> Result<RequestHandle, SubmitError> {
+        self.submit(request, Submission::Existing, Some(id))
+    }
+
     /// Internal-only submission: no UI/public API until restart-safe durable
     /// Regenerate admission and cancellation reconciliation are implemented.
     #[allow(dead_code)]

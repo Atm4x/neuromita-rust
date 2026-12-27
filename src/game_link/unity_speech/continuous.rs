@@ -26,6 +26,11 @@ fn continuous_enabled(preferences: &AsrPreferences) -> bool {
     preferences.enabled && preferences.input_mode == "continuous"
 }
 
+fn matches_continuous(input: &CaptureInput, snapshot: &SettingsSnapshot) -> bool {
+    input.matches(snapshot)
+        && input.preferences.instant_send == snapshot.values.speech.asr.instant_send
+}
+
 fn idle(phase: SpeechSessionPhase) -> bool {
     matches!(
         phase,
@@ -55,8 +60,7 @@ impl SpeechConversation for ContinuousConversation {
                     let snapshot = self.settings.borrow();
                     if self.stop.is_cancelled()
                         || self.connection.is_cancelled()
-                        || !self.input.matches(&snapshot)
-                        || snapshot.values.speech.asr != self.input.preferences
+                        || !matches_continuous(&self.input, &snapshot)
                         || !continuous_enabled(&self.input.preferences)
                         || (self.input.preferences.pause_while_speaking && *self.speaking.borrow())
                     {
@@ -71,7 +75,7 @@ impl SpeechConversation for ContinuousConversation {
                             "game transcript exceeded the capture limit".into(),
                         ));
                     }
-                    let delay = self.input.preferences.auto_send_delay();
+                    let delay = snapshot.values.speech.asr.auto_send_delay();
                     deliver(
                         &self.output,
                         &self.connection,
@@ -138,13 +142,11 @@ async fn run(
         if connection.is_cancelled() {
             break;
         }
-        let input = {
-            let snapshot = settings.borrow_and_update();
-            if snapshot.closed {
-                break;
-            }
-            CaptureInput::new(&snapshot.values.speech)
-        };
+        let snapshot = Arc::clone(&settings.borrow_and_update());
+        if snapshot.closed {
+            break;
+        }
+        let input = CaptureInput::new(&snapshot.values.speech);
         let preferences = &input.preferences;
         let protected = preferences.pause_while_speaking && *speaking.borrow_and_update();
         let now = Instant::now();
@@ -160,7 +162,7 @@ async fn run(
         let wanted = available && !protected && now >= resume_at;
         if let Some(active) = &running {
             let still_owned = stamp.generation == active.stamp.generation && !idle(stamp.phase);
-            if !wanted || !still_owned || active.input != input {
+            if !wanted || !still_owned || !matches_continuous(&active.input, &snapshot) {
                 if still_owned {
                     retry_at = now;
                 } else {
@@ -234,6 +236,10 @@ mod tests {
         };
         let mut values = AppSettings::initial_profile();
         values.speech.asr = preferences.clone();
+        values.speech.asr_model = Some(crate::settings::SpeechModelReference::rust(
+            "first",
+            "a".repeat(64),
+        ));
         let snapshot = SettingsSnapshot {
             closed: false,
             revision: 0,
@@ -279,6 +285,38 @@ mod tests {
         target.reply(&muted, &transcript).await.unwrap();
         speaking_tx.send_replace(false);
         target.reply(&muted, &transcript).await.unwrap();
+        assert!(received.try_recv().is_err());
+
+        let mut edited = snapshot.clone();
+        edited
+            .values
+            .speech
+            .asr
+            .model_languages
+            .insert("other".into(), "ru".into());
+        settings_tx.send_replace(Arc::new(edited.clone()));
+        target.reply(&stream.ticket(), &transcript).await.unwrap();
+        assert_eq!(received.try_recv().unwrap()["text"], "hello");
+
+        edited.values.speech.asr.send_delay_ms = 2750;
+        settings_tx.send_replace(Arc::new(edited.clone()));
+        target.reply(&stream.ticket(), &transcript).await.unwrap();
+        assert_eq!(received.try_recv().unwrap()["delay_sec"], 2.75);
+
+        edited.values.speech.asr.instant_send = false;
+        settings_tx.send_replace(Arc::new(edited));
+        target.reply(&stream.ticket(), &transcript).await.unwrap();
+        assert!(received.try_recv().is_err());
+
+        let mut language = snapshot.clone();
+        language
+            .values
+            .speech
+            .asr
+            .model_languages
+            .insert("first".into(), "ru".into());
+        settings_tx.send_replace(Arc::new(language));
+        target.reply(&stream.ticket(), &transcript).await.unwrap();
         assert!(received.try_recv().is_err());
 
         let mut changed = snapshot.clone();

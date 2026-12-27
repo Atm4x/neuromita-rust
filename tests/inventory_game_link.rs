@@ -22,6 +22,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "support/player_gift.rs"]
+mod player_gift;
+
 static CORE: Mutex<()> = Mutex::const_new(());
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -56,6 +59,9 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        timeout(WAIT, ApplicationLifecycle::wait_stopped())
+            .await
+            .expect("previous test did not release Core");
         let root = std::env::temp_dir().join(format!("inventory-link-{}", id()));
         std::fs::create_dir(&root).unwrap();
         let (send, calls) = mpsc::unbounded_channel();
@@ -108,6 +114,9 @@ impl Fixture {
             runtime.world.get("player_gift_offer_id"),
             task["data"].get("player_gift_offer_id")
         );
+        if task["data"].get("player_gift_offer_id").is_some() {
+            player_gift::assert_reaction(&input, task);
+        }
         let expected: Option<HardcoreTurnScope> =
             serde_json::from_value(task["context"]["hardcore_actor_memory"].clone()).unwrap();
         assert_eq!(runtime.hardcore_scope, expected);
@@ -211,11 +220,6 @@ impl Game {
     }
 }
 
-fn question() -> Value {
-    json!({"action":"create_task","req_id":id(),"type":"answer","sender":"Player",
-        "character":"Kind","participants":[],"data":{"message":"Would you like this?"},"context":{}})
-}
-
 fn decision(token: &str) -> Value {
     json!({"type":"inventory.respond_to_mita_offer","payload":{"offer_id":token,"accept":true}})
 }
@@ -226,10 +230,12 @@ async fn sandbox_inventory_replay_requires_original_recipient_and_stores_one_rec
     let mut fixture = Fixture::start().await;
     let mut game = fixture.connect().await;
     let token = id();
-    let mut gift = question();
-    gift["data"]["player_gift_offer_id"] = json!(token);
-    let mut handoff = question();
-    handoff["data"]["message"] = json!("Offer the item in your right hand.");
+    let gift = player_gift::offer(&token, json!({}));
+    let handoff = json!({
+        "action":"create_task","req_id":id(),"type":"answer","sender":"Player",
+        "character":"Kind","participants":[],
+        "data":{"message":"Offer the item in your right hand."},"context":{}
+    });
     let offer =
         json!({"type":"inventory.offer_to_mita","payload":{"target_actor_id":id(),"slot":-1}});
     for (task, action) in [(gift, decision(&token)), (handoff, offer)] {
@@ -239,6 +245,9 @@ async fn sandbox_inventory_replay_requires_original_recipient_and_stores_one_rec
         game = fixture.connect().await;
         let mut wrong = task.clone();
         wrong["character"] = json!("Crazy");
+        if wrong["type"] == "react" {
+            wrong["data"]["observer_character_id"] = json!("Crazy");
+        }
         game.send(&wrong).await;
         assert_eq!(game.update("ABORTED").await["body"]["result"], json!({}));
         game.send(&task).await;
@@ -278,12 +287,13 @@ async fn failed_gift(fixture: &mut Fixture, game: &mut Game) -> (Value, Value) {
     let scope = game.hardcore().await;
     let token = id();
     let action = decision(&token);
-    let mut task = question();
-    task["data"]["player_gift_offer_id"] = json!(token);
-    task["context"] = json!({"exact_gameplay_context":"synthetic room",
-        "hardcore_actor_memory":scope,
-        "dialogue":{"speaker_actor_id":"Player","responder_actor_id":"kind-1",
-            "participants":[{"actor_id":"kind-1","character_id":"Kind"}]}});
+    let task = player_gift::offer(
+        &token,
+        json!({"exact_gameplay_context":"synthetic room",
+            "hardcore_actor_memory":scope,
+            "dialogue":{"speaker_actor_id":"Player","responder_actor_id":"kind-1",
+                "participants":[{"actor_id":"kind-1","character_id":"Kind"}]}}),
+    );
     let mut wrong = task.clone();
     wrong["context"]["dialogue"]["responder_actor_id"] = json!("kind-2");
     game.send(&wrong).await;

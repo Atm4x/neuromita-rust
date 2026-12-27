@@ -8641,7 +8641,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             commands.try_recv().unwrap(),
             Command::SettingsEdit(
                 _,
-                crate::desktop_common::contracts::SettingsMutation::AsrEnabled(false)
+                crate::desktop_common::contracts::SettingsMutation::DisableAsr
             )
         ));
         assert!(commands.try_recv().is_err());

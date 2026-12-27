@@ -212,6 +212,19 @@ struct LocalVoiceProfile {
 }
 
 impl SpeechSettings {
+    pub(crate) fn uses_voice_name(&self, actor: crate::identity::CharacterId) -> bool {
+        match self.tts.backend {
+            TtsBackend::Api => false,
+            TtsBackend::Telegram => true,
+            TtsBackend::Local => {
+                self.tts_model
+                    .as_ref()
+                    .is_none_or(|m| m.worker_id().is_none())
+                    && self.tts.local_voice_for(Some(actor)).is_none()
+            }
+        }
+    }
+
     pub(crate) fn same_synthesis_input(
         &self,
         current: &Self,
@@ -230,10 +243,12 @@ impl SpeechSettings {
             }
             TtsBackend::Local => {
                 self.tts_model == current.tts_model
-                    && old.local_language == new.local_language
-                    && old.local_voice_for(actor) == new.local_voice_for(actor)
                     && self.voice_set == current.voice_set
                     && self.tts_model.as_ref().is_some_and(|model| {
+                        if model.worker_id().is_none() {
+                            return old.local_language == new.local_language
+                                && old.local_voice_for(actor) == new.local_voice_for(actor);
+                        }
                         let enabled = self.rvc_enabled_for(model);
                         enabled == current.rvc_enabled_for(model)
                             && (!enabled || self.rvc_model == current.rvc_model)

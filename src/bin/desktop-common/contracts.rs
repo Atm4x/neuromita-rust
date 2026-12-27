@@ -191,12 +191,13 @@ pub enum SettingsMutation {
     Visibility(neuromita::settings::SettingsArea, bool),
     HidePrivate(bool),
     Structured(neuromita::settings::StructuredDisplayMode),
-    Tts(TtsPreferences),
+    Tts(u64, TtsPreferences),
     VoiceInLauncher(bool),
     VoiceInGame(bool),
     Volume(u8),
-    AsrEnabled(bool),
-    Asr(AsrPreferences, Option<String>),
+    EnableAsr(u64),
+    DisableAsr,
+    Asr(u64, AsrPreferences, Option<String>),
 }
 
 #[cfg(feature = "rune-ui")]
@@ -462,7 +463,7 @@ pub enum Command {
     OpenPromptFolder(CharacterId),
     VoiceInLauncher(bool),
     VoiceInGame(bool),
-    SaveTts(TtsPreferences),
+    SaveTts(u64, TtsPreferences),
     StartLocalTts,
     RestartAsrWorker,
     Telegram(TelegramCommand),
@@ -470,7 +471,7 @@ pub enum Command {
     RemoteVoice(RemoteVoiceAction),
     #[cfg(feature = "rune-ui")]
     RemoteVoiceRequest(uuid::Uuid, u64, RemoteVoiceAction),
-    SaveAsr(AsrPreferences, Option<String>),
+    SaveAsr(u64, AsrPreferences, Option<String>),
     RefreshSpeechInventory,
     CheckWorkerUpdates(Option<uuid::Uuid>),
     #[cfg(not(feature = "rune-ui"))]

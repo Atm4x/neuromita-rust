@@ -93,6 +93,16 @@ impl ProfileUi {
         self.ticket.is_some()
     }
 
+    pub(super) fn interrupted(&mut self, error: &str) {
+        if self.ticket.take().is_some() {
+            self.preview_id = None;
+            self.credential_epoch = None;
+            self.active_group = None;
+            self.remaining.clear();
+            self.result = Some(Err(error.into()));
+        }
+    }
+
     fn begin_file_dialog(&mut self, ticket: Uuid) {
         *self = Self {
             ticket: Some(ticket),
@@ -945,6 +955,40 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
 #[cfg(test)]
 mod folder_tests {
     use super::*;
+
+    #[test]
+    fn e1_profile_interruption_retires_activity_and_rejects_late_receipt() {
+        use crate::desktop::state::activity::Activity;
+
+        let mut state = State::fixture();
+        let ticket = Uuid::new_v4();
+        state.profile_ui.ticket = Some(ticket);
+        state.profile_ui.credential_epoch = Some(1);
+        state.profile_ui.remaining.push_back(PythonGroup::Voice);
+        state.profile_ui.folder = Some("Settings".into());
+        state.profile_ui.groups.insert(PythonGroup::Presets);
+        assert!(state.activities().contains(&Some(Activity::Profile)));
+
+        state.interrupt_connection("interrupted");
+        assert!(!state.activities().contains(&Some(Activity::Profile)));
+        assert!(!state.finish_profile(ticket, Ok(ProfileResult::Exported)));
+        let ui = &state.profile_ui;
+        assert!(matches!(&ui.result, Some(Err(e)) if e == "interrupted"));
+        assert!(ui.credential_epoch.is_none() && ui.remaining.is_empty());
+        assert_eq!(ui.folder.as_deref(), Some(std::path::Path::new("Settings")));
+        assert!(ui.groups.contains(&PythonGroup::Presets));
+
+        let next = Uuid::new_v4();
+        state.profile_ui.begin_file_dialog(next);
+        assert!(!state.finish_profile(ticket, Ok(ProfileResult::Exported)));
+        assert!(state.finish_profile(next, Ok(ProfileResult::Exported)));
+        state.interrupt_connection("stopped");
+        assert!(matches!(
+            &state.profile_ui.result,
+            Some(Ok(ProfileResult::Exported))
+        ));
+    }
+
     #[test]
     fn file_dialog_keeps_the_python_folder_but_retires_old_review() {
         let mut ui = ProfileUi {

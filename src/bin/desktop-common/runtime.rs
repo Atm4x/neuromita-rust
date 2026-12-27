@@ -423,8 +423,8 @@ async fn execute_settings_mutation(
         M::Visibility(area, on) => execute(api, Command::SectionVisibility(area, on))?,
         M::HidePrivate(on) => execute(api, Command::HidePrivate(on))?,
         M::Structured(mode) => execute(api, Command::StructuredDisplay(mode))?,
-        M::Tts(value) => {
-            execute(api, Command::SaveTts(value))?;
+        M::Tts(revision, value) => {
+            execute(api, Command::SaveTts(revision, value))?;
             // Refreshing the voice provider is a separate effect, not a settings-write receipt.
             telegram_refresh.notify_one();
         }
@@ -434,11 +434,17 @@ async fn execute_settings_mutation(
             .map_err(SettingsError::from)
             .and_then(|v| api.conversation.set_volume(v))
             .map_err(|e| e.to_string())?,
-        M::AsrEnabled(on) => api
+        M::EnableAsr(revision) => api
             .settings
-            .set_asr_enabled(on)
+            .enable_asr_at(revision)
             .map_err(|e| e.to_string())?,
-        M::Asr(value, language) => execute(api, Command::SaveAsr(value, language))?,
+        M::DisableAsr => api
+            .settings
+            .set_asr_enabled(false)
+            .map_err(|e| e.to_string())?,
+        M::Asr(revision, value, language) => {
+            execute(api, Command::SaveAsr(revision, value, language))?
+        }
     }
     // Observe at least this authoritative revision before unlocking the editor. A later external
     // write may supersede the requested value, so value equality alone is not acknowledgement.
@@ -1049,8 +1055,8 @@ async fn observe_input(
                         publish(Update::AdminError(error));
                     }
                 },
-                Some(Command::SaveTts(value)) => {
-                    match super::administration::execute(administration, Command::SaveTts(value)) {
+                Some(command @ Command::SaveTts(..)) => {
+                    match super::administration::execute(administration, command) {
                         Ok(()) => { telegram_refresh.notify_one(); publish(Update::AdminSaved); }
                         Err(error) => publish(Update::AdminError(error)),
                     }

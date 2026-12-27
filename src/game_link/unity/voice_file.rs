@@ -106,7 +106,11 @@ fn sweep(directory: &Path, last: &Mutex<Option<Instant>>) {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("wav")
             && path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
-                Uuid::parse_str(s).is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == s)
+                Uuid::parse_str(s).is_ok_and(|id| {
+                    id.get_variant() == uuid::Variant::RFC4122
+                        && id.get_version_num() == 4
+                        && id.to_string() == s
+                })
             })
             && let Ok(meta) = entry.metadata()
             && meta.is_file()
@@ -164,7 +168,8 @@ mod tests {
         assert!(published_path.is_file());
         let unrelated = root.join("reference.wav");
         let expired = root.join(format!("{}.wav", Uuid::new_v4()));
-        for path in [&expired, &unrelated] {
+        let foreign = root.join("00000000-0000-4000-c000-000000000000.wav");
+        for path in [&expired, &unrelated, &foreign] {
             fs::File::create(path)
                 .unwrap()
                 .set_modified(std::time::SystemTime::now() - RETENTION - Duration::from_secs(2))
@@ -175,7 +180,7 @@ mod tests {
         *timer.lock().unwrap() = None;
         drop(write());
         assert!(!expired.exists());
-        assert!(unrelated.exists() && published_path.exists());
+        assert!(unrelated.exists() && foreign.exists() && published_path.exists());
         assert!(VoiceFile::write(&root, &[], &timer).is_err());
         fs::remove_dir_all(root).unwrap();
     }
