@@ -27,6 +27,7 @@ const ACTIONS: &[&str] = &[
     "patting",
     "kiss",
     "romance_hold",
+    "lap_rest",
     "hold_hands",
     "walk_hand_player",
     "walk_hand_mita",

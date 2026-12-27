@@ -179,7 +179,8 @@ fn all_actions_fit_the_prompt_and_the_snapshot_without_the_summary() {
         .keys()
         .map(|name| (name.clone(), serde_json::json!("allow")))
         .collect();
-    assert_eq!(grants.len(), 12);
+    assert_eq!(grants.len(), 13);
+    assert!(grants.contains_key("lap_rest"));
     assert!(grants.contains_key("kiss") && grants.contains_key("romance_hold"));
     let (_, reply) = update(
         &mut h,
@@ -548,7 +549,7 @@ fn player_contact_schema_matches_hug_and_excludes_peers() {
         let targets = &schema["properties"]["relationships"]["properties"];
         let player = &targets["player"]["properties"];
         assert_eq!(player.get("temporary").is_some(), timed);
-        for action in ["kiss", "romance_hold"] {
+    for action in ["kiss", "romance_hold", "lap_rest"] {
             for field in ["permissions", "temporary"] {
                 if let Some(section) = player.get(field) {
                     let rules = &section["properties"];
@@ -715,7 +716,8 @@ fn all_timed_actions_fit_both_prompt_budgets_and_fork_discards_newer_changes() {
     );
     let schema = crate::relationships::schema(true);
     let keys=schema["properties"]["relationships"]["properties"]["player"]["properties"]["temporary"]["properties"].as_object().unwrap();
-    assert_eq!(keys.len(), 13);
+    assert_eq!(keys.len(), 14);
+    assert!(keys.contains_key("lap_rest"));
     assert!(keys.contains_key("kiss") && keys.contains_key("romance_hold"));
     let rules: serde_json::Map<String, serde_json::Value> = keys
         .keys()
@@ -923,6 +925,7 @@ fn controlled_actions_are_private_and_game_ids_are_checked() {
         "patting",
         "kiss",
         "romance_hold",
+        "lap_rest",
         "carry",
         "meal",
         "hand_chain",
