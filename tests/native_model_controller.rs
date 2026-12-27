@@ -1,4 +1,7 @@
-use std::{fs, path::PathBuf, process::Command, time::Duration};
+#[path = "support/native_worker.rs"]
+mod native_worker;
+
+use std::{fs, path::PathBuf, time::Duration};
 
 use neuromita::ai_runtime::{
     native_controller::{NativeControllerError, NativeModelController, NativeModelSelection},
@@ -26,21 +29,7 @@ impl Fixture {
         } else {
             "bin/worker"
         });
-        let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-            .arg("--edition=2021")
-            .arg(format!(
-                "{}/tests/fixtures/native_protocol_worker.rs",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .arg("-o")
-            .arg(&worker)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        native_worker::install(&worker);
         let weights = package.join("models/weights.bin");
         fs::write(&weights, b"synthetic-fixture-not-RVC-weights").unwrap();
         let manifest = NativeModelManifest {
@@ -247,17 +236,43 @@ async fn actual_external_worker_death_is_detected_on_status_poll() {
         .as_u64()
         .unwrap();
     assert!(
-        Command::new("kill")
+        std::process::Command::new("kill")
             .arg("-9")
             .arg(pid.to_string())
             .status()
             .unwrap()
             .success()
     );
-    assert!(matches!(
-        controller.status().await,
-        Err(NativeControllerError::Process(NativeModelError::Exited))
-    ));
+    // A successful kill only confirms signal delivery. Polling during teardown
+    // can hit a broken pipe before the exit status is visible to try_wait.
+    // Wait for that status without consuming it from the controller.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        // SAFETY: info is writable for the entire call and we never read it.
+        // P_PID selects this fixture's child. WNOWAIT leaves reaping to Tokio.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid.try_into().unwrap(),
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+    }
+    let status = controller.status().await;
+    assert!(
+        matches!(
+            status,
+            Err(NativeControllerError::Process(NativeModelError::Exited))
+        ),
+        "unexpected status after kill: {status:?}"
+    );
     let failed = controller.last_observed_snapshot().unwrap();
     assert_eq!(failed.phase, NativePhase::Failed);
     assert!(!NativeModelPresenter::project(&failed).can_infer);

@@ -1,4 +1,7 @@
-use std::{fs, path::PathBuf, process::Command, time::Duration};
+#[path = "support/native_worker.rs"]
+mod native_worker;
+
+use std::{fs, path::PathBuf, time::Duration};
 
 use neuromita::ai_runtime::native_model::{
     NativeBackend, NativeFailure, NativeModelError, NativeModelLaunch, NativeModelProcess,
@@ -25,17 +28,7 @@ impl Fixture {
         } else {
             "worker"
         });
-        let status = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-            .arg("--edition=2021")
-            .arg(format!(
-                "{}/tests/fixtures/native_protocol_worker.rs",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .arg("-o")
-            .arg(&executable)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        native_worker::install(&executable);
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
         digest.update(&fs::read(&executable).unwrap());
         let mut executable_sha256 = [0u8; 32];

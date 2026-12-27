@@ -1,12 +1,17 @@
+#[path = "support/native_worker.rs"]
+mod native_worker;
+
 use std::{
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
 #[cfg(unix)]
-use std::{process::Stdio, time::Instant};
+use std::{
+    process::{Command, Stdio},
+    time::Instant,
+};
 
 use neuromita::ai_runtime::{
     native_controller::{NativeModelController, NativeModelSelection},
@@ -47,21 +52,7 @@ impl Fixture {
         } else {
             "native-test/bin/worker"
         });
-        let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-            .arg("--edition=2021")
-            .arg(format!(
-                "{}/tests/fixtures/native_protocol_worker.rs",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .arg("-o")
-            .arg(&executable)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        native_worker::install(&executable);
         fs::write(
             source_packages.join("native-test/models/weight.bin"),
             b"test-only-not-a-neural-model",

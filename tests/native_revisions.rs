@@ -1,12 +1,17 @@
+#[path = "support/native_worker.rs"]
+mod native_worker;
+
 use std::{
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
 #[cfg(unix)]
-use std::{process::Stdio, time::Instant};
+use std::{
+    process::{Command, Stdio},
+    time::Instant,
+};
 
 use neuromita::ai_runtime::{
     native_model::{NativeBackend, NativePhase},
@@ -52,21 +57,7 @@ impl Fixture {
         let executable = source_packages
             .join("native-test/bin")
             .join(executable_name);
-        let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-            .arg("--edition=2021")
-            .arg(format!(
-                "{}/tests/fixtures/native_protocol_worker.rs",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .arg("-o")
-            .arg(&executable)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        native_worker::install(&executable);
         let weight = source_packages.join("native-test/models/weight.bin");
         fs::write(&weight, b"not-rvc-weights").unwrap();
         let runtime_file = source_runtime.join("shared/runtime.bin");
