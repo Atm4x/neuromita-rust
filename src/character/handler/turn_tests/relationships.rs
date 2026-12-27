@@ -549,7 +549,7 @@ fn player_contact_schema_matches_hug_and_excludes_peers() {
         let targets = &schema["properties"]["relationships"]["properties"];
         let player = &targets["player"]["properties"];
         assert_eq!(player.get("temporary").is_some(), timed);
-    for action in ["kiss", "romance_hold", "lap_rest"] {
+        for action in ["kiss", "romance_hold", "lap_rest"] {
             for field in ["permissions", "temporary"] {
                 if let Some(section) = player.get(field) {
                     let rules = &section["properties"];
