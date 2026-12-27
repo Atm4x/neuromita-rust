@@ -1191,7 +1191,6 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
- "cozy-chess",
  "cpal",
  "earshot",
  "find-msvc-tools",
@@ -1201,6 +1200,7 @@ dependencies = [
  "iana-time-zone",
  "image",
  "libc",
+ "neuromita-game-rules",
  "regex",
  "reqwest",
  "ring",
@@ -1223,6 +1223,16 @@ dependencies = [
  "windows-sys 0.61.2",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "neuromita-game-rules"
+version = "1.0.0"
+dependencies = [
+ "cozy-chess",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

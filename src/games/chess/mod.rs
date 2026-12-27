@@ -1,6 +1,7 @@
 //! Rust chess integrations. The UCI adapter is non-authoritative.
-pub mod game;
 pub mod uci;
+
+pub use neuromita_game_rules::games::chess::game;
 
 pub use game::{ChessError, ChessGame, ChessResult, ChessSide, ChessView, DrawReason, MoveRecord};
 
