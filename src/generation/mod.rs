@@ -60,6 +60,14 @@ pub enum ProviderTemplate {
 }
 
 impl ProviderTemplate {
+    fn diagnostic_attempt(
+        &self,
+        number: usize,
+        secrets: &[String],
+    ) -> crate::diagnostics::attempt::Attempt {
+        crate::diagnostics::attempt::Attempt::new(self.kind(), self.model(), number, secrets)
+    }
+
     pub(crate) fn diagnostic_redaction_values(&self) -> Vec<String> {
         match self {
             Self::Gemini(t) => t.diagnostic_redaction_values(),

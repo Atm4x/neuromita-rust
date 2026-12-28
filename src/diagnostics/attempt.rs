@@ -1,5 +1,5 @@
 //! Closed session-log schema. Never serialize requests, endpoints or error strings.
-use crate::generation::{GenerationError, ProviderKind, ProviderTemplate};
+use crate::generation_contract::{GenerationError, ProviderKind};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,14 +57,13 @@ fn valid_model(model: &str) -> bool {
 }
 
 impl Attempt {
-    pub(crate) fn new(template: &ProviderTemplate, number: usize, secrets: &[String]) -> Self {
-        let model = template.model();
+    pub(crate) fn new(kind: ProviderKind, model: &str, number: usize, secrets: &[String]) -> Self {
         let safe = valid_model(model)
             && !secrets
                 .iter()
                 .any(|key| !key.is_empty() && model.contains(key.as_str()));
         Self {
-            provider: match template.kind() {
+            provider: match kind {
                 ProviderKind::Gemini => "Gemini",
                 ProviderKind::OpenAi => "OpenAI",
             }

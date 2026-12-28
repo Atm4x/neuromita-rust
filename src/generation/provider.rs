@@ -459,7 +459,7 @@ impl ResponseGenerator {
             input.retries = attempts.http_policy(request.retries);
             let mut attempt = AttemptObserver {
                 inner: observer,
-                log: Attempt::new(&template, number, &secrets),
+                log: template.diagnostic_attempt(number, &secrets),
                 body_started: false,
                 suggested: None,
             };
@@ -517,7 +517,9 @@ impl ResponseGenerator {
                                 .await
                                 .is_err()
                             {
-                                Attempt::new(attempts.template(), number, &secrets)
+                                attempts
+                                    .template()
+                                    .diagnostic_attempt(number, &secrets)
                                     .emit(ResultKind::Timeout, None);
                                 observer.failed(&GenerationError::DeadlineExceeded);
                                 return Err(GenerationError::DeadlineExceeded);

@@ -689,7 +689,7 @@ enum AnswerAvailability {
 fn answer_availability(s: &State, message: &ProjectedMessage) -> AnswerAvailability {
     missing_reason(
         message.diagnostic_request().map(|id| id.0),
-        &s.sandbox_ui.messages.removed_copies,
+        |id| s.message_copy_removed(id),
         s.settings
             .as_ref()
             .map(|v| v.values.request_archive.enabled),
@@ -698,12 +698,12 @@ fn answer_availability(s: &State, message: &ProjectedMessage) -> AnswerAvailabil
 
 fn missing_reason(
     request: Option<uuid::Uuid>,
-    removed: &std::collections::HashSet<uuid::Uuid>,
+    removed: impl FnOnce(uuid::Uuid) -> bool,
     enabled: Option<bool>,
 ) -> AnswerAvailability {
     match request {
         None => AnswerAvailability::Unlinked,
-        Some(id) if removed.contains(&id) => AnswerAvailability::Removed,
+        Some(id) if removed(id) => AnswerAvailability::Removed,
         Some(_) if enabled == Some(false) => AnswerAvailability::Disabled,
         Some(_) => AnswerAvailability::Missing,
     }
@@ -960,7 +960,7 @@ fn missing_answer_requires_positive_evidence_of_deletion() {
     use AnswerAvailability::*;
     let id = uuid::Uuid::new_v4();
     let other = uuid::Uuid::new_v4();
-    let removed = std::collections::HashSet::from([id]);
+    let removed = |request| request == id;
     assert_eq!(missing_reason(None, &removed, Some(false)), Unlinked);
     assert_eq!(missing_reason(Some(id), &removed, Some(false)), Removed);
     assert_eq!(missing_reason(Some(other), &removed, Some(false)), Disabled);

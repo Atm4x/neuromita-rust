@@ -132,7 +132,7 @@ impl ResponseGenerator {
             let mut sink = NoopObserver;
             let mut observer = AttemptObserver {
                 inner: &mut sink,
-                log: super::Attempt::new(&template, number, &secrets),
+                log: template.diagnostic_attempt(number, &secrets),
                 body_started: false,
                 suggested: None,
             };

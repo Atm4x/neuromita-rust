@@ -347,6 +347,10 @@ impl State {
         self.queue_thumbnail();
         true
     }
+    pub(in crate::desktop) fn message_copy_removed(&self, id: uuid::Uuid) -> bool {
+        self.sandbox_ui.messages.removed_copies.contains(&id)
+    }
+
     pub(in crate::desktop) fn message_reply(
         &self,
         message: &neuromita::timeline::domain::ProjectedMessage,
