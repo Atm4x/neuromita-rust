@@ -416,6 +416,31 @@ fn uses_unity(context: &CharacterContext) -> bool {
         .is_some_and(|runtime| runtime.executor != crate::game_context::GameExecutor::Native)
 }
 
+fn nonverbal_request(runtime: &crate::game_context::GameRuntimeContext) -> Option<&str> {
+    if runtime.executor != crate::game_context::GameExecutor::Unity {
+        return None;
+    }
+    let action = runtime.relationship_social.ask.as_deref()?;
+    let rules = runtime
+        .world
+        .get("runtime_rules")
+        .or_else(|| runtime.world.get("exact_gameplay_context"))?
+        .as_str()?;
+    let prefix = format!("[PlayerGesture:{action}] ");
+    let mut matches = rules.lines().filter_map(|line| line.strip_prefix(&prefix));
+    let message = matches.next()?;
+    let intent = message
+        .strip_prefix("Игрок без слов показывает, что хочет")?
+        .strip_suffix(". Он ждёт твоей реакции.")?;
+    (matches.next().is_none()
+        && !intent.is_empty()
+        && intent.len() <= 240
+        && intent
+            .chars()
+            .all(|c| matches!(c, 'а'..='я' | 'ё' | ' ' | ',' | '-')))
+    .then_some(message)
+}
+
 impl LlmConversation {
     /// Keep stable and dynamic segments separate until provider serialization.
     /// The legacy character prompt is used only when no prompt set is assigned.
@@ -585,18 +610,27 @@ impl LlmConversation {
         let target_present = target_index.is_some();
         // Keep a queued event once, with its source. Its position is known even for
         // world events, which have no attachment source.
+        let gesture = context
+            .runtime_context
+            .as_deref()
+            .and_then(nonverbal_request);
         let reaction_event = match (context.focus.intent, target_index) {
             (TurnIntent::React(_), Some(index)) => {
                 let older = index + 1 < messages.len();
                 let mut event = messages.remove(index);
                 event.role = LlmRole::User;
+                if let Some(text) = gesture {
+                    event.text = text.to_owned();
+                }
                 if older {
                     event
                         .text
                         .push_str("\nEarlier event. Account for subsequent history.");
                 }
-                event.text.push('\n');
-                event.text.push_str(&context.current_input);
+                if gesture.is_none() {
+                    event.text.push('\n');
+                    event.text.push_str(&context.current_input);
+                }
                 Some(event)
             }
             _ => None,
@@ -749,6 +783,7 @@ impl LlmConversation {
                 Some("Текущая задача — ответить на указанное известное сообщение.".to_owned())
             }
             TurnIntent::React(_) if target_present => None,
+            TurnIntent::React(_) if gesture.is_some() => gesture.map(str::to_owned),
             TurnIntent::React(_) => Some(if let Some(cause) = &context.focus.reaction {
                 format!(
                     "Текущая задача — реакция на известное событие ({:?}): {}.\n{}",
@@ -791,6 +826,28 @@ impl LlmConversation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_matching_unambiguous_unity_gestures_replace_requests() {
+        let mut runtime = crate::game_context::GameRuntimeContext {
+            executor: crate::game_context::GameExecutor::Unity,
+            ..Default::default()
+        };
+        let text = "Игрок без слов показывает, что хочет, чтобы ты поцеловала его в лоб. Он ждёт твоей реакции.";
+        let line = format!("[PlayerGesture:kiss] {text}");
+        for key in ["runtime_rules", "exact_gameplay_context"] {
+            runtime.world.clear();
+            runtime.world.insert(key.into(), json!(line));
+            runtime.relationship_social.ask = Some("hug".into());
+            assert_eq!(nonverbal_request(&runtime), None);
+            runtime.relationship_social.ask = Some("kiss".into());
+            assert_eq!(nonverbal_request(&runtime), Some(text));
+            runtime
+                .world
+                .insert(key.into(), json!(format!("{line}\n{line}")));
+            assert_eq!(nonverbal_request(&runtime), None);
+        }
+    }
+
     use serde_json::json;
 
     use super::*;
