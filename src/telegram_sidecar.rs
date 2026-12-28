@@ -18,7 +18,7 @@ struct Process {
     next_request_id: u64,
 }
 pub struct TelethonSession {
-    process: Arc<Mutex<Process>>,
+    process: Arc<Mutex<Option<Process>>>,
     child: Arc<Mutex<Child>>,
 }
 
@@ -113,11 +113,11 @@ impl TelethonSession {
         let stdin = child.stdin.take().ok_or(TelegramError::Unavailable)?;
         let stdout = child.stdout.take().ok_or(TelegramError::Unavailable)?;
         Ok(Arc::new(Self {
-            process: Arc::new(Mutex::new(Process {
+            process: Arc::new(Mutex::new(Some(Process {
                 stdin,
                 stdout: BufReader::new(stdout),
                 next_request_id: 0,
-            })),
+            }))),
             child: Arc::new(Mutex::new(child)),
         }))
     }
@@ -134,10 +134,11 @@ impl TelethonSession {
     }
 
     async fn call_held(
-        mut process: OwnedMutexGuard<Process>,
+        mut channel: OwnedMutexGuard<Option<Process>>,
         child: Arc<Mutex<Child>>,
         mut request: Value,
     ) -> Result<Value, TelegramError> {
+        let process = channel.as_mut().ok_or(TelegramError::Disconnected)?;
         // An abandoned RPC can still return after the caller has been cancelled.
         // Correlate every sidecar response to its request, never borrow a stale one.
         process.next_request_id = process
@@ -171,15 +172,9 @@ impl TelethonSession {
                 .await
                 .map_err(|_| TelegramError::Disconnected)?;
             loop {
-                let line = match read_bounded_line(&mut process.stdout, 48 * 1024 * 1024).await {
-                    Ok(Some(line)) => line,
-                    Ok(None) => return Err(TelegramError::Disconnected),
-                    Err(TelegramError::MediaTooLarge) => {
-                        let _ = child.lock().await.start_kill();
-                        return Err(TelegramError::MediaTooLarge);
-                    }
-                    Err(error) => return Err(error),
-                };
+                let line = read_bounded_line(&mut process.stdout, 48 * 1024 * 1024)
+                    .await?
+                    .ok_or(TelegramError::Disconnected)?;
                 let response: Value =
                     serde_json::from_slice(&line).map_err(|_| TelegramError::Network)?;
                 if response["request_id"].as_u64().is_none()
@@ -189,26 +184,28 @@ impl TelethonSession {
                 }
                 match check_response_id(&response, request_id)? {
                     ResponseId::Stale => continue,
-                    ResponseId::Matched => {}
+                    ResponseId::Matched => return Ok(response),
                 }
-                if response["ok"] != true {
-                    return Err(error_code(
-                        response["error"].as_str().unwrap_or("telegram_failure"),
-                    ));
-                }
-                return Ok(response["result"].clone());
             }
         })
-        .await;
-        match result {
-            Ok(value) => value,
-            Err(_) => {
-                // If a read timed out mid-frame, the newline stream cannot be
-                // safely reused. Terminate this session rather than mix replies.
+        .await
+        .unwrap_or(Err(TelegramError::Timeout));
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                // A failed exchange can leave pre-sent replies in the reader.
+                // Retire both pipes under the RPC lock even if killing fails.
+                drop(channel.take());
                 let _ = child.lock().await.start_kill();
-                Err(TelegramError::Timeout)
+                return Err(error);
             }
+        };
+        if response["ok"] != true {
+            return Err(error_code(
+                response["error"].as_str().unwrap_or("telegram_failure"),
+            ));
         }
+        Ok(response["result"].clone())
     }
 
     /// A persistent Telethon SQLite session is a credential, not ordinary settings.
@@ -458,6 +455,38 @@ for line in sys.stdin:
         assert_eq!(second, Ok(()));
         drop(session);
         let _ = std::fs::remove_file(script);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test]
+    async fn future_reply_invalidates_buffered_frames_before_next_rpc() {
+        let script = std::env::temp_dir().join(format!(
+            "neuromita-future-reply-{}.py",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &script,
+            r#"import json, sys
+req = json.loads(sys.stdin.readline())
+frame = json.dumps({"request_id": req["request_id"] + 1, "ok": True,
+                    "result": {"authorized": True}}) + "\n"
+sys.stdout.write(frame * 2)
+sys.stdout.flush()
+for line in sys.stdin:
+    req = json.loads(line)
+    print(json.dumps({"request_id": req["request_id"], "ok": False,
+                      "error": "invalid_password"}), flush=True)
+"#,
+        )
+        .unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let session = TelethonSession::spawn(Path::new(python), &script).unwrap();
+        let first = session.ready().await;
+        let second = session.sign_in_password("fixture").await;
+        session.close().await.unwrap();
+        std::fs::remove_file(script).unwrap();
+        assert_eq!(first, Err(TelegramError::Network));
+        assert_eq!(second, Err(TelegramError::Disconnected));
     }
 
     #[tokio::test]

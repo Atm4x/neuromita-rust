@@ -718,6 +718,10 @@ impl SpeechInputHandler {
                         Some(command @ (SpeechControl::PushToTalk(_) | SpeechControl::FinishHold)) => {
                             let finish = command == SpeechControl::FinishHold;
                             let pressed = command == SpeechControl::PushToTalk(true);
+                            // Controls win the biased select even when the device has already failed.
+                            if !pressed && let Err(error) = capture.check_release() {
+                                break Err(error.into());
+                            }
                             let new_press = pressed && !segmenter.is_pressed();
                             if new_press {
                                 capture_stream.invalidate();
@@ -1178,6 +1182,92 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn disconnect_already_reported_at_finish_rejects_the_buffered_hold() {
+        for release in [SpeechControl::FinishHold, SpeechControl::PushToTalk(false)] {
+            assert!(matches!(
+                release_at_disconnect(release, false).await,
+                Err(SpeechSessionError::Audio(DeviceError::Stopped(reason))) if reason == "disconnected"
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_over_simultaneous_finish_and_disconnect() {
+        release_at_disconnect(SpeechControl::FinishHold, true)
+            .await
+            .unwrap();
+    }
+
+    async fn release_at_disconnect(
+        release: SpeechControl,
+        cancel: bool,
+    ) -> Result<(), SpeechSessionError> {
+        struct DisconnectAtFinish {
+            release: SpeechControl,
+            cancel: Option<CancellationToken>,
+            control: mpsc::Sender<SpeechControl>,
+            remaining: usize,
+        }
+
+        impl AudioCapture for DisconnectAtFinish {
+            fn check_release(&mut self) -> Result<(), DeviceError> {
+                if self.remaining == 0 {
+                    return Err(DeviceError::Stopped("disconnected".into()));
+                }
+                Ok(())
+            }
+
+            fn next_frame(&mut self) -> DeviceFuture<'_, Option<MonoPcm16Frame>> {
+                Box::pin(async move {
+                    self.check_release()?;
+                    self.remaining -= 1;
+                    if self.remaining == 0 {
+                        self.control.try_send(self.release).unwrap();
+                        if let Some(stop) = &self.cancel {
+                            stop.cancel();
+                        }
+                    }
+                    Ok(Some([100; FRAME_SAMPLES]))
+                })
+            }
+        }
+
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let handler = SpeechInputHandler::new(
+            Arc::new(Asr),
+            Arc::new(Chat(Arc::clone(&delivered))),
+            Arc::new(SilentPlayback),
+        );
+        let config = SegmentConfig {
+            mode: SpeechMode::PushToTalk,
+            min_segment_frames: 2,
+            ..SegmentConfig::default()
+        };
+        let (control, controls) = mpsc::channel(2);
+        control.try_send(SpeechControl::PushToTalk(true)).unwrap();
+        let stop = CancellationToken::new();
+        let capture: Box<dyn AudioCapture> = Box::new(DisconnectAtFinish {
+            release,
+            cancel: cancel.then(|| stop.clone()),
+            control,
+            remaining: 3,
+        });
+        let result = timeout(
+            Duration::from_secs(2),
+            handler.run(
+                capture,
+                SpeechSegmenter::new(Gate, config).unwrap(),
+                controls,
+                stop,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(delivered.lock().unwrap().is_empty());
+        result
     }
 
     #[tokio::test]

@@ -198,6 +198,11 @@ impl InstalledWorkerResource {
         progress: &tokio::sync::mpsc::UnboundedSender<NativeTransferProgress>,
     ) -> Result<NativePackageInstallResult, NativeHttpsError> {
         ensure_not_cancelled(stop)?;
+        if weights.model_id() != self.request.model_id.as_str() {
+            return Err(NativeHttpsError::Invalid(
+                "weight plan does not match the resource model",
+            ));
+        }
         if !store::installed(root, &self.package)? {
             return Err(NativeHttpsError::Invalid("worker is not prepared"));
         }
@@ -415,6 +420,30 @@ mod tests {
             .unwrap();
             assert!(!json.contains("archive_sha256") && !json.contains("package_id"));
         }
+        // Both models are installed, so a mismatched plan could otherwise reuse its own directory.
+        let ru = InstalledWorkerResource::read(root, &package.package_id, "v5_ru")
+            .unwrap()
+            .unwrap();
+        let english = WorkerWeightsPlan {
+            model_id: "v3_en".into(),
+            source_revision: package.source_revision.clone(),
+            launch_arguments: Vec::new(),
+            downloads: Vec::new(),
+        };
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        assert!(matches!(
+            ru.install(
+                root,
+                english,
+                &BTreeMap::new(),
+                &CancellationToken::new(),
+                &events,
+            )
+            .await,
+            Err(NativeHttpsError::Invalid(
+                "weight plan does not match the resource model"
+            ))
+        ));
         assert_eq!(store::active_packages(root).unwrap(), vec![package.clone()]);
         assert_eq!(
             InstalledWorkerResource::services_for_package(root, &package)

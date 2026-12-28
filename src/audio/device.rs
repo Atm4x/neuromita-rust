@@ -33,11 +33,20 @@ pub enum DeviceError {
 pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DeviceError>> + Send + 'a>>;
 
 pub trait AudioCapture: Send {
+    /// Reject a hold release if the input has already failed, without consuming PCM.
+    fn check_release(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
     /// Cancellation must preserve any partial PCM frame for the next call.
     fn next_frame(&mut self) -> DeviceFuture<'_, Option<MonoPcm16Frame>>;
 }
 
 impl AudioCapture for Box<dyn AudioCapture> {
+    fn check_release(&mut self) -> Result<(), DeviceError> {
+        self.as_mut().check_release()
+    }
+
     fn next_frame(&mut self) -> DeviceFuture<'_, Option<MonoPcm16Frame>> {
         self.as_mut().next_frame()
     }
@@ -181,6 +190,15 @@ impl FfmpegCapture {
 }
 
 impl AudioCapture for FfmpegCapture {
+    fn check_release(&mut self) -> Result<(), DeviceError> {
+        if self.live_deadline.is_some()
+            && let Some(status) = self.child.try_wait()?
+        {
+            return Err(DeviceError::Stopped(format!("capture ended: {status}")));
+        }
+        Ok(())
+    }
+
     fn next_frame(&mut self) -> DeviceFuture<'_, Option<MonoPcm16Frame>> {
         Box::pin(async move {
             if let Some(deadline) = self.live_deadline {

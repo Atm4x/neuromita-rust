@@ -70,6 +70,19 @@ impl<T> CaptureFrames<T> {
         }
     }
 
+    fn check_release(&self) -> Result<(), DeviceError> {
+        if let Some(reason) = self.failure.borrow().as_ref() {
+            return Err(DeviceError::Stopped(reason.clone()));
+        }
+        if self.samples.is_closed() || self.failure.has_changed().is_err() {
+            return Err(DeviceError::Stopped("microphone stream closed".into()));
+        }
+        if self.samples.is_empty() && Instant::now() >= self.deadline {
+            return Err(DeviceError::Stopped("timed out waiting for PCM".into()));
+        }
+        Ok(())
+    }
+
     async fn next(&mut self) -> Result<Option<T>, DeviceError> {
         tokio::select! {
             biased;
@@ -141,6 +154,10 @@ impl NativeCapture {
 }
 
 impl AudioCapture for NativeCapture {
+    fn check_release(&mut self) -> Result<(), DeviceError> {
+        self.receive.check_release()
+    }
+
     fn next_frame(&mut self) -> DeviceFuture<'_, Option<MonoPcm16Frame>> {
         Box::pin(self.receive.next())
     }
@@ -358,7 +375,12 @@ mod capture_failure_tests {
         let (failure, receive) = watch::channel(None);
         let mut capture = CaptureFrames::new(samples, receive);
         send.try_send([0; FRAME_SAMPLES]).unwrap();
+        capture.check_release().unwrap();
         fail_input(&failure, "device disconnected".into());
+        assert!(matches!(
+            capture.check_release(),
+            Err(DeviceError::Stopped(error)) if error == "device disconnected"
+        ));
         fail_input(&failure, "later error".into());
 
         let result = capture.next().await;
