@@ -116,6 +116,18 @@ impl SettingsTransfer {
         self.requirements.as_ref()
     }
 
+    pub(super) fn import_profile(&self, local: &mut AppSettings) -> Result<(), SettingsError> {
+        // A portable rollback cannot restore local resource paths overwritten by preferences.
+        validate_portable_resources(local).map_err(|_| {
+            SettingsError::Validation(
+                "profile import would replace local speech bindings that cannot be exported".into(),
+            )
+        })?;
+        validate_portable_resources(&self.stored.settings)?;
+        self.apply_preferences(local);
+        Ok(())
+    }
+
     pub(super) fn apply_preferences(&self, local: &mut AppSettings) {
         UserPreferences::read(&self.stored.settings).apply(local);
     }

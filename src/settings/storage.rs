@@ -202,7 +202,7 @@ impl JsonSettingsRepository {
             }
             Err(error) => return Err(storage_error(error)),
         };
-        imported.apply_preferences(&mut local);
+        imported.import_profile(&mut local)?;
         let transfer = SettingsTransfer::new(StoredSettings {
             revision: imported.stored().revision,
             settings: local,

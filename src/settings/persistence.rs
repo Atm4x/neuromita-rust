@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SettingsDomain {
     Preferences,
     Machine,
@@ -35,12 +35,47 @@ domains! {
 }
 
 impl SettingsDomain {
-    pub(super) fn spans_domains(before: &AppSettings, after: &AppSettings) -> bool {
+    fn spans_domains(before: &AppSettings, after: &AppSettings) -> bool {
         Self::ALL
             .iter()
             .filter(|d| d.differs(before, after))
             .nth(1)
             .is_some()
+    }
+}
+
+// With three domains any two multi-domain changes overlap. Keep the latest
+// participating revision per domain so an older publication cannot retire a newer edit.
+#[derive(Clone, Default)]
+pub(super) struct AtomicDomains(std::collections::HashMap<SettingsDomain, u64>);
+
+impl AtomicDomains {
+    pub(super) fn record(&mut self, before: &AppSettings, after: &AppSettings, revision: u64) {
+        if SettingsDomain::spans_domains(before, after) {
+            for &domain in SettingsDomain::ALL {
+                if domain.differs(before, after) {
+                    self.0.insert(domain, revision);
+                }
+            }
+        }
+    }
+
+    fn batches(&self, before: &AppSettings, after: &AppSettings) -> Vec<Vec<SettingsDomain>> {
+        let mut batches = Vec::new();
+        let mut linked = Vec::new();
+        for &domain in SettingsDomain::ALL {
+            if domain.differs(before, after) {
+                if self.0.contains_key(&domain) {
+                    linked.push(domain);
+                } else {
+                    batches.push(vec![domain]);
+                }
+            }
+        }
+        if !linked.is_empty() {
+            batches.push(linked);
+        }
+        batches
     }
 }
 
@@ -109,11 +144,11 @@ fn write_pending(
     repository: &dyn SettingsRepository,
     previous: Option<Arc<StoredSettings>>,
     target: StoredSettings,
-    atomic: bool,
+    atomic: AtomicDomains,
 ) -> Publication {
     let Some(base) = previous
         .as_ref()
-        .filter(|old| !atomic && SettingsDomain::spans_domains(&old.settings, &target.settings))
+        .filter(|old| SettingsDomain::spans_domains(&old.settings, &target.settings))
     else {
         return match publish(repository, &target) {
             Ok(()) => Publication {
@@ -126,16 +161,17 @@ fn write_pending(
             },
         };
     };
-    let mut dirty = SettingsDomain::ALL
-        .iter()
-        .copied()
-        .filter(|domain| domain.differs(&base.settings, &target.settings))
+    let mut dirty = atomic
+        .batches(&base.settings, &target.settings)
+        .into_iter()
         .peekable();
     let mut saved = Arc::clone(base);
     let mut result = Ok(());
-    while let Some(domain) = dirty.next() {
+    while let Some(batch) = dirty.next() {
         let mut candidate = (*saved).clone();
-        domain.copy(&target.settings, &mut candidate.settings);
+        for domain in &batch {
+            domain.copy(&target.settings, &mut candidate.settings);
+        }
         candidate.revision = if dirty.peek().is_none() && result.is_ok() {
             target.revision
         } else {
@@ -148,7 +184,7 @@ fn write_pending(
         {
             Ok(()) => saved = Arc::new(candidate),
             Err(error) => {
-                tracing::warn!(?domain, "settings domain publication failed");
+                tracing::warn!(?batch, "settings domain publication failed");
                 if result.is_ok() {
                     result = Err(error);
                 }
@@ -173,11 +209,12 @@ impl SettingsLifecycle {
                 Arc::clone(&state.snapshot),
                 state.save_generation,
                 state.durable.clone(),
-                state.atomic_revision.is_some(),
+                state.atomic_domains.clone(),
             )
         };
         let repository = Arc::clone(&self.repository);
         let revision = snapshot.revision;
+        let target = Arc::clone(&snapshot);
         let outcome = tokio::task::spawn_blocking(move || {
             write_pending(
                 repository.as_ref(),
@@ -193,6 +230,11 @@ impl SettingsLifecycle {
         let mut state = self.owner.state.lock().expect("settings mutex poisoned");
         let result = match outcome {
             Ok(publication) => {
+                if let Some(saved) = &publication.durable {
+                    state.atomic_domains.0.retain(|domain, last| {
+                        *last > revision || domain.differs(&saved.settings, &target.values)
+                    });
+                }
                 state.durable = publication.durable;
                 publication.result
             }
@@ -204,9 +246,6 @@ impl SettingsLifecycle {
         let mut next = (*state.snapshot).clone();
         match &result {
             Ok(()) => {
-                if state.atomic_revision.is_some_and(|r| r <= revision) {
-                    state.atomic_revision = None;
-                }
                 next.persisted_revision = Some(revision);
                 next.persistence = if next.revision == revision {
                     PersistenceState::Saved(revision)
@@ -425,6 +464,52 @@ mod tests {
             repository.load().unwrap().settings,
             owner.snapshot_all().unwrap().values
         );
+    }
+
+    #[tokio::test]
+    async fn failed_atomic_pair_does_not_block_independent_game_link_draft() {
+        let repository = Arc::new(RefuseWrite::default());
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: repository.clone(),
+        })
+        .await
+        .unwrap();
+        lifecycle.persist().await.unwrap();
+        let owner = lifecycle.owner();
+        let original = repository.load().unwrap();
+        let mut link = owner.snapshot::<GameLinkSettings>().unwrap();
+        link.value.ignore_requests = !link.value.ignore_requests;
+
+        repository.fail.store(true, Ordering::SeqCst);
+        owner
+            .change(None, |s| {
+                s.interface.language = Language::English;
+                s.speech.asr.device_id = "test-mic".into();
+            })
+            .unwrap();
+        assert!(lifecycle.persist().await.is_err());
+        assert_eq!(repository.load().unwrap(), original);
+
+        let (ack, publication) = tokio::join!(
+            biased;
+            owner.replace_and_flush(link.revision, link.value.clone()),
+            lifecycle.persist()
+        );
+        assert!(publication.is_err());
+        ack.unwrap();
+        let mut expected = original.settings;
+        expected.game_link = link.value;
+        assert_eq!(repository.load().unwrap().settings, expected);
+
+        repository.fail.store(false, Ordering::SeqCst);
+        owner.request_save().unwrap();
+        lifecycle.persist().await.unwrap();
+        let saved = repository.load().unwrap();
+        assert_eq!(saved.settings, owner.snapshot_all().unwrap().values);
+        assert_eq!(saved.settings.game_link, expected.game_link);
+        assert_eq!(saved.settings.interface.language, Language::English);
+        assert_eq!(saved.settings.speech.asr.device_id, "test-mic");
     }
 
     #[tokio::test]

@@ -138,7 +138,7 @@ pub struct SettingsConfig {
 
 struct State {
     durable: Option<Arc<StoredSettings>>,
-    atomic_revision: Option<u64>,
+    atomic_domains: persistence::AtomicDomains,
     initial_revision: u64,
     sections: model::SectionVersions,
     runtime: RuntimeVersions,
@@ -281,8 +281,8 @@ impl SettingsOwner {
         expected_revision: u64,
         transfer: SettingsTransfer,
     ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
-        self.change(Some(expected_revision), move |settings| {
-            transfer.apply_preferences(settings);
+        self.try_change(Some(expected_revision), move |settings| {
+            transfer.import_profile(settings)
         })
     }
     pub(crate) fn replace<T: SettingsSection>(
@@ -532,9 +532,9 @@ impl SettingsOwner {
             persistence: PersistenceState::Pending,
         });
         let before = Arc::clone(&state.snapshot);
-        if SettingsDomain::spans_domains(&before.values, &snapshot.values) {
-            state.atomic_revision = Some(revision);
-        }
+        state
+            .atomic_domains
+            .record(&before.values, &snapshot.values, revision);
         state
             .sections
             .record(&before.values, &snapshot.values, revision);
@@ -628,7 +628,7 @@ impl SettingsLifecycle {
             owner: Arc::new(SettingsOwner {
                 state: Mutex::new(State {
                     durable,
-                    atomic_revision: None,
+                    atomic_domains: Default::default(),
                     initial_revision: stored.revision,
                     sections: Default::default(),
                     runtime: Default::default(),
@@ -828,6 +828,42 @@ mod tests {
                 .get(),
             31
         );
+    }
+
+    #[tokio::test]
+    async fn live_profile_rejects_nonportable_bindings_on_either_side_without_a_revision() {
+        for local_path in [true, false] {
+            let mut local = AppSettings::initial_profile();
+            let mut incoming = local.clone();
+            incoming.interface.language = Language::English;
+            let external = if local_path {
+                &mut local
+            } else {
+                &mut incoming
+            };
+            external.speech.tts.default_voice_id = r"\\server\shared\voice.wav".into();
+            let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+                source: SettingsSource::initial(local),
+                repository: Arc::new(MemorySettingsRepository::new()),
+            })
+            .await
+            .unwrap();
+            let owner = lifecycle.owner();
+            let before = owner.snapshot_all().unwrap();
+            let transfer = SettingsTransfer::new(StoredSettings {
+                revision: 99,
+                settings: incoming,
+            })
+            .unwrap();
+            assert!(matches!(
+                owner.import(before.revision, transfer),
+                Err(SettingsError::Validation(_))
+            ));
+            let after = owner.snapshot_all().unwrap();
+            assert_eq!(after.revision, before.revision);
+            assert_eq!(after.values, before.values);
+            lifecycle.persist().await.unwrap();
+        }
     }
 
     #[tokio::test]

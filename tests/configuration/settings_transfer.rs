@@ -131,6 +131,32 @@ fn e2_shared_models_are_listed_once_and_external_files_stay_local() {
 }
 
 #[test]
+fn e2_import_cannot_erase_a_local_binding_missing_from_portable_rollback() {
+    let directory = TempDir::new();
+    let shared = directory.path("shared.wav");
+    fs::write(&shared, b"external voice").unwrap();
+    let mut local = stored(8, 63);
+    local.settings.speech.tts.default_voice_id = shared.to_str().unwrap().into();
+    let path = directory.path("local.json");
+    let destination = JsonSettingsRepository::new(path.clone());
+    destination.save(&local).unwrap();
+    let original = fs::read(&path).unwrap();
+    assert!(SettingsTransfer::portable(local.clone()).is_err());
+    let incoming = SettingsTransfer::portable(stored(5, 37))
+        .unwrap()
+        .encode()
+        .unwrap();
+    assert!(matches!(
+        destination.import(&incoming),
+        Err(SettingsError::Validation(_))
+    ));
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert_eq!(destination.load().unwrap(), local);
+    assert_eq!(fs::read(shared).unwrap(), b"external voice");
+    assert!(temporary_files(&directory.path).is_empty());
+}
+
+#[test]
 fn e2_unrepresentable_models_never_produce_a_false_empty_inventory() {
     use neuromita::settings::SpeechModelReference;
     for model in [
