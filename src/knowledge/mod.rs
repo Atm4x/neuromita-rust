@@ -3,10 +3,6 @@
 
 pub mod actions;
 pub(crate) mod continuity;
-pub mod document_generation;
-pub mod document_index;
-pub mod embedding;
-pub mod forgotten_recall;
 pub(crate) mod generation_fusion;
 pub mod graph;
 pub mod graph_retrieval;
@@ -17,16 +13,16 @@ pub mod history_selection;
 pub mod history_window;
 pub mod maintenance;
 pub mod memory_context;
-mod memory_names;
 pub mod memory_transfer;
 pub mod portable_transfer;
-pub mod reranking;
-pub mod retrieval_fusion;
 pub(crate) mod runtime;
-mod scoped_fts;
 pub mod semantic_memory;
 pub mod variable_transfer;
 
+pub use neuromita_knowledge::{
+    document_generation, document_index, embedding, forgotten_recall, reranking, retrieval_fusion,
+};
+use neuromita_knowledge::{memory_names, scoped_fts};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

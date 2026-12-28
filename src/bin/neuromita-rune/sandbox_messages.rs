@@ -81,6 +81,7 @@ pub(super) struct MessageUi {
     hidden_through: Option<u64>,
     expanded: RowDisclosures,
     expanded_series: RowDisclosures,
+    pub removed_copies: std::collections::HashSet<uuid::Uuid>,
     pub replies: std::collections::HashMap<EventId, ReplyRead>,
     pub thumbnails: super::sandbox_thumbnails::Thumbnails,
     pub menu: SessionSlot<(EventId, usize, PointerPress)>,
@@ -129,6 +130,7 @@ impl MessageUi {
     pub fn selection_changed(&mut self) {
         self.replay = None;
         self.replies.clear();
+        self.removed_copies.clear();
         self.hidden_through = None;
         self.retire_epoch();
         self.clear_dialogs();

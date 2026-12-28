@@ -37,9 +37,8 @@ pub(crate) fn player_cause(
             .filter(|message| message.kind == EventKind::PlayerMessage)
             .map(|_| id),
         TurnIntent::React(id) => {
-            let event = view.interaction_request(id)?;
-            let action = event.payload.get("relationship_ask")?.as_str()?;
-            (Some(action) == expected_action).then_some(id)
+            let request = view.interaction_request(id)?;
+            (Some(request.action.as_str()) == expected_action).then_some(id)
         }
         TurnIntent::Initiate => None,
     }
@@ -79,14 +78,10 @@ pub(crate) fn project(
         return Ok(PlayerProjection::from_changes(source, []));
     }
     let mut receipts = std::collections::HashMap::new();
-    let mut private_asks = std::collections::HashMap::new();
     for item in known {
         let draft = &item.fact.draft;
         if item.fact.session_id != owner.session {
             continue;
-        }
-        if valid_cause(TurnIntent::React(draft.id), draft, view.character()) {
-            private_asks.insert(draft.id, item.fact.sequence);
         }
         if draft.kind == EventKind::CharacterMessage
             && accepted_reply_request(&item.fact, view.character()).is_some()
@@ -140,7 +135,10 @@ pub(crate) fn project(
                 .message_by_event(change.cause)
                 .filter(|cause| cause.kind == EventKind::PlayerMessage)
                 .map(|cause| cause.sequence),
-            CausalRelation::ReactTo => private_asks.get(&change.cause).copied(),
+            CausalRelation::ReactTo => view
+                .interaction_request(change.cause)
+                .filter(|request| request.session_id == owner.session)
+                .map(|request| request.sequence),
             _ => None,
         };
         if reply.role == MessageRole::Assistant

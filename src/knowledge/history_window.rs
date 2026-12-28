@@ -23,7 +23,8 @@ pub struct HistoryWindow {
 impl HistoryWindow {
     /// Retain the most recently learned conversational messages, plus any
     /// explicitly targeted older Reply/React message. System and World entries
-    /// remain in the ordinary context rather than entering History retrieval.
+    /// never enter History retrieval. The projector ages Unity observations
+    /// out with the dialogue that followed them.
     pub fn capture(view: &MitaView, focus: Option<EventId>, active_messages: usize) -> Self {
         let mut messages = view.messages();
         messages.sort_by(|left, right| {

@@ -1,0 +1,15 @@
+[package]
+name = "neuromita-portable"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+libc.workspace = true
+ring.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_SystemServices", "Win32_System_Threading"] }

@@ -2,54 +2,7 @@ use crate::identity::{CharacterId, EventId};
 
 use super::domain::{ActorKey, BranchId, TimelineError, TimelineRepository};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimelineSelection {
-    pub branch_id: BranchId,
-    pub generation: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimelineAdmission {
-    pub selection: TimelineSelection,
-    pub context_epoch: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimelineTurn {
-    pub selection: TimelineSelection,
-    pub context_head: u64,
-    pub character: CharacterId,
-    /// Instance that captured this turn. The template alone cannot fence two
-    /// live instances of the same character apart.
-    pub owner: ActorKey,
-    pub context_epoch: u64,
-    pub trigger: Option<EventId>,
-}
-
-#[cfg(test)]
-impl TimelineTurn {
-    /// Fixture turn that belongs to no live session. Production turns always
-    /// come from a workspace capture and carry a bound instance key.
-    pub(crate) fn fixture(
-        selection: TimelineSelection,
-        character: CharacterId,
-        context_head: u64,
-        context_epoch: u64,
-        trigger: Option<EventId>,
-    ) -> Self {
-        Self {
-            selection,
-            context_head,
-            character,
-            owner: ActorKey::new(
-                crate::identity::SessionId::new(),
-                crate::identity::ActorId::new(),
-            ),
-            context_epoch,
-            trigger,
-        }
-    }
-}
+pub use neuromita_timeline::{TimelineAdmission, TimelineSelection, TimelineTurn};
 
 /// Durable compare-and-set selection independent of the chosen storage engine.
 /// Selecting even the same branch must advance the generation.

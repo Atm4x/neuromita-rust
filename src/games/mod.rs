@@ -5,8 +5,9 @@
 //! sanitized public facts and the read-only projections handed to the model.
 
 pub mod chess;
-pub mod seabattle;
 mod session;
+
+pub use neuromita_game_rules::games::seabattle;
 
 use std::fmt;
 use std::sync::Arc;

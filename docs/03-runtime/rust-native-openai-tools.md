@@ -30,6 +30,6 @@ The existing bounded ND-SSE decoder handles fragmented network chunks and events
 
 ## Verification and limitations
 
-`tests/native_openai_tools.rs`: four successful end-to-end local HTTP mock round-trips (Chat/Responses × JSON/SSE), plus malformed arguments, multiple calls, unregistered native reminder, mixed tool+assistant content, and an incomplete SSE call. `tests/tool_continuation.rs`, `tests/llm_streaming.rs`, and `tests/openai_protocols.rs` cover the preceding execution and provider behavior.
+`tests/providers/native_openai_tools.rs`: four successful end-to-end local HTTP mock round-trips (Chat/Responses × JSON/SSE), plus malformed arguments, multiple calls, unregistered native reminder, mixed tool+assistant content, and an incomplete SSE call. `tests/providers/tool_continuation.rs`, `tests/providers/llm_streaming.rs`, and `tests/providers/openai_protocols.rs` cover the preceding execution and provider behavior.
 
 **Still unsupported:** multiple native calls in a single LLM turn, Gemini native `functionCall`/`functionResponse`, network tools (`web_search`, `web_reader`, `google_search`), external-mutating tools, tool activity UI, production provider integration and final Python behavioral parity. These require separate implementation and acceptance under #17 and #30.

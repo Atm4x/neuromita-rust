@@ -591,7 +591,10 @@ mod tests {
             assert_eq!(prompt.contains("temporary."), timed);
             assert!(prompt.chars().count() <= 800);
             let mut tools = ToolAvailability::for_turn(
-                &settings, CharacterId::Crazy, GameExecutor::Unity, None,
+                &settings,
+                CharacterId::Crazy,
+                GameExecutor::Unity,
+                None,
             );
             tools.player_relationship = Some(&projection);
             let schema = response_schema(tools);
@@ -627,7 +630,10 @@ mod tests {
                 }
             }
             projection.social.controlled = false;
-            assert_eq!(projection.response_schema(), crate::relationships::turn_schema(timed, 1));
+            assert_eq!(
+                projection.response_schema(),
+                crate::relationships::turn_schema(timed, 1)
+            );
             assert!(projection.prompt().contains("allow/deny/ask/once"));
         }
     }

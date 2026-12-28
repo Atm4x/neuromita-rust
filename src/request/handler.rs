@@ -612,7 +612,7 @@ impl MessageHandler {
                     acceptance.retrieved_facts = reservation.retrieved_facts(&context.memories);
                 }
                 let active_memory = if profile.knowledge_enabled {
-                    reservation.fill(&context.memories, settings.values.memory)
+                    reservation.fill(&context.memories, settings.values.memory.into())
                 } else {
                     Default::default()
                 };

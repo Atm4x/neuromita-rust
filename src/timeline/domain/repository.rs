@@ -176,7 +176,7 @@ pub trait TimelineRepository {
             ));
         }
         let facts = self.world(branch)?;
-        super::request_evidence::request_evidence(
+        neuromita_timeline::request_evidence(
             facts.iter().take_while(|fact| fact.sequence <= bound),
             character,
             request,

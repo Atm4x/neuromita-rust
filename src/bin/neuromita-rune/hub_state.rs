@@ -1786,7 +1786,9 @@ mod tests {
         let Command::HubWorkerAt(
             _,
             HubWorkerAction::Browse(WorkerBrowserCommand::SaveConfiguration {
-                revision, edits, ..
+                revision,
+                edits,
+                ..
             }),
         ) = commands.try_recv().unwrap()
         else {
@@ -1795,7 +1797,10 @@ mod tests {
         assert_eq!(revision, base);
         assert!(matches!(
             edits.as_slice(),
-            [WorkerInferenceEdit::Parameter(InferenceParameter::Steps, 12)]
+            [WorkerInferenceEdit::Parameter(
+                InferenceParameter::Steps,
+                12
+            )]
         ));
         let hub = &mut state.hub;
         hub.browser.load_configuration(&hub.catalog);

@@ -117,20 +117,20 @@ Read [minimal-contracts](future/minimal-contracts.md) and [checklist](future/imp
 | Presenter/binding | src/presentation/ |
 | Network | src/server.rs |
 | Console | src/main.rs, src/terminal.rs |
-| Contract scenarios | tests/contracts.rs, tests/vertical_slice.rs |
+| Contract scenarios | tests/core_sessions/contracts.rs, tests/core_sessions/vertical_slice.rs |
 
 Concurrent application starts are rejected; sequential restarts are supported once the preceding lifecycle finishes. Tests that use the static API in the same process must still coordinate concurrent starts. Local tests do not need credentials or external network access.
 
 ## Live provider status
 
-Live Gemini passed on 2026-11-01 using the explicitly selected Main preset / gemini-3.6-flash, read by tests/live_gemini.rs: answer «Готово.» in 1.99 seconds. HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY were cleared in the test process; reqwest automatically used the Windows system proxy. No credential is in the repository.
+Live Gemini passed on 2026-11-01 using the explicitly selected Main preset / gemini-3.6-flash, read by tests/providers/live_gemini.rs: answer «Готово.» in 1.99 seconds. HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY were cleared in the test process; reqwest automatically used the Windows system proxy. No credential is in the repository.
 
 The previous TCP timeout came from disabling reqwest defaults without re-enabling system-proxy. Python HTTPX already read the Windows registry proxy through trust_env/getproxies. The corrected Rust build explicitly enables system-proxy and http2. A separate keyless GET to the same API host negotiated HTTP/2 (the root path returned the expected 404).
 
 To opt into another live run, provide NEUROMITA_LIVE_GEMINI_PRESET_FILE and NEUROMITA_LIVE_GEMINI_PRESET_ID for an explicitly selected local JSON fixture, then run:
 
 ```sh
-cargo test --locked --offline --test live_gemini -- --ignored --nocapture
+cargo test --locked --offline --test providers live_gemini::live_presenter_to_gemini -- --exact --ignored --nocapture
 ```
 
 The fixture is a legacy test-data source only. Production code uses typed presets and does not discover/import/rotate a catalog.

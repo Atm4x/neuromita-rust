@@ -438,8 +438,8 @@ impl MemorySettings {
         })
     }
 
-    pub const SHORTLIST: u16 = 12;
-    pub const SHORTLIST_CHARS: u32 = 6_000;
+    pub const SHORTLIST: u16 = neuromita_knowledge::memory_context::SHORTLIST;
+    pub const SHORTLIST_CHARS: u32 = neuromita_knowledge::memory_context::DEFAULT_PROMPT_CHARS;
     pub const MAX_PROMPT_CHARS: u32 = Self::profile_chars(Self::MAX_PROMPT_FACTS);
 
     // Keep room for the retrieval block, both delimiters and UUID/priority per active fact.

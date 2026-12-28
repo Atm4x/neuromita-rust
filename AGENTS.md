@@ -2,7 +2,13 @@
 
 Read HANDOFF.md, then future/implementation-checklist.md and future/minimal-contracts.md.
 
-Work from this repository root so Cargo loads .cargo/config.toml and uses vendor/. Run cargo test --locked --offline, cargo clippy --locked --offline --all-targets -- -D warnings, and cargo +1.100.0 fmt --package neuromita -- --check.
+Work from this repository root so Cargo loads .cargo/config.toml and uses vendor/. Reuse the same target, toolchain, profile and features across iterations. Run builds sequentially.
+
+For Cargo builds, checks, tests and Clippy, choose `-j N` by Unity activity. Use `-j 6` with no editor, `-j 3` when idle, `-j 2` during active editing or asset refresh, and `-j 1` during Play Mode, play transitions, compilation, domain reload, Unity tests or uncertain status. Use the most restrictive state across editors. For a Windows dev EXE, `pwsh -File scripts/build-rune-dev.ps1` selects this automatically unless you pass `-Jobs`.
+
+1. Start with the closest test, e.g. `cargo +1.100.0 test-timeline -j N event_index::`. Other locked offline aliases are `test-contracts`, `test-generation`, `test-identity`, `test-knowledge` (SQLite), `test-memory`, `test-portable`, `test-radix`, `test-rules` and `test-time`. Use `cargo +1.100.0 test-domain -j N` for all ten libraries.
+2. For Core use `cargo +1.100.0 test --locked --offline -j N -p neuromita --lib <filter>`. Run affected integrations, e.g. replace `--lib <filter>` with `--test timeline_storage timeline_domain::`. Check that the filter matched tests. `cargo +1.100.0 test-sections -j N` covers the four grouped suites only. See [docs/build-speed.md](docs/build-speed.md) for mappings and the dependency audit.
+3. Before delivery run `cargo +1.100.0 test --locked --offline --workspace -j N`, then `cargo +1.100.0 clippy --locked --offline --workspace --all-targets -j N -- -D warnings`. Run the exact `cargo +1.100.0 fmt` check from [.github/workflows/rust-format.yml](.github/workflows/rust-format.yml) with all eleven explicit `-p` selectors. Never use `--all` for formatting because it includes `third_party/`.
 
 This is a fresh Rust implementation. Python/Unity sources are read-only context. Follow the user's architecture: static *Api, explicit typed inputs, one core per process, owned CharacterHandler instances, subjective context from the timeline, effects committed before Finished, independent presenters and typed bindings. Do not add silent preset/config fallbacks or a service locator.
 

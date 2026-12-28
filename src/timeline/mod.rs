@@ -2,8 +2,8 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use tokio::sync::watch;
 
-use serde::{Deserialize, Serialize};
 use serde_json::json;
+#[cfg(test)]
 use uuid::Uuid;
 
 use crate::{
@@ -17,13 +17,11 @@ mod context_read_tests;
 mod context_summary;
 pub(crate) use context_summary::CharacterConversationView;
 pub(crate) mod character_projection;
-mod event_index;
 pub(crate) mod memory_expiry;
-mod message_history;
 pub(crate) mod reminder;
 mod reply_behavior;
-pub use event_index::{EventSet, SharedEventMap};
-pub use message_history::MessageHistory;
+pub use neuromita_identity::ContextAnchor;
+pub use neuromita_timeline::{EventSet, MessageHistory, SharedEventMap};
 pub mod conversation;
 pub mod domain;
 pub mod file_attachments;
@@ -138,12 +136,6 @@ pub(crate) struct RegenerateKnowledgePlan {
 pub(crate) struct AcceptedReplyEvents {
     pub message: EventId,
     pub game: Vec<EventId>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContextAnchor {
-    pub branch_id: Uuid,
-    pub through: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

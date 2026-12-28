@@ -42,6 +42,13 @@ async fn start(db: &Database, http: &TcpListener) -> Game {
     .unwrap();
     let mut cfg = super::super::config_with_provider(Arc::new(GeminiProvider::new().unwrap()));
     cfg.presets = PresetCatalog::single(GenerationPreset::new(ProviderTemplate::Gemini(template)));
+    let kind = super::super::CharacterId::Kind;
+    let mut profile = cfg.presets.observe().borrow().assignments.profile(kind);
+    profile.prompt_set = Some("Personal".into());
+    cfg.presets.save_profile(kind, None, profile).unwrap();
+    cfg.prompts = Some(Arc::new(neuromita::prompts::PromptCatalog::new(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"),
+    )));
     cfg.game_link = Some(GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
     cfg.timeline = TimelineConfig::Persistent {
         database: db.path(),
@@ -161,7 +168,7 @@ fn journal(db: &Database, stamp: &Value, owner: &Value, primary: bool) -> Vec<Va
     let conn = db.sql();
     let owner = uuid(owner).to_string();
     let session = uuid(&stamp["session_id"]).to_string();
-    let (role, head): (String, usize) = conn
+    let (role, head): (String, i64) = conn
         .query_row(
             "SELECT t.role,h.private_head FROM timeline_unity_hardcore_actors h
              JOIN timeline_actors t ON t.actor_id=h.owner_id AND t.session_id=h.session_id
@@ -209,11 +216,14 @@ fn journal(db: &Database, stamp: &Value, owner: &Value, primary: bool) -> Vec<Va
             .unwrap();
         let mut rows = query.query([&owner]).unwrap();
         while let Some(row) = rows.next().unwrap() {
-            assert_eq!(row.get::<_, usize>(0).unwrap(), drafts.len() + 1);
+            assert_eq!(
+                row.get::<_, i64>(0).unwrap(),
+                i64::try_from(drafts.len() + 1).unwrap()
+            );
             let receipt: Value = serde_json::from_str(&row.get::<_, String>(1).unwrap()).unwrap();
             drafts.extend_from_slice(receipt["drafts"].as_array().unwrap());
         }
-        assert_eq!(drafts.len(), head);
+        assert_eq!(i64::try_from(drafts.len()).unwrap(), head);
     }
     drafts
 }
@@ -252,9 +262,13 @@ fn verify(drafts: &[Value], cause: Uuid, message: Option<Uuid>) {
     for (event, relation, id) in [(reply, "react_to", cause), (change, "caused_by", message)] {
         assert_eq!(event["actor"], "Kind");
         assert_eq!(event["observers"], json!(["Kind"]));
-        assert!(event["links"].as_array().unwrap().iter().any(|link| {
-            link["relation"] == relation && uuid(&link["event_id"]) == id
-        }));
+        assert!(
+            event["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|link| { link["relation"] == relation && uuid(&link["event_id"]) == id })
+        );
     }
     let patch = &change["payload"]["relationship"];
     assert_eq!(uuid(&patch["cause"]), cause);
@@ -384,7 +398,7 @@ async fn exercise(primary: bool) {
     }
 
     // Replay the primary tail and reconstruct the instance from receipts on a fresh core.
-    let mut game = db.start().await;
+    let mut game = db.start_with_profile(true, Some("Personal")).await;
     let resume = game
         .ok(
             "reconnect",

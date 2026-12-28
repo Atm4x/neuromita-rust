@@ -43,7 +43,6 @@ use crate::{
         ContextAnchor, ContextCaptureError, ContextPosition, EventId, GeneratedReply,
         SessionTimeline,
         conversation::ConversationAudience,
-        memory_expiry::now_unix_ms,
         selection::{TimelineAdmission, TimelineTurn},
     },
     turn::{ResponseEffect, ResponseSegment, TurnProposal},
@@ -586,7 +585,7 @@ impl CharacterRegistry {
         {
             let mut locked = timeline.lock().expect("timeline lock poisoned");
             projection
-                .expire(&mut locked, now_unix_ms())
+                .expire(&mut locked, neuromita_time::now_unix_ms())
                 .expect("memory expiration maintenance must commit at startup");
         }
         let registry = Self {
@@ -618,7 +617,7 @@ impl CharacterRegistry {
                     _ = timer.tick() => {
                         let result = {
                             let mut timeline = timeline.lock().expect("timeline lock poisoned");
-                            projection.expire(&mut timeline, now_unix_ms())
+                            projection.expire(&mut timeline, neuromita_time::now_unix_ms())
                         };
                         if let Err(error) = result {
                             tracing::warn!(%error, "periodic memory expiration pass failed");
@@ -1301,7 +1300,7 @@ impl CharacterHandler {
         };
         let state = captured.state;
         let working_state = captured.working_state;
-        let now = now_unix_ms();
+        let now = neuromita_time::now_unix_ms();
         let memories = captured.memories.generation_at(now);
         let memory_relations = captured.memories.relations_at(now);
         let memory_islands = captured.memories.islands_at(now);
@@ -1540,12 +1539,17 @@ impl CharacterHandler {
                 ResponseEffect::UpdatePlayerRelationship(patch) => {
                     let Some(projection) = context.player_relationship.as_ref() else {
                         return Err(CharacterError::Internal(
-                            "unavailable player relationship update".into(),
+                            "relationship update not negotiated for this turn".into(),
                         ));
                     };
-                    if relationship_seen || relationship_cause.is_none() {
+                    if relationship_seen {
                         return Err(CharacterError::Internal(
-                            "unavailable player relationship update".into(),
+                            "duplicate relationship update".into(),
+                        ));
+                    }
+                    if relationship_cause.is_none() {
+                        return Err(CharacterError::Internal(
+                            "relationship update has no matching player cause".into(),
                         ));
                     }
                     relationship_seen = true;
@@ -1651,7 +1655,10 @@ impl CharacterHandler {
             };
             if projection.initial_source.is_some()
                 && projection.initial_source
-                    != crate::relationships::IslandSource::active(&current_memories, now_unix_ms())
+                    != crate::relationships::IslandSource::active(
+                        &current_memories,
+                        neuromita_time::now_unix_ms(),
+                    )
             {
                 return Err(stale("relationship_source"));
             }

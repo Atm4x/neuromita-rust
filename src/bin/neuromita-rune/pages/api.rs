@@ -1359,6 +1359,16 @@ pub fn view(s: &State, layer: &mut Vec<El>) -> El {
 
 #[test]
 fn rune_preset_secondary_click_opens_card_menu_without_selecting() {
+    check_preset_context_menu(false);
+}
+
+#[test]
+fn rune_preset_secondary_click_preserves_dirty_draft_until_primary_switch() {
+    check_preset_context_menu(true);
+}
+
+#[cfg(test)]
+fn check_preset_context_menu(dirty: bool) {
     use crate::desktop::{
         api_state,
         settings_state::Tab,
@@ -1371,6 +1381,11 @@ fn rune_preset_secondary_click_opens_card_menu_without_selecting() {
     s.api_ui.observe(api_state::fixture());
     s.navigate(Page::Settings);
     s.select_settings_tab(Tab::Section(SettingsArea::Api));
+    if dirty {
+        s.api_ui.field_mut(Field::Name).replace_text("unsaved name");
+    }
+    let name = s.api_ui.field(Field::Name).text.clone();
+    assert_eq!(s.api_workspace_read().dirty(), dirty);
     let mut rt = rune::Runtime::new(
         s,
         crate::desktop::view,
@@ -1394,10 +1409,50 @@ fn rune_preset_secondary_click_opens_card_menu_without_selecting() {
     rt.frame(0.016);
     rt.settle_all();
     rt.frame(0.016);
-    let (x, y) = rt.find(&card).unwrap_or_else(|| panic!("missing {card}"));
+    let select = format!("api-select-{}", id.0);
+    let hit = if dirty { &select } else { &card };
+    let (x, y) = rt.find(hit).unwrap_or_else(|| panic!("missing {hit}"));
+    let check = |rt: &rune::Runtime<State>, menu| {
+        let workspace = rt.state.api_workspace_read();
+        assert_eq!(workspace.menu(), menu);
+        assert_eq!(workspace.selected, selected);
+        assert_eq!(workspace.dirty(), dirty);
+        assert_eq!(workspace.field(Field::Name).text, name);
+        assert!(workspace.target().is_none());
+        assert!(rt.find("api-unsaved-layer").is_none());
+    };
     rt.secondary_down(x, y);
     rt.secondary_up(x, y);
     rt.frame(0.016);
-    assert_eq!(rt.state.api_workspace_read().menu(), Some(id));
-    assert_eq!(rt.state.api_workspace_read().selected, selected);
+    rt.settle_all();
+    rt.frame(0.016);
+    check(&rt, Some(id));
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    check(&rt, None);
+
+    let (x, y) = rt.find(&select).unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    let workspace = rt.state.api_workspace_read();
+    assert!(workspace.menu().is_none());
+    if dirty {
+        assert_eq!(workspace.selected, selected);
+        assert!(workspace.dirty());
+        assert_eq!(workspace.field(Field::Name).text, name);
+        assert!(matches!(workspace.target(), Some(Target::Select(next)) if next == id));
+        assert!(rt.find("api-unsaved-layer").is_some());
+    } else {
+        assert_eq!(workspace.selected, Some(id));
+        assert!(workspace.target().is_none());
+    }
 }

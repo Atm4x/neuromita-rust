@@ -33,6 +33,6 @@ The provider `response_received` observer records the completed or failed HTTP t
 
 ## Checks
 
-`tests/llm_streaming.rs` uses local HTTP servers to verify all three SSE dialects, fragmented SSE frames, streaming snapshots, 429/503 retry, truncated streams, cancellation and total deadline. `tests/openai_protocols.rs` verifies the existing non-streamed preset behavior.
+`tests/providers/llm_streaming.rs` uses local HTTP servers to verify all three SSE dialects, fragmented SSE frames, streaming snapshots, 429/503 retry, truncated streams, cancellation and total deadline. `tests/providers/openai_protocols.rs` verifies the existing non-streamed preset behavior.
 
 Remaining acceptance work for closing #17: dedicated reasoning/tool channels where required by supported providers, configurable provider-specific retry classification, user-facing policy for provisional text on failure, and representative provider API E2E. A visual GUI smoke run on a real display is still required after merge. These checks should be performed after integrating the feature branch.

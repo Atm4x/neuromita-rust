@@ -493,13 +493,18 @@ impl TokenEstimate {
         (chars as u64).div_ceil(4)
     }
 
-    fn set_input(&mut self, parts: impl IntoIterator<Item = (String, usize)>, max_parts: usize) {
+    fn set_input(
+        &mut self,
+        parts: impl IntoIterator<Item = (String, usize)>,
+        leading: usize,
+        first_retained: usize,
+    ) {
         self.method = ESTIMATE_METHOD.into();
         self.per_message.clear();
         self.input_chars = 0;
         for (index, (role, chars)) in parts.into_iter().enumerate() {
             self.input_chars += chars;
-            if self.per_message.len() < max_parts {
+            if index < leading || index >= first_retained {
                 self.per_message.push(TokenEstimatePart {
                     index,
                     role,
@@ -869,25 +874,13 @@ impl RequestTrace {
             .prompt
             .first()
             .is_some_and(|message| message.role == PromptRole::System);
-        let system_instruction = request
-            .prompt
-            .first()
-            .filter(|_| leading_system)
-            .map(|message| BoundedText::capture(&mut self.redactor, &message.text, limit));
-        let mut prompt = PromptTrace {
-            system_instruction,
-            messages: Vec::new(),
-            messages_truncated: false,
-        };
-        let mut remaining = super::archive::PROMPT_BYTES.saturating_sub(
-            prompt
-                .system_instruction
-                .as_ref()
-                .map_or(0, |text| text.text.len()),
-        );
-        for message in request.prompt.iter().skip(usize::from(leading_system)) {
-            if prompt.messages.len() >= messages_limit || (archive && remaining == 0) {
-                prompt.messages_truncated = true;
+        let leading = usize::from(leading_system);
+        let ordered = &request.prompt[leading..];
+        let mut remaining = super::archive::PROMPT_BYTES;
+        let mut prompt = PromptTrace::default();
+        // Keep the current task and its context when the history exceeds either limit.
+        for (index, message) in ordered.iter().enumerate().rev().take(messages_limit) {
+            if archive && remaining == 0 {
                 break;
             }
             let text = BoundedText::capture(
@@ -897,10 +890,19 @@ impl RequestTrace {
             );
             remaining = remaining.saturating_sub(text.bytes);
             prompt.messages.push(PromptMessageTrace {
-                index: prompt.messages.len(),
+                index,
                 role: prompt_role_name(message.role).into(),
                 text,
             });
+        }
+        prompt.messages.reverse();
+        prompt.messages_truncated = prompt.messages.len() < ordered.len();
+        if leading_system {
+            prompt.system_instruction = Some(BoundedText::capture(
+                &mut self.redactor,
+                &request.prompt[0].text,
+                if archive { remaining } else { limit },
+            ));
         }
         self.usage.estimated.set_input(
             request.prompt.iter().map(|message| {
@@ -909,7 +911,8 @@ impl RequestTrace {
                     message.text.chars().count(),
                 )
             }),
-            messages_limit.saturating_add(usize::from(leading_system)),
+            leading,
+            request.prompt.len() - prompt.messages.len(),
         );
         let provider_request = ProviderRequestTrace {
             provider: provider_name(request.provider),
@@ -948,7 +951,12 @@ impl RequestTrace {
                 messages: prompt
                     .messages
                     .iter()
-                    .take(self.limits.max_messages)
+                    .skip(
+                        prompt
+                            .messages
+                            .len()
+                            .saturating_sub(self.limits.max_messages),
+                    )
                     .map(|message| PromptMessageTrace {
                         index: message.index,
                         role: message.role.clone(),
@@ -971,11 +979,14 @@ impl RequestTrace {
             archive.prompt = Some(Arc::new(prompt));
             archive.provider_request = Some(Arc::new(provider_request));
             archive.estimates = Some(Arc::new(self.usage.estimated.per_message.clone()));
-            self.usage.estimated.per_message.truncate(
-                self.limits
-                    .max_messages
-                    .saturating_add(usize::from(leading_system)),
-            );
+            let first = request
+                .prompt
+                .len()
+                .saturating_sub(self.limits.max_messages);
+            self.usage
+                .estimated
+                .per_message
+                .retain(|part| part.index < leading || part.index >= first);
         } else {
             self.prompt = Some(prompt);
             self.provider_request = Some(provider_request);
@@ -1047,14 +1058,6 @@ impl RequestTrace {
                 complete = response.complete,
                 "provider returned unsuccessful HTTP status"
             );
-            tracing::debug!(
-                target: "neuromita::diagnostics::provider",
-                request_id = %self.metadata.id,
-                status,
-                body = ?response.raw_body.text,
-                truncated = response.raw_body.truncated,
-                "redacted provider error response"
-            );
         }
     }
 
@@ -1098,7 +1101,10 @@ impl RequestTrace {
             let reply = self.provider_response.as_ref();
             let status = match error {
                 GenerationError::Http(code) => Some(*code),
-                _ => reply.and_then(|r| r.status),
+                GenerationError::Response(_) | GenerationError::EmptySpoken => {
+                    reply.and_then(|r| r.status)
+                }
+                _ => None,
             };
             let finish_reason =
                 reply
@@ -1946,7 +1952,12 @@ mod tests {
         assert_eq!(trace.usage.estimated.input_chars, 300);
         assert_eq!(trace.usage.estimated.input_tokens, 75);
         assert_eq!(trace.usage.estimated.per_message.len(), 2);
-        assert!(trace.prompt.as_ref().unwrap().messages_truncated);
+        let snapshot = trace.prompt.as_ref().unwrap();
+        assert!(snapshot.messages_truncated);
+        assert_eq!(snapshot.messages[0].index, 1);
+        assert_eq!(snapshot.messages[0].role, "assistant");
+        assert_eq!(trace.usage.estimated.per_message[0].index, 0);
+        assert_eq!(trace.usage.estimated.per_message[1].index, 2);
     }
 
     #[test]

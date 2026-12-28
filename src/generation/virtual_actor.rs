@@ -122,6 +122,8 @@ impl ResponseGenerator {
         };
         prompt.authorize()?;
         let mut attempts = preset.attempts();
+        let secrets = preset.diagnostic_redaction_values();
+        let mut number = 1;
         loop {
             prompt.authorize()?;
             let template = attempts.template().clone();
@@ -130,6 +132,7 @@ impl ResponseGenerator {
             let mut sink = NoopObserver;
             let mut observer = AttemptObserver {
                 inner: &mut sink,
+                log: super::Attempt::new(&template, number, &secrets),
                 body_started: false,
                 suggested: None,
             };
@@ -143,6 +146,14 @@ impl ResponseGenerator {
                 None => Err(GenerationError::Unavailable(kind)),
             };
             prompt.authorize()?;
+            observer.log.emit(
+                result
+                    .as_ref()
+                    .err()
+                    .map_or(super::ResultKind::Success, super::ResultKind::from_error),
+                None,
+            );
+            number = observer.log.number;
             match result {
                 Ok(response) if response.tool_call.is_some() => {
                     return Err(GenerationError::Response(

@@ -1464,7 +1464,8 @@ mod tests {
         tts.save_character_voice(None, "default-id".into()).unwrap();
         tts.save_character_voice(Some(CharacterId::Kind), "kind-id".into())
             .unwrap();
-        tts.save_preferences_at(base.revision, draft.clone()).unwrap();
+        tts.save_preferences_at(base.revision, draft.clone())
+            .unwrap();
         let saved = tts.preferences.get();
         assert_eq!(saved.telegram_wait_seconds, draft.telegram_wait_seconds);
         assert_eq!(saved.default_voice_id, "default-id");

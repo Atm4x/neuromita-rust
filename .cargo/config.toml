@@ -11,3 +11,20 @@ replace-with = "vendored-rune"
 
 [source.vendored-rune]
 directory = "vendor-rune"
+
+[alias]
+test-integration = ["test", "--locked", "--offline", "--test", "*"]
+test-rune = ["test", "--locked", "--offline", "--test", "rune_*", "--test", "games"]
+test-native = ["test", "--locked", "--offline", "--test", "native_models", "--test", "native_model_process", "--test", "installation"]
+test-rules = ["test", "--locked", "--offline", "-p", "neuromita-game-rules", "--lib"]
+test-sections = ["test", "--locked", "--offline", "-p", "neuromita", "--test", "timeline_storage", "--test", "preset_import", "--test", "retrieval", "--test", "maintenance_cli"]
+test-memory = ["test", "--locked", "--offline", "-p", "neuromita-memory", "--lib"]
+test-radix = ["test", "--locked", "--offline", "-p", "neuromita-radix", "--lib"]
+test-contracts = ["test", "--locked", "--offline", "-p", "neuromita-contracts", "--lib"]
+test-time = ["test", "--locked", "--offline", "-p", "neuromita-time", "--lib"]
+test-identity = ["test", "--locked", "--offline", "-p", "neuromita-identity", "--lib"]
+test-timeline = ["test", "--locked", "--offline", "-p", "neuromita-timeline", "--lib"]
+test-generation = ["test", "--locked", "--offline", "-p", "neuromita-generation", "--lib"]
+test-knowledge = ["test", "--locked", "--offline", "-p", "neuromita-knowledge", "--lib", "--features", "sqlite-system"]
+test-portable = ["test", "--locked", "--offline", "-p", "neuromita-portable", "--lib"]
+test-domain = ["test", "--locked", "--offline", "-p", "neuromita-*", "--lib", "--features", "neuromita-knowledge/sqlite-system"]

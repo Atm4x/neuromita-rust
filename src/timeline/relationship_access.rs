@@ -287,7 +287,7 @@ impl SessionTimeline {
             &current.known,
             &current.view,
             turn.owner,
-            IslandSource::active(&current.memories, super::memory_expiry::now_unix_ms()),
+            IslandSource::active(&current.memories, neuromita_time::now_unix_ms()),
         )?;
         projection.time_ms = req.relationship_time_ms;
         projection.life = req.hardcore_actor_memory.clone();

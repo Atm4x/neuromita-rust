@@ -30,7 +30,7 @@ The user-visible/request status may display an unaccepted spoken preview while a
 
 ## Tests and remaining work
 
-`tests/tool_continuation.rs` checks calculator continuation, disabled tool, rejected intermediate effects, depth exhaustion, cancellation and character-scoped memory search. Unit tests check arithmetic limits and the dynamically advertised schema. `tests/llm_streaming.rs` verifies the existing SSE/preview lifecycle. Full real-provider/API E2E remains outstanding.
+`tests/providers/tool_continuation.rs` checks calculator continuation, disabled tool, rejected intermediate effects, depth exhaustion, cancellation and character-scoped memory search. Unit tests check arithmetic limits and the dynamically advertised schema. `tests/providers/llm_streaming.rs` verifies the existing SSE/preview lifecycle. Full real-provider/API E2E remains outstanding.
 
 **Not yet implemented:** native Gemini function-call/result round trips, `web_search`, `google_search`, `web_reader`, typed tool UI status, web permission/URL policy, per-tool network deadlines, and explicit user approval for externally mutating actions. Incoming native Gemini function-call/executable-code parts fail closed. Native OpenAI Chat/Responses support was added in a subsequent iteration (below). These remaining scenarios belong to #30 and #17.
 

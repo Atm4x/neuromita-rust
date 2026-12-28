@@ -415,7 +415,7 @@ impl ChatApiState {
                 return Err(SubmitError::GameRequestsDisabled);
             }
         }
-        let id = durable_id.unwrap_or_else(RequestId::new);
+        let id = durable_id.unwrap_or_default();
         if self.registry.get(id).is_some() {
             return Err(SubmitError::InvalidTargetEvent);
         }

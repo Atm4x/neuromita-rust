@@ -6,8 +6,8 @@ use std::{
     time::Duration,
 };
 
+pub use neuromita_generation::{PresetCatalogError, PresetProtocol};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use tokio::sync::watch;
 
 use super::{
@@ -17,28 +17,6 @@ use super::{
 };
 
 pub use crate::generation_contract::PresetId;
-
-#[derive(Debug, Error)]
-pub enum PresetCatalogError {
-    #[error("preset conflict: expected {expected}, actual {actual}")]
-    Conflict { expected: u64, actual: u64 },
-    #[error("no generation preset selected")]
-    NoSelection,
-    #[error("preset catalog is unavailable")]
-    Unavailable,
-    #[error("preset {0:?} does not exist")]
-    NotFound(PresetId),
-    #[error("preset {0:?} is a runtime-only preset and cannot be edited")]
-    RuntimeOnly(PresetId),
-    #[error("preset identifier space is exhausted")]
-    IdExhausted,
-    #[error("invalid preset definition: {0}")]
-    Invalid(String),
-    #[error("credential reference is unavailable: {0}")]
-    MissingCredential(String),
-    #[error("preset storage error: {0}")]
-    Storage(String),
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,21 +30,6 @@ pub struct GeminiPresetDefinition {
     pub temperature: f32,
     pub max_output_tokens: u32,
     pub timeout_ms: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PresetProtocol {
-    Gemini,
-    OpenAi(super::openai::OpenAiProtocol),
-}
-
-impl PresetProtocol {
-    pub fn base_transforms(self) -> Vec<super::MessageTransform> {
-        match self {
-            Self::Gemini => Vec::new(),
-            Self::OpenAi(protocol) => protocol.transforms(),
-        }
-    }
 }
 
 pub struct PresetTemplate {

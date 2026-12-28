@@ -180,6 +180,13 @@ impl DiagnosticsUi {
         true
     }
 
+    pub(super) fn removed_request(&self) -> Option<Uuid> {
+        if self.removal != Removal::Removed {
+            return None;
+        }
+        Some(self.view.as_ref()?.request.id)
+    }
+
     fn close(s: &mut State, binding: DiagnosticBinding) {
         if binding.surface.current(s) && s.sandbox_ui.diagnostics.session == Some(binding.session) {
             s.sandbox_ui.diagnostics = Self::default();

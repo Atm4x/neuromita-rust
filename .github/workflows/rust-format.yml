@@ -20,6 +20,6 @@ jobs:
           toolchain: '1.100.0'
           components: rustfmt
       - name: Check first-party Rust sources
-        run: cargo +1.100.0 fmt --package neuromita -- --check
+        run: cargo +1.100.0 fmt -p neuromita -p neuromita-game-rules -p neuromita-memory -p neuromita-contracts -p neuromita-radix -p neuromita-time -p neuromita-generation -p neuromita-identity -p neuromita-knowledge -p neuromita-portable -p neuromita-timeline -- --check
       - name: Check production Core dependency graph
         run: cargo +1.100.0 test --locked --offline --manifest-path tools/core-architecture-audit/Cargo.toml --test production_core

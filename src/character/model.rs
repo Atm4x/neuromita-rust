@@ -99,35 +99,7 @@ pub fn character_definition(id: CharacterId) -> CharacterDefinition {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CharacterRuntimeProfile {
-    pub voice_enabled: bool,
-    pub knowledge_enabled: bool,
-    pub tools_enabled: bool,
-    pub history_message_limit: Option<usize>,
-    pub visual_novel: bool,
-}
-
-impl CharacterId {
-    pub const fn runtime_profile(self) -> CharacterRuntimeProfile {
-        match self {
-            Self::TwoD => CharacterRuntimeProfile {
-                voice_enabled: false,
-                knowledge_enabled: false,
-                tools_enabled: false,
-                history_message_limit: Some(40),
-                visual_novel: true,
-            },
-            _ => CharacterRuntimeProfile {
-                voice_enabled: true,
-                knowledge_enabled: true,
-                tools_enabled: true,
-                history_message_limit: None,
-                visual_novel: false,
-            },
-        }
-    }
-}
+pub use neuromita_identity::CharacterRuntimeProfile;
 
 pub fn character_catalog() -> impl ExactSizeIterator<Item = CharacterDefinition> {
     CharacterId::ALL.into_iter().map(character_definition)

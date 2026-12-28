@@ -878,9 +878,7 @@ impl SemanticMemoryRetriever {
         cost.embedding_requests += 1;
         cost.embedded_texts += 1;
         query_vector.ensure_space(&space)?;
-        if query_vector.values.len() != space.dimensions
-            || query_vector.values.iter().any(|value| !value.is_finite())
-        {
+        if !query_vector.has_valid_values(space.dimensions) {
             return Err(EmbeddingError::Response("invalid query embedding".into()));
         }
         if !missing.is_empty() {
@@ -918,10 +916,10 @@ impl SemanticMemoryRetriever {
             for vector in &fresh {
                 vector.ensure_space(&space)?;
             }
-            if fresh.iter().any(|vector| {
-                vector.values.len() != space.dimensions
-                    || vector.values.iter().any(|value| !value.is_finite())
-            }) {
+            if fresh
+                .iter()
+                .any(|vector| !vector.has_valid_values(space.dimensions))
+            {
                 return Err(EmbeddingError::Response(
                     "invalid document embedding".into(),
                 ));

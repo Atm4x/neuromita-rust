@@ -1,10 +1,9 @@
 //! Reminder values, time policy and clock port independent of scheduling/storage.
-pub(crate) mod clock;
 pub(crate) mod model;
-pub(crate) mod time;
 pub(crate) mod tool;
 pub use clock::{Clock, ClockFuture, ManualClock, SystemClock};
 pub use model::*;
+pub(crate) use neuromita_time::reminder_contract::{clock, time};
 pub use time::{
     AmbiguousPolicy, LocalDateTime, LocalTimePolicy, NonexistentPolicy, TimeError, TimeZone,
     TimeZoneId, UtcInstant, system_timezone,

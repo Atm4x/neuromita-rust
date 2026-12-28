@@ -2,11 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::identity::{CharacterId, EventId};
 
-use super::model::TimelineError;
-use super::{
-    knowledge::knowledge_change,
-    model::{EventKind, TimelineFact},
-};
+use super::{EventKind, TimelineError, TimelineFact, knowledge_change};
 use crate::{
     character_state::{CharacterBehavior, CharacterWorkingState},
     memory::{CharacterMemories, MemoryChange},
@@ -23,11 +19,25 @@ pub(crate) trait WorldLookup {
     fn knows(&self, character: CharacterId, event: EventId) -> Result<bool, TimelineError>;
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IndexedEvent {
+    kind: EventKind,
+    recipient: Option<CharacterId>,
+}
+
+impl From<&TimelineFact> for IndexedEvent {
+    fn from(fact: &TimelineFact) -> Self {
+        Self {
+            kind: fact.draft.kind,
+            recipient: fact.draft.interaction_recipient(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct WorldIndex {
-    interaction_recipients: HashMap<EventId, CharacterId>,
     memories: HashMap<CharacterId, CharacterMemories>,
-    kinds: HashMap<EventId, EventKind>,
+    events: HashMap<EventId, IndexedEvent>,
     external_ids: HashSet<String>,
     known: HashMap<CharacterId, HashSet<EventId>>,
 }
@@ -40,10 +50,9 @@ struct KnowledgeChange {
 }
 
 pub(super) struct AppendIndex<'a> {
-    interaction_recipients: HashMap<EventId, CharacterId>,
     memories: HashMap<CharacterId, CharacterMemories>,
     base: &'a dyn WorldLookup,
-    kinds: HashMap<EventId, EventKind>,
+    events: HashMap<EventId, IndexedEvent>,
     external_ids: HashSet<String>,
     knowledge: HashMap<CharacterId, KnowledgeChange>,
 }
@@ -58,9 +67,6 @@ impl WorldIndex {
     }
 
     fn insert(&mut self, fact: &TimelineFact) -> Result<(), TimelineError> {
-        if let Some(observer) = fact.draft.interaction_recipient() {
-            self.interaction_recipients.insert(fact.draft.id, observer);
-        }
         if fact.draft.kind == EventKind::CharacterContextReset
             && fact.draft.payload.contains_key("hardcore_death_id")
         {
@@ -77,7 +83,7 @@ impl WorldIndex {
                 .apply_committed(&change)
                 .map_err(TimelineError::Invalid)?;
         }
-        self.kinds.insert(fact.draft.id, fact.draft.kind);
+        self.events.insert(fact.draft.id, fact.into());
         if let Some(external) = &fact.draft.external_message_id {
             self.external_ids.insert(external.clone());
         }
@@ -108,14 +114,14 @@ impl WorldIndex {
 
 impl WorldLookup for WorldIndex {
     fn interaction_recipient(&self, event: EventId) -> Result<Option<CharacterId>, TimelineError> {
-        Ok(self.interaction_recipients.get(&event).copied())
+        Ok(self.events.get(&event).and_then(|entry| entry.recipient))
     }
 
     fn memories(&self, character: CharacterId) -> Result<CharacterMemories, TimelineError> {
         Ok(self.memories.get(&character).cloned().unwrap_or_default())
     }
     fn kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError> {
-        Ok(self.kinds.get(&event).copied())
+        Ok(self.events.get(&event).map(|entry| entry.kind))
     }
 
     fn has_external(&self, external: &str) -> Result<bool, TimelineError> {
@@ -140,10 +146,9 @@ impl<'a> AppendIndex<'a> {
 
     pub(super) fn new(base: &'a dyn WorldLookup) -> Self {
         Self {
-            interaction_recipients: HashMap::new(),
             memories: HashMap::new(),
             base,
-            kinds: HashMap::new(),
+            events: HashMap::new(),
             external_ids: HashSet::new(),
             knowledge: HashMap::new(),
         }
@@ -190,9 +195,8 @@ impl<'a> AppendIndex<'a> {
                 let player_input = match self.kind(change.cause)? {
                     Some(EventKind::PlayerMessage) => true,
                     Some(EventKind::UnityEvent) => {
-                        let recipient = match self.interaction_recipients.get(&change.cause) {
-                            Some(id) => Some(*id),
-                            None if self.kinds.contains_key(&change.cause) => None,
+                        let recipient = match self.events.get(&change.cause) {
+                            Some(entry) => entry.recipient,
                             None => self.base.interaction_recipient(change.cause)?,
                         };
                         recipient == Some(character)
@@ -278,8 +282,8 @@ impl<'a> AppendIndex<'a> {
     }
 
     pub(super) fn kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError> {
-        if let Some(kind) = self.kinds.get(&event) {
-            Ok(Some(*kind))
+        if let Some(entry) = self.events.get(&event) {
+            Ok(Some(entry.kind))
         } else {
             self.base.kind(event)
         }
@@ -310,10 +314,7 @@ impl<'a> AppendIndex<'a> {
     }
 
     pub(super) fn record(&mut self, fact: &TimelineFact) {
-        if let Some(observer) = fact.draft.interaction_recipient() {
-            self.interaction_recipients.insert(fact.draft.id, observer);
-        }
-        self.kinds.insert(fact.draft.id, fact.draft.kind);
+        self.events.insert(fact.draft.id, fact.into());
         if let Some(external) = &fact.draft.external_message_id {
             self.external_ids.insert(external.clone());
         }

@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - "src/onboarding/**"
+      - "tests/onboarding/**"
       - "src/bin/neuromita-rune/**"
       - "localization/**"
       - "Cargo.toml"
@@ -38,4 +39,4 @@ jobs:
           cargo test --locked --offline --bin neuromita wiki -- --test-threads=1
           cargo test --locked --offline --bin neuromita guide_ -- --test-threads=1
           cargo test --locked --offline --bin neuromita rune_engine_worker_rendering -- --test-threads=1
-          cargo test --locked --offline --test localization --test onboarding_consent -- --test-threads=1
+          cargo test --locked --offline --test onboarding -- --test-threads=1

@@ -171,7 +171,19 @@ pub(super) fn sections(
             parts.push(crate::relationships::PUBLIC_LABEL_RULE.to_owned());
         }
         parts.push(context.player_relationship.prompt());
+        if let Some(role) = context.player_relationship.social.lap_role {
+            parts.push(format!("Current lap_rest request: {}", role.description()));
+        }
+        parts.extend(context.player_relationship.consent_instruction());
         parts.extend(context.player_relationship.temporary_prompt());
+    } else if context
+        .runtime_context
+        .as_ref()
+        .is_some_and(|game| game.qualitative_relationships)
+    {
+        parts.push(
+            "Relationship updates are unavailable on this turn. Omit state_update.".to_owned(),
+        );
     }
     let mut state = current_state(now);
     append_gap(

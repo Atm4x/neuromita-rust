@@ -148,6 +148,11 @@ impl Logs {
         )
     }
 
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        self.raw.iter().map(String::as_str)
+    }
+
+    #[cfg(test)]
     pub fn copy_text(&self) -> String {
         let mut text = String::with_capacity(self.raw_bytes);
         for (i, line) in self.raw.iter().enumerate() {

@@ -1,18 +1,12 @@
-use std::{
-    collections::BTreeSet,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+use super::ActorKey;
+use crate::{
+    identity::{ActorId, CharacterId, SessionId},
+    memory::MemoryChange,
 };
-
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use thiserror::Error;
+use serde_json::Value;
 
 pub use crate::character_state::{CharacterBehavior, CharacterStateDelta, CharacterWorkingState};
-use crate::identity::{ActorId, CharacterId, EventId};
-use crate::memory::MemoryChange;
-
-pub use crate::identity::{ActorKey, BranchId, SessionId};
 
 /// Why one instance exists in a session.
 ///
@@ -80,64 +74,6 @@ impl CharacterOwner {
     }
 }
 
-/// Who authored or is addressed by a timeline event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum EventActor {
-    Player,
-    Character(ActorId),
-    System,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum EventKind {
-    PlayerMessage,
-    CharacterMessage,
-    CharacterObservation,
-    CharacterStateChanged,
-    CharacterWorkingStateReplaced,
-    CharacterRelationshipChanged,
-    PlayerPermissionTransition,
-    CharacterVariablesChanged,
-    CharacterMemoryChanged,
-    ReminderScheduled,
-    ReminderUpdated,
-    ReminderDeleted,
-    ReminderFired,
-    ReminderDeliveryFailed,
-    ReminderDeliverySettled,
-    ReminderDeliveryRetried,
-    ReminderToolResult,
-    CharacterJoined,
-    CharacterLeft,
-    UnityEvent,
-    GameStarted,
-    GameAction,
-    GameEnded,
-    GameStateCaptured,
-    PlayerInactive,
-    ProactiveOpportunity,
-    SessionNote,
-    MessageHidden,
-    MessageRevised,
-    MessageRestored,
-    CharacterContextReset,
-    CharacterKnowledgeForgotten,
-    CharacterKnowledgeRevealed,
-    Checkpoint,
-    BranchCreated,
-    RegenerateAdmitted,
-    RegenerateAbandoned,
-    RegenerateMayHaveDispatched,
-}
-
-impl EventKind {
-    pub(crate) fn is_message(self) -> bool {
-        matches!(self, Self::PlayerMessage | Self::CharacterMessage)
-    }
-}
-
 /// Materialized, committed effect owned by the canonical Timeline domain.
 /// Other modules produce this value but Timeline never depends on the generator.
 #[derive(Debug, Clone, PartialEq)]
@@ -152,172 +88,6 @@ pub enum AppliedEffect {
     GameAdvanced(crate::games::GameFact),
     ReminderChanged(crate::reminder_contract::ReminderChange),
     ReminderToolResult(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CausalRelation {
-    ReplyTo,
-    ReactTo,
-    CausedBy,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CausalLink {
-    pub relation: CausalRelation,
-    pub event_id: EventId,
-}
-
-/// Domain interface for an immutable occurrence, independent of its storage representation.
-/// The Timeline decides effective knowledge using actual witnesses and reset history.
-pub trait Event {
-    fn event_id(&self) -> EventId;
-    fn kind(&self) -> EventKind;
-    fn witnesses(&self) -> BTreeSet<CharacterId>;
-    fn links(&self) -> &[CausalLink];
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EventDraft {
-    pub id: EventId,
-    pub kind: EventKind,
-    pub payload: Map<String, Value>,
-    pub actor: Option<String>,
-    pub observers: BTreeSet<CharacterId>,
-    pub links: Vec<CausalLink>,
-    pub external_message_id: Option<String>,
-    pub occurred_at_unix_ms: u64,
-    pub schema_version: u32,
-}
-
-impl EventDraft {
-    pub(crate) fn interaction_recipient(&self) -> Option<CharacterId> {
-        if self.kind != EventKind::UnityEvent || self.actor.is_some() || self.observers.len() != 1 {
-            return None;
-        }
-        let action = self.payload.get("relationship_ask")?.as_str()?;
-        self.observers.first().copied().filter(|id| {
-            *id != CharacterId::GameMaster
-                && !id.runtime_profile().visual_novel
-                && crate::relationships::player_action(action)
-        })
-    }
-
-    pub fn new(kind: EventKind) -> Self {
-        Self {
-            id: EventId::new(),
-            kind,
-            payload: Map::new(),
-            actor: None,
-            observers: BTreeSet::new(),
-            links: Vec::new(),
-            external_message_id: None,
-            occurred_at_unix_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_millis() as u64)
-                .unwrap_or(0),
-            schema_version: 1,
-        }
-    }
-
-    pub(crate) fn same_intent(&self, other: &Self) -> bool {
-        let mut left = self.clone();
-        let mut right = other.clone();
-        left.occurred_at_unix_ms = 0;
-        right.occurred_at_unix_ms = 0;
-        left.links
-            .sort_by_key(|link| (link.relation as u8, link.event_id.0));
-        right
-            .links
-            .sort_by_key(|link| (link.relation as u8, link.event_id.0));
-        left == right
-    }
-}
-
-impl Event for EventDraft {
-    fn event_id(&self) -> EventId {
-        self.id
-    }
-    fn kind(&self) -> EventKind {
-        self.kind
-    }
-    fn witnesses(&self) -> BTreeSet<CharacterId> {
-        self.observers.clone()
-    }
-    fn links(&self) -> &[CausalLink] {
-        &self.links
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TimelineFact {
-    pub session_id: SessionId,
-    pub branch_id: BranchId,
-    pub sequence: u64,
-    pub draft: EventDraft,
-}
-
-impl Event for TimelineFact {
-    fn event_id(&self) -> EventId {
-        self.draft.event_id()
-    }
-    fn kind(&self) -> EventKind {
-        self.draft.kind()
-    }
-    fn witnesses(&self) -> BTreeSet<CharacterId> {
-        self.draft.witnesses()
-    }
-    fn links(&self) -> &[CausalLink] {
-        self.draft.links()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KnownEvent {
-    pub fact: TimelineFact,
-    pub learned_at: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BranchInfo {
-    pub id: BranchId,
-    pub session_id: SessionId,
-    pub parent: Option<BranchId>,
-    pub fork_sequence: u64,
-    pub head_sequence: u64,
-    pub checkpoint: Option<EventId>,
-}
-
-/// Preconditions for accepting an event into the currently selected timeline.
-/// A durable repository checks these in the same transaction as the append.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AppendGuard {
-    pub selection_generation: u64,
-    pub context: Option<(CharacterId, u64, Option<EventId>)>,
-    /// Expected revision of canonical accepted replies, checked with the append.
-    pub accepted_reply_revision: Option<(CharacterId, u64)>,
-}
-
-#[derive(Debug, Clone, Error, PartialEq, Eq)]
-pub enum TimelineError {
-    #[error("timeline branch or event was not found in this branch world")]
-    NotFound,
-    #[error("timeline identity is already used for different semantic content")]
-    Conflict,
-    #[error("timeline branch head advanced since the command was prepared")]
-    ConcurrentWrite,
-    #[error("invalid timeline operation: {0}")]
-    Invalid(&'static str),
-    #[error("timeline storage failed: {0}")]
-    Storage(String),
-    #[error(
-        "snapshot link was created at {destination:?}, but directory sync failed: {cause}; publication durability is unknown"
-    )]
-    SnapshotPublicationUncertain { destination: PathBuf, cause: String },
 }
 
 #[cfg(test)]

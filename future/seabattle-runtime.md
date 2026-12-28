@@ -111,15 +111,15 @@ provider/UI world projection и публичных AcceptedResponse.effects; г�
 
 ## Проверка
 
-`tests/seabattle.rs` проходит полный HTTP-fixture сценарий: старт, известная
+`tests/games/seabattle.rs` проходит полный HTTP-fixture сценарий: старт, известная
 расстановка Миты, оба поля, легальный выстрел, hit-follow-up, close, новый
 старт, ручной placement при auto=false, отмена и историческая генерация до старта матча.
-`tests/seabattle_reference_acceptance.rs` (независимый golden) проверяет 63
+`tests/games/seabattle_reference_acceptance.rs` (независимый golden) проверяет 63
 выстрела и грамматику координат; родительский
-`tests/seabattle_core_acceptance.rs` проверяет атомарность, stale, отмену и
+`tests/games/seabattle_core_acceptance.rs` проверяет атомарность, stale, отмену и
 gates через настоящие runtime APIs.
 
-`tests/seabattle_history_restart.rs` запускает настоящий Core с SQLite: private
+`tests/games/seabattle_history_restart.rs` запускает настоящий Core с SQLite: private
 placement, historical get_context/reply, принятие неизменившейся истории,
 отклонение старых mixed effects, fork с независимым продолжением, shutdown/start,
 историческое чтение после close и отсутствие чужого флота в контексте.

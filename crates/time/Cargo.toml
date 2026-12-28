@@ -1,0 +1,17 @@
+[package]
+name = "neuromita-time"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+chrono.workspace = true
+chrono-tz.workspace = true
+iana-time-zone.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }

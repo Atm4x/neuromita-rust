@@ -99,4 +99,4 @@ cargo clippy --locked --offline --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-Существующий `tests/contracts.rs` также проверяет presenter discovery сетевых запросов, статусы, повтор и фрагментированный ввод во время обновления настроек. `tests/restart.rs` проверяет недоступность старых API handles, повторную привязку listener и сетевой запрос после нового старта Core.
+Существующий `tests/core_sessions/contracts.rs` также проверяет presenter discovery сетевых запросов, статусы, повтор и фрагментированный ввод во время обновления настроек. `tests/restart.rs` проверяет недоступность старых API handles, повторную привязку listener и сетевой запрос после нового старта Core.
