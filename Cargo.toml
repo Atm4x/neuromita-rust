@@ -7,7 +7,7 @@ rust-version = "1.89"
 autobins = false
 
 [workspace]
-members = [".", "crates/*"]
+members = ["crates/*"]
 default-members = [".", "crates/*"]
 exclude = ["third_party/cozy-chess/cozy-chess", "third_party/cozy-chess/types"]
 resolver = "2"
