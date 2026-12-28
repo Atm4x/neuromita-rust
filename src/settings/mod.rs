@@ -140,12 +140,13 @@ struct State {
     durable: Option<Arc<StoredSettings>>,
     atomic_domains: persistence::AtomicDomains,
     initial_revision: u64,
-    sections: model::SectionVersions,
+    sections: model::SectionOwners,
     runtime: RuntimeVersions,
     font_size_revision: u64,
     chat_presentation_revision: u64,
     memory_profile_revision: u64,
     worker_recipe_speech_revision: u64,
+    // Read-only aggregate for subscribers, persistence and coherent cross-section reads.
     snapshot: Arc<SettingsSnapshot>,
     closed: bool,
     save_generation: u64,
@@ -153,11 +154,11 @@ struct State {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct SectionKey(std::any::TypeId);
+pub(crate) struct SectionKey(fn(&model::SectionOwners) -> u64);
 
 impl SectionKey {
     pub(crate) fn of<T: SettingsSection>() -> Self {
-        Self(std::any::TypeId::of::<T>())
+        Self(|sections| T::owner(sections).revision)
     }
 }
 
@@ -172,6 +173,10 @@ enum RevisionScope<'a> {
 }
 
 impl State {
+    fn section<T: SettingsSection>(&self) -> &model::SectionOwner<T> {
+        T::owner(&self.sections)
+    }
+
     fn check_revision(&self, expected: u64, last_change: u64) -> Result<(), SettingsError> {
         if expected > self.snapshot.revision || expected < last_change {
             return Err(SettingsError::Conflict {
@@ -188,7 +193,7 @@ impl State {
     fn last_change(&self, scope: RevisionScope<'_>) -> u64 {
         match scope {
             RevisionScope::All => self.snapshot.revision,
-            RevisionScope::Section(key) => self.sections.last(key.0, self.initial_revision),
+            RevisionScope::Section(key) => key.0(&self.sections),
             RevisionScope::FontSize => self.font_size_revision,
             RevisionScope::ChatPresentation => self.chat_presentation_revision,
             RevisionScope::MemoryProfile => self.memory_profile_revision,
@@ -222,16 +227,19 @@ impl SettingsOwner {
     pub(crate) fn asr_policy(&self) -> (AsrPreferences, u64) {
         let state = self.state.lock().expect("settings mutex poisoned");
         (
-            state.snapshot.values.speech.asr.clone(),
+            state.section::<SpeechSettings>().value.asr.clone(),
             state.asr_policy_epoch,
         )
     }
 
     pub(crate) fn snapshot<T: SettingsSection>(&self) -> Result<SectionSnapshot<T>, SettingsError> {
-        let snapshot = self.snapshot_all()?;
+        let state = self.state.lock().expect("settings mutex poisoned");
+        if state.closed {
+            return Err(SettingsError::Stopped);
+        }
         Ok(SectionSnapshot {
-            revision: snapshot.revision,
-            value: T::read(&snapshot.values),
+            revision: state.snapshot.revision,
+            value: state.section::<T>().value.clone(),
         })
     }
     pub(crate) fn snapshot_all(&self) -> Result<Arc<SettingsSnapshot>, SettingsError> {
@@ -290,19 +298,7 @@ impl SettingsOwner {
         expected_revision: u64,
         value: T,
     ) -> Result<SectionSnapshot<T>, SettingsError> {
-        let snapshot = self.try_change_owned(
-            Some(expected_revision),
-            RevisionScope::Section(SectionKey::of::<T>()),
-            false,
-            move |settings| {
-                value.replace(settings);
-                Ok(())
-            },
-        )?;
-        Ok(SectionSnapshot {
-            revision: snapshot.revision,
-            value: T::read(&snapshot.values),
-        })
+        self.edit_section(Some(expected_revision), |current| *current = value)
     }
     /// The edit must be short and must not block or re-enter SettingsApi.
     pub(crate) fn edit<T: SettingsSection>(
@@ -317,20 +313,9 @@ impl SettingsOwner {
         expected: Option<u64>,
         edit: impl FnOnce(&mut T),
     ) -> Result<SectionSnapshot<T>, SettingsError> {
-        let snapshot = self.try_change_owned(
-            expected,
-            RevisionScope::Section(SectionKey::of::<T>()),
-            false,
-            move |settings| {
-                let mut value = T::read(settings);
-                edit(&mut value);
-                value.replace(settings);
-                Ok(())
-            },
-        )?;
-        Ok(SectionSnapshot {
-            revision: snapshot.revision,
-            value: T::read(&snapshot.values),
+        self.edit_draft(expected, |draft| {
+            edit(draft);
+            Ok(())
         })
     }
 
@@ -367,15 +352,52 @@ impl SettingsOwner {
         &self,
         edit: impl FnOnce(&mut T) -> Result<(), SettingsError>,
     ) -> Result<SectionSnapshot<T>, SettingsError> {
-        let snapshot = self.try_change(None, move |settings| {
-            let mut value = T::read(settings);
-            edit(&mut value)?;
-            value.replace(settings);
-            Ok(())
-        })?;
+        self.edit_draft(None, edit)
+    }
+
+    fn edit_draft<T: SettingsSection>(
+        &self,
+        expected: Option<u64>,
+        edit: impl FnOnce(&mut T) -> Result<(), SettingsError>,
+    ) -> Result<SectionSnapshot<T>, SettingsError> {
+        let editor = {
+            let state = self.state.lock().expect("settings mutex poisoned");
+            Arc::clone(&state.section::<T>().editor)
+        };
+        let _writer = editor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (base, mut value) = {
+            let state = self.state.lock().expect("settings mutex poisoned");
+            if state.closed {
+                return Err(SettingsError::Stopped);
+            }
+            let section = state.section::<T>();
+            if let Some(expected) = expected {
+                state.check_revision(expected, section.revision)?;
+            }
+            (state.snapshot.revision, section.value.clone())
+        };
+        edit(&mut value)?;
+        value.validate_section()?;
+        // Imports and coordinated edits can publish during a draft. Only a
+        // change to this section invalidates it, including a change and revert.
+        let mut state = self.state.lock().expect("settings mutex poisoned");
+        if state.closed {
+            return Err(SettingsError::Stopped);
+        }
+        let section = state.section::<T>();
+        state.check_revision(base, section.revision)?;
+        if section.value != value {
+            let mut next = state.sections.project();
+            value.clone().replace(&mut next);
+            self.publish(&mut state, next, false, |sections, _, revision| {
+                value.clone().commit_to(sections, revision);
+            })?;
+        }
         Ok(SectionSnapshot {
-            revision: snapshot.revision,
-            value: T::read(&snapshot.values),
+            revision: state.snapshot.revision,
+            value,
         })
     }
     pub(crate) async fn flush(&self) -> Result<(), SettingsError> {
@@ -497,17 +519,34 @@ impl SettingsOwner {
         if let Some(expected) = expected {
             state.check_revision(expected, state.last_change(scope))?;
         }
-        let mut values = state.snapshot.values.clone();
+        let mut values = state.sections.project();
         change(&mut values)?;
-        if !knowledge_owner && values.native_knowledge != state.snapshot.values.native_knowledge {
+        values.validate_changes(Some(&state.snapshot.values))?;
+        if values == state.snapshot.values {
+            return Ok(Arc::clone(&state.snapshot));
+        }
+        self.publish(
+            &mut state,
+            values,
+            knowledge_owner,
+            model::SectionOwners::commit,
+        )
+    }
+
+    fn publish(
+        &self,
+        state: &mut State,
+        values: AppSettings,
+        knowledge_owner: bool,
+        commit: impl FnOnce(&mut model::SectionOwners, &AppSettings, u64),
+    ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
+        if !knowledge_owner
+            && values.native_knowledge != state.section::<NativeKnowledgeSettings>().value
+        {
             return Err(SettingsError::Validation(
                 "Native knowledge selection must be changed through the running AI Hub owner"
                     .into(),
             ));
-        }
-        values.validate_changes(Some(&state.snapshot.values))?;
-        if values == state.snapshot.values {
-            return Ok(Arc::clone(&state.snapshot));
         }
         let revision = state
             .snapshot
@@ -535,9 +574,7 @@ impl SettingsOwner {
         state
             .atomic_domains
             .record(&before.values, &snapshot.values, revision);
-        state
-            .sections
-            .record(&before.values, &snapshot.values, revision);
+        commit(&mut state.sections, &snapshot.values, revision);
         state
             .runtime
             .record(&before.values, &snapshot.values, revision);
@@ -617,7 +654,7 @@ impl SettingsLifecycle {
         let snapshot = Arc::new(SettingsSnapshot {
             closed: false,
             revision: stored.revision,
-            values: stored.settings,
+            values: stored.settings.clone(),
             persisted_revision: None,
             persistence: PersistenceState::Pending,
         });
@@ -630,7 +667,7 @@ impl SettingsLifecycle {
                     durable,
                     atomic_domains: Default::default(),
                     initial_revision: stored.revision,
-                    sections: Default::default(),
+                    sections: model::SectionOwners::new(stored.settings, stored.revision),
                     runtime: Default::default(),
                     font_size_revision: stored.revision,
                     chat_presentation_revision: stored.revision,

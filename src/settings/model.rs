@@ -1272,55 +1272,33 @@ impl AppSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
         self.validate_changes(None)
     }
+}
 
-    pub(super) fn validate_changes(&self, before: Option<&Self>) -> Result<(), SettingsError> {
-        macro_rules! validate {
-            ($($field:ident),+) => {
-                $(if before.is_none_or(|old| old.$field != self.$field) {
-                    self.$field.validate()?;
-                })+
-            };
-        }
-        validate!(
-            beats,
-            dialogue,
-            mcp,
-            speech,
-            native_workers,
-            worker_inference,
-            native_knowledge,
-            tensorrt,
-            memory,
-            history_generation,
-            retrieval_profiles,
-            document_generation,
-            capture
-        );
-        if before.is_none_or(|old| old.tools != self.tools) {
-            self.tools
-                .validate()
-                .map_err(|error| SettingsError::Validation(error.to_string()))?;
-        }
-        if before.is_none_or(|old| old.voice != self.voice) && self.voice.voice.trim().is_empty() {
-            return Err(SettingsError::Validation(
-                "voice identifier must not be empty".into(),
-            ));
-        }
-        if before.is_none_or(|old| old.interface != self.interface) {
-            self.interface.chat_presentation.validate()?;
-            if !(6..=96).contains(&self.interface.font_size) {
-                return Err(SettingsError::Validation(
-                    "font size must be between 6 and 96".into(),
-                ));
-            }
-        }
-        Ok(())
+fn validate_voice(voice: &VoiceSettings) -> Result<(), SettingsError> {
+    if voice.voice.trim().is_empty() {
+        return Err(SettingsError::Validation(
+            "voice identifier must not be empty".into(),
+        ));
     }
+    Ok(())
+}
+
+fn validate_interface(interface: &InterfaceSettings) -> Result<(), SettingsError> {
+    interface.chat_presentation.validate()?;
+    if !(6..=96).contains(&interface.font_size) {
+        return Err(SettingsError::Validation(
+            "font size must be between 6 and 96".into(),
+        ));
+    }
+    Ok(())
 }
 
 mod sealed {
-    pub trait Sealed {
+    pub trait Sealed: Sized {
         const DOMAIN: super::super::SettingsDomain;
+        fn validate_section(&self) -> Result<(), super::SettingsError>;
+        fn owner(sections: &super::SectionOwners) -> &super::SectionOwner<Self>;
+        fn commit_to(self, sections: &mut super::SectionOwners, revision: u64);
     }
 }
 pub trait SettingsSection: sealed::Sealed + Clone + PartialEq + Send + Sync + 'static {
@@ -1328,29 +1306,76 @@ pub trait SettingsSection: sealed::Sealed + Clone + PartialEq + Send + Sync + 's
     fn replace(self, settings: &mut AppSettings);
 }
 
-#[derive(Default)]
-pub(super) struct SectionVersions(std::collections::HashMap<std::any::TypeId, u64>);
+/// Each editor serializes drafts only for its own section. The publication
+/// lock is taken briefly to read or commit a consistent set of values.
+pub struct SectionOwner<T> {
+    pub(super) value: T,
+    pub(super) revision: u64,
+    pub(super) editor: std::sync::Arc<std::sync::Mutex<()>>,
+}
+
+impl<T> SectionOwner<T> {
+    fn new(value: T, revision: u64) -> Self {
+        Self {
+            value,
+            revision,
+            editor: Default::default(),
+        }
+    }
+
+    fn commit(&mut self, value: T, revision: u64) {
+        self.value = value;
+        self.revision = revision;
+    }
+}
 
 macro_rules! sections {
-    ($($ty:ty => $field:ident),* $(,)?) => {
+    ($($ty:ty => $field:ident $(: $validate:expr)?),* $(,)?) => {
+        pub struct SectionOwners {
+            $($field: SectionOwner<$ty>,)*
+        }
+
         $(
             impl sealed::Sealed for $ty {
                 const DOMAIN: super::SettingsDomain = super::persistence::section_domain!($field);
+                fn validate_section(&self) -> Result<(), SettingsError> {
+                    $(($validate)(self)?;)?
+                    Ok(())
+                }
+                fn owner(sections: &SectionOwners) -> &SectionOwner<Self> {
+                    &sections.$field
+                }
+                fn commit_to(self, sections: &mut SectionOwners, revision: u64) {
+                    sections.$field.commit(self, revision);
+                }
             }
             impl SettingsSection for $ty {
                 fn read(settings: &AppSettings) -> Self { settings.$field.clone() }
                 fn replace(self, settings: &mut AppSettings) { settings.$field = self; }
             }
         )*
-        impl SectionVersions {
-            pub(super) fn record(&mut self, before: &AppSettings, after: &AppSettings, revision: u64) {
-                let AppSettings { $($field: _,)* } = after;
-                $(if before.$field != after.$field {
-                    self.0.insert(std::any::TypeId::of::<$ty>(), revision);
+        impl AppSettings {
+            pub(super) fn validate_changes(&self, before: Option<&Self>) -> Result<(), SettingsError> {
+                $(if before.is_none_or(|old| old.$field != self.$field) {
+                    sealed::Sealed::validate_section(&self.$field)?;
                 })*
+                Ok(())
             }
-            pub(super) fn last(&self, section: std::any::TypeId, initial: u64) -> u64 {
-                self.0.get(&section).copied().unwrap_or(initial)
+        }
+
+        impl SectionOwners {
+            pub(super) fn new(values: AppSettings, revision: u64) -> Self {
+                Self { $($field: SectionOwner::new(values.$field, revision),)* }
+            }
+
+            pub(super) fn project(&self) -> AppSettings {
+                AppSettings { $($field: self.$field.value.clone(),)* }
+            }
+
+            pub(super) fn commit(&mut self, next: &AppSettings, revision: u64) {
+                $(if self.$field.value != next.$field {
+                    self.$field.commit(next.$field.clone(), revision);
+                })*
             }
         }
     };
@@ -1358,27 +1383,27 @@ macro_rules! sections {
 
 sections! {
     OnboardingSettings => onboarding,
-    VoiceSettings => voice,
-    SpeechSettings => speech,
-    super::NativeWorkerSettings => native_workers,
-    super::WorkerInferenceSettings => worker_inference,
-    super::NativeKnowledgeSettings => native_knowledge,
-    super::TensorRtSettings => tensorrt,
-    MemorySettings => memory,
-    HistoryGenerationSettings => history_generation,
-    RetrievalProfiles => retrieval_profiles,
-    DocumentGenerationSettings => document_generation,
-    CaptureSettings => capture,
-    InterfaceSettings => interface,
+    VoiceSettings => voice: validate_voice,
+    SpeechSettings => speech: |v: &SpeechSettings| v.validate(),
+    super::NativeWorkerSettings => native_workers: |v: &super::NativeWorkerSettings| v.validate(),
+    super::WorkerInferenceSettings => worker_inference: |v: &super::WorkerInferenceSettings| v.validate(),
+    super::NativeKnowledgeSettings => native_knowledge: |v: &super::NativeKnowledgeSettings| v.validate(),
+    super::TensorRtSettings => tensorrt: |v: &super::TensorRtSettings| v.validate(),
+    MemorySettings => memory: |v: &MemorySettings| v.validate(),
+    HistoryGenerationSettings => history_generation: |v: &HistoryGenerationSettings| v.validate(),
+    RetrievalProfiles => retrieval_profiles: |v: &RetrievalProfiles| v.validate(),
+    DocumentGenerationSettings => document_generation: |v: &DocumentGenerationSettings| v.validate(),
+    CaptureSettings => capture: |v: &CaptureSettings| v.validate(),
+    InterfaceSettings => interface: validate_interface,
     RemindersSettings => reminders,
-    ToolSettings => tools,
-    super::McpSettings => mcp,
+    ToolSettings => tools: |v: &ToolSettings| v.validate().map_err(|error| SettingsError::Validation(error.to_string())),
+    super::McpSettings => mcp: |v: &super::McpSettings| v.validate(),
     RequestArchiveSettings => request_archive,
     LocalControlSettings => local_control,
     GameLinkSettings => game_link,
     MinigameSettings => minigames,
-    DialogueSettings => dialogue,
-    BeatSettings => beats,
+    DialogueSettings => dialogue: |v: &DialogueSettings| v.validate(),
+    BeatSettings => beats: |v: &BeatSettings| v.validate(),
 }
 
 #[derive(Debug, Clone)]

@@ -2,6 +2,73 @@ use super::*;
 use crate::ai_contract::{NativeBackend, NativeFileRef, TensorRtRuntime};
 use crate::generation_contract::ToolSettings;
 
+#[tokio::test]
+async fn unrelated_editor_can_publish_while_an_interface_draft_is_open() {
+    let lifecycle = settings().await;
+    let owner = lifecycle.owner();
+    let before = owner.snapshot_all().unwrap();
+    let mut updates = owner.observe().unwrap();
+    let (started, wait) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let editor = owner.clone();
+    let task = std::thread::spawn(move || {
+        editor.edit::<InterfaceSettings>(|ui| {
+            ui.hide_private = !ui.hide_private;
+            started.send(()).unwrap();
+            paused
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        })
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let link = owner
+        .edit::<GameLinkSettings>(|v| v.ignore_requests = !v.ignore_requests)
+        .unwrap();
+    let during = updates.borrow_and_update().clone();
+    resume.send(()).unwrap();
+    let ui = task.join().unwrap().unwrap();
+    let after = owner.snapshot_all().unwrap();
+    assert_eq!(during.values.interface, before.values.interface);
+    assert_eq!(during.values.game_link, link.value);
+    assert_eq!(after.values.game_link, link.value);
+    assert_eq!(after.values.interface, ui.value);
+    assert_eq!(after.revision, before.revision + 2);
+    lifecycle.persist().await.unwrap();
+    assert_eq!(lifecycle.repository.load().unwrap().settings, after.values);
+}
+
+#[tokio::test]
+async fn profile_round_trip_fences_a_live_draft_even_when_the_value_returns() {
+    let lifecycle = settings().await;
+    let owner = lifecycle.owner();
+    let original = owner.export().unwrap();
+    let mut updated = owner.snapshot_all().unwrap().values.clone();
+    updated.interface.hide_private = !updated.interface.hide_private;
+    let incoming = SettingsTransfer::new(StoredSettings {
+        revision: 1,
+        settings: updated,
+    })
+    .unwrap();
+    let result = owner.edit_checked::<InterfaceSettings>(|ui| {
+        ui.font_size = 23;
+        let changed = owner.import(0, incoming)?;
+        assert_eq!(
+            owner.snapshot::<InterfaceSettings>()?.value,
+            changed.values.interface
+        );
+        owner.import(changed.revision, original)?;
+        Ok(())
+    });
+    assert!(matches!(result, Err(SettingsError::Conflict { .. })));
+    let snapshot = owner.snapshot_all().unwrap();
+    assert_eq!(snapshot.revision, 2);
+    assert_eq!(
+        snapshot.values.interface,
+        AppSettings::initial_profile().interface
+    );
+}
+
 async fn settings() -> SettingsLifecycle {
     SettingsLifecycle::prepare(SettingsConfig {
         source: SettingsSource::initial(AppSettings::initial_profile()),

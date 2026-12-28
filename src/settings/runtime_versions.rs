@@ -48,7 +48,7 @@ impl RuntimeVersions {
             self.worker(&model.package_id, &model.model_id)
                 .max(state.section_revision::<TensorRtSettings>())
         };
-        let speech = &state.snapshot.values.speech;
+        let speech = &state.section::<SpeechSettings>().value;
         let active = speech.tts_model.as_ref();
         let binding = |model: &SpeechModelReference| {
             model.worker_id().map_or(0, |package| {
