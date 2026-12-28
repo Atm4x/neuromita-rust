@@ -411,6 +411,10 @@ impl Connection {
                     task.character.as_str(),
                     &task.kind,
                 );
+                // Validate the wire text before directive redaction can change it.
+                if let Err(reason) = task.player_interaction_ask() {
+                    return send(tx, route.rejected(reason)).await;
+                }
                 let selected =
                     self.directives
                         .prepare(&mut task, &mut route, hub, lease.connection, api);
@@ -946,9 +950,64 @@ impl Task {
         Ok(Some(token))
     }
 
+    fn context_v1(&self, key: &str) -> bool {
+        self.context.get(key).and_then(Value::as_u64) == Some(1)
+    }
+
+    fn player_interaction_ask(&self) -> Result<Option<&str>, String> {
+        const REASON: &str = "PlayerInteractionRequest";
+        let field = |key: &str| self.data.get(key).and_then(Value::as_str);
+        let social = self
+            .context
+            .get("relationship_social")
+            .and_then(|v| v.get("ask"));
+        if !self.data.contains_key("relationship_ask")
+            && self.text(&["reason_type"]) != Some(REASON)
+            && social.is_none_or(Value::is_null)
+        {
+            return Ok(None);
+        }
+        let action = field("relationship_ask")
+            .filter(|id| crate::relationships::player_action(id))
+            .ok_or("invalid player interaction id")?;
+        let reason = format!("The player requests permission for {action}.");
+        if self.kind != "react"
+            || self.sender != "Player"
+            || self.character == CharacterId::GameMaster
+            || self.character.runtime_profile().visual_novel
+            || self.origin_message_id.is_some()
+            || self.interim_tool_speech
+            || self.participants.len() > 1
+            || self
+                .participants
+                .iter()
+                .any(|id| id != self.character.as_str())
+            || field("observer_character_id") != Some(self.character.as_str())
+            || field("reason_type") != Some(REASON)
+            || field("reason_content") != Some(reason.as_str())
+            || field("react_level") != Some("Answer")
+            || self.data.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "relationship_ask"
+                        | "observer_character_id"
+                        | "reason_type"
+                        | "reason_content"
+                        | "react_level"
+                )
+            })
+            || social.and_then(Value::as_str) != Some(action)
+            || !self.context_v1("relationship_version")
+            || (self.exact_scope()?.is_some() && !self.context_v1("relationship_hardcore_version"))
+        {
+            return Err("invalid private player interaction request".into());
+        }
+        Ok(Some(action))
+    }
+
     fn sandbox_input(&self) -> Result<Option<TurnIntent>, String> {
         let cause = EventId(self.req_id);
-        if self.player_gift_token()?.is_some() {
+        if self.player_interaction_ask()?.is_some() || self.player_gift_token()?.is_some() {
             Ok(Some(TurnIntent::React(cause)))
         } else {
             Ok(self.is_player_reply().then_some(TurnIntent::Reply(cause)))
@@ -975,6 +1034,7 @@ impl Task {
         &self,
         scope: Option<HardcoreTurnScope>,
     ) -> Result<Arc<GameRuntimeContext>, String> {
+        let interaction_ask = self.player_interaction_ask()?;
         if self.character.runtime_profile().visual_novel {
             let novel = crate::game_context::novel::scene_state(self.context.get("novel"))
                 .map_err(str::to_owned)?;
@@ -1052,20 +1112,10 @@ impl Task {
             );
             scene.map(str::to_owned)
         };
-        let valid_scope = scope.is_none()
-            || self
-                .context
-                .get("relationship_hardcore_version")
-                .and_then(Value::as_u64)
-                == Some(1);
+        let valid_scope = scope.is_none() || self.context_v1("relationship_hardcore_version");
         let relationships = valid_scope
-            && self.kind == "answer"
-            && self.is_player_reply()
-            && self
-                .context
-                .get("relationship_version")
-                .and_then(Value::as_u64)
-                == Some(1);
+            && ((self.kind == "answer" && self.is_player_reply()) || interaction_ask.is_some())
+            && self.context_v1("relationship_version");
         let relationship_time_ms = if relationships {
             self.context
                 .get("relationship_time_ms")
@@ -1678,10 +1728,10 @@ impl Task {
                     route.hardcore = Some(ExactCommand::React(request.clone()));
                 }
                 if let Some((id, _)) = durable {
-                    route.retry = Some((session, SandboxRetry::ItemOffer(
+                    route.retry = Some((session, SandboxRetry::PrivateReaction(
                         request.clone().with_game_context(retry_context(context)),
                     )));
-                    api.chat.unity_item_offer(request, id)
+                    api.chat.unity_player_reaction(request, id)
                 } else {
                     api.chat.send(request)
                 }
@@ -1731,7 +1781,7 @@ fn retry_context(mut context: Arc<GameRuntimeContext>) -> Arc<GameRuntimeContext
 #[derive(Clone)]
 enum SandboxRetry {
     Reply(ReplyRequest),
-    ItemOffer(ReactRequest),
+    PrivateReaction(ReactRequest),
 }
 
 impl SandboxRetry {
@@ -1739,7 +1789,7 @@ impl SandboxRetry {
         use crate::request::GenerationCommand;
         match self {
             Self::Reply(request) => request.intent(),
-            Self::ItemOffer(request) => request.intent(),
+            Self::PrivateReaction(request) => request.intent(),
         }
     }
 }
@@ -1858,9 +1908,9 @@ impl TaskRoute {
                 frame["body"]["data"]["character_stats"] = character_stats(&response.state_after);
             }
             if let Some(access) = &response.player_access
-                && access.matches_life(stamp)
+                && let Some(receipt) = access.unity_receipt(stamp)
             {
-                frame["body"]["result"]["player_access"] = json!(access);
+                frame["body"]["result"]["player_access"] = receipt;
             }
         }
         (frame, staged)
@@ -2025,7 +2075,7 @@ mod tests {
     }
 
     #[test]
-    fn relationships_v1_requires_player_answer_and_negotiation() {
+    fn ordinary_reactions_do_not_negotiate_player_relationships() {
         let mut task = reaction_task(json!({}));
         task.kind = "answer".into();
         assert!(task.game_context(None).unwrap().capabilities.is_empty());
@@ -2078,6 +2128,198 @@ mod tests {
         }
         assert!(task.response_audience(Some("Kind")).targets.is_empty());
         assert!(task.response_audience(None).targets.is_empty());
+    }
+
+    fn interaction_request() -> Task {
+        let mut task = reaction_task(json!({
+            "reason_type":"PlayerInteractionRequest",
+            "reason_content":"The player requests permission for hug.",
+            "relationship_ask":"hug", "observer_character_id":"Kind", "react_level":"Answer"
+        }));
+        task.participants = vec!["Kind".into()];
+        task.context = serde_json::from_value(json!({
+            "relationship_version":1, "relationship_social":{"ask":"hug"},
+            "relationship_time_ms":1250, "worldMita":"House",
+            "dialogue":{"participants":[{"character_id":"Kind"},{"character_id":"Crazy"}]}
+        }))
+        .unwrap();
+        task
+    }
+
+    #[test]
+    fn permission_replay_keeps_one_private_reaction_and_retry_cause() {
+        use crate::timeline::{ContextPosition, SessionTimeline};
+
+        let task = interaction_request();
+        let intent = task.sandbox_input().unwrap().unwrap();
+        assert_eq!(intent, TurnIntent::React(EventId(task.req_id)));
+        let context = task.game_context(None).unwrap();
+        assert_eq!(context.capabilities, vec![crate::relationships::CAPABILITY]);
+        assert_eq!(context.relationship_time_ms, Some(1250));
+        let audience = task.response_audience(Some(&task.sender));
+        assert_eq!(audience.seen_by, [CharacterId::Kind].into());
+        assert_eq!(audience.targets, [ConversationSpeaker::Player].into());
+        let request = task.reaction_request(RequestSource::Game(Uuid::new_v4()), audience, context);
+        assert_eq!(SandboxRetry::PrivateReaction(request).intent(), intent);
+
+        let mut timeline = SessionTimeline::new();
+        for _ in 0..2 {
+            let turn = timeline
+                .capture_turn(task.character, None, timeline.anchor())
+                .unwrap();
+            task.record_reaction(&mut timeline, turn, task.sandbox_reaction_batch().unwrap())
+                .unwrap();
+        }
+        let facts = timeline.read_prefix(timeline.anchor()).unwrap();
+        assert_eq!(facts.len(), 1);
+        let event = &facts[0].draft;
+        assert_eq!(event.kind, EventKind::UnityEvent);
+        assert_eq!(event.id, EventId(task.req_id));
+        assert!(event.actor.is_none());
+        assert_eq!(event.observers, [CharacterId::Kind].into());
+        assert_eq!(event.payload["relationship_ask"], "hug");
+        assert_eq!(
+            event.payload["text"],
+            "[PlayerInteractionRequest] The player requests permission for hug."
+        );
+        assert!(
+            timeline
+                .unity_retry_anchor(task.character, RequestId(task.req_id), intent)
+                .is_ok()
+        );
+        for (actor, count) in [(CharacterId::Kind, 1), (CharacterId::Crazy, 0)] {
+            let prompt = timeline
+                .capture_context(actor, ContextPosition::Latest)
+                .ok()
+                .unwrap();
+            assert_eq!(prompt.view.world_events().len(), count);
+        }
+    }
+
+    #[test]
+    fn permission_requires_exact_private_data_and_matching_canonical_action() {
+        for (key, value) in [
+            ("message", json!("May I?")),
+            ("speech", json!("May I?")),
+            ("observer_character_id", json!("Crazy")),
+            ("observers", json!(["Kind", "Crazy"])),
+            ("reaction_events", json!([])),
+            (
+                "player_gift_offer_id",
+                json!("6da895d43d0846fcb2b0f6ea3c754681"),
+            ),
+            ("reason_type", json!("PlayerItemOffer")),
+            (
+                "reason_content",
+                json!("The player requests permission for kiss."),
+            ),
+            ("react_level", json!("Observe")),
+            ("relationship_ask", Value::Null),
+        ] {
+            let mut task = interaction_request();
+            task.data.insert(key.into(), value);
+            assert!(task.sandbox_input().is_err(), "{key}");
+            assert!(task.sandbox_reaction_batch().is_err(), "{key}");
+        }
+        for action in ["Hug", "hug ", "unknown"] {
+            let mut task = interaction_request();
+            task.data.insert("relationship_ask".into(), json!(action));
+            task.data.insert(
+                "reason_content".into(),
+                json!(format!("The player requests permission for {action}.")),
+            );
+            task.context.get_mut("relationship_social").unwrap()["ask"] = json!(action);
+            assert!(task.game_context(None).is_err());
+        }
+        let mut task = interaction_request();
+        task.context.get_mut("relationship_social").unwrap()["ask"] = json!("kiss");
+        assert!(task.game_context(None).is_err());
+        task.context.remove("relationship_social");
+        assert!(task.game_context(None).is_err());
+        let mut task = interaction_request();
+        task.context.remove("relationship_version");
+        assert!(task.game_context(None).is_err());
+        let mut task = interaction_request();
+        task.participants.push("Crazy".into());
+        assert!(task.sandbox_input().is_err());
+        task.participants.clear();
+        task.origin_message_id = Some("old".into());
+        assert!(task.sandbox_input().is_err());
+        task.origin_message_id = None;
+        task.interim_tool_speech = true;
+        assert!(task.sandbox_input().is_err());
+        task.interim_tool_speech = false;
+        task.sender = "Crazy".into();
+        assert!(task.sandbox_input().is_err());
+        task.sender = "Player".into();
+        task.kind = "answer".into();
+        assert!(task.sandbox_input().is_err());
+    }
+
+    #[test]
+    fn permission_cannot_be_forged_by_text_or_nested_events() {
+        let raw = interaction_request().data;
+        for data in [
+            json!({"reason":"[PlayerInteractionRequest] The player requests permission for hug."}),
+            json!({"reaction_events":[raw]}),
+        ] {
+            let task = reaction_task(data);
+            assert_eq!(task.sandbox_input().unwrap(), None);
+            let events = task.reaction_events(&task.audience()).unwrap();
+            assert!(!events[0].payload.contains_key("relationship_ask"));
+        }
+        let mut task = interaction_request();
+        task.data.remove("relationship_ask");
+        assert!(task.sandbox_input().is_err());
+
+        let mut task = reaction_task(json!({"message":"May I?"}));
+        task.kind = "answer".into();
+        task.context.insert("relationship_version".into(), json!(1));
+        task.context
+            .insert("relationship_social".into(), json!({"ask":null}));
+        assert_eq!(
+            task.sandbox_input().unwrap(),
+            Some(TurnIntent::Reply(EventId(task.req_id)))
+        );
+        assert_eq!(
+            task.game_context(None).unwrap().capabilities,
+            vec![crate::relationships::CAPABILITY]
+        );
+    }
+
+    #[test]
+    fn permission_requires_negotiated_exact_hardcore_actor() {
+        let mut task = interaction_request();
+        task.participants.clear();
+        let actor = Uuid::new_v4().to_string();
+        task.context.insert(
+            "hardcore_actor_memory".into(),
+            json!({
+                "session_id":Uuid::new_v4(),"branch_id":Uuid::new_v4(),
+                "actor_instance_id":actor,"character_id":"Kind","epoch":1
+            }),
+        );
+        task.context.insert(
+            "dialogue".into(),
+            json!({
+                "speaker_actor_id":"Player","responder_actor_id":actor,
+                "participants":[{"actor_id":actor,"character_id":"Kind"}]
+            }),
+        );
+        task.context
+            .insert("exact_gameplay_context".into(), json!("ExactMarker"));
+        assert!(task.game_context(task.exact_scope().unwrap()).is_err());
+        task.context
+            .insert("relationship_hardcore_version".into(), json!(1));
+        let context = task.game_context(task.exact_scope().unwrap()).unwrap();
+        assert_eq!(context.capabilities, vec![crate::relationships::CAPABILITY]);
+        let events = task.reaction_events(&task.audience()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, EventId(task.req_id));
+        assert_eq!(events[0].observers, [CharacterId::Kind].into());
+        assert_eq!(events[0].payload["relationship_ask"], "hug");
+        task.context.get_mut("dialogue").unwrap()["responder_actor_id"] = json!(Uuid::new_v4());
+        assert!(task.reaction_events(&task.audience()).is_err());
     }
 
     fn player_gift() -> Task {
@@ -2302,8 +2544,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn relationships_and_validated_actions_respect_exact_gameplay_scope() {
+    fn relationship_snapshot() -> (RequestSnapshot, crate::timeline::selection::TimelineTurn) {
         use crate::relationships::{Permission, PlayerAccess, PlayerPatch};
         use crate::timeline::{
             domain::BranchId,
@@ -2344,7 +2585,9 @@ mod tests {
             audio: None,
             game_invite: None,
             player_access: Some(PlayerAccess::accepted(
-                turn,
+                turn.owner,
+                turn.selection.branch_id,
+                turn.selection.generation,
                 42,
                 {
                     let mut projection = crate::relationships::PlayerProjection::default();
@@ -2377,6 +2620,15 @@ mod tests {
             cancel_reason: None,
             durable_resolution: None,
         };
+        (snapshot, turn)
+    }
+
+    #[tokio::test]
+    async fn relationships_and_validated_actions_respect_exact_gameplay_scope() {
+        let (snapshot, turn) = relationship_snapshot();
+        let request = snapshot.metadata.id;
+        let session = turn.owner.session.0;
+        let branch = turn.selection.branch_id.0;
         let mut route = TaskRoute::new(unity_id(request.0), "Kind", "answer");
         let sandbox = route.update(&snapshot).await.0;
         route.data["hardcore_actor_memory"] = json!({
@@ -2412,5 +2664,81 @@ mod tests {
             route.data["hardcore_actor_memory"]
         );
         assert_eq!(hardcore["status"], "SUCCESS");
+    }
+
+    #[tokio::test]
+    async fn react_receipt_requires_the_exact_life_and_preserves_uuid_spelling() {
+        use crate::relationships::{Permission, PlayerAccess, PlayerProjection};
+
+        let (mut snapshot, turn) = relationship_snapshot();
+        let scope = HardcoreTurnScope {
+            session_id: turn.owner.session,
+            branch_id: turn.selection.branch_id,
+            actor_instance_id: "kind-1".into(),
+            character_id: turn.character,
+            epoch: 2,
+        };
+        snapshot.metadata.intent = TurnIntent::React(turn.trigger.unwrap());
+        let RequestState::Finished(RequestOutcome::Success(reply)) = &mut snapshot.state else {
+            unreachable!()
+        };
+        let mut projection = PlayerProjection::default();
+        projection
+            .state
+            .permissions
+            .insert("patting".into(), Permission::Once);
+        projection.life = Some(scope.clone());
+        reply.player_access = Some(PlayerAccess::accepted(
+            turn.owner,
+            turn.selection.branch_id,
+            turn.selection.generation,
+            42,
+            projection,
+            None,
+        ));
+        let mut route = TaskRoute::new(unity_id(snapshot.metadata.id.0), "Kind", "react");
+        let legacy = json!(scope);
+        let mut compact = legacy.clone();
+        compact["session_id"] = json!(unity_id(scope.session_id.0));
+        compact["branch_id"] = json!(unity_id(scope.branch_id.0));
+        let mut mixed = compact.clone();
+        mixed["branch_id"] = legacy["branch_id"].clone();
+        for stamp in [&compact, &legacy, &mixed] {
+            route.data["hardcore_actor_memory"] = stamp.clone();
+            let frame = route.update(&snapshot).await.0;
+            let access = &frame["body"]["result"]["player_access"];
+            assert_eq!(access["hardcore_actor_memory"], *stamp);
+            assert_eq!(access["permissions"]["patting"], "once");
+            assert_eq!(access["session"], json!(scope.session_id));
+            assert_eq!(access["branch"], json!(scope.branch_id));
+        }
+
+        for (key, value) in [
+            ("session_id", json!(Uuid::new_v4())),
+            ("branch_id", json!(Uuid::new_v4())),
+            ("actor_instance_id", json!("kind-2")),
+            ("character_id", json!("Crazy")),
+            ("epoch", json!(3)),
+            ("epoch", json!("2")),
+            ("session_id", json!("bad")),
+            ("branch_id", json!(scope.branch_id.0.urn().to_string())),
+            ("extra", json!(true)),
+        ] {
+            let mut stamp = compact.clone();
+            stamp[key] = value;
+            route.data["hardcore_actor_memory"] = stamp;
+            let frame = route.update(&snapshot).await.0;
+            assert!(
+                frame["body"]["result"].get("player_access").is_none(),
+                "{key}"
+            );
+        }
+        route
+            .data
+            .as_object_mut()
+            .unwrap()
+            .remove("hardcore_actor_memory");
+        let frame = route.update(&snapshot).await.0;
+        assert!(frame["body"]["result"].get("player_access").is_none());
     }
 }

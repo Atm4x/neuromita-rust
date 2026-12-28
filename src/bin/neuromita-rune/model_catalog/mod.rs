@@ -117,6 +117,7 @@ impl Model {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Package {
+    pub settings_revision: Option<u64>,
     pub key: Key,
     pub title: String,
     pub version: String,
@@ -226,6 +227,7 @@ impl Package {
             .or_else(|| plan.models.first())
             .map(|m| m.model_id.clone());
         Self {
+            settings_revision: plan.settings_revision,
             key: Key {
                 package_id: id.clone(),
                 archive_sha256: plan.package.archive.sha256.clone(),
@@ -448,6 +450,15 @@ impl ModelCatalog {
         }
         cards.sort_by(|a, b| a.id.cmp(&b.id));
         let packages: Vec<Package> = catalog.packages.iter().map(Package::project).collect();
+        // Refresh the base for future editors without invalidating unchanged cards.
+        for (old, next) in self.packages.iter_mut().zip(&packages) {
+            if old.key == next.key
+                && old.settings_revision.is_some()
+                && next.settings_revision.is_some()
+            {
+                old.settings_revision = next.settings_revision;
+            }
+        }
         if self.loaded
             && self.catalog_observation == CatalogObservation::Ready
             && self.cards == cards

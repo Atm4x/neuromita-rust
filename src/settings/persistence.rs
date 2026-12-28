@@ -53,6 +53,15 @@ impl SettingsOwner {
         }
     }
 
+    pub(crate) async fn install_and_flush_workers(
+        &self,
+        expected: u64,
+        edit: impl FnOnce(&mut NativeWorkerSettings),
+    ) -> Result<(), SettingsError> {
+        self.commit_worker_installation(expected, edit)?;
+        self.flush_domain(SettingsDomain::Machine).await
+    }
+
     pub(crate) async fn replace_and_flush<T: SettingsSection>(
         &self,
         revision: u64,
@@ -224,11 +233,12 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Default)]
-    struct RefuseDevice {
+    struct RefuseWrite {
+        refuse_english: bool,
         store: MemorySettingsRepository,
         fail: AtomicBool,
     }
-    impl SettingsRepository for RefuseDevice {
+    impl SettingsRepository for RefuseWrite {
         fn migrate(&self) -> Result<(), SettingsError> {
             self.store.migrate()
         }
@@ -236,6 +246,9 @@ mod tests {
             self.store.load()
         }
         fn save(&self, value: &StoredSettings) -> Result<(), SettingsError> {
+            if self.refuse_english && value.settings.interface.language == Language::English {
+                return Err(SettingsError::Storage("language write refused".into()));
+            }
             if self.fail.load(Ordering::SeqCst) && value.settings.speech.asr.device_id == "test-mic"
             {
                 return Err(SettingsError::Storage("device write refused".into()));
@@ -246,7 +259,7 @@ mod tests {
 
     #[tokio::test]
     async fn presenter_acknowledges_saved_preferences_while_device_and_full_flush_fail() {
-        let repository = Arc::new(RefuseDevice::default());
+        let repository = Arc::new(RefuseWrite::default());
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
             source: SettingsSource::initial(AppSettings::initial_profile()),
             repository: repository.clone(),
@@ -276,8 +289,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_installation_acknowledges_only_its_durable_domain() {
+        let repository = Arc::new(RefuseWrite {
+            refuse_english: true,
+            ..Default::default()
+        });
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: repository.clone(),
+        })
+        .await
+        .unwrap();
+        lifecycle.persist().await.unwrap();
+        let owner = lifecycle.owner();
+        let (base, _) = owner.worker_recipe_snapshot().unwrap();
+        owner
+            .edit::<InterfaceSettings>(|s| s.language = Language::English)
+            .unwrap();
+        let cpu = WorkerExecutionPreference {
+            backend: crate::ai_contract::NativeBackend::Cpu,
+            gpu: None,
+        };
+        let (installed, publication) = tokio::join!(
+            biased;
+            owner.install_and_flush_workers(base, |s| {
+                s.set("f5-tts".into(), "voice".into(), cpu);
+            }),
+            lifecycle.persist()
+        );
+        assert!(publication.is_err());
+        installed.unwrap();
+        assert!(owner.flush().await.is_err());
+        let disk = repository.load().unwrap().settings;
+        assert_ne!(disk.interface.language, Language::English);
+        assert_eq!(
+            disk.native_workers
+                .for_package("f5-tts")
+                .unwrap()
+                .get("voice"),
+            Some(&cpu)
+        );
+    }
+
+    #[tokio::test]
     async fn profile_import_rejects_stale_hardware_and_retries_all_domains_together() {
-        let repository = Arc::new(RefuseDevice::default());
+        let repository = Arc::new(RefuseWrite::default());
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
             source: SettingsSource::initial(AppSettings::initial_profile()),
             repository: repository.clone(),
@@ -328,7 +384,7 @@ mod tests {
 
     #[tokio::test]
     async fn independent_language_change_survives_device_failure_and_retry() {
-        let repository = Arc::new(RefuseDevice::default());
+        let repository = Arc::new(RefuseWrite::default());
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
             source: SettingsSource::initial(AppSettings::initial_profile()),
             repository: repository.clone(),
@@ -373,7 +429,7 @@ mod tests {
 
     #[tokio::test]
     async fn single_command_changing_multiple_domains_cannot_partially_commit() {
-        let repository = Arc::new(RefuseDevice::default());
+        let repository = Arc::new(RefuseWrite::default());
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
             source: SettingsSource::initial(AppSettings::initial_profile()),
             repository: repository.clone(),

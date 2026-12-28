@@ -113,6 +113,145 @@ async fn asr_device_epoch_ignores_unrelated_revisions_and_detects_coalesced_swit
 }
 
 #[tokio::test]
+async fn worker_recipe_preserves_independent_asr_edits_and_rejects_stale_asr_drafts() {
+    let lifecycle = settings().await;
+    let owner = lifecycle.owner();
+    owner
+        .commit_speech_selection_since(
+            0,
+            Asr,
+            Some(SpeechModelReference::rust("fixture", "gigaam-v3")),
+            None,
+        )
+        .unwrap();
+    owner
+        .enable_asr_at(owner.snapshot_all().unwrap().revision)
+        .unwrap();
+    let (plan, before) = owner.worker_recipe_snapshot().unwrap();
+    let (mut prefs, epoch) = owner.asr_policy();
+    prefs.pause_while_speaking = !prefs.pause_while_speaking;
+    prefs.instant_send = !prefs.instant_send;
+    prefs.device_id = "fixture".into();
+    owner
+        .commit_asr_preferences(Some(before.revision), prefs.clone(), None, None)
+        .unwrap();
+    let (current, edited) = owner.worker_recipe_snapshot().unwrap();
+    assert_eq!(current, plan);
+    assert!(edited.revision > before.revision);
+    assert_eq!(owner.asr_policy(), (prefs.clone(), epoch + 1));
+    assert!(matches!(
+        owner.commit_asr_preferences(
+            Some(before.revision),
+            before.values.speech.asr.clone(),
+            None,
+            None,
+        ),
+        Err(SettingsError::Conflict { .. })
+    ));
+    assert!(matches!(
+        owner.commit_worker_installation(plan, |s| s.set("bad/id".into(), "m".into(), gpu(1))),
+        Err(SettingsError::Validation(_))
+    ));
+    assert!(Arc::ptr_eq(&edited, &owner.snapshot_all().unwrap()));
+    owner
+        .commit_worker_installation(plan, |s| {
+            s.set("f5-tts".into(), "f5_tts_ru".into(), gpu(1));
+        })
+        .unwrap();
+    assert_eq!(owner.asr_policy(), (prefs.clone(), epoch + 1));
+    prefs.merge_chat = !prefs.merge_chat;
+    owner
+        .commit_asr_preferences(Some(edited.revision), prefs.clone(), None, None)
+        .unwrap();
+    lifecycle.persist().await.unwrap();
+    let saved = lifecycle.repository.load().unwrap().settings;
+    assert_eq!(saved.speech.asr, prefs);
+    assert_eq!(
+        saved
+            .native_workers
+            .for_package("f5-tts")
+            .unwrap()
+            .get("f5_tts_ru"),
+        Some(&gpu(1))
+    );
+    assert!(matches!(
+        owner.commit_worker_installation(plan, |_| panic!("execution already changed")),
+        Err(SettingsError::Conflict { .. })
+    ));
+}
+
+#[tokio::test]
+async fn worker_recipe_fences_asr_model_and_enablement_even_after_aba() {
+    let lifecycle = settings().await;
+    let owner = lifecycle.owner();
+    let model = |id: &str| Some(SpeechModelReference::rust(id, "gigaam-v3"));
+    let initial = owner.snapshot_all().unwrap().revision;
+    assert!(matches!(
+        owner.enable_asr_at(initial),
+        Err(SettingsError::Validation(_))
+    ));
+    owner
+        .commit_speech_selection_since(initial, Asr, model("first"), None)
+        .unwrap();
+    let assert_stale = |plan| {
+        assert!(owner.worker_recipe_snapshot().unwrap().0 > plan);
+        assert!(matches!(
+            owner.commit_worker_installation(plan, |_| panic!("stale recipe")),
+            Err(SettingsError::Conflict { .. })
+        ));
+    };
+    let (plan, original) = owner.worker_recipe_snapshot().unwrap();
+    for enabled in [true, false] {
+        let (mut prefs, _) = owner.asr_policy();
+        prefs.pause_while_speaking = !prefs.pause_while_speaking;
+        owner
+            .commit_asr_preferences(None, prefs, None, Some(enabled))
+            .unwrap();
+        assert_stale(plan);
+    }
+    assert_eq!(
+        owner.snapshot_all().unwrap().values.speech,
+        original.values.speech
+    );
+    let (plan, _) = owner.worker_recipe_snapshot().unwrap();
+    for id in ["second", "first"] {
+        let base = owner.snapshot_all().unwrap().revision;
+        owner
+            .commit_speech_selection_since(base, Asr, model(id), None)
+            .unwrap();
+        assert_stale(plan);
+    }
+    assert_eq!(
+        owner.snapshot_all().unwrap().values.speech,
+        original.values.speech
+    );
+}
+
+#[tokio::test]
+async fn worker_recipe_keeps_rvc_conflicts_across_independent_asr_edits() {
+    let lifecycle = settings().await;
+    let owner = lifecycle.owner();
+    let target = SpeechModelReference::rust("shared", "f5-tts");
+    let (plan, before) = owner.worker_recipe_snapshot().unwrap();
+    owner
+        .commit_tts_conversion(before.revision, &target, true)
+        .unwrap();
+    let (changed, enabled) = owner.worker_recipe_snapshot().unwrap();
+    assert!(changed > plan);
+    owner
+        .edit::<SpeechSettings>(|s| s.asr.pause_while_speaking = !s.asr.pause_while_speaking)
+        .unwrap();
+    assert_eq!(owner.worker_recipe_snapshot().unwrap().0, changed);
+    owner
+        .commit_tts_conversion(enabled.revision, &target, false)
+        .unwrap();
+    assert!(matches!(
+        owner.commit_worker_installation(plan, |_| panic!("RVC changed and reverted")),
+        Err(SettingsError::Conflict { .. })
+    ));
+}
+
+#[tokio::test]
 async fn clearing_asr_fences_enabled_aba_without_blocking_a_model_switch() {
     let lifecycle = settings().await;
     let owner = lifecycle.owner();

@@ -34,6 +34,13 @@ pub struct TtsPreferences {
 }
 
 impl TtsPreferences {
+    pub(super) fn with_voice_bindings_from(mut self, current: &Self) -> Self {
+        self.default_voice_id.clone_from(&current.default_voice_id);
+        self.character_voice_ids
+            .clone_from(&current.character_voice_ids);
+        self
+    }
+
     pub(crate) fn local_voice_for(
         &self,
         actor: Option<crate::identity::CharacterId>,
@@ -212,6 +219,21 @@ struct LocalVoiceProfile {
 }
 
 impl SpeechSettings {
+    pub(super) fn same_worker_recipe_inputs(&self, other: &Self) -> bool {
+        // Worker updates can stop and resume ASR. Only the model and enablement
+        // govern resumption. Capture and delivery preferences belong to the session.
+        self.asr_model == other.asr_model
+            && self.asr.enabled == other.asr.enabled
+            && self.tts_model == other.tts_model
+            && self.tts == other.tts
+            && self.voice_set == other.voice_set
+            && self.rvc_model == other.rvc_model
+            && self.tts_conversion == other.tts_conversion
+            && self.inactive_voices == other.inactive_voices
+            && self.tts_model_options == other.tts_model_options
+            && self.asr_model_options == other.asr_model_options
+    }
+
     pub(crate) fn uses_voice_name(&self, actor: crate::identity::CharacterId) -> bool {
         match self.tts.backend {
             TtsBackend::Api => false,

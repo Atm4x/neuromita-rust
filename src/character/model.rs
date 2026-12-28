@@ -167,19 +167,6 @@ pub struct CharacterContext {
 }
 
 impl CharacterContext {
-    pub(crate) fn player_relationship_enabled(&self) -> bool {
-        self.character_id != CharacterId::GameMaster
-            && self.runtime_context.as_ref().is_some_and(|runtime| {
-                runtime.executor == crate::game_context::GameExecutor::Unity
-                    && runtime
-                        .capabilities
-                        .iter()
-                        .any(|c| c == crate::relationships::CAPABILITY)
-            })
-            && matches!(self.focus.intent, TurnIntent::Reply(id)
-            if self.view.message_by_event(id).is_some_and(|message| message.kind == EventKind::PlayerMessage))
-    }
-
     pub(crate) fn game_executor(&self) -> crate::game_context::GameExecutor {
         use crate::game_context::GameExecutor;
 
@@ -189,6 +176,23 @@ impl CharacterContext {
         self.runtime_context
             .as_ref()
             .map_or(GameExecutor::Native, |runtime| runtime.executor)
+    }
+
+    pub(crate) fn player_relationship_enabled(&self) -> bool {
+        self.character_id != CharacterId::GameMaster
+            && self.runtime_context.as_ref().is_some_and(|runtime| {
+                runtime.executor == crate::game_context::GameExecutor::Unity
+                    && runtime
+                        .capabilities
+                        .iter()
+                        .any(|c| c == crate::relationships::CAPABILITY)
+            })
+            && crate::timeline::relationship_events::player_cause(
+                &self.view,
+                self.focus.intent,
+                self.player_relationship.social.ask.as_deref(),
+            )
+            .is_some()
     }
 
     pub(crate) fn supports_secret_reveal(&self) -> bool {

@@ -16,6 +16,8 @@ use uuid::Uuid;
 mod instances;
 #[path = "../support/player_gift.rs"]
 mod player_gift;
+#[path = "hardcore_ask.rs"]
+mod private_ask;
 #[path = "sandbox_observations.rs"]
 mod sandbox_observations;
 pub(super) use instances::death_while_pending;
@@ -38,8 +40,17 @@ impl Database {
         self.start_with_catalog(false).await
     }
     async fn start_with_catalog(&self, prompts: bool) -> Game {
+        self.start_with_profile(prompts, None).await
+    }
+    async fn start_with_profile(&self, prompts: bool, kind_profile: Option<&str>) -> Game {
         let (sent, calls) = mpsc::unbounded_channel();
         let mut cfg = config(sent);
+        if let Some(name) = kind_profile {
+            let kind = super::CharacterId::Kind;
+            let mut profile = cfg.presets.observe().borrow().assignments.profile(kind);
+            profile.prompt_set = Some(name.into());
+            cfg.presets.save_profile(kind, None, profile).unwrap();
+        }
         if prompts {
             struct ActorVoice;
             impl neuromita::voice::VoiceProvider for ActorVoice {
@@ -231,6 +242,17 @@ async fn failed_sandbox_turn(game: &mut Game) -> (Value, Uuid, Uuid) {
     (request, session, failed_id)
 }
 
+fn check_private_retry_key(request: &Value, frame: &Value) {
+    assert_eq!(frame["body"]["type"], "react");
+    let data = &frame["body"]["data"];
+    assert_eq!(data["req_id"], request["req_id"]);
+    assert_eq!(data["event_type"], "react");
+    assert_eq!(
+        data["unity_retry_message_id"],
+        format!("in:{}", request["req_id"].as_str().unwrap())
+    );
+}
+
 async fn fail_generation(game: &mut Game, request: &Value) -> (Uuid, Uuid) {
     let (uid, call) = game.begin(request).await;
     drop(call);
@@ -241,6 +263,19 @@ async fn fail_generation(game: &mut Game, request: &Value) -> (Uuid, Uuid) {
         }
     };
     assert_eq!(failed["status"], "FAILED_ON_GENERATION", "{failed}");
+    if request["type"] == "react" {
+        if request["data"]["player_gift_offer_id"].is_string()
+            || request["data"]["relationship_ask"].is_string()
+        {
+            check_private_retry_key(request, &failed);
+        } else {
+            assert!(
+                failed["body"]["data"]
+                    .get("unity_retry_message_id")
+                    .is_none()
+            );
+        }
+    }
     let failed_id = Uuid::parse_str(uid.as_str().unwrap()).unwrap();
     let session = Uuid::parse_str(failed["body"]["data"]["client_id"].as_str().unwrap()).unwrap();
     (session, failed_id)
@@ -261,6 +296,93 @@ async fn sandbox_reaction_without_a_gift_token_does_not_grant_manual_retry() {
     assert!(link.observe_unity_retry().borrow().is_none());
     assert!(link.retry_unity_reply(session, failed).is_err());
     game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_private_retry_keeps_key_and_cause_across_handoff_and_restart() {
+    let _lock = TEST_LOCK.lock().await;
+    for permission in [true, false] {
+        let db = Database::new();
+        let profile = permission.then_some("Personal");
+        let mut game = db.start_with_profile(true, profile).await;
+        let ready = game.ready().await;
+        let task = if permission {
+            json!({
+                "action":"create_task","req_id":uid(),"character":"Kind","type":"react",
+                "sender":"Player","participants":["Kind"],
+                "data":{"reason_type":"PlayerInteractionRequest","relationship_ask":"hug",
+                    "reason_content":"The player requests permission for hug.",
+                    "observer_character_id":"Kind","react_level":"Answer"},
+                "context":{"worldMita":"KindHouse","relationship_version":1,
+                    "relationship_session":ready["active_session_id"],
+                    "relationship_branch":ready["active_branch_id"],
+                    "relationship_social":{"ask":"hug"}}
+            })
+        } else {
+            player_gift::offer(&uid(), json!({"worldMita":"KindHouse"}))
+        };
+        let (origin, failed) = fail_generation(&mut game, &task).await;
+        let proof =
+            json!({"req_id":task["req_id"],"origin":origin,"failed":failed,"original_task":task});
+        let mut altered = proof.clone();
+        altered["original_task"]["data"]["observer_character_id"] = json!("Crazy");
+        let updates = game.app.game_link().unwrap().observe_unity_retry();
+        game = game.redial_with(Some(altered)).await;
+        game.ready().await;
+        assert!(updates.borrow().is_none());
+        game = game.redial_with(Some(proof.clone())).await;
+        game.ready().await;
+        assert_eq!(updates.borrow().unwrap().failed, failed);
+        assert!(game.calls.try_recv().is_err());
+        game.stop().await;
+
+        let mut game = db
+            .start_with_profile(true, profile)
+            .await
+            .redial_with(Some(proof))
+            .await;
+        game.ready().await;
+        let link = game.app.game_link().unwrap().clone();
+        let binding = link
+            .observe_unity_retry()
+            .borrow()
+            .expect("restore private failure");
+        assert_eq!((binding.origin, binding.failed), (origin, failed));
+        assert!(game.calls.try_recv().is_err());
+        let at = game.app.at();
+        let attempt = link.retry_unity_reply(binding.recipient, failed).unwrap();
+        assert_ne!(attempt, failed);
+        assert!(link.retry_unity_reply(binding.recipient, failed).is_err());
+        let pending = receive_unity(&mut game.read, "task_update", false).await;
+        assert_eq!(pending["status"], "PENDING");
+        assert_eq!(pending["uid"], json!(attempt));
+        check_private_retry_key(&task, &pending);
+        assert_eq!(
+            pending["body"]["data"]["client_id"],
+            binding.recipient.simple().to_string()
+        );
+        let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let cause = Uuid::parse_str(task["req_id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            call.context.context.focus.intent,
+            neuromita::request::TurnIntent::React(neuromita::timeline::EventId(cause))
+        );
+        assert_eq!(game.app.at(), at);
+        if permission {
+            call.reply.send("No thanks".into()).unwrap();
+        } else {
+            player_gift::assert_reaction(&call.context, &task);
+            decline_gift(call, &task["data"]["player_gift_offer_id"]);
+        }
+        let done = receive_unity(&mut game.read, "task_update", true).await;
+        assert_eq!(done["status"], "SUCCESS", "{done}");
+        assert_eq!(done["uid"], json!(attempt));
+        check_private_retry_key(&task, &done);
+        game.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -295,8 +417,7 @@ async fn sandbox_retry_recovers_undelivered_gift_after_server_restart() {
     game.send(request.clone()).await;
     let reply = receive_unity(&mut game.read, "task_update", false).await;
     assert_eq!(reply["status"], "SUCCESS", "{reply}");
-    assert_eq!(reply["body"]["type"], "react");
-    assert_eq!(reply["body"]["data"]["event_type"], "react");
+    check_private_retry_key(&request, &reply);
     assert_ne!(reply["uid"], json!(failed));
     assert_eq!(reply["uid"], json!(attempt));
     assert_eq!(reply["body"]["data"]["req_id"], request["req_id"]);
@@ -324,12 +445,7 @@ async fn retry_gift(game: &mut Game) -> (Value, Uuid, Uuid, LlmCall) {
         .unwrap();
     let pending = receive_unity(&mut game.read, "task_update", false).await;
     assert_eq!(pending["status"], "PENDING", "{pending}");
-    assert_eq!(pending["body"]["type"], "react");
-    assert!(
-        pending["body"]["data"]
-            .get("unity_retry_message_id")
-            .is_none()
-    );
+    check_private_retry_key(&request, &pending);
     assert_eq!(pending["uid"], json!(attempt));
     let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv())
         .await
@@ -367,6 +483,7 @@ async fn sandbox_retry_voice_and_gift_receipt_follow_the_attempt_after_reconnect
     decline_gift(call, &token);
     let reply = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(reply["status"], "SUCCESS", "{reply}");
+    check_private_retry_key(&request, &reply);
     let result = &reply["body"]["result"];
     assert_eq!(
         result["segments"][0]["intents"][0]["payload"]["offer_id"],
@@ -390,6 +507,7 @@ async fn sandbox_retry_voice_and_gift_receipt_follow_the_attempt_after_reconnect
     game.send(request.clone()).await;
     let replay = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(replay["uid"], json!(attempt));
+    check_private_retry_key(&request, &replay);
     assert_eq!(replay["body"]["result"], *result);
     game.send(ack(attempt)).await;
     assert_eq!(
@@ -1166,6 +1284,13 @@ impl Game {
             .unwrap()
             .unwrap();
         assert_eq!(pending["body"]["data"]["req_id"], frame["req_id"]);
+        if frame["context"]["hardcore_actor_memory"].is_null()
+            && frame["type"] == "react"
+            && (frame["data"]["player_gift_offer_id"].is_string()
+                || frame["data"]["relationship_ask"].is_string())
+        {
+            check_private_retry_key(frame, &pending);
+        }
         if frame["context"]["hardcore_actor_memory"].is_object() {
             assert!(
                 pending["body"]["data"]

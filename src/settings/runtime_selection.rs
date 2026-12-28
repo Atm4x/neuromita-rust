@@ -4,14 +4,12 @@ impl SettingsOwner {
     pub(crate) fn commit_tts_preferences(
         &self,
         expected: Option<u64>,
-        mut value: TtsPreferences,
+        value: TtsPreferences,
     ) -> Result<(), SettingsError> {
         let scope = RevisionScope::Runtime(RuntimeEdit::TtsPreferences);
         self.try_change_owned(expected, scope, false, |values| {
             let tts = &mut values.speech.tts;
-            value.default_voice_id = std::mem::take(&mut tts.default_voice_id);
-            value.character_voice_ids = std::mem::take(&mut tts.character_voice_ids);
-            *tts = value;
+            *tts = value.with_voice_bindings_from(tts);
             Ok(())
         })?;
         Ok(())

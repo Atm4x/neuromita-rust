@@ -3,6 +3,7 @@
 
 mod content;
 mod event_index;
+mod interaction;
 mod knowledge;
 mod message_history;
 mod messages;
@@ -17,6 +18,7 @@ mod world;
 
 pub use content::*;
 pub use event_index::{EventSet, SharedEventMap};
+pub use interaction::{InteractionRequest, PlayerAction};
 pub use knowledge::{KnowledgeChange, knowledge_change, knowledge_targets};
 pub use message_history::MessageHistory;
 pub use messages::*;

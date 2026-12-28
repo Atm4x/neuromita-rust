@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
-use neuromita_identity::EventId;
+use neuromita_identity::{CharacterId, EventId, SessionId};
 
-use super::{EventKind, KnownEvent};
+use super::{EventKind, InteractionRequest, KnownEvent, PlayerAction, interaction::RequestMarker};
 
 /// A world fact which the character knows, in the order it was learned.
 /// It is a read-model value, not another source of session truth.
@@ -46,10 +46,16 @@ impl ProjectedWorldEvent {
     }
 }
 
+#[derive(Debug, Clone)]
+struct WorldEntry {
+    event: ProjectedWorldEvent,
+    request: Option<(SessionId, PlayerAction)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CharacterWorldProjection {
-    known_ids: HashSet<EventId>,
-    events: Vec<ProjectedWorldEvent>,
+    positions: HashMap<EventId, usize>,
+    events: Vec<WorldEntry>,
 }
 
 impl CharacterWorldProjection {
@@ -58,16 +64,39 @@ impl CharacterWorldProjection {
     }
 
     pub fn reset(&mut self) {
-        self.known_ids.clear();
+        self.positions.clear();
         self.events.clear();
     }
 
     pub fn observe(&mut self, item: &KnownEvent) {
-        if self.known_ids.insert(item.fact.draft.id)
+        self.observe_for(item, None);
+    }
+
+    pub(crate) fn observe_for(&mut self, item: &KnownEvent, observer: Option<CharacterId>) {
+        let draft = &item.fact.draft;
+        let request = match draft.request_marker() {
+            RequestMarker::Absent => None,
+            RequestMarker::Valid(recipient, action) if observer == Some(recipient) => {
+                Some((item.fact.session_id, action))
+            }
+            _ => return,
+        };
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.positions.entry(draft.id)
             && let Some(event) = ProjectedWorldEvent::from_known(item)
         {
-            self.events.push(event);
+            slot.insert(self.events.len());
+            self.events.push(WorldEntry { event, request });
         }
+    }
+
+    pub(crate) fn interaction_request(&self, id: EventId) -> Option<InteractionRequest> {
+        let entry = self.events.get(*self.positions.get(&id)?)?;
+        let (session_id, action) = entry.request?;
+        Some(InteractionRequest {
+            session_id,
+            sequence: entry.event.sequence,
+            action,
+        })
     }
 
     pub fn count(&self) -> usize {
@@ -75,6 +104,9 @@ impl CharacterWorldProjection {
     }
 
     pub fn events(&self) -> Vec<ProjectedWorldEvent> {
-        self.events.clone()
+        self.events
+            .iter()
+            .map(|entry| entry.event.clone())
+            .collect()
     }
 }

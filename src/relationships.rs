@@ -1,12 +1,9 @@
 //! A private, directed relationship belongs to the accepted reply and its cause.
 use crate::{
-    identity::{CharacterId, EventId},
+    identity::{BranchId, CharacterId, EventId},
     memory::{CharacterMemories, MemoryId, MemoryIsland, MemoryKind},
 };
-use neuromita_timeline::{
-    ActorKey, CausalLink, CausalRelation, EventDraft, EventKind, KnownEvent, MessageRole,
-    TimelineError, TimelineTurn, accepted_reply_request, view::MitaView,
-};
+use neuromita_timeline::ActorKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -15,24 +12,10 @@ use uuid::Uuid;
 pub(crate) const PAIR_GAMES: &[&str] = &["cards", "hammer", "tv.fight", "tv.pinguin"];
 
 pub(crate) fn player_action(id: &str) -> bool {
-    id == "carry" || ACTIONS.contains(&id)
+    neuromita_timeline::PlayerAction::parse(id).is_some()
 }
 
-const ACTIONS: &[&str] = &[
-    "hug",
-    "patting",
-    "kiss",
-    "romance_hold",
-    "lap_rest",
-    "hold_hands",
-    "walk_hand_player",
-    "walk_hand_mita",
-    "walk_arm_player",
-    "hand_chain",
-    "follow_player",
-    "meal",
-    "give_item",
-];
+const ACTIONS: &[&str] = neuromita_timeline::PlayerAction::PERMISSIONS;
 
 pub(crate) const CAPABILITY: &str = "relationships.player.v1";
 const LABEL_LIMIT: usize = 40;
@@ -203,13 +186,17 @@ impl PlayerProjection {
         }
     }
 
-    pub(crate) fn permits(&self, update: &RelationshipUpdate) -> bool {
+    fn valid_for_turn(&self, update: &RelationshipUpdate) -> bool {
         update.valid()
             && (update.player.temporary.is_empty() || self.time_ms.is_some())
             && update
                 .peer
                 .as_ref()
                 .is_none_or(|peer| self.resolve_peer(peer).is_some())
+    }
+
+    pub(crate) fn permits(&self, update: &RelationshipUpdate) -> bool {
+        self.valid_for_turn(update)
             && (!self.social.controlled
                 || (update.peer.is_none()
                     && update.player.label.is_none()
@@ -223,6 +210,27 @@ impl PlayerProjection {
                         .temporary
                         .values()
                         .all(|r| r.decision != Permission::Allow)))
+    }
+
+    pub(crate) fn restricted_update(
+        &self,
+        update: &RelationshipUpdate,
+    ) -> Result<Option<RelationshipUpdate>, &'static str> {
+        if !self.social.controlled || !self.valid_for_turn(update) {
+            return Err("unavailable player relationship update");
+        }
+        let mut safe = RelationshipUpdate::default();
+        for (key, decision) in update.player.decisions() {
+            if matches!(decision, Permission::Deny | Permission::Ask) {
+                safe.player.set(key, decision);
+            }
+        }
+        for (key, rule) in &update.player.temporary {
+            if matches!(rule.decision, Permission::Deny | Permission::Ask) {
+                safe.player.temporary.insert(key.clone(), rule.clone());
+            }
+        }
+        Ok(self.permits(&safe).then_some(safe))
     }
 
     fn resolve_peer(&self, peer: &PeerPatch) -> Option<PeerState> {
@@ -336,6 +344,18 @@ impl PlayerProjection {
     }
 
     pub(crate) fn prompt(&self) -> String {
+        if self.social.controlled {
+            let social = self.social_prompt().expect("controlled turn has guidance");
+            let timed = if self.time_ms.is_some() {
+                " Or temporary.<action>={decision:deny/ask,seconds:1..65535} instead."
+            } else {
+                ""
+            };
+            return format!(
+                "[Persistent State] {social} Omit state_update unless explicitly refusing or asking. Only state_update.relationships.player.carry or permissions.<action> may change (deny/ask).{timed} Actions: {}.",
+                ACTIONS.join(",")
+            );
+        }
         let initial = if self.initial_source.is_some() {
             "First import: player facts from relationship island only. Never infer consent."
         } else {
@@ -409,7 +429,7 @@ impl Peer {
 pub struct SocialInput {
     pub(crate) nearby: Vec<Peer>,
     pub(crate) controlled: bool,
-    ask: Option<String>,
+    pub(crate) ask: Option<String>,
     mood: Option<String>,
 }
 
@@ -545,43 +565,78 @@ pub(crate) fn turn_schema(timed: bool, peer_count: usize) -> Value {
 }
 
 pub(crate) fn schema(timed: bool) -> Value {
-    let decision = json!({"type":"string","enum":["allow","deny","ask","once"]});
+    player_schema(timed, false)
+}
+
+impl PlayerProjection {
+    pub(crate) fn response_schema(&self) -> Value {
+        let timed = self.time_ms.is_some();
+        if self.social.controlled {
+            player_schema(timed, true)
+        } else {
+            turn_schema(timed, self.social.nearby.len())
+        }
+    }
+}
+
+fn player_schema(timed: bool, controlled: bool) -> Value {
+    let decision = if controlled {
+        json!({"type":"string","enum":["deny","ask"]})
+    } else {
+        json!({"type":"string","enum":["allow","deny","ask","once"]})
+    };
     let actions: serde_json::Map<String, Value> = ACTIONS
         .iter()
         .map(|&name| (name.to_owned(), decision.clone()))
         .collect();
-    let mut schema = json!({"type":"object","required":["relationships"],"properties":{
-        "relationships":{"type":"object","required":["player"],"properties":{
-            "player":{"type":"object","properties":{
-                "label":{"type":"string","maxLength":LABEL_LIMIT,"description":"Public name for the player's role in your eyes. Set only on first meaningful definition or lasting change."},
-                "summary":{"type":"string","maxLength":SUMMARY_LIMIT},
-                "carry":decision,
-                "permissions":{"type":"object","properties":actions}
-            }}
-        }}
-    }});
+    let object = |properties: Value| {
+        let mut schema = json!({"type":"object","properties":properties});
+        if controlled {
+            schema["additionalProperties"] = json!(false);
+        }
+        schema
+    };
+    let mut fields = if controlled {
+        json!({})
+    } else {
+        json!({
+            "label":{"type":"string","maxLength":LABEL_LIMIT,"description":"Public name for the player's role in your eyes. Set only on first meaningful definition or lasting change."},
+            "summary":{"type":"string","maxLength":SUMMARY_LIMIT}
+        })
+    };
+    fields["carry"] = decision.clone();
+    fields["permissions"] = object(Value::Object(actions));
     if timed {
-        let rule = json!({"type":"object","required":["decision","seconds"],"properties":{
-            "decision":{"type":"string","enum":["allow","deny","ask"]},
+        let timed_choice = if controlled {
+            decision
+        } else {
+            json!({"type":"string","enum":["allow","deny","ask"]})
+        };
+        let mut rule = object(json!({
+            "decision":timed_choice,
             "seconds":{"type":"integer","minimum":1,"maximum":65535}
-        }});
-        let keys: serde_json::Map<String, Value> = ACTIONS
+        }));
+        rule["required"] = json!(["decision", "seconds"]);
+        let keys = ACTIONS
             .iter()
             .copied()
             .chain(["carry"])
             .map(|name| (name.to_owned(), rule.clone()))
             .collect();
-        schema["properties"]["relationships"]["properties"]["player"]["properties"]["temporary"] =
-            json!({"type":"object","properties":keys});
+        fields["temporary"] = object(Value::Object(keys));
     }
-    schema
+    let mut relationships = object(json!({"player":object(fields)}));
+    relationships["required"] = json!(["player"]);
+    let mut state = object(json!({"relationships":relationships}));
+    state["required"] = json!(["relationships"]);
+    state
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelationshipChange {
     version: u8,
-    owner: ActorKey,
+    pub(crate) owner: ActorKey,
     pub(crate) cause: EventId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<IslandSource>,
@@ -615,7 +670,7 @@ impl RelationshipChange {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), TimelineError> {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.version != 1
             || self.started_ms.is_some() == self.player.temporary.is_empty()
             || self
@@ -635,127 +690,39 @@ impl RelationshipChange {
                     )
             })
         {
-            return Err(TimelineError::Invalid("invalid relationship change"));
+            return Err("invalid relationship change");
         }
         Ok(())
     }
-
-    pub(crate) fn draft(
-        &self,
-        turn: TimelineTurn,
-        reply: EventId,
-    ) -> Result<EventDraft, TimelineError> {
-        self.validate()?;
-        if self.owner != turn.owner || turn.trigger != Some(self.cause) {
-            return Err(TimelineError::Invalid("relationship scope mismatch"));
-        }
-        let mut draft = EventDraft::new(EventKind::CharacterRelationshipChanged);
-        draft.actor = Some(turn.character.to_string());
-        draft.observers.insert(turn.character);
-        draft.links.push(CausalLink {
-            relation: CausalRelation::CausedBy,
-            event_id: reply,
-        });
-        draft.payload.insert("relationship".into(), json!(self));
-        Ok(draft)
-    }
 }
 
-pub(crate) fn project(
-    known: &[KnownEvent],
-    view: &MitaView,
-    owner: ActorKey,
-    source: Option<IslandSource>,
-) -> Result<PlayerProjection, TimelineError> {
-    let mut changes = Vec::new();
-    if !known
-        .iter()
-        .any(|e| e.fact.draft.kind == EventKind::CharacterRelationshipChanged)
-    {
-        return Ok(PlayerProjection {
-            state: PlayerPatch::default(),
-            initial_source: source,
-            ..Default::default()
-        });
-    }
-    let mut receipts = std::collections::HashMap::new();
-    for item in known {
-        let draft = &item.fact.draft;
-        if draft.kind == EventKind::CharacterMessage
-            && item.fact.session_id == owner.session
-            && accepted_reply_request(&item.fact, view.character()).is_some()
-            && let Some(link) = draft
-                .links
-                .iter()
-                .find(|l| l.relation == CausalRelation::ReplyTo)
-        {
-            receipts.insert(draft.id, link.event_id);
-        }
-    }
-    for item in known {
-        let draft = &item.fact.draft;
-        if draft.kind != EventKind::CharacterRelationshipChanged
-            || draft.actor.as_deref() != Some(view.character().as_str())
-            || item.fact.session_id != owner.session
-        {
-            continue;
-        }
-        let change: RelationshipChange = serde_json::from_value(
-            draft
-                .payload
-                .get("relationship")
-                .cloned()
-                .ok_or(TimelineError::Invalid("missing relationship"))?,
-        )
-        .map_err(|_| TimelineError::Invalid("malformed relationship"))?;
-        change.validate()?;
-        if change.owner != owner {
-            continue;
-        }
-        let [link] = draft.links.as_slice() else {
-            return Err(TimelineError::Invalid("relationship reply required"));
-        };
-        if link.relation != CausalRelation::CausedBy {
-            return Err(TimelineError::Invalid("invalid relationship link"));
-        }
-        let Some(reply) = view.message_by_event(link.event_id) else {
-            continue;
-        };
-        let Some(cause) = view.message_by_event(change.cause) else {
-            continue;
-        };
-        if receipts.get(&link.event_id) == Some(&change.cause)
-            && reply.role == MessageRole::Assistant
-            && reply.request_id.is_some()
-            && cause.kind == EventKind::PlayerMessage
-            && cause.sequence < reply.sequence
-            && reply.sequence < item.fact.sequence
-        {
-            changes.push((item.fact.sequence, draft.id, change));
-        }
-    }
-    changes.sort_unstable_by_key(|(sequence, ..)| *sequence);
-    let mut projection = PlayerProjection::default();
-    let mut initialized = false;
-    for (_, grant, change) in changes {
-        if let Some(peer) = &change.peer {
-            projection.apply_peer(peer);
-        }
-        if change.source.is_some() && change.source != source {
-            continue;
-        }
-        initialized |= change.source.is_some() || change.player != PlayerPatch::default();
-        for (key, value) in change.player.decisions() {
-            if value == Permission::Once {
-                projection.grants.insert(key.to_owned(), grant);
-            } else {
-                projection.grants.remove(key);
+impl PlayerProjection {
+    pub(crate) fn from_changes(
+        source: Option<IslandSource>,
+        changes: impl IntoIterator<Item = (EventId, RelationshipChange)>,
+    ) -> Self {
+        let mut projection = Self::default();
+        let mut initialized = false;
+        for (grant, change) in changes {
+            if let Some(peer) = &change.peer {
+                projection.apply_peer(peer);
             }
+            if change.source.is_some() && change.source != source {
+                continue;
+            }
+            initialized |= change.source.is_some() || change.player != PlayerPatch::default();
+            for (key, value) in change.player.decisions() {
+                if value == Permission::Once {
+                    projection.grants.insert(key.to_owned(), grant);
+                } else {
+                    projection.grants.remove(key);
+                }
+            }
+            projection.apply(&change.player, change.started_ms);
         }
-        projection.apply(&change.player, change.started_ms);
+        projection.initial_source = source.filter(|_| !initialized);
+        projection
     }
-    projection.initial_source = source.filter(|_| !initialized);
-    Ok(projection)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -797,20 +764,43 @@ struct PeerAccess {
 }
 
 impl PlayerAccess {
-    pub(crate) fn matches_life(&self, stamp: &Value) -> bool {
-        self.data
-            .hardcore_actor_memory
-            .as_ref()
-            .map_or_else(|| stamp.is_null(), |scope| json!(scope) == *stamp)
+    pub(crate) fn unity_receipt(&self, stamp: &Value) -> Option<Value> {
+        let Some(scope) = &self.data.hardcore_actor_memory else {
+            return stamp.is_null().then(|| json!(self));
+        };
+        let requested = crate::identity::HardcoreTurnScope::deserialize(stamp).ok()?;
+        if &requested != scope
+            || scope.session_id.0 != self.data.session
+            || scope.branch_id.0 != self.data.branch
+            || !stamp["character_id"].is_string()
+        {
+            return None;
+        }
+
+        // Unity compares the two UUID strings literally against its current actor lease.
+        let mut receipt = json!(self);
+        for key in ["session_id", "branch_id"] {
+            let id = stamp[key].as_str()?;
+            if !matches!(
+                id.len(),
+                uuid::fmt::Simple::LENGTH | uuid::fmt::Hyphenated::LENGTH
+            ) {
+                return None;
+            }
+            receipt["hardcore_actor_memory"][key] = json!(id);
+        }
+        Some(receipt)
     }
 
     pub(crate) fn accepted(
-        turn: TimelineTurn,
+        owner: ActorKey,
+        branch: BranchId,
+        generation: u64,
         revision: u64,
         mut projection: PlayerProjection,
         patch: Option<&RelationshipUpdate>,
     ) -> Self {
-        if let Some(change) = patch {
+        if let Some(change) = patch.filter(|change| projection.permits(change)) {
             projection.apply(&change.player, projection.time_ms);
             if let Some(peer) = change
                 .peer
@@ -828,10 +818,10 @@ impl PlayerAccess {
         };
         let data = PlayerAccessData {
             version: 1,
-            session: turn.owner.session.0,
-            branch: turn.selection.branch_id.0,
-            generation: turn.selection.generation,
-            owner: turn.owner.actor.0,
+            session: owner.session.0,
+            branch: branch.0,
+            generation,
+            owner: owner.actor.0,
             revision,
             label: state.label,
             carry: state.carry.unwrap_or_default(),

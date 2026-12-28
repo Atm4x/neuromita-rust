@@ -223,15 +223,9 @@ pub(super) fn validate_resume(
                     .ok_or_else(conflict)?;
                 if batch.is_empty()
                     || batch != &pending[start..]
-                    || batch.iter().any(|item| {
-                        let event = &item.draft;
-                        event.kind != EventKind::UnityEvent
-                            || event.actor.is_some()
-                            || event.observers != draft.observers
-                            || !event.links.is_empty()
-                            || event.payload.len() != 1
-                            || !event.payload.get("text").is_some_and(Value::is_string)
-                    })
+                    || batch
+                        .iter()
+                        .any(|item| !super::instances::private_unity_event(&item.draft, template))
                 {
                     return Err(conflict());
                 }

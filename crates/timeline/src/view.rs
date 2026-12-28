@@ -110,7 +110,7 @@ impl MitaView {
         let mut world = CharacterWorldProjection::new();
         for event in known {
             projection.observe(event);
-            world.observe(event);
+            world.observe_for(event, Some(character));
         }
         Self {
             branch,
@@ -140,6 +140,13 @@ impl MitaView {
     /// Lookup uses the same visibility and revision fold as provider messages.
     pub fn message_by_event(&self, id: neuromita_identity::EventId) -> Option<&ProjectedMessage> {
         self.projection.message_by_event(id)
+    }
+
+    pub fn interaction_request(
+        &self,
+        id: neuromita_identity::EventId,
+    ) -> Option<crate::InteractionRequest> {
+        self.world.interaction_request(id)
     }
 
     pub fn contains(&self, message_id: &str) -> bool {

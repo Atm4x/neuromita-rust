@@ -1449,6 +1449,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tts_draft_preserves_independent_voices_and_fences_preference_aba() {
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let presenter = SettingsPresenter::for_test(lifecycle.owner());
+        let base = presenter.snapshot().unwrap();
+        let mut draft = base.values.speech.tts.clone();
+        draft.telegram_wait_seconds += 1;
+        let tts = &presenter.tts;
+        tts.save_character_voice(None, "default-id".into()).unwrap();
+        tts.save_character_voice(Some(CharacterId::Kind), "kind-id".into())
+            .unwrap();
+        tts.save_preferences_at(base.revision, draft.clone())
+            .unwrap();
+        let saved = tts.preferences.get();
+        assert_eq!(saved.telegram_wait_seconds, draft.telegram_wait_seconds);
+        assert_eq!(saved.default_voice_id, "default-id");
+        assert_eq!(saved.character_voice_ids[&CharacterId::Kind], "kind-id");
+
+        let prior = presenter.snapshot().unwrap().revision;
+        let mut other = saved.clone();
+        other.local_lazy_init = !other.local_lazy_init;
+        tts.save_preferences(other).unwrap();
+        tts.save_preferences(saved.clone()).unwrap();
+        assert!(matches!(
+            tts.save_preferences_at(prior, draft),
+            Err(SettingsError::Conflict { .. })
+        ));
+        assert_eq!(tts.preferences.get(), saved);
+
+        let prior = presenter.snapshot().unwrap().revision;
+        tts.model
+            .set(Some(SpeechModelReference::rust("voice", "f5-tts")))
+            .unwrap();
+        tts.model.set(None).unwrap();
+        assert!(matches!(
+            tts.save_preferences_at(prior, saved),
+            Err(SettingsError::Conflict { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn tts_asr_preferences_round_trip_through_settings_owner() {
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
             source: SettingsSource::initial(AppSettings::initial_profile()),

@@ -184,7 +184,7 @@ impl RuntimeVersions {
             return;
         }
         self.record_inactive(old, new, revision);
-        if old.tts != new.tts {
+        if old.tts != new.tts && new.tts.clone().with_voice_bindings_from(&old.tts) != old.tts {
             self.tts_preferences = revision;
         }
         if old.asr != new.asr {

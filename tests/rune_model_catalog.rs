@@ -19,6 +19,7 @@ use neuromita::{
 
 fn package(id: &str, model: &str, service: AiService) -> Package {
     Package {
+        settings_revision: Some(1),
         key: Key {
             package_id: id.into(),
             archive_sha256: "a".repeat(64),

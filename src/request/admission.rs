@@ -266,7 +266,7 @@ impl ChatApiState {
         self.submit(request, submission, Some(id))
     }
 
-    pub(crate) fn unity_item_offer(
+    pub(crate) fn unity_player_reaction(
         &self,
         request: super::ReactRequest,
         id: RequestId,

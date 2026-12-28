@@ -569,6 +569,7 @@ pub enum WorkerBrowserCommand {
         license_accepted: bool,
     },
     SaveConfiguration {
+        revision: u64,
         request: WorkerModelRequest,
         execution: Option<(NativeBackend, Option<String>)>,
         edits: Vec<neuromita::settings::WorkerInferenceEdit>,

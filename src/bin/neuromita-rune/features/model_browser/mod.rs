@@ -107,6 +107,7 @@ impl DetailScope {
 
 pub struct HubBrowser {
     detail_revision: u64,
+    configuration_revision: Option<u64>,
     category: Category,
     search: TextEdit,
     installed_only: bool,
@@ -131,6 +132,7 @@ impl Default for HubBrowser {
     fn default() -> Self {
         Self {
             detail_revision: 0,
+            configuration_revision: None,
             category: Category::Tts,
             search: TextEdit::new(""),
             installed_only: false,
@@ -180,6 +182,7 @@ impl HubBrowser {
         self.retire_detail_confirmation();
         self.selected = None;
         self.model = None;
+        self.configuration_revision = None;
         self.backend = None;
         self.gpu = None;
         self.detail_tab = DetailTab::Parameters;
@@ -323,8 +326,8 @@ impl HubBrowser {
     pub fn set_review(&mut self, review: Option<(WorkerModelRequest, u64)>) {
         self.review = review;
     }
-    pub fn clear_conversion_draft(&mut self) {
-        self.conversion_draft.clear();
+    pub fn configuration_revision(&self) -> Option<u64> {
+        self.configuration_revision
     }
     pub fn dismiss_surface(&mut self) {
         self.invalidate_detail();
@@ -462,6 +465,7 @@ impl HubBrowser {
 
     pub fn can_save(&self, catalog: &ModelCatalog, busy: bool) -> bool {
         !busy
+            && self.configuration_revision.is_some()
             && self.package(catalog).is_some_and(|p| p.verified)
             && self.inference_edits(catalog).is_ok_and(|edits| {
                 self.conversion_edits(catalog).is_ok_and(|conversions| {
@@ -522,6 +526,11 @@ impl HubBrowser {
         self.review = None;
         self.show_files = false;
         self.paths.clear();
+        self.load_configuration(catalog);
+    }
+
+    pub fn load_configuration(&mut self, catalog: &ModelCatalog) {
+        self.configuration_revision = self.package(catalog).and_then(|p| p.settings_revision);
         self.parameters.clear();
         self.conversion_draft.clear();
         self.voice_speaker = None;

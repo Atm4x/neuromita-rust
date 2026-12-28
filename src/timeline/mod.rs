@@ -62,6 +62,7 @@ pub(crate) mod memory_purge;
 mod memory_purge_tests;
 pub mod message_actions;
 mod relationship_access;
+pub(crate) mod relationship_events;
 pub mod selection;
 mod session_command;
 pub(crate) use session_command::SessionCommand;
@@ -3432,15 +3433,16 @@ impl SessionTimeline {
                             "relationship requires player input",
                         ));
                     };
-                    if !matches!(intent, TurnIntent::Reply(_))
-                        || self.store.event(self.branch, cause)?.draft.kind
-                            != EventKind::PlayerMessage
-                    {
+                    if !relationship_events::valid_cause(
+                        intent,
+                        &self.store.event(self.branch, cause)?.draft,
+                        character,
+                    ) {
                         return Err(domain::TimelineError::Invalid(
                             "invalid player relationship cause",
                         ));
                     }
-                    drafts.push(change.draft(turn, id)?);
+                    drafts.push(relationship_events::draft(&change, turn, id)?);
                 }
                 AppliedEffect::CharacterWorkingStateReplaced(state) => {
                     if !state.is_valid() {

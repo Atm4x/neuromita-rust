@@ -167,12 +167,13 @@ impl WorkerBrowserSelection {
                     warning: outcome.warning,
                 }),
             WorkerBrowserCommand::SaveConfiguration {
+                revision,
                 request,
                 execution,
                 edits,
                 conversions,
             } => owner
-                .save_worker_configuration(&request, execution, edits, conversions)
+                .save_worker_configuration_at(revision, &request, execution, edits, conversions)
                 .await
                 .map(|plan| {
                     WorkerBrowserUpdate::ConfigurationSaved(request.model_id, Box::new(plan))

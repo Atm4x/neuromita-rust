@@ -1369,7 +1369,7 @@ impl CharacterHandler {
         ]);
         let mut variables = variables;
         variables.extend(captured.variables.clone());
-        let mut player_relationship = crate::relationships::project(
+        let mut player_relationship = crate::timeline::relationship_events::project(
             &captured.known,
             &captured.view,
             turn.owner,
@@ -1491,6 +1491,14 @@ impl CharacterHandler {
             stress: self.character.state.stress,
         };
         let mut effects = Vec::with_capacity(proposed.effects().len());
+        let mut relationship_seen = false;
+        let relationship_cause = context.player_relationship.as_ref().and_then(|projection| {
+            crate::timeline::relationship_events::player_cause(
+                &current.view,
+                context.intent,
+                projection.social.ask.as_deref(),
+            )
+        });
         let mut relationship_patch = None;
         let mut current_memories = current.memories;
         let first_hits: Vec<_> = context
@@ -1529,23 +1537,29 @@ impl CharacterHandler {
                     effects.push(AppliedEffect::CharacterVariablesChanged(changed.clone()));
                 }
                 ResponseEffect::UpdatePlayerRelationship(patch) => {
-                    let TurnIntent::Reply(cause) = context.intent else {
-                        return Err(stale("relationship_cause"));
+                    let Some(projection) = context.player_relationship.as_ref() else {
+                        return Err(CharacterError::Internal(
+                            "unavailable player relationship update".into(),
+                        ));
                     };
-                    if relationship_patch.is_some()
-                        || !context
-                            .player_relationship
-                            .as_ref()
-                            .is_some_and(|p| p.permits(patch))
-                        || !current.view.message_by_event(cause).is_some_and(|m| {
-                            m.kind == crate::timeline::domain::EventKind::PlayerMessage
-                        })
-                    {
+                    if relationship_seen || relationship_cause.is_none() {
                         return Err(CharacterError::Internal(
                             "unavailable player relationship update".into(),
                         ));
                     }
-                    relationship_patch = Some(patch);
+                    relationship_seen = true;
+                    relationship_patch = if projection.permits(patch) {
+                        Some(patch.clone())
+                    } else {
+                        let safe = projection
+                            .restricted_update(patch)
+                            .map_err(|reason| CharacterError::Internal(reason.into()))?;
+                        tracing::warn!(target: "neuromita::diagnostics::acceptance",
+                            request_id = %request, reason = "mind_control_relationship_filtered",
+                            retained_restrictions = safe.is_some(),
+                            "discarded forbidden relationship fields under mind control");
+                        safe
+                    };
                 }
                 ResponseEffect::ReplaceWorkingState(state) => {
                     effects.push(AppliedEffect::CharacterWorkingStateReplaced(state.clone()));
@@ -1631,7 +1645,7 @@ impl CharacterHandler {
         if let Some(projection) = &player_relationship
             && (relationship_patch.is_some() || projection.initial_source.is_some())
         {
-            let TurnIntent::Reply(cause) = context.intent else {
+            let Some(cause) = relationship_cause else {
                 return Err(stale("relationship_cause"));
             };
             if projection.initial_source.is_some()
@@ -1643,14 +1657,17 @@ impl CharacterHandler {
             {
                 return Err(stale("relationship_source"));
             }
-            effects.push(AppliedEffect::RelationshipChanged(
-                crate::relationships::RelationshipChange::player(
-                    context.turn.owner,
-                    cause,
-                    relationship_patch.cloned().unwrap_or_default(),
-                    projection,
-                ),
-            ));
+            // An empty controlled turn must not consume the pending first import.
+            if relationship_patch.is_some() || !projection.social.controlled {
+                effects.push(AppliedEffect::RelationshipChanged(
+                    crate::relationships::RelationshipChange::player(
+                        context.turn.owner,
+                        cause,
+                        relationship_patch.clone().unwrap_or_default(),
+                        projection,
+                    ),
+                ));
+            }
         }
         let persisted_segments = proposed
             .segments()
@@ -1702,10 +1719,12 @@ impl CharacterHandler {
         Ok(AcceptedResponse {
             player_access: player_relationship.map(|state| {
                 crate::relationships::PlayerAccess::accepted(
-                    context.turn,
+                    context.turn.owner,
+                    context.turn.selection.branch_id,
+                    context.turn.selection.generation,
                     timeline.anchor().through,
                     state,
-                    relationship_patch,
+                    relationship_patch.as_ref(),
                 )
             }),
             state_after: self.character.state.clone(),

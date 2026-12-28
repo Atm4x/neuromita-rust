@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 fn package(id: &str, digest: char, model: &str) -> Package {
     Package {
+        settings_revision: Some(1),
         key: Key {
             package_id: id.into(),
             archive_sha256: digest.to_string().repeat(64),
