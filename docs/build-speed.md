@@ -18,13 +18,104 @@
 | Правила и повторное воспроизведение партий | `cargo test-rules` |
 | Только шахматные правила | `cargo test-rules games::chess` |
 | Сеансы, команды, UCI, правила обоих движков | `cargo test --locked --offline --lib games::` |
-| Все четыре интеграционные секции | `cargo test-sections` |
+| Все интеграционные цели | `cargo test-integration` |
+| Интеграции Rune и игры | `cargo test-rune` |
+| Установка, реестр, локальные процессы и модели | `cargo test-native` |
+| Timeline, пресеты, поиск и CLI обслуживания | `cargo test-sections` |
 | Только хранение истории | `cargo test --locked --offline --test timeline_storage` |
 | Только импорт пресетов | `cargo test --locked --offline --test preset_import` |
 | Только поиск | `cargo test --locked --offline --test retrieval` |
 | Только обслуживание через CLI | `cargo test --locked --offline --test maintenance_cli` |
 | Проверка типов приложения с GUI | `cargo check --locked --offline` |
 | Полная регрессия | `cargo test --locked --offline` |
+
+## Как найти интеграционный тест
+
+Из 121 цели Cargo осталось 37. Тесты из 105 отдельных целей перешли в 21 новую группу и существующую группу `timeline_storage`. Ещё 15 целей сохранили свои имена и границы процессов.
+
+Выберите цель через `--test`, затем задайте фильтр по имени модуля или функции. Для одного теста с `--exact` возьмите полный путь из `--list`. Например, три команды ниже выводят список тестов чата, запускают только проверки квитанций и запускают один конкретный тест.
+
+```sh
+cargo test --locked --offline --test rune_chat -- --list
+cargo test --locked --offline --test rune_chat rune_chat_operations::
+cargo test --locked --offline --test rune_chat -- --exact desktop::rune_chat_operations::desktop::file_receipt_returns_the_admitted_instance_not_a_path_lookup
+```
+
+В таблице перечислены перемещённые цели. Прежнее имя файла осталось в пути теста. Например, `--test timeline_archive` заменяется на `--test timeline_files timeline_archive::`. Внутри `timeline_storage` также сохранены семь прежних модулей.
+
+| Подсистема | Цель Cargo | Прежние имена целей |
+| --- | --- | --- |
+| Звук и ритм | `audio` | `audio_pipeline`, `beat_sync_cache`, `beat_sync_runtime`, `game_beat_sync` |
+| Память персонажей | `character_memory` | `character_memory_presenter`, `finetune`, `graph_maintenance_api`, `historical_recall_api`, `memory_transfer` |
+| Настройки и CLI | `configuration` | `migration_system`, `settings_cli`, `settings_transfer` |
+| Core и перезапуск | `core_sessions` | `canonical_effects`, `contracts`, `e1_restart`, `relationships_shadow`, `vertical_slice` |
+| Обмен с Unity | `game_link` | `game_camera_observation`, `gamelink_parity_tcp`, `inventory_game_link`, `unity_cartridge_tcp` |
+| Игры | `games` | `rune_games_feature`, `seabattle`, `seabattle_core_acceptance`, `seabattle_history_restart`, `seabattle_reference_acceptance` |
+| Установка и одобрение | `installation` | `ai_install_operation`, `ai_install_operation_view`, `native_approval` |
+| Локальные модели | `native_models` | `native_model_controller`, `native_model_registry`, `native_package_install`, `native_revisions`, `native_speech_protocol` |
+| Первый запуск | `onboarding` | `localization`, `onboarding_consent` |
+| Профиль и диагностика | `portable_runtime` | `diagnostics`, `diagnostics_cli`, `logging`, `portable_paths`, `portable_transfer`, `preset_storage_lock`, `releases_presenter`, `settings_migrations`, `variable_transfer` |
+| Провайдеры и потоковые ответы | `providers` | `empty_spoken_repair`, `gemini_native_tools`, `live_gemini`, `llm_streaming`, `native_openai_tools`, `openai_protocols`, `tool_continuation` |
+| Генерация с поиском | `rag` | `rag_documents_generation`, `rag_documents_restart`, `rag_history_api`, `rag_history_generation`, `rag_http_deadline`, `rag_sse_deadline` |
+| Напоминания | `reminders` | `b3_hardcore_reminders`, `reminders_core_acceptance`, `reminders_http`, `reminders_restart_acceptance`, `reminders_scheduler_acceptance`, `reminders_time_acceptance` |
+| Голос и захват | `rune_audio` | `rune_beat_cache_feature`, `rune_capture_feature`, `rune_cloud_voice_feature`, `rune_local_voice_feature` |
+| Состояние чата | `rune_chat` | `rune_chat_disclosure`, `rune_chat_operations`, `rune_message_sessions` |
+| Каталог и подключение моделей | `rune_models` | `rune_model_catalog`, `rune_model_operations`, `rune_native_update_feature`, `rune_preset_connection` |
+| Настройки интерфейса | `rune_settings` | `rune_preset_operations`, `rune_preset_parameters`, `rune_standard_features`, `rune_telegram_feature` |
+| Оболочка, чат и ресурсы | `rune_shell` | `rune_chat_feature`, `rune_log_document`, `rune_resource_features`, `rune_shell_lifecycle` |
+| Редакторы и запуск Core | `rune_workspace` | `rune_character_data_features`, `rune_character_profile`, `rune_chat_composer`, `rune_dataset_feature`, `rune_engine_speech_features`, `rune_group_projection`, `rune_memory_feature`, `rune_model_browser` |
+| Схемы и аудит исходников | `schema_contracts` | `core_dependencies`, `prompt_corpus`, `public_contract_paths`, `python_schema_source_audit` |
+| Архивы и вложения | `timeline_files` | `timeline_archive`, `timeline_asset_inventory`, `timeline_assets`, `timeline_file_attachments`, `timeline_python_archive` |
+| Хранилище и проекции | `timeline_storage` | `conversation_projection`, `conversation_projection_transient`, `timeline_conversation`, `timeline_core_sqlite`, `timeline_semantic_ingress` |
+
+Цели `maintenance_cli`, `preset_import`, `retrieval`, `local_control` и `unity_directed_reply` уже охватывают крупные наборы. У остальных отдельных целей есть свои причины для изоляции.
+
+* `restart` проверяет состояние `Uninitialized` до первого запуска Core в процессе. После завершения другого теста Core уже находится в состоянии `Stopped`.
+* `native_model_process` устанавливает глобальный логгер и проверяет размер собственного журнала. `conversation_projection_profile` использует глобальный аллокатор.
+* `launcher`, `c4_boundaries`, `timeline_asset_process_qa` и `updater_offline_recovery` повторно запускают тестовую программу. У `updater_native_apply_e2e` собственная точка входа без libtest.
+* `desktop_headless` проверяет сборку без Rune. `rune_paintkeep_scroll` сохраняет независимую проверку отрисовки.
+
+В группах, запускающих Core, используется общая для всего тестового процесса блокировка из `tests/support/core_runtime.rs`. Перед первым обращением к Core возьмите `let _guard = crate::core_runtime::TEST_LOCK.lock().await;` и удерживайте до завершения сценария. Она дожидается остановки предыдущего экземпляра. У чистых проверок и независимых процессов этой блокировки нет.
+
+Для нового файла в каталоге группы добавьте `mod` в её `main.rs` и проверьте `--list`. При повторном запуске через `current_exe()` и `--exact` обязательно включите имя модуля в фильтр дочернего процесса. Сценарии с глобальным состоянием процесса проверяйте отдельно. Cargo по-прежнему автоматически обнаруживает новые цели в корне `tests/`.
+
+## Замеры пересборки интеграционных тестов
+
+Сравнили `1774a42d` и новую раскладку на Linux x86_64 с Rust 1.101.0. Сборка приложения и зависимостей была готова. У всех корневых файлов тестов обновляли время изменения без правок текста. Затем измеряли время от запуска Cargo до его завершения с `cargo test --locked --offline --no-run -j 4 --test '*' --timings --message-format=json`. В каждом проходе по сообщениям Cargo проверяли список пересобранных целей и отсутствие других пересборок. Ожидания блокировки не было.
+
+| Проход | 121 цель, с | 37 целей, с |
+| --- | ---: | ---: |
+| 1, сначала исходная раскладка | 91,931 | 38,077 |
+| 2, сначала новая раскладка | 99,059 | 32,140 |
+| 3, сначала исходная раскладка | 99,332 | 50,686 |
+| Медиана | **99,059** | **38,077** |
+
+Медиана сократилась на 61,6 %. Суммарный размер исполняемых файлов тестов уменьшился с 8 271,26 до 2 878,01 МиБ. Считались только файлы, указанные Cargo как `executable`. При смене раскладки на стенде удаляли лишние тестовые бинарники из-за ограничения места, сохраняя инкрементальный кэш. В замер не входят выполнение тестов, компиляция основной библиотеки, сборка EXE и примеров.
+
+В предварительной серии до чередования исходная раскладка заняла 65,337 / 66,604 / 73,737 с. В промежуточной серии с 36 целями медианы были 79,201 и 41,433 с. Для итоговой серии вернули отдельный процесс `restart`, объединили блокировки Core и устранили повторное подключение одних и тех же модулей внутри тестовых целей. Разброс между сериями показывает зависимость от нагрузки на машину. Для Windows сравнение нужно повторить на том же ПК.
+
+Для проверки одного файла по очереди обновляли только его время изменения и собирали только соответствующую цель. Порядок в парах менялся. В таблице приведены медианы трёх запусков в секундах.
+
+| Изменённый модуль | До | После | Новая цель |
+| --- | ---: | ---: | --- |
+| `rune_chat_operations` | 2,397 | 2,363 | `rune_chat` |
+| `settings_transfer` | 2,022 | 2,406 | `configuration` |
+| `timeline_archive` | 3,144 | 4,060 | `timeline_files` |
+| `native_model_controller` | 2,791 | 2,962 | `native_models` |
+
+При правке одного файла Cargo собирает весь соответствующий тестовый бинарник. Фильтр имени ограничивает только выполнение тестов. Поэтому в `rune_chat` остались лёгкие проверки состояния, а редакторы и сценарии с запуском Core перенесены в `rune_workspace`. В первой пробной раскладке изменение `rune_chat_operations` приводило к линковке 238,70 МиБ, в итоговой — 5,64 МиБ. Для отдельных файлов время может вырасти.
+
+После нормализации добавленных префиксов модулей совпали все 1 353 имени из `--list` и все 24 записи из `--list --ignored` при стандартных возможностях на Linux. У `updater_native_apply_e2e` собственный запуск без libtest. Он сохранён отдельно. В итоговом прогоне `RUST_TEST_THREADS=4 cargo test-integration -j 4 --no-fail-fast` все 37 целей завершились успешно. Из 1 353 тестов libtest прошли 1 329, остальные 24 помечены `ignored`. В одном промежуточном прогоне упала проверка конфликта ревизий в `native_package_install`. В шести повторах `native_models` по 62 теста и в итоговом прогоне ошибка не повторилась.
+
+На Rust 1.100.0 без Rune с `--no-default-features --features sqlite-system,mcp` проверены 36 целей и выполнены оба теста `onboarding_consent`. Отдельная цель `desktop_headless` не проходит проверку из-за несогласованных типов и отсутствующего `CORE_TEST_MUTEX` в общих модулях desktop. Эти исходники не менялись при группировке.
+
+### Как повторить сравнение
+
+Запустите один и тот же скрипт из корня каждой рабочей копии с Python 3.9 или новее. Для старой ревизии укажите абсолютный путь к скрипту в новой копии. Скрипт прогревает сборку, обновляет только время изменения корневых файлов тестов и проверяет состав каждой пересборки. Содержимое исходников не меняется. Не редактируйте проект во время измерения.
+
+```sh
+python tools/benchmarks/integration_build.py -j 4 --runs 3
+```
 
 ## Границы библиотек
 
@@ -79,19 +170,19 @@ Linux x86_64, Rust 1.101.0. Слева исследовательская вет
 
 ### Компиляция вспомогательного процесса внутри тестов
 
-Пять интеграционных наборов компилируют `tests/fixtures/native_protocol_worker.rs` при выполнении. Каждый набор хранит образ программы в памяти до завершения процесса. Тесты получают отдельные файлы в своих временных каталогах, поэтому могут независимо менять и удалять их. При новом запуске образ строится заново.
+Пять модулей используют `tests/fixtures/native_protocol_worker.rs` во время выполнения тестов. Сейчас они входят в две цели, `native_models` и `native_model_process`. Каждый процесс хранит образ программы в памяти до завершения. Тесты получают отдельные файлы в своих временных каталогах, поэтому могут независимо менять и удалять их. При новом запуске образ строится заново.
 
 ```sh
-cargo test --locked --offline --test native_model_controller --test native_model_registry --test native_model_process --test native_package_install --test native_revisions
+cargo test --locked --offline --test native_models --test native_model_process
 ```
 
-На Linux с Rust 1.101.0 запускали пять уже собранных бинарников последовательно с `RUST_TEST_THREADS=3`. В каждом проходе выполнялись те же 68 тестов. Вызовы компилятора для вспомогательной программы считали через обёртку `RUSTC`. До изменения каждый проход вызывал `rustc` 67 раз и занимал 12,346 / 12,086 / 18,772 с. После изменения получили 5 вызовов и 7,636 / 6,863 / 8,942 с. Медиана сократилась на 38 %. Время сборки самих тестовых бинарников в эти числа не входит.
+В предыдущем эксперименте до группировки на Linux с Rust 1.101.0 запускали пять уже собранных бинарников последовательно с `RUST_TEST_THREADS=3`. В каждом проходе выполнялись те же 68 тестов. Вызовы компилятора для вспомогательной программы считали через обёртку `RUSTC`. До изменения каждый проход вызывал `rustc` 67 раз и занимал 12,346 / 12,086 / 18,772 с. После изменения получили 5 вызовов и 7,636 / 6,863 / 8,942 с. Медиана сократилась на 38 %. Время сборки самих тестовых бинарников в эти числа не входит.
 
 ## Совместимость
 
 `neuromita-game-rules` содержит только правила. Core по-прежнему управляет сеансами. Публичные пути `neuromita::games::chess::game` и `neuromita::games::seabattle` сохранены. Приложение и библиотеки из `crates/*` входят в default-members. Явный выбор `-p neuromita` пропускает модульные тесты библиотек. Перед сдачей изменения проверьте нужные интеграции и полный набор тестов.
 
-25 прежних имён целей Cargo стали именами модулей. Для отдельного файла используйте его имя с суффиксом `::` после выбора секции. Например, вместо `--test timeline_domain` укажите `--test timeline_storage timeline_domain::`. Для libtest с `--exact` нужен полный путь с префиксом модуля. Имена модулей перечислены в `tests/<секция>/main.rs`. При добавлении файла в каталог секции зарегистрируйте его через `mod` и проверьте список тестов с `-- --list`. Секции разделяют процесс. Сценарии, которым нужна изоляция глобального Core, сохраняйте отдельными целями.
+Для первоначальных четырёх групп по-прежнему работает `cargo test-sections`. Например, `cargo test --locked --offline --test timeline_storage timeline_domain::` запускает проверки домена Timeline.
 
 ## Выделение четырёх библиотек после d12b1f41
 

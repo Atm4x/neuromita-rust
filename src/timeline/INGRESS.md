@@ -27,8 +27,8 @@
 
 ## Проверки
 
-`cargo test --locked --offline --test timeline_semantic_ingress`
+`cargo test --locked --offline --test timeline_storage timeline_semantic_ingress::`
 
-`cargo test --locked --offline --features sqlite-system --test timeline_semantic_ingress`
+`cargo test --locked --offline --features sqlite-system --test timeline_storage timeline_semantic_ingress::`
 
 Покрыты атомарность пакета, idempotent receipt, конфликтующий повтор, отсутствие события при неверной категории, приватность двух персонажей, presence projection, reopen SQLite и отказ устаревшего поколения selection внешнего writer.

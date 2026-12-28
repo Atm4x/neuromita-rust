@@ -93,7 +93,7 @@ content or IDs fails before confirmation. No new mutable registry or database.
 
 ## Verified scenarios
 
-`tests/memory_transfer.rs` exercises exact multi-kind multi-state transfer,
+`tests/character_memory/memory_transfer.rs` exercises exact multi-kind multi-state transfer,
 protection/TTL metadata, cross-character isolation, replay/no-op, malformed
 version/unknown keys/duplicate UUID/oversize, incompatible ID, cancellation,
 missing confirmation, stale edit and SQLite reopen with a real running

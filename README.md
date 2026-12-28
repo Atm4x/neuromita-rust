@@ -14,7 +14,7 @@
 
 ## Быстрая проверка изменений
 
-Из корня проекта запустите `cargo test-domain` для всех десяти библиотек либо `cargo test-sections` для четырёх групп интеграционных тестов. При локальной правке выберите одну подсистему, например `cargo test-timeline`, `cargo test-knowledge`, `cargo test-generation` или `cargo test-memory`. Эти команды работают офлайн с зафиксированными зависимостями. Обычный `cargo test --locked --offline` включает приложение, библиотеки и интеграционные тесты.
+Из корня проекта запустите `cargo test-domain` для всех десяти библиотек или `cargo test-integration` для интеграционных тестов. При локальной правке выберите одну подсистему, например `cargo test-timeline`, `cargo test-knowledge`, `cargo test-generation` или `cargo test-memory`. Для проверки одного интеграционного сценария укажите группу и фильтр, например `cargo test --locked --offline --test timeline_files timeline_archive::`. Обычный `cargo test --locked --offline` включает приложение, библиотеки и интеграционные тесты.
 
 [Команды для отдельных тестов, замеры и ограничения](docs/build-speed.md)
 

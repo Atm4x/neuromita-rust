@@ -6,4 +6,4 @@ Issue #75 intentionally removes `schema_version` and old Rust dev-schema upgrade
 
 `SettingsRepository::migrate()` is a startup validation hook for current settings only. The independent generic `MigrationSchema`, `MigrationStep`, `MigrationStore`, and `MigrationService` interfaces remain available to other modules and future explicitly designed migrations. Python settings import is a separate `NotImplemented` extension point, not a fallback. Settings transfers preserve the whole document and implement atomic replacement; live imports keep owner revision CAS and watch notifications.
 
-Validation: `tests/settings_transfer.rs`, `tests/settings_cli.rs`, `tests/settings_migrations.rs`, `tests/migration_system.rs`.
+Validation: `tests/configuration/settings_transfer.rs`, `tests/configuration/settings_cli.rs`, `tests/portable_runtime/settings_migrations.rs`, `tests/configuration/migration_system.rs`.

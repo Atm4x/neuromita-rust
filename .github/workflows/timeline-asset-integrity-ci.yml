@@ -9,9 +9,8 @@ on:
       - 'crates/radix/**'
       - 'crates/portable/**'
       - 'tests/timeline_asset_process_qa.rs'
-      - 'tests/timeline_assets.rs'
-      - 'tests/timeline_asset_inventory.rs'
-      - 'tests/timeline_archive.rs'
+      - 'tests/timeline_files/**'
+      - 'tests/timeline_storage/**'
       - '.github/workflows/timeline-asset-integrity-ci.yml'
   workflow_dispatch:
 
@@ -40,7 +39,5 @@ jobs:
           cargo test-timeline
           cargo test --locked --offline -p neuromita --lib timeline::
           cargo test --locked --offline --test timeline_asset_process_qa
-          cargo test --locked --offline --test timeline_assets
-          cargo test --locked --offline --test timeline_asset_inventory
-          cargo test --locked --offline --test timeline_archive
-          cargo test --locked --offline --test timeline_conversation
+          cargo test --locked --offline --test timeline_files
+          cargo test --locked --offline --test timeline_storage timeline_conversation::
