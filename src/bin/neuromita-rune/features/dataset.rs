@@ -23,7 +23,7 @@ impl Default for DatasetDraft {
             base: None,
             directory: TextEdit::new(""),
             max_records: TextEdit::new("10000"),
-            enabled: false,
+            enabled: neuromita::finetune::FineTuneSettings::DESKTOP_ENABLED,
             limited: false,
             conflict: false,
         }
@@ -55,7 +55,9 @@ impl DatasetDraft {
     pub fn load(&mut self, view: &DatasetView) {
         self.base = Some(view.config.clone());
         let config = view.config.as_ref();
-        self.enabled = config.is_some_and(|v| v.enabled);
+        self.enabled = config.map_or(neuromita::finetune::FineTuneSettings::DESKTOP_ENABLED, |v| {
+            v.enabled
+        });
         self.directory.replace_text(
             config
                 .map_or(&view.default_directory, |v| &v.data_dir)

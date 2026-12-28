@@ -18,6 +18,14 @@ pub struct FineTuneSettings {
 }
 
 impl FineTuneSettings {
+    pub const DESKTOP_ENABLED: bool = true;
+
+    pub fn desktop_default(profile: &Path) -> Result<Self, FineTuneError> {
+        let directory = std::path::absolute(profile.join("datasets"))
+            .map_err(|error| io_error(profile, error))?;
+        Self::new(directory, Self::DESKTOP_ENABLED, Retention::Unlimited)
+    }
+
     pub fn new(
         data_dir: PathBuf,
         enabled: bool,
@@ -137,6 +145,15 @@ fn io_error(path: &Path, source: io::Error) -> FineTuneError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_collection_defaults_to_local_enabled_without_creating_files() {
+        let root = std::env::temp_dir().join(format!("dataset-default-{}", uuid::Uuid::new_v4()));
+        let settings = FineTuneSettings::desktop_default(&root).unwrap();
+        assert!(settings.enabled);
+        assert_eq!(settings.data_dir, root.join("datasets"));
+        assert!(!root.exists());
+    }
 
     #[test]
     fn concurrent_configuration_saves_reject_the_stale_draft() {
