@@ -31,7 +31,8 @@ pub enum Experience {
     BrokenTrust,
     Conflict,
     Reconciliation,
-    SharedExperience,
+    #[serde(rename = "SharedExperience")]
+    Shared,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

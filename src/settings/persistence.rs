@@ -493,7 +493,7 @@ mod tests {
 
         let (ack, publication) = tokio::join!(
             biased;
-            owner.replace_and_flush(link.revision, link.value.clone()),
+            owner.replace_and_flush(link.revision, link.value),
             lifecycle.persist()
         );
         assert!(publication.is_err());

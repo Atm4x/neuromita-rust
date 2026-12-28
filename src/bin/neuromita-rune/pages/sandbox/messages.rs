@@ -961,9 +961,9 @@ fn missing_answer_requires_positive_evidence_of_deletion() {
     let id = uuid::Uuid::new_v4();
     let other = uuid::Uuid::new_v4();
     let removed = |request| request == id;
-    assert_eq!(missing_reason(None, &removed, Some(false)), Unlinked);
-    assert_eq!(missing_reason(Some(id), &removed, Some(false)), Removed);
-    assert_eq!(missing_reason(Some(other), &removed, Some(false)), Disabled);
-    assert_eq!(missing_reason(Some(other), &removed, Some(true)), Missing);
-    assert_eq!(missing_reason(Some(other), &removed, None), Missing);
+    assert_eq!(missing_reason(None, removed, Some(false)), Unlinked);
+    assert_eq!(missing_reason(Some(id), removed, Some(false)), Removed);
+    assert_eq!(missing_reason(Some(other), removed, Some(false)), Disabled);
+    assert_eq!(missing_reason(Some(other), removed, Some(true)), Missing);
+    assert_eq!(missing_reason(Some(other), removed, None), Missing);
 }
