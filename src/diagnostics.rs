@@ -1,3 +1,5 @@
+pub mod attempt;
+
 use std::{
     error::Error,
     fs::{self, File, OpenOptions},

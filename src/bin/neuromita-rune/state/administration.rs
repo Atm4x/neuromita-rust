@@ -111,6 +111,7 @@ impl State {
             let base = a.interface.font_size != b.interface.font_size
                 || a.interface.chat_presentation != b.interface.chat_presentation
                 || a.interface.structured_display != b.interface.structured_display
+                || a.request_archive.enabled != b.request_archive.enabled
                 || a.speech.asr.enabled != b.speech.asr.enabled
                 || a.speech.asr.confirm_streamed_text != b.speech.asr.confirm_streamed_text
                 || a.speech.asr.merge_chat != b.speech.asr.merge_chat;

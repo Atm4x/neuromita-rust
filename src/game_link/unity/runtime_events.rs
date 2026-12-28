@@ -204,10 +204,20 @@ impl Task {
             && let UnityObservation::Reaction(event) = &mut events[index]
         {
             event.id = EventId(self.req_id);
-            if let Some(action) = interaction_ask {
+            if let Some(ask) = interaction_ask {
                 event
                     .payload
-                    .insert("relationship_ask".into(), Value::from(action));
+                    .insert("relationship_ask".into(), Value::from(ask.action));
+                if let Some(role) = ask.lap_role {
+                    let Some(Value::String(text)) = event.payload.get_mut("text") else {
+                        return Err("missing interaction text".into());
+                    };
+                    text.push(' ');
+                    text.push_str(role.description());
+                    event
+                        .payload
+                        .insert("lap_rest_role".into(), serde_json::json!(role));
+                }
             }
         }
         Ok(ReactionBatch(events))

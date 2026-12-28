@@ -644,6 +644,7 @@ pub(super) fn lazy_view(
         s.locale.as_str(),
         s.message_timezone(),
         mode as u8,
+        answer_availability(s, message),
     );
     let scope = (
         snapshot.character,
@@ -675,6 +676,37 @@ pub(super) fn lazy_view(
         (style, scope, content),
         || view(s, snapshot, message),
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum AnswerAvailability {
+    Unlinked,
+    Removed,
+    Disabled,
+    Missing,
+}
+
+fn answer_availability(s: &State, message: &ProjectedMessage) -> AnswerAvailability {
+    missing_reason(
+        message.diagnostic_request().map(|id| id.0),
+        &s.sandbox_ui.messages.removed_copies,
+        s.settings
+            .as_ref()
+            .map(|v| v.values.request_archive.enabled),
+    )
+}
+
+fn missing_reason(
+    request: Option<uuid::Uuid>,
+    removed: &std::collections::HashSet<uuid::Uuid>,
+    enabled: Option<bool>,
+) -> AnswerAvailability {
+    match request {
+        None => AnswerAvailability::Unlinked,
+        Some(id) if removed.contains(&id) => AnswerAvailability::Removed,
+        Some(_) if enabled == Some(false) => AnswerAvailability::Disabled,
+        Some(_) => AnswerAvailability::Missing,
+    }
 }
 
 fn json_section(title: String, json: String, size: f32, key: String) -> El {
@@ -764,10 +796,24 @@ fn structured(
                 None if request.is_some() => {
                     s.t(i18n("rune.chat.loading_answer", "Загрузка ответа…"))
                 }
-                _ => s.t(i18n(
-                    "rune.chat.missing_answer",
-                    "Полный ответ модели недоступен в архиве этого запроса.",
-                )),
+                _ => s.t(match answer_availability(s, message) {
+                    AnswerAvailability::Unlinked => i18n(
+                        "rune.chat.unlinked_answer",
+                        "У сообщения нет ссылки на запрос модели.",
+                    ),
+                    AnswerAvailability::Removed => i18n(
+                        "rune.chat.removed_answer",
+                        "Архивная копия этого запроса удалена. Полного ответа в памяти нет.",
+                    ),
+                    AnswerAvailability::Disabled => i18n(
+                        "rune.chat.disabled_answer",
+                        "Сохранение запросов на диск сейчас отключено. Полный ответ недоступен. Включение архива не восстановит старые ответы.",
+                    ),
+                    AnswerAvailability::Missing => i18n(
+                        "rune.chat.missing_answer",
+                        "Полный ответ недоступен. Копия могла не сохраниться или быть удалена при очистке архива.",
+                    ),
+                }),
             };
             json_section(
                 s.t(i18n("rune.chat.original_answer", "Исходный ответ")),
@@ -907,4 +953,17 @@ pub(super) fn image_dialog(s: &State, layer: &mut Vec<El>) {
             .child(body),
     )
     .build(&sk::form_kit(), layer);
+}
+
+#[test]
+fn missing_answer_requires_positive_evidence_of_deletion() {
+    use AnswerAvailability::*;
+    let id = uuid::Uuid::new_v4();
+    let other = uuid::Uuid::new_v4();
+    let removed = std::collections::HashSet::from([id]);
+    assert_eq!(missing_reason(None, &removed, Some(false)), Unlinked);
+    assert_eq!(missing_reason(Some(id), &removed, Some(false)), Removed);
+    assert_eq!(missing_reason(Some(other), &removed, Some(false)), Disabled);
+    assert_eq!(missing_reason(Some(other), &removed, Some(true)), Missing);
+    assert_eq!(missing_reason(Some(other), &removed, None), Missing);
 }

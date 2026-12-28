@@ -80,7 +80,6 @@ impl RequestRegistry {
             provider_request: Option<serde::de::IgnoredAny>,
             provider_response: Option<Response>,
         }
-        let archive = self.inner.diagnostic_archive.as_ref()?;
         if let Some(trace) = self.trace(id)
             && trace.metadata.character_id == owner
             && trace.has_accepted_response()
@@ -89,6 +88,7 @@ impl RequestRegistry {
         {
             return Some(answer);
         }
+        let archive = self.inner.diagnostic_archive.as_ref()?;
         if let Some(view) = archive.pending(id) {
             if view.request.character != owner || !view.archived_for(id) {
                 return None;
@@ -716,15 +716,30 @@ mod tests {
 
     #[test]
     fn accepted_request_diagnostics_survive_registry_restart_with_exact_identity() {
-        exercise_accepted_diagnostics(false);
+        exercise_accepted_diagnostics(ArchiveFixture::Enabled);
     }
 
     #[test]
     fn failed_archive_keeps_accepted_redacted_answer_available() {
-        exercise_accepted_diagnostics(true);
+        exercise_accepted_diagnostics(ArchiveFixture::Failed);
     }
 
-    fn exercise_accepted_diagnostics(simulate_failure: bool) {
+    #[test]
+    fn retained_answer_without_disk_capture_is_redacted_and_owner_scoped() {
+        exercise_accepted_diagnostics(ArchiveFixture::Absent);
+        exercise_accepted_diagnostics(ArchiveFixture::Disabled);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ArchiveFixture {
+        Enabled,
+        Failed,
+        Absent,
+        Disabled,
+    }
+
+    fn exercise_accepted_diagnostics(fixture: ArchiveFixture) {
+        let simulate_failure = matches!(fixture, ArchiveFixture::Failed);
         use crate::{
             character::{AcceptedResponse, CharacterState},
             generation::{PreparedRequest, ProviderKind, ProviderReply, ProviderUsage},
@@ -740,7 +755,14 @@ mod tests {
         let registry = RequestRegistry::with_archive(
             4,
             DiagnosticsLimits::default(),
-            Some(RequestArchive::open(root.clone(), || true, || None).unwrap()),
+            match fixture {
+                ArchiveFixture::Absent => None,
+                _ => RequestArchive::open(
+                    root.clone(),
+                    move || !matches!(fixture, ArchiveFixture::Disabled),
+                    || None,
+                ),
+            },
         );
         let request = RequestId::new();
         let branch = crate::timeline::domain::BranchId::new();
@@ -827,6 +849,24 @@ mod tests {
             audio: None,
         }));
         assert!(registry.answer(request, CharacterId::Crazy).is_none());
+        if matches!(fixture, ArchiveFixture::Absent | ArchiveFixture::Disabled) {
+            assert_eq!(
+                registry
+                    .formatted_answer(request, CharacterId::Kind, false)
+                    .as_deref(),
+                Some("reply [REDACTED]")
+            );
+            if matches!(fixture, ArchiveFixture::Disabled) {
+                let archive = registry.inner.diagnostic_archive.as_ref().unwrap();
+                assert!(!archive.enabled());
+            }
+            drop(registry);
+            if root.exists() {
+                assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+                std::fs::remove_dir(root).unwrap();
+            }
+            return;
+        }
         if simulate_failure {
             let archive = registry.inner.diagnostic_archive.as_ref().unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(5);

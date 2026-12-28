@@ -83,6 +83,7 @@ pub(super) struct LogsBinding {
 }
 
 pub(super) enum LogsIntent {
+    Toggle,
     Activity(super::state::activity::Activity),
     Refresh,
     Copy,
@@ -98,6 +99,8 @@ pub(super) struct LogsRead<'a> {
     pub error: Option<&'a str>,
     pub folder_error: Option<&'a str>,
     pub document_epoch: u64,
+    pub technical: bool,
+    pub revision: u64,
 }
 
 impl State {
@@ -182,6 +185,8 @@ impl State {
             error: log.error(),
             folder_error: log.folder_error(),
             document_epoch: log.epoch(),
+            technical: self.log_ui.technical(),
+            revision: self.log_ui.revision(),
         })
     }
 
@@ -206,6 +211,7 @@ impl State {
                     tx.live_only();
                 }
             }
+            LogsIntent::Toggle => self.log_ui.toggle(),
             LogsIntent::Copy => {
                 if self.log_ui.model().error().is_none() && !self.log_ui.is_empty() {
                     tx.copy(self.log_ui.copy_text());
@@ -255,7 +261,8 @@ impl State {
         let logs_active = mounted.page() == Some(Page::Logs);
         let handle = self.resource_handle();
         let gallery_changed = self.gallery_ui.tick(gallery_active, now, tx, handle);
-        let file_changed = gallery_changed
+        let file_changed = (logs_active && self.sync_log_language())
+            | gallery_changed
             | self.poll_schema_file()
             | self.poll_folder(FolderKind::Gallery, tx)
             | self.poll_folder(FolderKind::BeatCache, tx)
@@ -465,7 +472,7 @@ mod tests {
         });
         drain(&mut rt);
         assert!(!rt.state.log_ui.model().loading());
-        assert_eq!(rt.state.log_ui.copy_text(), "INFO first");
+        assert_eq!(rt.state.log_ui.copy_text(), "INFO · Система");
         rt.settle_all();
         rt.frame(0.0);
         let baseline = rt.stats.rebuilds;
@@ -486,7 +493,10 @@ mod tests {
             .unwrap();
         rt.update_if(|s, _| s.start_log_read(false));
         drain(&mut rt);
-        assert_eq!(rt.state.log_ui.copy_text(), "INFO first\nDEBUG second");
+        assert_eq!(
+            rt.state.log_ui.copy_text(),
+            "INFO · Система\nDEBUG · Система"
+        );
         println!("3 unchanged periodic reads: zero root rebuilds; append delivered");
         rt.update_if(|s, _| {
             s.start_log_read(false);
@@ -495,7 +505,7 @@ mod tests {
             true
         });
         drain(&mut rt);
-        assert_eq!(rt.state.log_ui.copy_text(), "WARN new source");
+        assert_eq!(rt.state.log_ui.copy_text(), "WARN · Система");
         rt.update_if(|s, _| {
             s.navigate(Page::Home);
             true
@@ -519,8 +529,8 @@ mod tests {
         )
         .unwrap();
         let (_, delta) = LogCursor::default().read(&path).unwrap();
-        let mut log = LogUi::default();
-        log.observe(Ok(delta));
+        let mut log = super::super::features::logs::Logs::default();
+        log.observe(Ok(delta), |_| {});
         let text = log.copy_text();
         assert!(text.lines().count() <= 500);
         assert!(text.len() <= 65536);
@@ -529,7 +539,7 @@ mod tests {
         let exact = format!("first complete\n{}\n", "x\n".repeat(200));
         std::fs::write(&path, format!("{}\n{exact}", "x".repeat(65535))).unwrap();
         let (_, delta) = LogCursor::default().read(&path).unwrap();
-        log.observe(Ok(delta));
+        log.observe(Ok(delta), |_| {});
         assert!(log.copy_text().starts_with("first complete\n"));
         std::fs::remove_dir_all(root).unwrap();
     }

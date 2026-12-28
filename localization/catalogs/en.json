@@ -2360,6 +2360,102 @@
     "source": "Использовать озвучку",
     "translation": "Use voice synthesis"
   },
+  "rune.logs.technical": {
+    "source": "Технический журнал",
+    "translation": "Technical log"
+  },
+  "rune.logs.simple": {
+    "source": "Понятный журнал",
+    "translation": "Readable log"
+  },
+  "rune.logs.read_error": {
+    "source": "Не удалось прочитать журнал.",
+    "translation": "Could not read log."
+  },
+  "rune.logs.folder_error": {
+    "source": "Не удалось открыть папку.",
+    "translation": "Could not open folder."
+  },
+  "rune.logs.number": {
+    "source": "Попытка",
+    "translation": "Attempt"
+  },
+  "rune.logs.success": {
+    "source": "Ответ получен",
+    "translation": "Response received"
+  },
+  "rune.logs.busy": {
+    "source": "Сервис временно недоступен (HTTP 503)",
+    "translation": "Service temporarily unavailable (HTTP 503)"
+  },
+  "rune.logs.timeout": {
+    "source": "Истекло время ожидания ответа",
+    "translation": "Response timed out"
+  },
+  "rune.logs.connection": {
+    "source": "Ошибка соединения",
+    "translation": "Connection error"
+  },
+  "rune.logs.invalid": {
+    "source": "Некорректный ответ",
+    "translation": "Invalid response"
+  },
+  "rune.logs.unavailable": {
+    "source": "Провайдер недоступен",
+    "translation": "Provider unavailable"
+  },
+  "rune.logs.other": {
+    "source": "Ошибка генерации",
+    "translation": "Generation failed"
+  },
+  "rune.logs.retry": {
+    "source": "Повтор через",
+    "translation": "Retry in"
+  },
+  "rune.logs.ms": {
+    "source": "мс",
+    "translation": "ms"
+  },
+  "rune.logs.system": {
+    "source": "Система",
+    "translation": "System"
+  },
+  "rune.logs.provider": {
+    "source": "Запрос к провайдеру",
+    "translation": "Provider request"
+  },
+  "rune.logs.generation": {
+    "source": "Генерация",
+    "translation": "Generation"
+  },
+  "rune.logs.desktop": {
+    "source": "Приложение",
+    "translation": "Application"
+  },
+  "rune.logs.startup": {
+    "source": "Запуск",
+    "translation": "Startup"
+  },
+  "rune.logs.worker": {
+    "source": "Фоновая служба",
+    "translation": "Worker"
+  },
+  "rune.logs.capture": {
+    "source": "Распознавание речи",
+    "translation": "Speech recognition"
+  },
+  "rune.logs.acceptance": {
+    "source": "Обработка ответа",
+    "translation": "Response processing"
+  },
+  "rune.logs.context_preparation": {
+    "source": "Подготовка контекста",
+    "translation": "Context preparation"
+  },
+  "rune.logs.retrieval": {
+    "source": "Поиск в памяти",
+    "translation": "Memory retrieval"
+  },
   "rune.logs.jobs.title": {
     "source": "Фоновые задачи",
     "translation": "Background tasks"
@@ -3956,9 +4052,21 @@
     "source": "Загрузка ответа…",
     "translation": "Loading answer…"
   },
+  "rune.chat.unlinked_answer": {
+    "source": "У сообщения нет ссылки на запрос модели.",
+    "translation": "This message has no linked model request."
+  },
+  "rune.chat.removed_answer": {
+    "source": "Архивная копия этого запроса удалена. Полного ответа в памяти нет.",
+    "translation": "This request’s archive copy was deleted. No full answer is available in memory."
+  },
+  "rune.chat.disabled_answer": {
+    "source": "Сохранение запросов на диск сейчас отключено. Полный ответ недоступен. Включение архива не восстановит старые ответы.",
+    "translation": "Saving requests to disk is currently off. The full answer is unavailable. Enabling the archive will not restore old answers."
+  },
   "rune.chat.missing_answer": {
-    "source": "Полный ответ модели недоступен в архиве этого запроса.",
-    "translation": "The full model answer is unavailable in this request’s archive."
+    "source": "Полный ответ недоступен. Копия могла не сохраниться или быть удалена при очистке архива.",
+    "translation": "The full answer is unavailable. A copy may never have been saved or may have been cleared."
   },
   "rune.chat.original_answer": {
     "source": "Исходный ответ",

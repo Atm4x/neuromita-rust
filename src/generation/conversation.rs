@@ -184,13 +184,35 @@ fn timed_history(
     let context_entries = view.context_entries();
     let target_id = target.map(|(id, _)| id);
     let feedback = collect_action_feedback(&context_entries);
-    let entries = context_entries
+    let mut entries = context_entries
         .iter()
         .filter(|entry| {
             !matches!(entry, ContextEntry::Message(message)
             if message.unity_action_receipt().is_some() && Some(message.event_id) != target_id)
         })
         .collect::<Vec<_>>();
+    if let Some(window) = window {
+        // A Unity observation preceding an evicted reply must not outlive that
+        // reply in the active dialogue. Use knowledge order, never wall time.
+        let cutoff = entries.iter().rposition(|entry| {
+            matches!(entry, ContextEntry::Message(m)
+                if Some(m.event_id) != current_observation
+                    && !window.is_active(m.event_id))
+        });
+        if let Some(cutoff) = cutoff {
+            entries = entries
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    let expired = index < cutoff
+                        && matches!(entry, ContextEntry::World(event)
+                        if event.kind == crate::timeline::domain::EventKind::UnityEvent
+                            && Some(event.event_id) != target_id);
+                    (!expired).then_some(entry)
+                })
+                .collect();
+        }
+    }
     let position = entries.iter().position(|entry| match entry {
         ContextEntry::Message(message) => Some(message.event_id) == target_id,
         ContextEntry::World(event) => Some(event.event_id) == target_id,
@@ -1090,6 +1112,69 @@ mod tests {
         assert!(reply[0].text.contains("Сообщение или событие"));
         assert!(reply[1].text.contains("Current topic"));
         assert!(!targeted.is_archived(old));
+    }
+
+    #[test]
+    fn unity_history_expires_with_dialogue_but_retains_explicit_focus_and_occurrences() {
+        use crate::timeline::domain::{EventDraft, EventKind};
+        let mut store = TimelineStore::new();
+        let branch = BranchId::new();
+        store.create_session(SessionId::new(), branch).unwrap();
+        let actor = CharacterId::Kind;
+        let observe = |store: &mut TimelineStore, key: &str, body: &str| {
+            let mut draft = EventDraft::new(EventKind::UnityEvent);
+            draft.observers.insert(actor);
+            draft.payload.insert("text".into(), json!(body));
+            let id = draft.id;
+            let head = store.branch(branch).unwrap().head_sequence;
+            store
+                .append(branch, head, key, json!({}), vec![draft])
+                .unwrap();
+            id
+        };
+        let old = observe(&mut store, "old", "old-event");
+        append(
+            &mut store,
+            branch,
+            ConversationMessage::new(
+                "past",
+                ConversationSpeaker::Character(actor),
+                json!("past-turn"),
+                [actor],
+            ),
+        );
+        observe(&mut store, "first", "same-event");
+        observe(&mut store, "second", "same-event");
+        append(
+            &mut store,
+            branch,
+            ConversationMessage::new(
+                "latest",
+                ConversationSpeaker::Player,
+                json!("current-turn"),
+                [actor],
+            ),
+        );
+        let view = TimelineMessageQueries::capture(&store, branch, actor, None).unwrap();
+        let window = HistoryWindow::capture(&view, None, 1);
+        let (active, _) = project_history_window(&view, actor, None, Some(&window), None);
+        assert_eq!(active.len(), 3);
+        assert!(active[..2].iter().all(|m| m.text.contains("same-event")));
+        assert!(active[2].text.contains("current-turn"));
+        let (focused, found) = project_history_window(
+            &view,
+            actor,
+            Some((old, TurnIntent::React(old))),
+            Some(&window),
+            None,
+        );
+        assert!(found);
+        assert_eq!(focused.len(), 4);
+        assert!(focused[0].text.contains("old-event"));
+        assert_eq!(project_history(&view, actor, None).0.len(), 5);
+        let other =
+            TimelineMessageQueries::capture(&store, branch, CharacterId::Crazy, None).unwrap();
+        assert!(other.world_events().is_empty());
     }
 
     #[test]

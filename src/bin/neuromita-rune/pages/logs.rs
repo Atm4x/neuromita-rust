@@ -129,8 +129,14 @@ pub fn view(s: &State) -> El {
             })
             .build(),
         );
-    let message = if let Some(error) = u.error {
-        label(error, 13.0, 400.0, DANGER).wrap()
+    let message = if u.error.is_some() {
+        label(
+            s.t(i18n("rune.logs.read_error", "Не удалось прочитать журнал.")),
+            13.0,
+            400.0,
+            DANGER,
+        )
+        .wrap()
     } else if u.empty {
         body(if u.loading {
             s.t(i18n("rune.library.logs.reading", "Чтение журнала…"))
@@ -152,7 +158,11 @@ pub fn view(s: &State) -> El {
             .pad_x(0.0)
             .pad_y(0.0)
             .build(s, &k)
-            .key(format!("logs-document-{}", u.document_epoch))
+            .key(if u.revision == 0 {
+                format!("logs-document-{}", u.document_epoch)
+            } else {
+                format!("logs-document-{}-{}", u.document_epoch, u.revision)
+            })
     };
     col()
         .key("page-logs")
@@ -163,14 +173,46 @@ pub fn view(s: &State) -> El {
         .fill(c(BACKGROUND))
         .child(top)
         .children(background(s, binding))
-        .children(
-            u.path
-                .map(|p| label(p.display().to_string(), 12.0, 400.0, SUBTLE).wrap_anywhere()),
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(12.0)
+                .child(label(
+                    s.t(if u.technical {
+                        i18n("rune.logs.technical", "Технический журнал")
+                    } else {
+                        i18n("rune.logs.simple", "Понятный журнал")
+                    }),
+                    13.0,
+                    650.0,
+                    MUTED,
+                ))
+                .child(
+                    button(
+                        "logs-toggle",
+                        s.t(if u.technical {
+                            i18n("rune.logs.simple", "Понятный журнал")
+                        } else {
+                            i18n("rune.logs.technical", "Технический журнал")
+                        }),
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.logs_intent(binding, LogsIntent::Toggle, tx)
+                    })
+                    .build(),
+                ),
         )
-        .children(
-            u.folder_error
-                .map(|error| label(error, 13.0, 400.0, DANGER).wrap()),
-        )
+        .children(u.folder_error.map(|_| {
+            label(
+                s.t(i18n("rune.logs.folder_error", "Не удалось открыть папку.")),
+                13.0,
+                400.0,
+                DANGER,
+            )
+            .wrap()
+        }))
         .child(
             panel()
                 .key("logs-scroll")

@@ -55,9 +55,10 @@ impl DatasetDraft {
     pub fn load(&mut self, view: &DatasetView) {
         self.base = Some(view.config.clone());
         let config = view.config.as_ref();
-        self.enabled = config.map_or(neuromita::finetune::FineTuneSettings::DESKTOP_ENABLED, |v| {
-            v.enabled
-        });
+        self.enabled = config.map_or(
+            neuromita::finetune::FineTuneSettings::DESKTOP_ENABLED,
+            |v| v.enabled,
+        );
         self.directory.replace_text(
             config
                 .map_or(&view.default_directory, |v| &v.data_dir)
@@ -643,6 +644,26 @@ mod tests {
         };
         assert!(ui.observe_query(ticket, Ok(Box::new(view))));
         ui
+    }
+
+    #[test]
+    fn dataset_defaults_on_and_respects_saved_opt_out() {
+        let mut ui = observed();
+        assert!(ui.draft().enabled);
+        let directory = std::env::temp_dir().join("datasets");
+        let config = neuromita::finetune::FineTuneSettings::new(
+            directory.clone(),
+            false,
+            neuromita::finetune::Retention::Unlimited,
+        )
+        .unwrap();
+        ui.draft.load(&DatasetView {
+            config: Some(config),
+            default_directory: directory,
+            active: None,
+        });
+        assert!(!ui.draft().enabled);
+        assert!(!ui.draft().dirty());
     }
 
     #[test]

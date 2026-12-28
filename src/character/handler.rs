@@ -1539,12 +1539,17 @@ impl CharacterHandler {
                 ResponseEffect::UpdatePlayerRelationship(patch) => {
                     let Some(projection) = context.player_relationship.as_ref() else {
                         return Err(CharacterError::Internal(
-                            "unavailable player relationship update".into(),
+                            "relationship update not negotiated for this turn".into(),
                         ));
                     };
-                    if relationship_seen || relationship_cause.is_none() {
+                    if relationship_seen {
                         return Err(CharacterError::Internal(
-                            "unavailable player relationship update".into(),
+                            "duplicate relationship update".into(),
+                        ));
+                    }
+                    if relationship_cause.is_none() {
+                        return Err(CharacterError::Internal(
+                            "relationship update has no matching player cause".into(),
                         ));
                     }
                     relationship_seen = true;

@@ -573,18 +573,23 @@ fn player_contact_deadlines_preserve_independent_once_grants() {
     let mut h = handler();
     update(
         &mut h,
-        json!({"permissions":{"kiss":"once","romance_hold":"once"}}),
+        json!({"permissions":{"kiss":"once","romance_hold":"once","lap_rest":"once"}}),
     );
     timed_update(
         &mut h,
         1250,
         json!({
             "kiss":{"decision":"deny","seconds":1},
-            "romance_hold":{"decision":"ask","seconds":2}
+            "romance_hold":{"decision":"ask","seconds":2},
+            "lap_rest":{"decision":"ask","seconds":300}
         }),
     );
     let mut t = h.timeline.lock().unwrap();
-    for (action, deadline) in [("kiss", 2250_u64), ("romance_hold", 3250)] {
+    for (action, deadline) in [
+        ("kiss", 2250_u64),
+        ("romance_hold", 3250),
+        ("lap_rest", 301250),
+    ] {
         let before = clock_snapshot(&mut t, deadline - 1);
         assert_eq!(before["timed"][action]["until_ms"], deadline);
         assert_eq!(before["permissions"][action], "once");
@@ -1211,15 +1216,21 @@ mod private_reaction {
     use serde_json::json;
 
     fn observe(h: &CharacterHandler, marked: bool) -> EventId {
+        observe_action(h, marked, "patting")
+    }
+
+    fn observe_action(h: &CharacterHandler, marked: bool, action: &str) -> EventId {
         let mut event = SemanticEvent::new(EventKind::UnityEvent, [CharacterId::Crazy]);
         event.payload.insert(
             "text".into(),
-            json!("[PlayerInteractionRequest] The player requests permission for patting."),
+            json!(format!(
+                "[PlayerInteractionRequest] The player requests permission for {action}."
+            )),
         );
         if marked {
             event
                 .payload
-                .insert("relationship_ask".into(), json!("patting"));
+                .insert("relationship_ask".into(), json!(action));
         }
         let id = event.id;
         let mut timeline = h.timeline.lock().unwrap();
@@ -1421,6 +1432,82 @@ mod private_reaction {
             let before = h.timeline.lock().unwrap().anchor();
             assert!(grant(&mut h, &ctx).is_err(), "{cause:?} {ask:?}");
             assert_eq!(h.timeline.lock().unwrap().anchor(), before);
+        }
+    }
+
+    #[test]
+    fn personal_reaction_keeps_speech_but_only_negotiated_turns_can_propose_consent() {
+        for marked in [false, true] {
+            let mut h = handler();
+            let cause = observe_action(&h, marked, "lap_rest");
+            let ctx = context(&mut h, cause, marked.then_some("lap_rest"));
+            let mut response = StructuredResponse::parse(
+                &json!({
+                    "segments":[{"text":"Yes"}],
+                    "state_update":{"relationships":{"player":{"permissions":{"lap_rest":"once"}}}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            response.filter_unavailable_relationships(&ctx);
+            assert_eq!(response.full_text().as_ref(), "Yes");
+            let effects = response
+                .proposed_effects_for(ModelMemoryAddPolicy::Ordinary, GameExecutor::Unity, &[])
+                .unwrap();
+            assert_eq!(effects.len(), usize::from(marked));
+            if marked {
+                let mut projection = ctx.player_relationship.clone();
+                let instruction = projection.consent_instruction().unwrap();
+                assert!(
+                    instruction.contains("state_update.relationships.player.permissions.lap_rest")
+                );
+                assert!(instruction.contains("\"once\""));
+                projection.social.controlled = true;
+                assert!(projection.consent_instruction().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn spoken_yes_and_five_minute_ask_do_not_grant_lap_rest() {
+        for patch in [
+            None,
+            Some(json!({"temporary":{"lap_rest":{"decision":"ask","seconds":300}}})),
+        ] {
+            let mut h = handler();
+            let cause = observe_action(&h, true, "lap_rest");
+            let mut ctx = context(&mut h, cause, Some("lap_rest"));
+            assert!(ctx.player_relationship_enabled());
+            ctx.player_relationship.time_ms = Some(1250);
+            let mut token = acceptance(&ctx);
+            token.qualitative_relationships = true;
+            token.player_relationship = Some(ctx.player_relationship.clone());
+            let mut body = json!({"segments":[{"text":"Yes"}]});
+            if let Some(player) = patch {
+                body["state_update"] = json!({"relationships":{"player":player}});
+            }
+            let response = StructuredResponse::parse(&body.to_string()).unwrap();
+            let effects = response
+                .proposed_effects_for(ModelMemoryAddPolicy::Ordinary, GameExecutor::Unity, &[])
+                .unwrap();
+            let mut audience = ConversationAudience::player_to(CharacterId::Crazy);
+            audience.targets = [ConversationSpeaker::Player].into();
+            h.accept(
+                RequestId(cause.0),
+                token,
+                TurnProposal::validated(response.full_text(), response.segments, effects),
+                audience,
+            )
+            .unwrap();
+            let mut t = h.timeline.lock().unwrap();
+            let access = clock_snapshot(&mut t, 1250);
+            if body.get("state_update").is_some() {
+                assert_eq!(access["timed"]["lap_rest"]["decision"], "ask");
+                assert_eq!(access["timed"]["lap_rest"]["until_ms"], 301250);
+            }
+            let mut request = operation(&access, "lap_rest");
+            request["relationship_time_ms"] = json!(1250);
+            assert!(t.player_access_command(&request).is_err());
         }
     }
 

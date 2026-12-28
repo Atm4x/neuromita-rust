@@ -186,17 +186,25 @@ impl PlayerProjection {
         }
     }
 
-    fn valid_for_turn(&self, update: &RelationshipUpdate) -> bool {
-        update.valid()
-            && (update.player.temporary.is_empty() || self.time_ms.is_some())
-            && update
-                .peer
-                .as_ref()
-                .is_none_or(|peer| self.resolve_peer(peer).is_some())
+    fn validate_turn(&self, update: &RelationshipUpdate) -> Result<(), &'static str> {
+        if !update.valid() {
+            return Err("invalid relationship patch");
+        }
+        if !update.player.temporary.is_empty() && self.time_ms.is_none() {
+            return Err("temporary relationship update requires a game clock");
+        }
+        if update
+            .peer
+            .as_ref()
+            .is_some_and(|peer| self.resolve_peer(peer).is_none())
+        {
+            return Err("relationship peer outside current participant list");
+        }
+        Ok(())
     }
 
     pub(crate) fn permits(&self, update: &RelationshipUpdate) -> bool {
-        self.valid_for_turn(update)
+        self.validate_turn(update).is_ok()
             && (!self.social.controlled
                 || (update.peer.is_none()
                     && update.player.label.is_none()
@@ -216,8 +224,9 @@ impl PlayerProjection {
         &self,
         update: &RelationshipUpdate,
     ) -> Result<Option<RelationshipUpdate>, &'static str> {
-        if !self.social.controlled || !self.valid_for_turn(update) {
-            return Err("unavailable player relationship update");
+        self.validate_turn(update)?;
+        if !self.social.controlled {
+            return Err("relationship filtering requires mind control");
         }
         let mut safe = RelationshipUpdate::default();
         for (key, decision) in update.player.decisions() {
@@ -247,6 +256,21 @@ impl PlayerProjection {
             games: peer.games.clone(),
             invite_game: peer.invite_game.clone(),
         })
+    }
+
+    pub(crate) fn consent_instruction(&self) -> Option<String> {
+        let action = self.social.ask.as_deref()?;
+        if self.social.controlled {
+            return None;
+        }
+        let field = if action == "carry" {
+            action.to_owned()
+        } else {
+            format!("permissions.{action}")
+        };
+        Some(format!(
+            "For this request, match your words to state_update.relationships.player.{field}: use \"once\" if agreeing this time only, \"allow\" for ongoing permission, \"deny\" to refuse, \"ask\" to ask again. Speech alone cannot grant permission. A timed ask is not consent."
+        ))
     }
 
     pub(crate) fn social_prompt(&self) -> Option<String> {
@@ -424,12 +448,30 @@ impl Peer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LapRestRole {
+    PlayerRests,
+    MitaRests,
+}
+
+impl LapRestRole {
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::PlayerRests => "The player wants to rest their head on your lap.",
+            Self::MitaRests => "The player offers you their lap to rest your head on.",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SocialInput {
     pub(crate) nearby: Vec<Peer>,
     pub(crate) controlled: bool,
     pub(crate) ask: Option<String>,
+    #[serde(skip)]
+    pub(crate) lap_role: Option<LapRestRole>,
     mood: Option<String>,
 }
 
@@ -451,6 +493,7 @@ impl SocialInput {
                     }
             })
             && self.ask.as_deref().is_none_or(player_action)
+            && (self.lap_role.is_none() || self.ask.as_deref() == Some("lap_rest"))
             && self.mood.as_deref().is_none_or(|m| {
                 matches!(
                     m,
@@ -606,6 +649,11 @@ fn player_schema(timed: bool, controlled: bool) -> Value {
     };
     fields["carry"] = decision.clone();
     fields["permissions"] = object(Value::Object(actions));
+    if !controlled {
+        fields["permissions"]["description"] = json!(
+            "Set the requested action to once for one use, allow for ongoing consent, deny to refuse or ask to require another request. A timed ask grants nothing."
+        );
+    }
     if timed {
         let timed_choice = if controlled {
             decision

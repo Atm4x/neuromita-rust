@@ -5,6 +5,7 @@ use crate::{
     character::{AcceptedResponse, CharacterId},
     game_context::{GameExecutor, GameRuntimeContext, GameSkills, HardcoreTurnScope},
     identity::{EventId, RequestId},
+    relationships::LapRestRole,
     request::{
         InitiateRequest, ReactRequest, ReplyRequest, RequestHandle, RequestOutcome,
         RequestSnapshot, RequestSource, RequestState, SubmitError, TimelineFence, TurnIntent,
@@ -828,6 +829,11 @@ impl<'a> VisualAccess<'a> {
     }
 }
 
+struct InteractionAsk<'a> {
+    action: &'a str,
+    lap_role: Option<LapRestRole>,
+}
+
 impl Task {
     fn audience(&self) -> ConversationAudience {
         let mut audience = ConversationAudience::player_to(self.character);
@@ -954,7 +960,7 @@ impl Task {
         self.context.get(key).and_then(Value::as_u64) == Some(1)
     }
 
-    fn player_interaction_ask(&self) -> Result<Option<&str>, String> {
+    fn player_interaction_ask(&self) -> Result<Option<InteractionAsk<'_>>, String> {
         const REASON: &str = "PlayerInteractionRequest";
         let field = |key: &str| self.data.get(key).and_then(Value::as_str);
         let social = self
@@ -962,6 +968,7 @@ impl Task {
             .get("relationship_social")
             .and_then(|v| v.get("ask"));
         if !self.data.contains_key("relationship_ask")
+            && !self.data.contains_key("lap_rest_role")
             && self.text(&["reason_type"]) != Some(REASON)
             && social.is_none_or(Value::is_null)
         {
@@ -990,6 +997,7 @@ impl Task {
                 !matches!(
                     key.as_str(),
                     "relationship_ask"
+                        | "lap_rest_role"
                         | "observer_character_id"
                         | "reason_type"
                         | "reason_content"
@@ -1002,7 +1010,14 @@ impl Task {
         {
             return Err("invalid private player interaction request".into());
         }
-        Ok(Some(action))
+        let lap_role = match self.data.get("lap_rest_role") {
+            None => None,
+            Some(value @ Value::String(_)) if action == "lap_rest" => {
+                Some(LapRestRole::deserialize(value).map_err(|_| "invalid lap_rest_role")?)
+            }
+            Some(_) => return Err("invalid lap_rest_role or action".into()),
+        };
+        Ok(Some(InteractionAsk { action, lap_role }))
     }
 
     fn sandbox_input(&self) -> Result<Option<TurnIntent>, String> {
@@ -1128,7 +1143,7 @@ impl Task {
         } else {
             None
         };
-        let relationship_social = if relationships {
+        let mut relationship_social = if relationships {
             self.context
                 .get("relationship_social")
                 .map(crate::relationships::SocialInput::deserialize)
@@ -1138,6 +1153,7 @@ impl Task {
         } else {
             Default::default()
         };
+        relationship_social.lap_role = interaction_ask.and_then(|ask| ask.lap_role);
         if !relationship_social.validate(self.character, scope.as_ref()) {
             return Err("invalid social participants".into());
         }
@@ -2144,6 +2160,92 @@ mod tests {
         }))
         .unwrap();
         task
+    }
+
+    fn lap_request() -> Task {
+        let mut task = interaction_request();
+        task.data
+            .insert("relationship_ask".into(), json!("lap_rest"));
+        task.data.insert(
+            "reason_content".into(),
+            json!("The player requests permission for lap_rest."),
+        );
+        task.context.get_mut("relationship_social").unwrap()["ask"] = json!("lap_rest");
+        task
+    }
+
+    #[test]
+    fn lap_direction_is_private_context_not_a_new_permission() {
+        for (role, description) in [
+            (
+                "player_rests",
+                "The player wants to rest their head on your lap.",
+            ),
+            (
+                "mita_rests",
+                "The player offers you their lap to rest your head on.",
+            ),
+        ] {
+            let mut task = lap_request();
+            task.data.insert("lap_rest_role".into(), json!(role));
+            let context = task.game_context(None).unwrap();
+            assert_eq!(context.relationship_social.ask.as_deref(), Some("lap_rest"));
+            assert_eq!(
+                context.relationship_social.lap_role.unwrap().description(),
+                description
+            );
+            let mut timeline = crate::timeline::SessionTimeline::new();
+            for _ in 0..2 {
+                let turn = timeline
+                    .capture_turn(task.character, None, timeline.anchor())
+                    .unwrap();
+                task.record_reaction(&mut timeline, turn, task.sandbox_reaction_batch().unwrap())
+                    .unwrap();
+            }
+            let facts = timeline.read_prefix(timeline.anchor()).unwrap();
+            assert_eq!(facts.len(), 1);
+            let event = &facts[0].draft;
+            assert_eq!(event.observers, [CharacterId::Kind].into());
+            assert_eq!(event.payload["relationship_ask"], "lap_rest");
+            assert_eq!(event.payload["lap_rest_role"], role);
+            assert!(
+                event.payload["text"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(description)
+            );
+        }
+        let task = lap_request();
+        assert!(
+            task.game_context(None)
+                .unwrap()
+                .relationship_social
+                .lap_role
+                .is_none()
+        );
+        let events = task.reaction_events(&task.audience()).unwrap();
+        assert!(!events[0].payload.contains_key("lap_rest_role"));
+        assert_eq!(
+            events[0].payload["text"],
+            "[PlayerInteractionRequest] The player requests permission for lap_rest."
+        );
+    }
+
+    #[test]
+    fn lap_direction_requires_a_matching_private_request() {
+        for value in [Value::Null, json!(1), json!("player"), json!("mita_rests ")] {
+            let mut task = lap_request();
+            task.data.insert("lap_rest_role".into(), value);
+            assert!(task.sandbox_input().is_err());
+        }
+        for mut task in [
+            interaction_request(),
+            reaction_task(json!({"reason":"Hello"})),
+        ] {
+            task.data
+                .insert("lap_rest_role".into(), json!("mita_rests"));
+            assert!(task.sandbox_input().is_err());
+        }
     }
 
     #[test]

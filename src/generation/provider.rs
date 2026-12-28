@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::diagnostics::attempt::{Attempt, ResultKind};
 use serde_json::Value;
 
 use super::{
@@ -450,12 +451,15 @@ impl ResponseGenerator {
             .map(str::to_owned);
         let mut gift_repair_attempted = false;
         let mut empty_spoken_repair_attempted = false;
+        let secrets = request.preset.diagnostic_redaction_values();
+        let mut number = 1;
         let structured = loop {
             let template = attempts.template().clone();
             let kind = template.kind();
             input.retries = attempts.http_policy(request.retries);
             let mut attempt = AttemptObserver {
                 inner: observer,
+                log: Attempt::new(&template, number, &secrets),
                 body_started: false,
                 suggested: None,
             };
@@ -469,13 +473,16 @@ impl ResponseGenerator {
             } else {
                 Err(GenerationError::Unavailable(kind))
             };
+            number = attempt.log.number + 1;
             let mut output = match result {
                 Ok(output) => {
+                    attempt.log.emit(ResultKind::Success, None);
                     attempts.lock();
                     output
                 }
                 Err(GenerationError::EmptySpoken) if !empty_spoken_repair_attempted => {
                     attempts.lock();
+                    attempt.log.emit(ResultKind::InvalidResponse, Some(0));
                     empty_spoken_repair_attempted = true;
                     input.tool_history.push(PromptMessage {
                         role: PromptRole::User,
@@ -490,6 +497,10 @@ impl ResponseGenerator {
                         && let Some(delay) =
                             attempts.advance_dialogue(&error, request.retries, attempt.suggested)
                     {
+                        attempt.log.emit(
+                            ResultKind::from_error(&error),
+                            Some(delay.as_millis() as u64),
+                        );
                         observer.stream_reset();
                         let rotation = attempts
                             .progress(request.retries)
@@ -506,6 +517,8 @@ impl ResponseGenerator {
                                 .await
                                 .is_err()
                             {
+                                Attempt::new(attempts.template(), number, &secrets)
+                                    .emit(ResultKind::Timeout, None);
                                 observer.failed(&GenerationError::DeadlineExceeded);
                                 return Err(GenerationError::DeadlineExceeded);
                             }
@@ -519,6 +532,7 @@ impl ResponseGenerator {
                         }
                         continue;
                     }
+                    attempt.log.emit(ResultKind::from_error(&error), None);
                     observer.failed(&error);
                     return Err(error);
                 }
@@ -712,6 +726,7 @@ impl ResponseGenerator {
             structured.image_description = Some(caption);
             input.image_target = Some(target);
         }
+        structured.filter_unavailable_relationships(&input.context);
         match ProposedResponse::from_structured_for(
             structured,
             model_memory_policy,
@@ -736,6 +751,7 @@ fn attempt_deadline(template: &ProviderTemplate) -> Result<tokio::time::Instant,
 }
 
 struct AttemptObserver<'a> {
+    log: Attempt,
     inner: &'a mut dyn GenerationObserver,
     body_started: bool,
     suggested: Option<u64>,
@@ -746,6 +762,10 @@ impl GenerationObserver for AttemptObserver<'_> {
     }
 
     fn retry_scheduled(&mut self, status: Option<u16>, next: usize, total: u8, delay_ms: u64) {
+        self.log.emit(
+            status.map_or(ResultKind::Connection, ResultKind::Http),
+            Some(delay_ms),
+        );
         self.inner.retry_scheduled(status, next, total, delay_ms);
     }
 

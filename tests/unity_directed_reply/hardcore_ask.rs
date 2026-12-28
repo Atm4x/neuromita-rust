@@ -42,6 +42,13 @@ async fn start(db: &Database, http: &TcpListener) -> Game {
     .unwrap();
     let mut cfg = super::super::config_with_provider(Arc::new(GeminiProvider::new().unwrap()));
     cfg.presets = PresetCatalog::single(GenerationPreset::new(ProviderTemplate::Gemini(template)));
+    let kind = super::super::CharacterId::Kind;
+    let mut profile = cfg.presets.observe().borrow().assignments.profile(kind);
+    profile.prompt_set = Some("Personal".into());
+    cfg.presets.save_profile(kind, None, profile).unwrap();
+    cfg.prompts = Some(Arc::new(neuromita::prompts::PromptCatalog::new(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"),
+    )));
     cfg.game_link = Some(GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
     cfg.timeline = TimelineConfig::Persistent {
         database: db.path(),
@@ -391,7 +398,7 @@ async fn exercise(primary: bool) {
     }
 
     // Replay the primary tail and reconstruct the instance from receipts on a fresh core.
-    let mut game = db.start().await;
+    let mut game = db.start_with_profile(true, Some("Personal")).await;
     let resume = game
         .ok(
             "reconnect",

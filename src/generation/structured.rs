@@ -426,6 +426,25 @@ impl StructuredResponse {
         self.proposed_effects_for(policy, crate::game_context::GameExecutor::Native, &[])
     }
 
+    pub(crate) fn filter_unavailable_relationships(
+        &mut self,
+        context: &crate::character::CharacterContext,
+    ) {
+        if self.state_update.is_some()
+            && context.game_executor() == crate::game_context::GameExecutor::Unity
+            && context
+                .runtime_context
+                .as_ref()
+                .is_some_and(|game| game.qualitative_relationships)
+            && !context.player_relationship_enabled()
+        {
+            self.state_update = None;
+            tracing::warn!(target: "neuromita::diagnostics::acceptance",
+                reason = "relationship_update_not_negotiated",
+                "ignored unsolicited relationship update on a read-only Personal turn");
+        }
+    }
+
     pub(crate) fn proposed_effects_for(
         &self,
         policy: ModelMemoryAddPolicy,

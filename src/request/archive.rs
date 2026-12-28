@@ -426,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn large_prompt_shares_one_utf8_budget_and_marks_missing_messages() {
+    fn large_prompt_preserves_the_tail_within_one_utf8_budget() {
         use crate::generation::{PreparedRequest, PromptMessage, PromptRole, ProviderKind};
         let mut trace = trace(RequestId::new());
         trace.enable_archive_capture();
@@ -458,14 +458,17 @@ mod tests {
         });
         let view = trace.take_archive_view(true).unwrap();
         let prompt = view.prompt.unwrap();
-        assert_eq!(prompt.messages.len(), 1);
-        assert!(prompt.messages_truncated);
-        assert!(prompt.messages[0].text.truncated);
-        assert_eq!(prompt.messages[0].text.text, "д");
+        assert_eq!(prompt.messages.len(), 2);
+        assert!(!prompt.messages_truncated);
+        assert_eq!(prompt.messages[0].text.text, "да");
+        assert_eq!(prompt.messages[1].text.text, "x");
+        let system = prompt.system_instruction.as_ref().unwrap();
+        assert!(system.truncated);
+        assert_eq!(system.text.len(), PROMPT_BYTES - 5);
         let body = view.provider_request.unwrap().body;
         assert!(body.truncated);
         assert_eq!(body.text.len(), BODY_BYTES);
-        assert!(trace.prompt.unwrap().messages_truncated);
+        assert!(trace.prompt.unwrap().system_instruction.unwrap().truncated);
     }
 
     #[test]
@@ -476,9 +479,13 @@ mod tests {
         let limits = crate::request::DiagnosticsLimits::default();
         let count = MESSAGE_COUNT + 30;
         let messages: Vec<_> = (0..count)
-            .map(|_| PromptMessage {
+            .map(|i| PromptMessage {
                 role: PromptRole::User,
-                text: "да".into(),
+                text: match count - i {
+                    2 => "[Current State]".into(),
+                    1 => "task".into(),
+                    _ => "да".into(),
+                },
             })
             .collect();
         trace.provider_requested(PreparedRequest {
@@ -510,7 +517,21 @@ mod tests {
             assert!(prompt.messages_truncated);
             assert_eq!(prompt.messages.len(), limit);
             assert_eq!(view.usage.estimated.per_message.len(), limit);
-            assert_eq!(view.usage.estimated.input_chars, count * 2);
+            assert_eq!(
+                view.usage.estimated.input_chars,
+                (count - 2) * 2 + "[Current State]task".len()
+            );
+            assert_eq!(prompt.messages[limit - 2].text.text, "[Current State]");
+            assert_eq!(prompt.messages[limit - 1].text.text, "task");
+            for (offset, (message, part)) in prompt
+                .messages
+                .iter()
+                .zip(&view.usage.estimated.per_message)
+                .enumerate()
+            {
+                assert_eq!(message.index, count - limit + offset);
+                assert_eq!(part.index, message.index);
+            }
         }
     }
 

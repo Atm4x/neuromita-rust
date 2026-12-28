@@ -1403,7 +1403,13 @@ impl State {
                 return self.receive_message_reply(ticket, event, result);
             }
             Update::ArchiveCopyRemoved(ticket, success) => {
-                return self.sandbox_ui.diagnostics.finish_removal(ticket, success);
+                let ui = &mut self.sandbox_ui;
+                let changed = ui.diagnostics.finish_removal(ticket, success);
+                if changed && let Some(id) = ui.diagnostics.removed_request() {
+                    ui.messages.removed_copies.insert(id);
+                    ui.messages.replies.retain(|_, entry| entry.request.0 != id);
+                }
+                return changed;
             }
             Update::DiagnosticView(o, ticket, view) => {
                 if !self.accepts(o) || self.mount().page() != Some(Page::Sandbox) {
@@ -14045,7 +14051,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             rt.frame(0.016);
         }
         let before = rt.presented("l-250").expect("reader row").0[1];
-        let next = format!("{raw}\nWARN final line");
+        let next = format!("{}WARN · Система", "INFO · Система\n".repeat(499));
         rt.update_if(|s, _| {
             s.log_ui
                 .observe(Ok(super::super::log_reader::LogDelta::fixture(
@@ -14085,7 +14091,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         println!("log eviction anchor={after} -> {after_evict}");
         assert!((after - after_evict).abs() < 2.0);
         tap(&mut rt, "logs-copy");
-        let expected = format!("{}\nERROR after eviction", next.split_once('\n').unwrap().1);
+        let expected = format!("{}\nERROR · Система", next.split_once('\n').unwrap().1);
         assert_eq!(rt.take_copy_request().as_deref(), Some(expected.as_str()));
         rt.update_if(|s, _| {
             s.log_ui
@@ -14097,12 +14103,19 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         rt.frame(0.016);
         rt.settle_all();
         rt.frame(0.016);
-        assert!(rt.find("logs-document-1").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.path.contains("logs-document-1"))
+        );
         assert!(rt.find("l-250").is_none());
+        tap(&mut rt, "logs-copy");
+        assert_eq!(rt.take_copy_request().as_deref(), Some("ERROR · Система"));
+        tap(&mut rt, "logs-toggle");
         tap(&mut rt, "logs-copy");
         assert_eq!(
             rt.take_copy_request().as_deref(),
-            Some("ERROR rotated fixture")
+            Some("ERROR target=system")
         );
     }
 
