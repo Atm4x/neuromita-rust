@@ -6,9 +6,13 @@ use crate::{
 };
 
 fn proposal(patch: serde_json::Value) -> TurnProposal {
+    relationship_proposal(serde_json::json!({"player":patch}))
+}
+
+fn relationship_proposal(patch: serde_json::Value) -> TurnProposal {
     let response = StructuredResponse::parse(
         &serde_json::json!({
-            "segments":[{"text":"answer"}],"state_update":{"relationships":{"player":patch}}
+            "segments":[{"text":"answer"}],"state_update":{"relationships":patch}
         })
         .to_string(),
     )
@@ -26,7 +30,7 @@ fn negotiated(ctx: &mut CharacterContext) -> AcceptanceContext {
         ..Default::default()
     }));
     let mut token = acceptance(ctx);
-    assert!(crate::relationships::enabled(ctx));
+    assert!(ctx.player_relationship_enabled());
     token.player_relationship = Some(ctx.player_relationship.clone());
     token
 }
@@ -111,7 +115,7 @@ fn rejects_malformed_or_unauthorized_changes_before_acceptance() {
     let mut h = handler();
     let (request, ctx) = prepare(&mut h);
     let head = h.timeline.lock().unwrap().anchor();
-    assert!(!crate::relationships::enabled(&ctx));
+    assert!(!ctx.player_relationship_enabled());
     assert!(
         h.accept(
             request,
@@ -255,7 +259,7 @@ fn forgotten_causes_and_replies_replay_in_original_order() {
         let state = t
             .inspect_context_at(CharacterId::Crazy, t.anchor())
             .unwrap();
-        crate::relationships::project(
+        crate::timeline::relationship_events::project(
             &state.known,
             &state.view,
             t.current_primary_turn(CharacterId::Crazy).unwrap().owner,
@@ -337,7 +341,7 @@ fn historical_fork_excludes_later_consent() {
         .inspect_context_at(CharacterId::Crazy, t.anchor())
         .unwrap();
     assert_eq!(
-        crate::relationships::project(
+        crate::timeline::relationship_events::project(
             &state.known,
             &state.view,
             t.current_primary_turn(CharacterId::Crazy).unwrap().owner,
@@ -833,6 +837,217 @@ fn mind_control_never_manufactures_consent_or_peer_intent() {
 }
 
 #[test]
+fn controlled_grants_do_not_cancel_speech_or_consume_the_first_import() {
+    use serde_json::json;
+    let mut h = handler();
+    {
+        let mut t = h.timeline.lock().unwrap();
+        let initial = read_memory_snapshot(&t, CharacterId::Crazy).unwrap();
+        crate::character::memory_access::initialize_prompt_memory(
+            &mut t,
+            CharacterId::Crazy,
+            &initial,
+            &[MemoryCommand::SeedIsland {
+                island: crate::memory::MemoryIsland::Relationship,
+                content: "An earlier meeting.".into(),
+            }],
+            None,
+        )
+        .unwrap();
+    }
+    for patch in [
+        json!({"player":{"carry":"once","permissions":{"hug":"allow"}}}),
+        json!({"player":{"label":"Friend","summary":"Private"}}),
+        json!({"player":{"temporary":{"kiss":{"decision":"allow","seconds":5}}}}),
+        json!({"peer":{"target":1,"invite_walk":true}}),
+    ] {
+        let (request, mut ctx) = prepare(&mut h);
+        ctx.player_relationship.time_ms = Some(1000);
+        ctx.player_relationship.social = serde_json::from_value(json!({
+            "controlled":true, "nearby":[{"actor_id":"kind-a","character":"Kind"}]
+        }))
+        .unwrap();
+        assert!(ctx.player_relationship.initial_source.is_some());
+        let reply = h
+            .accept(
+                request,
+                negotiated(&mut ctx),
+                relationship_proposal(patch),
+                ConversationAudience::private_to(CharacterId::Crazy),
+            )
+            .unwrap();
+        assert_eq!(reply.text.as_ref(), "answer");
+        assert_eq!(reply.segments.len(), 1);
+        assert!(reply.effects.is_empty());
+        let access = json!(reply.player_access);
+        assert_eq!(access["carry"], "ask");
+        assert!(access["label"].is_null());
+        for key in ["permissions", "timed", "peers"] {
+            assert!(access.get(key).is_none());
+        }
+        let mut timeline = h.timeline.lock().unwrap();
+        assert_eq!(clock_snapshot(&mut timeline, 1000), access);
+    }
+    assert!(
+        prepare(&mut h)
+            .1
+            .player_relationship
+            .initial_source
+            .is_some()
+    );
+}
+
+#[test]
+fn controlled_mixed_update_only_commits_explicit_restrictions() {
+    use serde_json::json;
+    let mut h = handler();
+    update(
+        &mut h,
+        json!({"label":"Known","carry":"deny","permissions":{"hug":"allow"}}),
+    );
+    let (request, mut ctx) = prepare(&mut h);
+    ctx.player_relationship.time_ms = Some(1000);
+    ctx.player_relationship.social = serde_json::from_value(json!({
+        "controlled":true,"nearby":[{"actor_id":"kind-a","character":"Kind"}]
+    }))
+    .unwrap();
+    let reply = h
+        .accept(
+            request,
+            negotiated(&mut ctx),
+            relationship_proposal(json!({
+                "player":{
+                    "label":"Friend","summary":"Private","carry":"allow",
+                    "permissions":{"hug":"deny","patting":"ask","kiss":"once"},
+                    "temporary":{
+                        "meal":{"decision":"deny","seconds":3},
+                        "hold_hands":{"decision":"ask","seconds":4},
+                        "give_item":{"decision":"allow","seconds":5}
+                    }
+                },
+                "peer":{"target":1,"hand_chain":"allow","invite_walk":true}
+            })),
+            ConversationAudience::private_to(CharacterId::Crazy),
+        )
+        .unwrap();
+    let [AppliedEffect::RelationshipChanged(change)] = reply.effects.as_ref() else {
+        panic!("expected exactly one relationship effect");
+    };
+    let effect = json!(change);
+    assert!(effect["peer"].is_null());
+    assert_eq!(
+        effect["player"],
+        json!({
+            "permissions":{"hug":"deny","patting":"ask"},
+            "temporary":{
+                "meal":{"decision":"deny","seconds":3},
+                "hold_hands":{"decision":"ask","seconds":4}
+            }
+        })
+    );
+    let access = json!(reply.player_access);
+    assert_eq!(access["carry"], "deny");
+    assert_eq!(access["label"], "Known");
+    assert_eq!(access["permissions"], effect["player"]["permissions"]);
+    assert_eq!(access["timed"]["meal"]["decision"], "deny");
+    assert_eq!(access["timed"]["hold_hands"]["decision"], "ask");
+    assert!(access["timed"].get("give_item").is_none());
+    assert!(access.get("peers").is_none());
+    assert_eq!(
+        clock_snapshot(&mut h.timeline.lock().unwrap(), 1000),
+        access
+    );
+    assert!(
+        prepare(&mut h)
+            .1
+            .player_relationship
+            .state
+            .summary
+            .is_none()
+    );
+}
+
+#[test]
+fn controlled_access_rejects_an_unfiltered_update_at_the_snapshot_boundary() {
+    use serde_json::json;
+    let mut h = handler();
+    let (_, mut ctx) = prepare(&mut h);
+    ctx.player_relationship.social.controlled = true;
+    ctx.player_relationship.state.carry = Some(Permission::Deny);
+    let patch =
+        serde_json::from_value(json!({"player":{"carry":"allow","label":"Friend"}})).unwrap();
+    let access = crate::relationships::PlayerAccess::accepted(
+        ctx.turn.owner,
+        ctx.turn.selection.branch_id,
+        ctx.turn.selection.generation,
+        ctx.anchor.through,
+        ctx.player_relationship,
+        Some(&patch),
+    );
+    let snapshot = json!(access);
+    assert_eq!(snapshot["carry"], "deny");
+    assert!(snapshot["label"].is_null());
+}
+
+#[test]
+fn controlled_filter_cannot_hide_duplicates_bad_targets_or_missing_authority() {
+    use serde_json::json;
+    for case in [
+        "duplicate",
+        "clock",
+        "peer",
+        "malformed",
+        "cause",
+        "capability",
+    ] {
+        let mut h = handler();
+        let (request, mut ctx) = prepare(&mut h);
+        ctx.player_relationship.social.controlled = true;
+        let mut token = negotiated(&mut ctx);
+        let mut proposed = proposal(json!({"carry":"allow"}));
+        match case {
+            "duplicate" => {
+                let mut effects = proposed.effects().to_vec();
+                effects.extend_from_slice(proposal(json!({"carry":"deny"})).effects());
+                proposed = TurnProposal::validated(
+                    Arc::clone(proposed.text()),
+                    proposed.segments().to_vec(),
+                    effects,
+                );
+            }
+            "clock" => {
+                proposed = proposal(json!({"temporary":{"meal":{"decision":"allow","seconds":1}}}));
+            }
+            "peer" => {
+                proposed = relationship_proposal(json!({"peer":{"target":1,"invite_walk":true}}));
+            }
+            "malformed" => {
+                proposed = TurnProposal::validated(
+                    Arc::clone(proposed.text()),
+                    proposed.segments().to_vec(),
+                    vec![ResponseEffect::UpdatePlayerRelationship(Default::default())],
+                );
+            }
+            "cause" => token.intent = TurnIntent::Initiate,
+            "capability" => token.player_relationship = None,
+            _ => unreachable!(),
+        }
+        let before = h.timeline.lock().unwrap().anchor();
+        assert!(
+            h.accept(
+                request,
+                token,
+                proposed,
+                ConversationAudience::private_to(CharacterId::Crazy),
+            )
+            .is_err(),
+            "{case}"
+        );
+        assert_eq!(h.timeline.lock().unwrap().anchor(), before, "{case}");
+    }
+}
+
+#[test]
 fn social_participants_require_distinct_lives_and_in_range_targets() {
     use crate::relationships::{PlayerProjection, SocialInput};
     use serde_json::json;
@@ -983,5 +1198,252 @@ fn negotiated_reply_ignores_attitude_but_keeps_stress() {
             .unwrap();
         assert_eq!(result.state_after.attitude, before.0);
         assert_eq!(result.state_after.stress, before.1 + 1.0);
+    }
+}
+
+mod private_reaction {
+    use super::*;
+    use crate::timeline::{
+        conversation::ConversationSpeaker,
+        domain::CausalRelation,
+        ingress::{SemanticEvent, UnityObservation},
+    };
+    use serde_json::json;
+
+    fn observe(h: &CharacterHandler, marked: bool) -> EventId {
+        let mut event = SemanticEvent::new(EventKind::UnityEvent, [CharacterId::Crazy]);
+        event.payload.insert(
+            "text".into(),
+            json!("[PlayerInteractionRequest] The player requests permission for patting."),
+        );
+        if marked {
+            event
+                .payload
+                .insert("relationship_ask".into(), json!("patting"));
+        }
+        let id = event.id;
+        let mut timeline = h.timeline.lock().unwrap();
+        let turn = timeline.current_primary_turn(CharacterId::Crazy).unwrap();
+        timeline
+            .ingest_unity_runtime(
+                turn,
+                RequestId(id.0),
+                "react",
+                vec![UnityObservation::Reaction(event)],
+            )
+            .unwrap();
+        id
+    }
+
+    fn context(h: &mut CharacterHandler, cause: EventId, ask: Option<&str>) -> CharacterContext {
+        let mut ctx = h
+            .context(
+                RequestId(cause.0),
+                Arc::from("React to the observed event."),
+                TurnIntent::React(cause),
+                ContextPosition::Latest,
+            )
+            .unwrap();
+        let runtime = GameRuntimeContext {
+            executor: GameExecutor::Unity,
+            capabilities: vec![crate::relationships::CAPABILITY.to_owned()],
+            qualitative_relationships: true,
+            relationship_social: serde_json::from_value(json!({"ask":ask})).unwrap(),
+            ..Default::default()
+        };
+        ctx.player_relationship.social = runtime.relationship_social.clone();
+        ctx.runtime_context = Some(Arc::new(runtime));
+        ctx
+    }
+
+    fn grant(
+        h: &mut CharacterHandler,
+        ctx: &CharacterContext,
+    ) -> Result<AcceptedResponse, CharacterError> {
+        let mut audience = ConversationAudience::player_to(CharacterId::Crazy);
+        audience.targets = [ConversationSpeaker::Player].into();
+        let mut token = acceptance(ctx);
+        token.qualitative_relationships = true;
+        // Exercise acceptance independently even when the generation gate rejects this cause.
+        token.player_relationship = Some(ctx.player_relationship.clone());
+        h.accept(
+            RequestId(ctx.turn.trigger.unwrap().0),
+            token,
+            proposal(json!({"permissions":{"patting":"once"}})),
+            audience,
+        )
+    }
+
+    fn grant_once(h: &mut CharacterHandler) -> (EventId, AcceptedResponse) {
+        let cause = observe(h, true);
+        let ctx = context(h, cause, Some("patting"));
+        assert!(ctx.player_relationship_enabled());
+        let reply = grant(h, &ctx).unwrap();
+        assert_eq!(
+            json!(reply.player_access)["permissions"],
+            json!({"patting":"once"})
+        );
+        (cause, reply)
+    }
+
+    #[test]
+    fn pat_once_replays_only_for_the_recipient_with_both_cause_and_reply() {
+        let mut h = handler();
+        let (cause, reply) = grant_once(&mut h);
+        let next = h
+            .context(
+                RequestId::new(),
+                Arc::from(""),
+                TurnIntent::Initiate,
+                ContextPosition::Latest,
+            )
+            .unwrap();
+        assert_eq!(
+            next.player_relationship.state.permissions["patting"],
+            Permission::Once
+        );
+        let mut neighbor = CharacterHandler::for_character(
+            Character::create(CharacterId::Kind),
+            Arc::clone(&h.timeline),
+            GamePolicy::default(),
+            None,
+            None,
+        );
+        assert!(
+            neighbor
+                .context(
+                    RequestId::new(),
+                    Arc::from(""),
+                    TurnIntent::React(cause),
+                    ContextPosition::Latest
+                )
+                .is_err()
+        );
+        let mut timeline = h.timeline.lock().unwrap();
+        assert_eq!(
+            snapshot(&mut timeline)["permissions"],
+            json!({"patting":"once"})
+        );
+        let at = timeline.anchor();
+        let mine = timeline.inspect_context_at(CharacterId::Crazy, at).unwrap();
+        assert!(mine.known.iter().any(|e| {
+            let draft = &e.fact.draft;
+            draft.id == reply.event_id
+                && draft
+                    .links
+                    .iter()
+                    .any(|link| link.relation == CausalRelation::ReactTo && link.event_id == cause)
+        }));
+        let other = timeline.inspect_context_at(CharacterId::Kind, at).unwrap();
+        assert!(!other.known.iter().any(|e| {
+            let draft = &e.fact.draft;
+            draft.id == cause
+                || draft.id == reply.event_id
+                || draft.kind == EventKind::CharacterRelationshipChanged
+        }));
+        let query = json!({"character":"Kind","session":timeline.session().0,"branch":timeline.selection().branch_id.0});
+        let access = timeline.player_access_command(&query).unwrap();
+        assert!(access["player_access"].is_object());
+        assert!(
+            access["player_access"]["permissions"]
+                .get("patting")
+                .is_none()
+        );
+
+        for target in [cause, reply.event_id] {
+            for reveal in [false, true] {
+                let selection = timeline.selection();
+                timeline
+                    .change_character_knowledge(
+                        selection,
+                        CharacterId::Crazy,
+                        EventId::new(),
+                        reveal,
+                        vec![target],
+                    )
+                    .unwrap();
+                let access = snapshot(&mut timeline);
+                if reveal {
+                    assert_eq!(access["permissions"]["patting"], "once");
+                } else {
+                    assert!(access["permissions"].get("patting").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pat_once_cannot_be_reserved_or_confirmed_as_hug() {
+        let mut h = handler();
+        grant_once(&mut h);
+        let mut timeline = h.timeline.lock().unwrap();
+        let access = snapshot(&mut timeline);
+        let before = timeline.anchor();
+        assert!(
+            timeline
+                .player_access_command(&operation(&access, "hug"))
+                .is_err()
+        );
+        assert_eq!(timeline.anchor(), before);
+        let mut pat = operation(&access, "patting");
+        timeline.player_access_command(&pat).unwrap();
+        pat["phase"] = json!("confirm");
+        let mut mixed = pat.clone();
+        mixed["interaction"] = json!("hug");
+        let reserved = timeline.anchor();
+        assert!(timeline.player_access_command(&mixed).is_err());
+        assert_eq!(timeline.anchor(), reserved);
+        timeline.player_access_command(&pat).unwrap();
+        let spent = snapshot(&mut timeline);
+        assert_eq!(spent["permissions"]["patting"], "ask");
+        assert!(
+            timeline
+                .player_access_command(&operation(&spent, "patting"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn text_another_trigger_or_mismatched_social_action_cannot_authorize_pat() {
+        let mut h = handler();
+        let marked = observe(&h, true);
+        let plain = observe(&h, false);
+        let mut unnegotiated = context(&mut h, marked, Some("patting"));
+        unnegotiated.runtime_context = None;
+        assert!(!unnegotiated.player_relationship_enabled());
+        for (cause, ask) in [
+            (plain, Some("patting")),
+            (marked, Some("hug")),
+            (marked, None),
+        ] {
+            let ctx = context(&mut h, cause, ask);
+            assert!(!ctx.player_relationship_enabled(), "{cause:?} {ask:?}");
+            let before = h.timeline.lock().unwrap().anchor();
+            assert!(grant(&mut h, &ctx).is_err(), "{cause:?} {ask:?}");
+            assert_eq!(h.timeline.lock().unwrap().anchor(), before);
+        }
+    }
+
+    #[test]
+    fn a_new_request_cannot_inherit_a_stale_pat_answer() {
+        let mut h = handler();
+        let first = observe(&h, true);
+        let ctx = context(&mut h, first, Some("patting"));
+        assert!(ctx.player_relationship_enabled());
+        let second = observe(&h, true);
+        let before = h.timeline.lock().unwrap().anchor();
+        assert!(matches!(
+            grant(&mut h, &ctx),
+            Err(CharacterError::StaleState)
+        ));
+        assert_eq!(h.timeline.lock().unwrap().anchor(), before);
+        let current = context(&mut h, second, Some("patting"));
+        assert!(
+            !current
+                .player_relationship
+                .state
+                .permissions
+                .contains_key("patting")
+        );
     }
 }

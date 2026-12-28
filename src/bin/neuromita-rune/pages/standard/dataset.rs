@@ -36,7 +36,7 @@ pub(super) fn view(s: &State) -> El {
     let edit = ready && !draft.conflict;
     body=body.child(heading(s.t(i18n("rune.standard.dataset.next-start-configuration", "Конфигурация следующего запуска"))))
         .child(sk::hint(s.t(i18n("rune.standard.dataset.description", "Запросы и ответы с метаданными сохраняются локально. Полный контекст может занимать значительное место."))))
-        .child(sk::hint(s.t(i18n("rune.standard.dataset.opt-in", "Сбор данных выключен по умолчанию. Чтобы применить изменения, перезапустите приложение."))))
+        .child(sk::hint(s.t(i18n("rune.standard.dataset.opt-in", "Сбор данных включён по умолчанию. Чтобы применить изменения, перезапустите приложение."))))
         .child(row().w_full().items_center().child(sk::ink(s.t(i18n("rune.standard.dataset.collect-requests-and-responses", "Собирать запросы и ответы"))).grow(1.0).wrap()).child(sk::switch_control("dataset-enable",s.t(i18n("rune.standard.dataset.collect-data", "Сбор данных")),draft.enabled,edit,move|s|s.toggle_dataset_draft(scope,false))))
         .child(row().w_full().gap(8.0).items_center().child(sk::line_edit_opt(&draft.directory,"dataset-directory","Dataset directory","".into(),edit,move|s:&mut State|s.dataset_draft_edit(scope,false)).grow(1.0).min_w(0.0))
             .child(sk::button_enabled("dataset-folder",s.t(i18n("rune.standard.beats.choose-folder", "Выбрать папку")),None,false,edit&&!u.folder_pending(), std::convert::identity).on_press(move|s:&mut State,tx: &mut rune::Tx|if s.dataset_admits(scope){s.choose_dataset_folder(tx)}else{tx.live_only()}).build()))

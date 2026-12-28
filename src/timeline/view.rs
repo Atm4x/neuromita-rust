@@ -164,6 +164,13 @@ impl MitaView {
         self.world.events()
     }
 
+    pub(super) fn interaction_request(
+        &self,
+        id: crate::identity::EventId,
+    ) -> Option<&ProjectedWorldEvent> {
+        self.world.interaction_request(self.character, id)
+    }
+
     /// Knowledge in acquisition order, regardless of when the event occurred.
     pub fn context_entries(&self) -> Vec<ContextEntry> {
         let mut entries: Vec<_> = self

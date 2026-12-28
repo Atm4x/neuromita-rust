@@ -16,6 +16,15 @@ use crate::{
     memory::{CharacterMemories, MemoryRecord},
 };
 
+pub(crate) fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
 /// One per character registry. Callers hold the owning timeline before entering
 /// either operation. The projection lock never spans a retrieval cache update.
 #[derive(Clone, Default)]

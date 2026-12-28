@@ -1337,7 +1337,9 @@ impl AiHubNativeService {
             receipt.weights_ready = result.is_ok();
             receipt.verification_error = result.err();
         }
-        if let Some(settings) = observed.profile() {
+        if let Some(snapshot) = &observed.settings {
+            let settings = &snapshot.values;
+            plan.settings_revision = Some(snapshot.revision);
             plan.inference_options = plan
                 .models
                 .iter()
@@ -1451,14 +1453,30 @@ impl AiHubNativeService {
             .settings
             .as_ref()
             .ok_or("Worker configuration requires a profile")?;
-        let _transaction = self
-            .worker_transaction
-            .try_lock()
-            .map_err(|_| "Worker installation is busy")?;
         let revision = settings
             .snapshot_all()
             .map_err(|error| error.to_string())?
             .revision;
+        self.save_worker_configuration_at(revision, request, execution, edits, conversions)
+            .await
+    }
+
+    pub async fn save_worker_configuration_at(
+        &self,
+        revision: u64,
+        request: &WorkerModelRequest,
+        execution: Option<(NativeBackend, Option<String>)>,
+        edits: Vec<crate::settings::WorkerInferenceEdit>,
+        conversions: Vec<WorkerVoiceConversionEdit>,
+    ) -> Result<WorkerPackagePlan, String> {
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or("Worker configuration requires a profile")?;
+        let _transaction = self
+            .worker_transaction
+            .try_lock()
+            .map_err(|_| "Worker installation is busy")?;
         let plan = self
             .worker_package_plan(&request.package_id, &request.archive_sha256)
             .await?;
@@ -2124,7 +2142,7 @@ impl AiHubNativeService {
                     .settings_revision
                     .ok_or("Profile changed during installation")?;
                 settings
-                    .commit_worker_installation(expected, |settings| {
+                    .install_and_flush_workers(expected, |settings| {
                         for entry in &plan.entries {
                             for model in &entry.models {
                                 if settings
@@ -2140,8 +2158,8 @@ impl AiHubNativeService {
                             }
                         }
                     })
+                    .await
                     .map_err(|error| error.to_string())?;
-                settings.flush().await.map_err(|error| error.to_string())?;
             }
             None
         };

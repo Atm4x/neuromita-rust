@@ -283,13 +283,15 @@ impl Hub {
                     .with_audience(audience)
                     .with_game_context(retry_context(context)),
             ),
-            TurnIntent::React(_) => SandboxRetry::ItemOffer(task.reaction_request(
+            TurnIntent::React(_) => SandboxRetry::PrivateReaction(task.reaction_request(
                 source,
                 audience,
                 retry_context(context),
             )),
             TurnIntent::Initiate => return None,
         };
+        // A verified failure stored before private reactions had keys may lack one.
+        mark_private_reaction(&mut frame["body"]["data"], Some(intent));
         let mut route = TaskRoute::new(&proof.req_id, task.character.as_str(), &task.kind);
         route.data = frame["body"]["data"].clone();
         route.retry = Some((proof.origin, command));
@@ -351,6 +353,16 @@ impl Hub {
             return;
         };
         if entry.uid != proof.failed || entry.recipient == recipient {
+            return;
+        }
+        if matches!(
+            failure.route.retry,
+            Some((_, SandboxRetry::PrivateReaction(_)))
+        ) && let Some(mut wire) = proof.original_task
+            && cartridge_runtime::Receipt::capture(&mut wire)
+                .and_then(|incoming| entry.receipt.check_retry(&incoming))
+                .is_err()
+        {
             return;
         }
         if entry
@@ -479,9 +491,9 @@ impl Hub {
                 None,
                 RequestId(attempt),
             ),
-            SandboxRetry::ItemOffer(offer) => api
+            SandboxRetry::PrivateReaction(reaction) => api
                 .chat
-                .unity_item_offer(offer.for_game_retry(session, fence), RequestId(attempt)),
+                .unity_player_reaction(reaction.for_game_retry(session, fence), RequestId(attempt)),
         };
         let handle = match submitted {
             Ok(handle) => handle,

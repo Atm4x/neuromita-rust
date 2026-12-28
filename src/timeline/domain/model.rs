@@ -12,20 +12,7 @@ pub use crate::character_state::{CharacterBehavior, CharacterStateDelta, Charact
 use crate::identity::{ActorId, CharacterId, EventId};
 use crate::memory::MemoryChange;
 
-pub use crate::identity::{BranchId, SessionId};
-
-/// Mutable-state key of one character instance inside a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ActorKey {
-    pub session: SessionId,
-    pub actor: ActorId,
-}
-
-impl ActorKey {
-    pub fn new(session: SessionId, actor: ActorId) -> Self {
-        Self { session, actor }
-    }
-}
+pub use crate::identity::{ActorKey, BranchId, SessionId};
 
 /// Why one instance exists in a session.
 ///
@@ -206,6 +193,18 @@ pub struct EventDraft {
 }
 
 impl EventDraft {
+    pub(crate) fn interaction_recipient(&self) -> Option<CharacterId> {
+        if self.kind != EventKind::UnityEvent || self.actor.is_some() || self.observers.len() != 1 {
+            return None;
+        }
+        let action = self.payload.get("relationship_ask")?.as_str()?;
+        self.observers.first().copied().filter(|id| {
+            *id != CharacterId::GameMaster
+                && !id.runtime_profile().visual_novel
+                && crate::relationships::player_action(action)
+        })
+    }
+
     pub fn new(kind: EventKind) -> Self {
         Self {
             id: EventId::new(),

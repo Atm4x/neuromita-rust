@@ -22,9 +22,7 @@ pub(crate) struct ToolAvailability<'a> {
     executor: GameExecutor,
     allows_memory_search: bool,
     secret_pending: bool,
-    player_relationship: bool,
-    timed_relationship: bool,
-    peer_count: usize,
+    player_relationship: Option<&'a crate::relationships::PlayerProjection>,
     pub(super) inline_graph: bool,
     pub(super) image_description: bool,
 }
@@ -33,13 +31,9 @@ impl<'a> ToolAvailability<'a> {
     pub(crate) fn for_context(settings: &'a ToolSettings, context: &'a CharacterContext) -> Self {
         Self {
             secret_pending: context.secret_pending(),
-            player_relationship: crate::relationships::enabled(context),
-            timed_relationship: context.player_relationship.time_ms.is_some(),
-            peer_count: if context.player_relationship.social.controlled {
-                0
-            } else {
-                context.player_relationship.social.nearby.len()
-            },
+            player_relationship: context
+                .player_relationship_enabled()
+                .then_some(&context.player_relationship),
             ..Self::for_turn(
                 settings,
                 context.character_id,
@@ -61,9 +55,7 @@ impl<'a> ToolAvailability<'a> {
             inline_graph: false,
             image_description: false,
             secret_pending: false,
-            player_relationship: false,
-            timed_relationship: false,
-            peer_count: 0,
+            player_relationship: None,
             allows_memory_search: character != CharacterId::GameMaster
                 && runtime.is_none_or(|runtime| runtime.hardcore_scope.is_none()),
             skill_runtime: runtime.filter(|runtime| {
@@ -148,12 +140,11 @@ pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
         }});
     }
     let mut schema = super::structured::gemini_message_schema();
-    if settings.player_relationship {
+    if let Some(projection) = settings.player_relationship {
         if let Some(properties) = schema["properties"].as_object_mut() {
             properties.remove("attitude_change");
         }
-        schema["properties"]["state_update"] =
-            crate::relationships::turn_schema(settings.timed_relationship, settings.peer_count);
+        schema["properties"]["state_update"] = projection.response_schema();
     }
     if settings.secret_pending {
         schema["properties"]["secret_exposed"] = serde_json::json!({
@@ -580,6 +571,65 @@ mod tests {
         assert!(description.contains("player only"));
         assert!(description.contains("Omit"));
         assert!(description.contains("Never give instructions to Mita"));
+    }
+
+    #[test]
+    fn controlled_relationship_schema_matches_the_prompt_even_with_nearby_actors() {
+        use serde_json::json;
+        let settings = ToolSettings::default();
+        for timed in [false, true] {
+            let mut projection = crate::relationships::PlayerProjection::default();
+            projection.time_ms = timed.then_some(1000);
+            projection.social = serde_json::from_value(json!({
+                "controlled":true, "ask":"hug", "mood":"bored",
+                "nearby":[{"actor_id":"kind-a","character":"Kind"}]
+            }))
+            .unwrap();
+            let prompt = projection.prompt();
+            assert!(prompt.contains("mind control") && prompt.contains("deny/ask"));
+            assert!(prompt.contains("Consent requested for hug"));
+            assert_eq!(prompt.contains("temporary."), timed);
+            assert!(prompt.chars().count() <= 800);
+            let mut tools = ToolAvailability::for_turn(
+                &settings, CharacterId::Crazy, GameExecutor::Unity, None,
+            );
+            tools.player_relationship = Some(&projection);
+            let schema = response_schema(tools);
+            let fields = &schema["properties"];
+            assert!(fields.get("attitude_change").is_none());
+            let update = &fields["state_update"];
+            let relationships = &update["properties"]["relationships"];
+            let player = &relationships["properties"]["player"];
+            let rules = &player["properties"];
+            for object in [update, relationships, player, &rules["permissions"]] {
+                assert_eq!(object["additionalProperties"], false);
+            }
+            for forbidden in ["allow", "once", "label", "summary", "peer"] {
+                assert!(!prompt.contains(forbidden));
+                assert!(!update.to_string().contains(forbidden));
+            }
+            let choices = json!(["deny", "ask"]);
+            assert_eq!(rules["carry"]["enum"], choices);
+            let actions = rules["permissions"]["properties"].as_object().unwrap();
+            assert_eq!(actions.len(), 13);
+            assert!(actions.values().all(|rule| rule["enum"] == choices));
+            assert_eq!(rules.get("temporary").is_some(), timed);
+            if timed {
+                let windows = &rules["temporary"];
+                assert_eq!(windows["additionalProperties"], false);
+                let keys = windows["properties"].as_object().unwrap();
+                assert_eq!(keys.len(), actions.len() + 1);
+                assert!(keys.contains_key("carry"));
+                for rule in keys.values() {
+                    assert_eq!(rule["additionalProperties"], false);
+                    assert_eq!(rule["properties"]["decision"]["enum"], choices);
+                    assert_eq!(rule["properties"]["seconds"]["maximum"], 65535);
+                }
+            }
+            projection.social.controlled = false;
+            assert_eq!(projection.response_schema(), crate::relationships::turn_schema(timed, 1));
+            assert!(projection.prompt().contains("allow/deny/ask/once"));
+        }
     }
 
     #[test]

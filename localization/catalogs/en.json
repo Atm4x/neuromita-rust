@@ -407,7 +407,7 @@
   "rune.standard.dataset.no-options": {"source":"Нет вариантов","translation":"No options"},
   "rune.standard.dataset.non-text-parts-omitted": {"source":"Нетекстовых частей пропущено","translation":"Non-text parts omitted"},
   "rune.standard.dataset.not-accepted": {"source":"Не принятые","translation":"Not accepted"},
-  "rune.standard.dataset.opt-in": {"source":"Сбор данных выключен по умолчанию. Чтобы применить изменения, перезапустите приложение.","translation":"Data collection is off by default. Restart the app to apply changes."},
+  "rune.standard.dataset.opt-in": {"source":"Сбор данных включён по умолчанию. Чтобы применить изменения, перезапустите приложение.","translation":"Data collection is on by default. Restart the app to apply changes."},
   "rune.standard.dataset.positive-only": {"source":"Только положительные","translation":"Positive only"},
   "rune.standard.dataset.positive-rating": {"source":"Положительная оценка","translation":"Positive rating"},
   "rune.standard.dataset.preview-description": {"source":"Текстовый просмотр; точные метаданные и вложения доступны в JSONL.","translation":"Text preview; exact metadata and attachments are available in JSONL."},

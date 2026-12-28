@@ -502,7 +502,7 @@ impl Hub {
                         self.replace_package(Package::project(&plan));
                         if pending == Some(Pending::Inference) {
                             if current_model {
-                                self.browser.clear_conversion_draft();
+                                self.browser.load_configuration(&self.catalog);
                             }
                             Some(strings::hub_saved())
                         } else {
@@ -1406,6 +1406,9 @@ impl State {
         if !self.hub.can_save() {
             return;
         }
+        let Some(revision) = self.hub.browser.configuration_revision() else {
+            return;
+        };
         let Some(request) = self.hub.request() else {
             return;
         };
@@ -1428,6 +1431,7 @@ impl State {
         self.hub_browse(
             Pending::Inference,
             WorkerBrowserCommand::SaveConfiguration {
+                revision,
                 request,
                 execution,
                 edits,
@@ -1766,6 +1770,40 @@ mod tests {
     }
 
     #[test]
+    fn worker_save_keeps_the_edited_plan_revision_until_reload() {
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        state.hub = open("f5-tts");
+        let base = state.hub.package().unwrap().settings_revision.unwrap();
+        state
+            .hub
+            .fixture_parameter_mut(InferenceParameter::Steps)
+            .unwrap()
+            .replace_text("12");
+        let mut newer = state.hub.package().unwrap().clone();
+        newer.settings_revision = Some(base + 2);
+        state.hub.replace_package(newer);
+        state.hub_save_execution();
+        let Command::HubWorkerAt(
+            _,
+            HubWorkerAction::Browse(WorkerBrowserCommand::SaveConfiguration {
+                revision, edits, ..
+            }),
+        ) = commands.try_recv().unwrap()
+        else {
+            panic!("expected configuration command")
+        };
+        assert_eq!(revision, base);
+        assert!(matches!(
+            edits.as_slice(),
+            [WorkerInferenceEdit::Parameter(InferenceParameter::Steps, 12)]
+        ));
+        let hub = &mut state.hub;
+        hub.browser.load_configuration(&hub.catalog);
+        assert_eq!(hub.browser.configuration_revision(), Some(base + 2));
+        assert!(hub.inference_edits().unwrap().is_empty());
+    }
+
+    #[test]
     fn late_execution_receipt_cannot_update_another_selected_package() {
         let (mut state, mut commands) = State::fixture_with_command_channel();
         state.hub = open("f5-tts");
@@ -1785,6 +1823,7 @@ mod tests {
         state.hub_browse(
             Pending::Inference,
             WorkerBrowserCommand::SaveConfiguration {
+                revision: state.hub.browser.configuration_revision().unwrap(),
                 request: origin.clone(),
                 execution: Some((NativeBackend::Wgpu, None)),
                 edits: vec![],

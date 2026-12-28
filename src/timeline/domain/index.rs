@@ -16,6 +16,7 @@ use crate::{
 /// A repository can answer these with indexed storage reads without reconstructing
 /// a full world. No storage-specific rule is encoded in this contract.
 pub(crate) trait WorldLookup {
+    fn interaction_recipient(&self, event: EventId) -> Result<Option<CharacterId>, TimelineError>;
     fn memories(&self, character: CharacterId) -> Result<CharacterMemories, TimelineError>;
     fn kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError>;
     fn has_external(&self, external: &str) -> Result<bool, TimelineError>;
@@ -24,6 +25,7 @@ pub(crate) trait WorldLookup {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct WorldIndex {
+    interaction_recipients: HashMap<EventId, CharacterId>,
     memories: HashMap<CharacterId, CharacterMemories>,
     kinds: HashMap<EventId, EventKind>,
     external_ids: HashSet<String>,
@@ -38,6 +40,7 @@ struct KnowledgeChange {
 }
 
 pub(super) struct AppendIndex<'a> {
+    interaction_recipients: HashMap<EventId, CharacterId>,
     memories: HashMap<CharacterId, CharacterMemories>,
     base: &'a dyn WorldLookup,
     kinds: HashMap<EventId, EventKind>,
@@ -55,6 +58,9 @@ impl WorldIndex {
     }
 
     fn insert(&mut self, fact: &TimelineFact) -> Result<(), TimelineError> {
+        if let Some(observer) = fact.draft.interaction_recipient() {
+            self.interaction_recipients.insert(fact.draft.id, observer);
+        }
         if fact.draft.kind == EventKind::CharacterContextReset
             && fact.draft.payload.contains_key("hardcore_death_id")
         {
@@ -101,6 +107,10 @@ impl WorldIndex {
 }
 
 impl WorldLookup for WorldIndex {
+    fn interaction_recipient(&self, event: EventId) -> Result<Option<CharacterId>, TimelineError> {
+        Ok(self.interaction_recipients.get(&event).copied())
+    }
+
     fn memories(&self, character: CharacterId) -> Result<CharacterMemories, TimelineError> {
         Ok(self.memories.get(&character).cloned().unwrap_or_default())
     }
@@ -130,6 +140,7 @@ impl<'a> AppendIndex<'a> {
 
     pub(super) fn new(base: &'a dyn WorldLookup) -> Self {
         Self {
+            interaction_recipients: HashMap::new(),
             memories: HashMap::new(),
             base,
             kinds: HashMap::new(),
@@ -175,10 +186,20 @@ impl<'a> AppendIndex<'a> {
             EventKind::CharacterRelationshipChanged => {
                 let change: crate::relationships::RelationshipChange =
                     payload(draft, "relationship")?;
-                change.validate()?;
-                if !self.knows(character, change.cause)?
-                    || self.kind(change.cause)? != Some(EventKind::PlayerMessage)
-                {
+                change.validate().map_err(TimelineError::Invalid)?;
+                let player_input = match self.kind(change.cause)? {
+                    Some(EventKind::PlayerMessage) => true,
+                    Some(EventKind::UnityEvent) => {
+                        let recipient = match self.interaction_recipients.get(&change.cause) {
+                            Some(id) => Some(*id),
+                            None if self.kinds.contains_key(&change.cause) => None,
+                            None => self.base.interaction_recipient(change.cause)?,
+                        };
+                        recipient == Some(character)
+                    }
+                    _ => false,
+                };
+                if !player_input || !self.knows(character, change.cause)? {
                     return Err(TimelineError::Invalid("unknown relationship cause"));
                 }
                 let [link] = draft.links.as_slice() else {
@@ -289,6 +310,9 @@ impl<'a> AppendIndex<'a> {
     }
 
     pub(super) fn record(&mut self, fact: &TimelineFact) {
+        if let Some(observer) = fact.draft.interaction_recipient() {
+            self.interaction_recipients.insert(fact.draft.id, observer);
+        }
         self.kinds.insert(fact.draft.id, fact.draft.kind);
         if let Some(external) = &fact.draft.external_message_id {
             self.external_ids.insert(external.clone());

@@ -167,6 +167,7 @@ impl Task {
         witnesses: &BTreeSet<CharacterId>,
         mut events: Vec<UnityObservation>,
     ) -> Result<ReactionBatch, String> {
+        let interaction_ask = self.player_interaction_ask()?;
         let outer;
         let items = match self.data.get("reaction_events") {
             Some(Value::Array(items)) => items.as_slice(),
@@ -203,6 +204,11 @@ impl Task {
             && let UnityObservation::Reaction(event) = &mut events[index]
         {
             event.id = EventId(self.req_id);
+            if let Some(action) = interaction_ask {
+                event
+                    .payload
+                    .insert("relationship_ask".into(), Value::from(action));
+            }
         }
         Ok(ReactionBatch(events))
     }

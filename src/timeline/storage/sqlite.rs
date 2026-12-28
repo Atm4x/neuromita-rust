@@ -1483,6 +1483,10 @@ impl<'a> IndexedWorld<'a> {
 }
 
 impl WorldLookup for IndexedWorld<'_> {
+    fn interaction_recipient(&self, event: EventId) -> Result<Option<CharacterId>, TimelineError> {
+        Ok(self.fact(event)?.draft.interaction_recipient())
+    }
+
     fn memories(
         &self,
         character: CharacterId,

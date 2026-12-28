@@ -211,6 +211,7 @@ pub fn fixture() -> Hub {
             update_available: false,
         });
         packages.push(Package {
+            settings_revision: Some(1),
             key,
             title: title.into(),
             version: version.into(),

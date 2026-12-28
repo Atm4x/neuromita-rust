@@ -473,6 +473,8 @@ impl WorkerPackage {
 
 #[derive(Debug, Serialize)]
 pub struct WorkerPackagePlan {
+    #[serde(skip)]
+    pub settings_revision: Option<u64>,
     pub package: WorkerPackage,
     pub url: String,
     executable: NativeFileRef,
@@ -2310,6 +2312,7 @@ fn project_plan(
         .filter(|model| supported_model_variant(&package.package_id, &model.model_id))
         .collect();
     Ok(WorkerPackagePlan {
+        settings_revision: None,
         url: source.asset_url(&package.archive.path),
         package,
         executable: m.executable.clone(),

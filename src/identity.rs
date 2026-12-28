@@ -167,6 +167,19 @@ impl Default for SessionId {
     }
 }
 
+/// Mutable-state key of one character instance inside a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ActorKey {
+    pub session: SessionId,
+    pub actor: ActorId,
+}
+
+impl ActorKey {
+    pub fn new(session: SessionId, actor: ActorId) -> Self {
+        Self { session, actor }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BranchId(pub Uuid);
 

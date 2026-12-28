@@ -110,6 +110,20 @@ pub(super) enum Submission {
     Cartridge(cartridge_runtime::Turn),
 }
 
+fn retry_message_id(request: &str) -> String {
+    format!("in:{}", request.trim())
+}
+
+// Only sandbox_input can promote a validated private event to a durable React turn.
+// Unity needs the same transport key from the first PENDING through every attempt.
+fn mark_private_reaction(data: &mut Value, input: Option<TurnIntent>) {
+    if let Some(TurnIntent::React(_)) = input
+        && let Some(request) = data["req_id"].as_str()
+    {
+        data["unity_retry_message_id"] = json!(retry_message_id(request));
+    }
+}
+
 enum Authority {
     Actor(Access),
     Cartridge(cartridge_link::Scope),
@@ -412,7 +426,7 @@ impl Hub {
             Submission::Cartridge(t) if t.player_insertion().is_some() => Some(t.request.as_str()),
             _ => None,
         }
-        .map(|id| format!("in:{}", id.trim()));
+        .map(retry_message_id);
         let (access, job, durable) = match task {
             Submission::Actor(task) => self.prepare_actor(api, session, task, &wire, route)?,
             Submission::Cartridge(turn) => {
@@ -559,6 +573,7 @@ impl Hub {
         if let Some(stats) = stats {
             route.data["character_stats"] = stats;
         }
+        mark_private_reaction(&mut route.data, input);
         Ok((Authority::Actor(access), job, input.is_some()))
     }
 

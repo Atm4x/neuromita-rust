@@ -86,6 +86,12 @@ pub async fn start_with_game_link_port(
         )
     })?;
     let mut config = config.with_prompt_catalog(prompts);
+    if config.finetune.is_none() {
+        config.finetune = Some(
+            crate::finetune::FineTuneSettings::desktop_default(directory)
+                .map_err(|error| error.to_string())?,
+        );
+    }
     config.download_sources_root = Some(directory.to_owned());
     config.video_capture = video_capture;
     config.game_link = Some(crate::game_link::GameLinkConfig::new(

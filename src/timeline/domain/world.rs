@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
-use crate::identity::EventId;
+use crate::identity::{CharacterId, EventId};
 
 use super::{EventKind, KnownEvent};
 
@@ -49,7 +49,7 @@ impl ProjectedWorldEvent {
 #[derive(Debug, Clone, Default)]
 pub struct CharacterWorldProjection {
     known_ids: HashSet<EventId>,
-    events: Vec<ProjectedWorldEvent>,
+    events: Vec<(Option<CharacterId>, ProjectedWorldEvent)>,
 }
 
 impl CharacterWorldProjection {
@@ -66,7 +66,8 @@ impl CharacterWorldProjection {
         if self.known_ids.insert(item.fact.draft.id)
             && let Some(event) = ProjectedWorldEvent::from_known(item)
         {
-            self.events.push(event);
+            self.events
+                .push((item.fact.draft.interaction_recipient(), event));
         }
     }
 
@@ -75,6 +76,16 @@ impl CharacterWorldProjection {
     }
 
     pub fn events(&self) -> Vec<ProjectedWorldEvent> {
-        self.events.clone()
+        self.events.iter().map(|(_, event)| event.clone()).collect()
+    }
+
+    pub(crate) fn interaction_request(
+        &self,
+        observer: CharacterId,
+        id: EventId,
+    ) -> Option<&ProjectedWorldEvent> {
+        self.events.iter().rev().find_map(|(recipient, event)| {
+            (*recipient == Some(observer) && event.event_id == id).then_some(event)
+        })
     }
 }

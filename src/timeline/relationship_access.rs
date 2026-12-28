@@ -4,7 +4,6 @@ use super::{
     domain::{ActorKey, AppendGuard, EventDraft, EventKind, TimelineError},
 };
 use crate::{
-    character::CharacterRegistry,
     identity::{CharacterId, EventId},
     relationships::{self, IslandSource, Permission, PlayerAccess, PlayerProjection},
 };
@@ -223,18 +222,19 @@ impl SessionTimeline {
                 _ => {}
             }
         }
+        let stamp = &wire["hardcore_actor_memory"];
         if let Some(scope) = &req.hardcore_actor_memory {
             if let Some((_, mut private)) = self.for_game_scope(req.character, Some(scope))? {
-                return private.bound_player_access(req);
+                return private.bound_player_access(req, stamp);
             }
             self.assert_game_scope(req.character, Some(scope))?;
         } else {
             self.assert_sandbox_write()?;
         }
-        self.bound_player_access(req)
+        self.bound_player_access(req, stamp)
     }
 
-    fn bound_player_access(&mut self, req: Request) -> Result<Value, TimelineError> {
+    fn bound_player_access(&mut self, req: Request, stamp: &Value) -> Result<Value, TimelineError> {
         self.assert_gameplay_ready()?;
         if req.character == CharacterId::GameMaster
             || req.session != self.session.0
@@ -283,17 +283,25 @@ impl SessionTimeline {
         let current = self
             .inspect_context_at(req.character, at)
             .map_err(TimelineError::Storage)?;
-        let mut projection = relationships::project(
+        let mut projection = super::relationship_events::project(
             &current.known,
             &current.view,
             turn.owner,
-            IslandSource::active(&current.memories, CharacterRegistry::now_unix_ms()),
+            IslandSource::active(&current.memories, super::memory_expiry::now_unix_ms()),
         )?;
         projection.time_ms = req.relationship_time_ms;
         projection.life = req.hardcore_actor_memory.clone();
         let Some(phase) = req.phase else {
             self.settle_player_projection(&mut projection, turn.owner, at.through)?;
-            let access = PlayerAccess::accepted(turn, at.through, projection, None);
+            let access = PlayerAccess::accepted(
+                turn.owner,
+                turn.selection.branch_id,
+                turn.selection.generation,
+                at.through,
+                projection,
+                None,
+            );
+            let access = access.unity_receipt(stamp).ok_or(TimelineError::Conflict)?;
             return Ok(json!({"player_access":access}));
         };
         let (Some(operation), Some(interaction)) = (req.operation, req.interaction) else {
@@ -389,4 +397,79 @@ impl SessionTimeline {
         }
         Ok(json!({"operation":operation,"phase":phase,"duplicate":false}))
     }
+}
+
+#[cfg(all(test, feature = "sqlite-system"))]
+#[test]
+fn player_access_preserves_each_hardcore_lease_uuid_format() {
+    use crate::timeline::TimelineConfig;
+
+    let dir = std::env::temp_dir().join(format!("access-stamp-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut timeline = SessionTimeline::from_config(TimelineConfig::Persistent {
+        database: dir.join("timeline.sqlite3"),
+    })
+    .unwrap();
+    let snapshot = |sha: &str| json!({"version":1,"snapshot_id":Uuid::new_v4(),"sha256":sha.repeat(64),"scene":"KindHouse"});
+    let operation = Uuid::new_v4();
+    let run = timeline
+        .unity_session_command(
+            "prepare",
+            json!({
+                "kind":"hardcore_new", "operation_id":operation,
+                "expected_branch_id":timeline.selection().branch_id.0,
+                "snapshot":snapshot("a"), "initial_world":snapshot("b")
+            }),
+        )
+        .unwrap();
+    for command in ["commit", "ack"] {
+        timeline
+            .unity_session_command(command, json!({"operation_id":operation}))
+            .unwrap();
+    }
+    let session = &run["target_session_id"];
+    let branch = &run["target_branch_id"];
+    let mut owners = Vec::new();
+    for actor in ["kind-1", "kind-2"] {
+        let binding = timeline
+            .unity_session_command(
+                "hardcore_actor_bind",
+                json!({"session_id":session,"expected_branch_id":branch,
+                       "actor_id":actor,"template_id":"Kind"}),
+            )
+            .unwrap();
+        let mut query = json!({
+            "character":"Kind", "session":session, "branch":branch,
+            "hardcore_actor_memory":{
+                "session_id":binding["session_id"], "branch_id":binding["branch_id"],
+                "actor_instance_id":actor, "character_id":"Kind", "epoch":binding["epoch"]
+            }
+        });
+        let current = timeline.player_access_command(&query).unwrap();
+        let access = &current["player_access"];
+        assert_eq!(
+            access["hardcore_actor_memory"],
+            query["hardcore_actor_memory"]
+        );
+        owners.push(access["owner"].as_str().unwrap().to_owned());
+        let scope =
+            crate::identity::HardcoreTurnScope::deserialize(&query["hardcore_actor_memory"])
+                .unwrap();
+        query["hardcore_actor_memory"] = json!(scope);
+        assert_ne!(
+            access["hardcore_actor_memory"],
+            query["hardcore_actor_memory"]
+        );
+        let legacy = timeline.player_access_command(&query).unwrap();
+        assert_eq!(
+            legacy["player_access"]["hardcore_actor_memory"],
+            query["hardcore_actor_memory"]
+        );
+        assert_eq!(legacy["player_access"]["owner"], access["owner"]);
+        query["hardcore_actor_memory"]["epoch"] = json!(scope.epoch + 1);
+        assert!(timeline.player_access_command(&query).is_err());
+    }
+    assert_ne!(owners[0], owners[1]);
+    drop(timeline);
+    std::fs::remove_dir_all(dir).unwrap();
 }

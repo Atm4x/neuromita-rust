@@ -214,6 +214,33 @@ fn journal_event(draft: &EventDraft, template: CharacterId, reset: bool) -> bool
     }
 }
 
+pub(super) fn private_unity_event(draft: &EventDraft, template: CharacterId) -> bool {
+    if draft.kind != EventKind::UnityEvent
+        || draft.actor.is_some()
+        || !draft.links.is_empty()
+        || draft.observers.len() != 1
+        || !draft.observers.contains(&template)
+    {
+        return false;
+    }
+    let Some(text) = draft.payload.get("text").and_then(Value::as_str) else {
+        return false;
+    };
+    match draft.payload.len() {
+        1 => true,
+        2 if draft.interaction_recipient() == Some(template) => draft
+            .payload
+            .get("relationship_ask")
+            .and_then(Value::as_str)
+            .is_some_and(|action| {
+                text == format!(
+                    "[PlayerInteractionRequest] The player requests permission for {action}."
+                )
+            }),
+        _ => false,
+    }
+}
+
 fn allowed(draft: &EventDraft, template: CharacterId, reset: bool) -> bool {
     if draft.observers.len() != 1 || !draft.observers.contains(&template) {
         return false;
@@ -225,12 +252,7 @@ fn allowed(draft: &EventDraft, template: CharacterId, reset: bool) -> bool {
         }
         EventKind::PlayerMessage => actor == Some("player"),
         EventKind::CharacterMemoryChanged => actor == Some(template.as_str()),
-        EventKind::UnityEvent => {
-            actor.is_none()
-                && draft.links.is_empty()
-                && draft.payload.len() == 1
-                && draft.payload.get("text").is_some_and(Value::is_string)
-        }
+        EventKind::UnityEvent => private_unity_event(draft, template),
         EventKind::CharacterMessage
         | EventKind::CharacterObservation
         | EventKind::CharacterStateChanged

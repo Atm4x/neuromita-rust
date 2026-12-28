@@ -145,6 +145,7 @@ struct State {
     font_size_revision: u64,
     chat_presentation_revision: u64,
     memory_profile_revision: u64,
+    worker_recipe_speech_revision: u64,
     snapshot: Arc<SettingsSnapshot>,
     closed: bool,
     save_generation: u64,
@@ -196,7 +197,7 @@ impl State {
                 .section_revision::<NativeWorkerSettings>()
                 .max(self.section_revision::<WorkerInferenceSettings>())
                 .max(self.section_revision::<TensorRtSettings>())
-                .max(self.section_revision::<SpeechSettings>())
+                .max(self.worker_recipe_speech_revision)
                 .max(self.section_revision::<NativeKnowledgeSettings>()),
         }
     }
@@ -540,6 +541,14 @@ impl SettingsOwner {
         state
             .runtime
             .record(&before.values, &snapshot.values, revision);
+        if state.section_revision::<SpeechSettings>() == revision
+            && !before
+                .values
+                .speech
+                .same_worker_recipe_inputs(&snapshot.values.speech)
+        {
+            state.worker_recipe_speech_revision = revision;
+        }
         if before.values.interface.font_size != snapshot.values.interface.font_size {
             state.font_size_revision = revision;
         }
@@ -626,6 +635,7 @@ impl SettingsLifecycle {
                     font_size_revision: stored.revision,
                     chat_presentation_revision: stored.revision,
                     memory_profile_revision: stored.revision,
+                    worker_recipe_speech_revision: stored.revision,
                     snapshot,
                     closed: false,
                     save_generation: 0,
@@ -692,11 +702,20 @@ mod tests {
             Err(SettingsError::Conflict { .. })
         ));
         assert_eq!(owner.worker_recipe_snapshot().unwrap().0, recipe);
-        owner.commit_worker_installation(recipe, |_| {}).unwrap();
         owner
             .edit::<SpeechSettings>(|speech| {
                 speech.asr.pause_while_speaking = !speech.asr.pause_while_speaking
             })
+            .unwrap();
+        assert_eq!(owner.worker_recipe_snapshot().unwrap().0, recipe);
+        owner.commit_worker_installation(recipe, |_| {}).unwrap();
+        owner
+            .commit_speech_selection_since(
+                original.revision,
+                crate::ai_contract::AiService::Asr,
+                Some(SpeechModelReference::rust("fixture", "gigaam-v3")),
+                None,
+            )
             .unwrap();
         assert!(matches!(
             owner.commit_worker_installation(recipe, |_| panic!("stale installation")),

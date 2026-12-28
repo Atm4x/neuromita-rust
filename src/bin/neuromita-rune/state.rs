@@ -10884,7 +10884,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             rt.state.dataset_ui.view().and_then(|v| v.as_ref().err())
         );
         assert!(
-            !neuromita::finetune::FineTuneSettings::load(&profile.0.join("finetune.json"))
+            neuromita::finetune::FineTuneSettings::load(&profile.0.join("finetune.json"))
                 .unwrap()
                 .enabled
         );
