@@ -228,15 +228,29 @@ pub(super) fn private_unity_event(draft: &EventDraft, template: CharacterId) -> 
     };
     match draft.payload.len() {
         1 => true,
-        2 if draft.interaction_recipient() == Some(template) => draft
-            .payload
-            .get("relationship_ask")
-            .and_then(Value::as_str)
-            .is_some_and(|action| {
-                text == format!(
-                    "[PlayerInteractionRequest] The player requests permission for {action}."
-                )
-            }),
+        2 | 3 if draft.interaction_recipient() == Some(template) => {
+            let Some(action) = draft
+                .payload
+                .get("relationship_ask")
+                .and_then(Value::as_str)
+            else {
+                return false;
+            };
+            let mut expected =
+                format!("[PlayerInteractionRequest] The player requests permission for {action}.");
+            if draft.payload.len() == 3 {
+                let Some(role) = draft
+                    .payload
+                    .get("lap_rest_role")
+                    .and_then(|value| neuromita_timeline::LapRestRole::from_payload(action, value))
+                else {
+                    return false;
+                };
+                expected.push(' ');
+                expected.push_str(role.description());
+            }
+            text == expected
+        }
         _ => false,
     }
 }

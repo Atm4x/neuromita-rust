@@ -1012,10 +1012,10 @@ impl Task {
         }
         let lap_role = match self.data.get("lap_rest_role") {
             None => None,
-            Some(value @ Value::String(_)) if action == "lap_rest" => {
-                Some(LapRestRole::deserialize(value).map_err(|_| "invalid lap_rest_role")?)
-            }
-            Some(_) => return Err("invalid lap_rest_role or action".into()),
+            Some(value) => Some(
+                LapRestRole::from_payload(action, value)
+                    .ok_or("invalid lap_rest_role or action")?,
+            ),
         };
         Ok(Some(InteractionAsk { action, lap_role }))
     }

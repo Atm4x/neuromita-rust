@@ -448,21 +448,7 @@ impl Peer {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum LapRestRole {
-    PlayerRests,
-    MitaRests,
-}
-
-impl LapRestRole {
-    pub(crate) fn description(self) -> &'static str {
-        match self {
-            Self::PlayerRests => "The player wants to rest their head on your lap.",
-            Self::MitaRests => "The player offers you their lap to rest your head on.",
-        }
-    }
-}
+pub(crate) use neuromita_timeline::LapRestRole;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]

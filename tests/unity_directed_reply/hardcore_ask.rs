@@ -19,8 +19,28 @@ use tokio::{
 use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(10);
-const ACTION: &str = "walk_hand_mita";
-const REASON: &str = "The player requests permission for walk_hand_mita.";
+#[derive(Clone, Copy)]
+struct Ask {
+    action: &'static str,
+    lap: Option<(&'static str, &'static str)>,
+}
+impl Ask {
+    fn reason(self) -> String {
+        format!("The player requests permission for {}.", self.action)
+    }
+    fn text(self) -> String {
+        let mut text = format!("[PlayerInteractionRequest] {}", self.reason());
+        if let Some((_, detail)) = self.lap {
+            text.push(' ');
+            text.push_str(detail);
+        }
+        text
+    }
+}
+const WALK: Ask = Ask {
+    action: "walk_hand_mita",
+    lap: None,
+};
 const ANSWER: &str = "Да, я согласна вести тебя за руку.";
 
 fn uuid(value: &Value) -> Uuid {
@@ -58,7 +78,7 @@ async fn start(db: &Database, http: &TcpListener) -> Game {
 }
 
 // Serve exactly one real HTTP exchange per admitted GameLink attempt.
-async fn respond(http: &TcpListener, grant: bool) {
+async fn respond(http: &TcpListener, grant: bool, case: Ask) {
     let (stream, _) = http.accept().await.unwrap();
     let mut stream = BufReader::new(stream);
     let mut length = None;
@@ -78,13 +98,19 @@ async fn respond(http: &TcpListener, grant: bool) {
     stream.read_exact(&mut bytes).await.unwrap();
     let request: Value = serde_json::from_slice(&bytes).unwrap();
     let prompt = request.to_string();
-    assert!(prompt.contains(REASON), "private cause missing from prompt");
+    if let Some((_, detail)) = case.lap {
+        assert!(prompt.contains(detail), "missing lap direction");
+    }
+    assert!(
+        prompt.contains(&case.reason()),
+        "private cause missing from prompt"
+    );
     assert!(!prompt.contains("May I? “") && !prompt.contains("Можно? «"));
 
     let (status, body) = if grant {
         let reply = json!({
             "segments":[{"text":ANSWER}],
-            "state_update":{"relationships":{"player":{"permissions":{(ACTION):"once"}}}}
+            "state_update":{"relationships":{"player":{"permissions":{(case.action):"once"}}}}
         });
         let result = json!({"candidates":[{
             "content":{"role":"model","parts":[{"text":reply.to_string()}]},
@@ -120,24 +146,28 @@ async fn bind(game: &mut Game, run: &Value, actor: &str) -> Value {
     })
 }
 
-fn ask(stamp: &Value) -> Value {
+fn ask(stamp: &Value, case: Ask) -> Value {
     let actor = &stamp["actor_instance_id"];
-    json!({
+    let mut packet = json!({
         "action":"create_task","type":"react","sender":"Player","req_id":uid(),
         "character":"Kind","participants":[],
-        "data":{"reason_type":"PlayerInteractionRequest","reason_content":REASON,
-            "observer_character_id":"Kind","react_level":"Answer","relationship_ask":ACTION},
+        "data":{"reason_type":"PlayerInteractionRequest","reason_content":case.reason(),
+            "observer_character_id":"Kind","react_level":"Answer","relationship_ask":case.action},
         "context":{
             "relationship_version":1,"relationship_hardcore_version":1,
             "relationship_mode":1,"relationship_time_ms":1250,
             "relationship_session":uuid(&stamp["session_id"]).to_string(),
             "relationship_branch":uuid(&stamp["branch_id"]).to_string(),
-            "relationship_social":{"nearby":[],"controlled":false,"ask":ACTION,"mood":null},
+            "relationship_social":{"nearby":[],"controlled":false,"ask":case.action,"mood":null},
             "hardcore_actor_memory":stamp,"exact_gameplay_context":"KindHouse",
             "dialogue":{"speaker_actor_id":"Player","responder_actor_id":actor,
                 "participants":[{"actor_id":actor,"character_id":"Kind"}]}
         }
-    })
+    });
+    if let Some((role, _)) = case.lap {
+        packet["data"]["lap_rest_role"] = json!(role);
+    }
+    packet
 }
 
 async fn access(game: &mut Game, stamp: &Value) -> Value {
@@ -228,7 +258,7 @@ fn journal(db: &Database, stamp: &Value, owner: &Value, primary: bool) -> Vec<Va
     drafts
 }
 
-fn verify(drafts: &[Value], cause: Uuid, message: Option<Uuid>) {
+fn verify(drafts: &[Value], cause: Uuid, message: Option<Uuid>, case: Ask) {
     let events = |kind: &str| {
         drafts
             .iter()
@@ -243,10 +273,11 @@ fn verify(drafts: &[Value], cause: Uuid, message: Option<Uuid>) {
     assert!(ask["actor"].is_null());
     assert_eq!(ask["observers"], json!(["Kind"]));
     assert_eq!(ask["links"], json!([]));
-    assert_eq!(
-        ask["payload"],
-        json!({"relationship_ask":ACTION,"text":format!("[PlayerInteractionRequest] {REASON}")})
-    );
+    let mut payload = json!({"relationship_ask":case.action,"text":case.text()});
+    if let Some((role, _)) = case.lap {
+        payload["lap_rest_role"] = json!(role);
+    }
+    assert_eq!(ask["payload"], payload);
     let replies = events("CharacterMessage");
     let changes = events("CharacterRelationshipChanged");
     let Some(message) = message else {
@@ -272,15 +303,24 @@ fn verify(drafts: &[Value], cause: Uuid, message: Option<Uuid>) {
     }
     let patch = &change["payload"]["relationship"];
     assert_eq!(uuid(&patch["cause"]), cause);
-    assert_eq!(patch["player"]["permissions"], json!({(ACTION):"once"}));
+    assert_eq!(
+        patch["player"]["permissions"],
+        json!({(case.action):"once"})
+    );
 }
 
-async fn attempt(game: &mut Game, http: &TcpListener, packet: &Value, stamp: &Value) -> Value {
+async fn attempt(
+    game: &mut Game,
+    http: &TcpListener,
+    packet: &Value,
+    stamp: &Value,
+    case: Ask,
+) -> Value {
     let retry = packet.get("failed");
     game.send(packet.clone()).await;
     let pending = receive_unity(&mut game.read, "task_update", false).await;
     assert_eq!(pending["status"], "PENDING", "{pending}");
-    timeout(WAIT, respond(http, retry.is_some()))
+    timeout(WAIT, respond(http, retry.is_some(), case))
         .await
         .expect("missing HTTP request");
     let done = tokio::select! {
@@ -321,7 +361,7 @@ async fn reject(game: &mut Game, http: &TcpListener, retry: &Value, scope: &Valu
     assert_eq!(refused["failed"], retry["failed"]);
 }
 
-async fn exercise(primary: bool) {
+async fn exercise(primary: bool, case: Ask) {
     let _guard = TEST_LOCK.lock().await;
     let db = Database::new();
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -338,22 +378,22 @@ async fn exercise(primary: bool) {
     let other = access(&mut game, &sibling).await;
     assert_ne!(before["owner"], other["owner"]);
     for initial in [&before, &other] {
-        let permission = &initial["permissions"][ACTION];
+        let permission = &initial["permissions"][case.action];
         assert!(permission.is_null() || permission == "ask");
     }
     let history = || journal(&db, &stamp, &before["owner"], primary);
     let sibling_history = || journal(&db, &sibling, &other["owner"], !primary);
     let untouched = sibling_history();
-    let request = ask(&stamp);
+    let request = ask(&stamp, case);
     let cause = uuid(&request["req_id"]);
-    let failed = attempt(&mut game, &http, &request, &stamp).await;
+    let failed = attempt(&mut game, &http, &request, &stamp, case).await;
     assert_eq!(failed["status"], "FAILED_ON_GENERATION", "{failed}");
     let failure = &failed["body"]["result"];
     assert_eq!(failure["hardcore_provider_failure"], true);
     assert_eq!(failure["hardcore_retry_available"], true);
     assert!(failure.get("player_access").is_none());
     let saved = history();
-    verify(&saved, cause, None);
+    verify(&saved, cause, None, case);
     let after_failure = access(&mut game, &stamp).await;
     assert_eq!(after_failure["permissions"], before["permissions"]);
 
@@ -368,13 +408,13 @@ async fn exercise(primary: bool) {
     assert_eq!(history(), saved);
     assert_eq!(sibling_history(), untouched);
 
-    let done = attempt(&mut game, &http, &retry, &stamp).await;
+    let done = attempt(&mut game, &http, &retry, &stamp, case).await;
     assert_eq!(done["status"], "SUCCESS", "{done}");
     let result = &done["body"]["result"];
     assert_eq!(result["response"], ANSWER);
     let message = uuid(&result["message_id"]);
     let facts = history();
-    verify(&facts, cause, Some(message));
+    verify(&facts, cause, Some(message), case);
     let granted = access(&mut game, &stamp).await;
     let delivered = &result["player_access"];
     assert_eq!(delivered["hardcore_actor_memory"], stamp, "{done}");
@@ -386,7 +426,7 @@ async fn exercise(primary: bool) {
     assert_eq!(granted["owner"], before["owner"]);
     assert_eq!(granted["generation"], before["generation"]);
     assert!(granted["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
-    assert_eq!(granted["permissions"], json!({(ACTION):"once"}));
+    assert_eq!(granted["permissions"], json!({(case.action):"once"}));
     reject(&mut game, &http, &retry, &stamp).await;
     assert_eq!(history(), facts);
     assert_eq!(sibling_history(), untouched);
@@ -422,10 +462,35 @@ async fn exercise(primary: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primary_private_ask_retries_503_and_restores_player_access() {
-    exercise(true).await;
+    exercise(true, WALK).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn instance_private_ask_retries_503_and_restores_player_access() {
-    exercise(false).await;
+    exercise(false, WALK).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_specific_lap_survives_private_retry_and_restart() {
+    for primary in [true, false] {
+        for lap in [
+            (
+                "player_rests",
+                "The player wants to rest their head on your lap.",
+            ),
+            (
+                "mita_rests",
+                "The player offers you their lap to rest your head on.",
+            ),
+        ] {
+            exercise(
+                primary,
+                Ask {
+                    action: "lap_rest",
+                    lap: Some(lap),
+                },
+            )
+            .await;
+        }
+    }
 }
