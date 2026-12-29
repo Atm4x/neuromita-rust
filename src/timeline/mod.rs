@@ -496,6 +496,20 @@ impl SessionTimeline {
         }
     }
 
+    /// Project only this actor's visible messages on the selected branch.
+    /// No memory retrieval or generation is involved.
+    pub(crate) fn conversation_only(
+        &self,
+        character: CharacterId,
+    ) -> Result<Vec<domain::ProjectedMessage>, domain::TimelineError> {
+        Ok(view::TimelineMessageQueries::capture(
+            self.store.as_ref(),
+            self.branch,
+            character,
+            None,
+        )?
+        .messages())
+    }
     pub(crate) fn capture_context(
         &self,
         character: CharacterId,

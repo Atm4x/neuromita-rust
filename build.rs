@@ -2,6 +2,10 @@
 mod extract;
 
 fn main() {
+    // The CLI constructs the full application lifecycle on the main thread.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=neuromita=/STACK:33554432");
+    }
     let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=src");
@@ -61,6 +65,13 @@ fn main() {
     }
     speech_manifests.push_str("];\n");
     std::fs::write(output.join("speech-plugin-manifests.rs"), speech_manifests).unwrap();
+    #[cfg(feature = "panel")]
+    slint_build::compile_with_config(
+        "ui/panel.slint",
+        slint_build::CompilerConfiguration::new()
+            .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles),
+    )
+    .expect("compile Native desktop");
     #[cfg(feature = "gui")]
     slint_build::compile_with_config(
         "ui/app.slint",

@@ -82,6 +82,13 @@ pub fn character_definition(id: CharacterId) -> CharacterDefinition {
             description: "Жуткая Мита — собеседница игрока.",
             prompt: "Отвечай от лица Жуткой Миты. Учитывай только предоставленные тебе сведения и историю.",
         },
+        CharacterId::Gyaru => CharacterDefinition {
+            id,
+            name: i18n("character.gyaru", "Мита-гяру"),
+            conversation_name: i18n("character.gyaru.with", "Митой-гяру"),
+            description: "辣妹米塔，擅长穿搭和鼓励朋友的姐姐。",
+            prompt: "以辣妹米塔的口吻自然交谈，只使用本次提供的资料和对话。",
+        },
         CharacterId::GameMaster => CharacterDefinition {
             id,
             name: i18n("character.gamemaster", "Мастер игры"),

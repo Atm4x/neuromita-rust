@@ -1,0 +1,240 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { ActionSurface } from "../components/controls.slint";
+import { Ink, Label, Small, Glyph, Card, Push, Entry } from "kit.slint";
+
+export struct PresetRow {
+    index: int, name: string, model: string, tag: string, kind: int,
+}
+export struct PresetMeta {
+    title: string, chat: bool, camera: bool, modified: bool, original: bool,
+    can-see: bool, has-key: bool, can-remove: bool,
+}
+
+component TemplateMenu inherits ActionSurface {
+    in property <[string]> items;
+    in property <int> index;
+    callback pick(int);
+    height: 40px;
+    label: root.items[root.index];
+    border-width: 1px; border-radius: 9px;
+    background: root.hovered ? #242239 : #131522;
+    border-color: root.has-focus ? Ink.purple : Ink.line;
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 10px; spacing: 6px;
+        Label { text: root.label; horizontal-stretch: 1; }
+        Glyph { text: "\u{f078}"; width: 14px; font-size: 11px; }
+    }
+    activated => { dropdown.show(); }
+    dropdown := PopupWindow {
+        y: root.height + 3px; width: root.width;
+        height: root.items.length * 35px + 8px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Ink.raised; border-color: Ink.line; border-width: 1px; border-radius: 9px;
+            VerticalLayout {
+                padding: 4px;
+                for item[i] in root.items: ActionSurface {
+                    height: 35px; label: item; selected: root.index == i;
+                    background: self.hovered ? #433857 : self.selected ? #382947 : transparent;
+                    border-radius: 6px;
+                    Label { x: 10px; width: parent.width - 20px; text: item; color: parent.selected ? Ink.pink : Ink.hi; }
+                    activated => { dropdown.close(); root.pick(i); }
+                }
+            }
+        }
+    }
+}
+
+component SecretField inherits Rectangle {
+    in-out property <string> value;
+    in property <bool> masked;
+    in property <bool> stored;
+    in property <bool> enabled;
+    callback change();
+    callback reveal();
+    forward-focus: key;
+    height: 40px; border-radius: 9px; border-width: 1px;
+    background: #131522; border-color: key.has-focus ? Ink.purple : Ink.line;
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 4px; spacing: 3px;
+        Rectangle {
+            horizontal-stretch: 1; clip: true;
+            if root.value == "": Label {
+                text: root.stored ? "••••••••••••" : "输入密钥";
+                color: root.stored ? Ink.hi : Ink.faint;
+                width: parent.width;
+            }
+            key := TextInput {
+                text <=> root.value;
+                input-type: root.masked ? InputType.password : InputType.text;
+                single-line: true; width: parent.width; height: parent.height;
+                font-family: "Microsoft YaHei UI"; font-size: 14px;
+                vertical-alignment: center; color: Ink.hi; enabled: root.enabled;
+                selection-background-color: #804e8b; selection-foreground-color: white;
+                edited => { root.change(); }
+            }
+        }
+        ActionSurface {
+            label: root.masked ? "显示密钥" : "隐藏密钥";
+            enabled: root.enabled; width: 32px; height: 30px; y: 5px;
+            Glyph { text: root.masked ? "\u{f06e}" : "\u{f070}"; width: parent.width;
+                font-size: 14px; color: parent.hovered || parent.has-focus ? Ink.pink : Ink.dim; }
+            activated => { root.reveal(); }
+        }
+    }
+}
+
+export component ApiPage inherits HorizontalLayout {
+    in property <[PresetRow]> entries;
+    in property <[string]> templates;
+    in property <int> active;
+    in property <int> kind;
+    in property <PresetMeta> meta;
+    in-out property <string> name;
+    in-out property <string> address;
+    in-out property <string> model;
+    in-out property <string> secret;
+    in-out property <string> filter;
+    in property <bool> dirty;
+    in property <bool> reveal;
+    in property <bool> working;
+    in property <bool> confirmed;
+    in property <bool> failed;
+    in property <bool> available;
+    in property <string> hint;
+    callback action(string,int);
+    private property <bool> editable: !root.working && root.available;
+    spacing: 14px;
+    vertical-stretch: 1;
+    Card {
+        width: min(315px,root.width * 0.323);
+        VerticalLayout {
+            padding: 12px; spacing: 11px;
+            HorizontalLayout {
+                spacing: 7px; height: 40px;
+                Entry { value <=> root.filter; prompt: "搜索预设"; icon: "\u{f002}"; horizontal-stretch: 1;
+                    changed => { root.action("filter",0); } }
+                Push { label: "新建"; primary: true; compact: true; y: 4px;
+                    icon: root.width >= 880px ? "\u{2b}" : ""; enabled: root.editable;
+                    activated => { root.action("new",0); } }
+            }
+            if root.entries.length == 0: Small {
+                text: root.filter == "" ? "暂无预设" : "没有匹配的预设";
+                horizontal-alignment: center; height: 50px;
+            }
+            ListView {
+                vertical-stretch: 1;
+                for row in root.entries: Rectangle {
+                    height: 74px;
+                    ActionSurface {
+                        width: parent.width; height: 67px; label: row.name;
+                        selected: row.index == root.active; enabled: !root.working;
+                        border-radius: 10px; border-width: 1px;
+                        background: self.selected ? #3a273f : self.hovered ? #292940 : #202235;
+                        border-color: self.selected || self.has-focus ? #d65e97 : #303044;
+                        HorizontalLayout {
+                            padding-left: 11px; padding-right: 10px; spacing: 9px;
+                            Rectangle {
+                                width: 4px; height: 32px; y: (parent.height - self.height)/2;
+                                border-radius: 2px; background: row.kind == 1 ? #739eff
+                                    : row.kind == 2 ? #b490ff : row.kind == 3 ? Ink.good : Ink.faint;
+                            }
+                            VerticalLayout {
+                                alignment: center; spacing: 5px; horizontal-stretch: 1;
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    Label { text: row.name; font-weight: 700; horizontal-stretch: 1; }
+                                    if row.tag != "": Small { text: row.tag; min-width: self.preferred-width; color: Ink.good; font-size: 11px; }
+                                }
+                                Small { text: row.model; font-size: 12px; }
+                            }
+                        }
+                        activated => { root.action("select", row.index); }
+                    }
+                }
+            }
+        }
+    }
+    Card {
+        horizontal-stretch: 1;
+        VerticalLayout {
+            padding: root.width > 840px ? 20px : 14px; spacing: 14px;
+            HorizontalLayout {
+                spacing: 7px; height: 32px;
+                Label { text: root.meta.title; font-size: 17px; font-weight: 700; horizontal-stretch: 1; }
+                Push { label: root.working ? "处理中…" : "检测"; compact: true; enabled: root.editable;
+                    icon: root.width > 840px ? "\u{f0e7}" : ""; activated => { root.action("probe",0); } }
+                Push { label: "取消"; compact: true; enabled: root.editable && (root.dirty || root.confirmed || root.active == -1);
+                    activated => { root.action("cancel",0); } }
+                Push { label: "保存"; compact: true; primary: true; enabled: root.editable && root.dirty;
+                    activated => { root.action("save",0); } }
+            }
+            Rectangle { height: 1px; background: Ink.line; }
+            fields := ScrollView {
+                vertical-stretch: 1; content-width: self.visible-width;
+                VerticalLayout {
+                    alignment: start; spacing: 15px; padding-bottom: 4px; padding-right: 2px;
+                    HorizontalLayout {
+                        spacing: 15px;
+                        VerticalLayout {
+                            spacing: 6px; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
+                            Small { text: "预设名称"; }
+                            Entry { value <=> root.name; prompt: "我的预设"; enabled: root.editable;
+                                changed => { root.action("edit",0); } }
+                        }
+                        VerticalLayout {
+                            spacing: 6px; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
+                            Small { text: "服务商模板"; }
+                            TemplateMenu {
+                                items: root.templates; index: root.kind; enabled: root.editable;
+                                pick(i) => { root.action("template",i); }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 6px;
+                        Small { text: "API 地址"; }
+                        Entry { value <=> root.address; prompt: "https://…/v1"; enabled: root.editable;
+                            changed => { root.action("address",0); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 15px;
+                        VerticalLayout {
+                            spacing: 6px; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
+                            Small { text: "模型名称"; }
+                            Entry { value <=> root.model; prompt: "输入模型名称"; enabled: root.editable;
+                                changed => { root.action("edit",0); } }
+                        }
+                        VerticalLayout {
+                            spacing: 6px; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
+                            Small { text: "API 密钥"; }
+                            SecretField { value <=> root.secret; masked: !root.reveal; stored: root.meta.has-key;
+                                enabled: root.editable; change => { root.action("key",0); }
+                                reveal => { root.action("eye",0); } }
+                        }
+                    }
+                    if root.active >= 0: HorizontalLayout {
+                        height: 34px; spacing: 8px;
+                        Push { compact: true; label: root.meta.chat ? "当前对话" : "用于对话";
+                            selected: root.meta.chat; enabled: root.editable && !root.dirty;
+                            activated => { root.action("chat",0); } }
+                        if root.meta.can-see || root.meta.camera: Push {
+                            compact: true; label: root.meta.camera ? "当前识图" : "用于识图";
+                            selected: root.meta.camera; enabled: root.editable && !root.dirty;
+                            activated => { root.action("camera",0); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.meta.can-remove: Push {
+                            compact: true; danger: true; flat: !root.confirmed;
+                            label: (root.confirmed ? "确认" : "") + (root.meta.original ? "还原" : "删除");
+                            enabled: root.editable && !root.dirty;
+                            activated => { root.action("remove",0); }
+                        }
+                    }
+                }
+            }
+            Small { text: root.hint; color: root.failed ? Ink.warn : Ink.dim;
+                wrap: word-wrap; overflow: clip; min-height: 20px; }
+        }
+    }
+}

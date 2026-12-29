@@ -188,6 +188,18 @@ pub struct CharactersSettings {
     pub creepy: CharacterSettings,
     #[serde(rename = "GameMaster")]
     pub game_master: CharacterSettings,
+    #[serde(
+        rename = "Gyaru",
+        default,
+        skip_serializing_if = "CharacterSettings::is_default"
+    )]
+    pub gyaru: CharacterSettings,
+}
+
+impl CharacterSettings {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 impl CharactersSettings {
@@ -202,6 +214,7 @@ impl CharactersSettings {
             crate::character::CharacterId::Ghost => &self.ghost,
             crate::character::CharacterId::Creepy => &self.creepy,
             crate::character::CharacterId::GameMaster => &self.game_master,
+            crate::character::CharacterId::Gyaru => &self.gyaru,
         }
     }
 
@@ -219,6 +232,7 @@ impl CharactersSettings {
             crate::character::CharacterId::Ghost => &mut self.ghost,
             crate::character::CharacterId::Creepy => &mut self.creepy,
             crate::character::CharacterId::GameMaster => &mut self.game_master,
+            crate::character::CharacterId::Gyaru => &mut self.gyaru,
         }
     }
 }

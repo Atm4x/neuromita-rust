@@ -1,5 +1,6 @@
 mod dsl;
 mod expression;
+mod persona;
 
 use std::{
     collections::BTreeMap,
@@ -216,9 +217,20 @@ impl PromptCatalog {
             }
         }
         vars.extend(context_variables);
+        let topic = vars
+            .remove("PERSONA_TOPIC")
+            .or_else(|| vars.get("CURRENT_INPUT").cloned())
+            .unwrap_or_default();
         vars.insert("PROMPT_SET_NAME".into(), Value::String(set_name.clone()));
         let mut runtime = dsl::Interpreter::new(&self.root, &dir, vars)?;
-        let rendered = runtime.render_main(template)?;
+        let mut rendered = runtime.render_main(template)?;
+        persona::apply(
+            &dir,
+            character,
+            topic.as_str().unwrap_or_default(),
+            &mut rendered.0,
+            &mut rendered.1,
+        )?;
         Ok(RenderedPrompt {
             set_name,
             stable: rendered.0,

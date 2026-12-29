@@ -38,7 +38,20 @@ pub enum VoiceError {
 pub type VoiceFuture<'a> =
     Pin<Box<dyn Future<Output = Result<AudioArtifact, VoiceError>> + Send + 'a>>;
 pub trait VoiceProvider: Send + Sync {
+    /// Desktop providers use their own live, independently persisted policy.
+    fn desktop_plan(&self, _game: bool) -> Option<VoicePlan> {
+        None
+    }
     fn synthesize(&self, text: Arc<str>, options: VoiceOptions) -> VoiceFuture<'_>;
+
+    fn synthesize_for(
+        &self,
+        _character: crate::character::CharacterId,
+        text: Arc<str>,
+        options: VoiceOptions,
+    ) -> VoiceFuture<'_> {
+        self.synthesize(text, options)
+    }
 }
 
 pub struct UnavailableVoiceProvider;

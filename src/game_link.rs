@@ -35,8 +35,33 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy)]
+mod home;
+mod unity;
+
+fn redirected(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+pub use unity::camera::verified_image;
+pub use unity::inspect::inspect_draft;
+pub use unity::permits::NativeTransfer;
+
+#[derive(Debug, Clone)]
 pub struct GameLinkConfig {
+    pub desktop: Option<Arc<crate::panel::Hub>>,
+    /// Explicit local game transfer directory. Never taken from a TCP request.
+    pub native_transfer: Option<NativeTransfer>,
+    pub native_camera: bool,
+    pub local_shortcuts: bool,
+    pub force_silent: bool,
+    pub launch_id: Option<Uuid>,
     pub bind: SocketAddr,
     pub max_command_bytes: usize,
     pub outbound_capacity: usize,
@@ -48,8 +73,20 @@ pub struct GameLinkConfig {
     pub handshake_timeout: Duration,
 }
 impl GameLinkConfig {
+    pub fn unity() -> Self {
+        let mut config = Self::new(([127, 0, 0, 1], 43827).into());
+        config.max_command_bytes = 4 * 1024 * 1024;
+        config
+    }
+
     pub fn new(bind: SocketAddr) -> Self {
         Self {
+            desktop: None,
+            native_transfer: None,
+            native_camera: false,
+            local_shortcuts: false,
+            force_silent: false,
+            launch_id: None,
             bind,
             max_command_bytes: 65536,
             outbound_capacity: 64,
@@ -455,7 +492,7 @@ enum GameCommand {
         request_id: Uuid,
     },
     UpdateContext {
-        context: GameRuntimeContext,
+        context: Box<GameRuntimeContext>,
     },
     ReportPtt {
         capture_id: Uuid,
@@ -532,6 +569,30 @@ fn request_frame(snapshot: &crate::request::RequestSnapshot, session_id: Uuid) -
     frame
 }
 
+fn game_reply(
+    api: &ApiBindings,
+    character: CharacterId,
+    text: &str,
+    source: RequestSource,
+    runtime: Option<GameRuntimeContext>,
+) -> Result<RequestHandle, String> {
+    let message = ConversationMessage::new(
+        Uuid::new_v4().to_string(),
+        ConversationSpeaker::Player,
+        Value::String(text.to_owned()),
+        [character],
+    );
+    let event = api
+        .chat
+        .publish_conversation_message(message)
+        .map_err(|e| e.to_string())?;
+    let mut reply = ReplyRequest::new(character, event, source);
+    if let Some(runtime) = runtime {
+        reply = reply.with_game_context(Arc::new(runtime));
+    }
+    api.chat.send(reply).map_err(|e| e.to_string())
+}
+
 pub struct GameLinkLifecycle {
     listener: TcpListener,
     config: GameLinkConfig,
@@ -563,6 +624,10 @@ impl GameLinkLifecycle {
     ) -> io::Result<()> {
         let mut settings_updates = api.settings.observe().map_err(io::Error::other)?;
         let mut connections = JoinSet::new();
+        if let Some((hub, root)) = home::configuration(&self.config) {
+            let service = home::Service::open(root, Arc::clone(hub))?;
+            connections.spawn(service.run(Arc::clone(&api)));
+        }
         let permits = Arc::new(Semaphore::new(self.config.max_connections.max(1)));
         loop {
             tokio::select! {
@@ -582,7 +647,7 @@ impl GameLinkLifecycle {
                     };
                     let sessions = Arc::clone(&self.sessions);
                     let api = Arc::clone(&api);
-                    let config = self.config;
+                    let config = self.config.clone();
                     let connection_stop = stop.child_token();
                     connections.spawn(async move { let _permit = permit; let _ = client(stream,config,sessions,api,connection_stop).await; });
                 }
@@ -617,6 +682,7 @@ async fn client(
     });
     let mut reader = BufReader::new(read);
     let mut session_id = None;
+    let mut unity = unity::Client::new(&config);
     let deadline = tokio::time::Instant::now() + config.handshake_timeout;
     let result = async {
         loop {
@@ -624,11 +690,11 @@ async fn client(
                 biased;
                 _ = stop.cancelled() => break,
                 _ = connection_stop.cancelled() => break,
-                _ = tokio::time::sleep_until(deadline), if session_id.is_none() => {
+                _ = tokio::time::sleep_until(deadline), if session_id.is_none() && !unity.connected() => {
                     tx.send(error(None,"handshake_timeout","game session handshake timed out")).await.map_err(io::Error::other)?;
                     break;
                 },
-                incoming = read_bounded_line(&mut reader, config.max_command_bytes) => match incoming {
+                incoming = read_bounded_line(&mut reader, unity.input_limit(config.max_command_bytes)) => match incoming {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
                     Err(e) if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds configured limit") => {
@@ -638,6 +704,9 @@ async fn client(
                     Err(e) => return Err(e),
                 },
             };
+            if session_id.is_none() && unity.receive(&line, &api, &tx, connection, config.max_requests_per_session).await? {
+                continue;
+            }
             let frame: Frame = match serde_json::from_str(&line) {
                 Ok(frame) => frame,
                 Err(e) => { tx.send(error(None,"invalid_command",e)).await.map_err(io::Error::other)?; continue; }
@@ -773,7 +842,7 @@ async fn client(
                                 continue;
                             }
                             let revision = context.revision;
-                            match sessions.update_context(session,context) {
+                            match sessions.update_context(session,*context) {
                                 Err(reason)=>tx.send(error(Some(id),"context_rejected",reason)).await.map_err(io::Error::other)?,
                                 Ok(())=> {
                                     let ack = json!({"type":"context_applied","command_id":id,"revision":revision});
@@ -869,6 +938,9 @@ async fn client(
     if let Some(session) = session_id {
         sessions.clear(session, connection);
     }
+    // Detach the desktop's copy of the player sender before joining its
+    // writer. Otherwise the channel can never close on player EOF.
+    drop(unity);
     drop(tx);
     let _ = writer.await;
     result

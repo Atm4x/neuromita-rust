@@ -34,13 +34,15 @@ pub(crate) fn persist_exclusive_backup(path: &Path, payload: &[u8]) -> io::Resul
         output.write_all(payload)?;
         output.sync_all()?;
         drop(output);
-        fs::hard_link(&temporary, path)?;
+        crate::adapters::exclusive::publish_new(&temporary, path)?;
         #[cfg(unix)]
         {
             fs::File::open(parent)?.sync_all()?;
         }
         Ok(())
     })();
-    let _ = fs::remove_file(&temporary);
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
     result
 }

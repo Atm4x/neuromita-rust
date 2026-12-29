@@ -141,11 +141,8 @@ fn publish_new(path: &Path, bytes: &[u8]) -> Result<(), FineTuneError> {
     let directory = parent(path)?;
     let temporary = temporary_path(directory, "finetune-settings");
     write_temporary(&temporary, bytes)?;
-    match fs::hard_link(&temporary, path) {
-        Ok(()) => {
-            let _ = fs::remove_file(&temporary);
-            Ok(())
-        }
+    match crate::adapters::exclusive::publish_new(&temporary, path) {
+        Ok(()) => Ok(()),
         Err(error) => {
             let _ = fs::remove_file(&temporary);
             if error.kind() == io::ErrorKind::AlreadyExists {

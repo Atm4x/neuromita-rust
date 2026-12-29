@@ -710,7 +710,9 @@ async fn complete_minimal_contracts() {
     })
     .await;
 
-    SettingsApi::edit::<VoiceSettings>(|voice| voice.in_game = true).unwrap();
+    // app.server() routes these requests as Client, not as a Unity Game.
+    // Wait for the controlled provider on the same channel we enabled.
+    SettingsApi::edit::<VoiceSettings>(|voice| voice.in_launcher = true).unwrap();
     let before = presenter
         .characters
         .state(CharacterId::Crazy)

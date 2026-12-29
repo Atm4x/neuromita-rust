@@ -5,6 +5,7 @@ pub mod app;
 pub mod audio;
 pub mod character;
 pub mod finetune;
+pub mod fish_voice;
 pub mod game_context;
 pub mod game_link;
 pub mod games;
@@ -15,6 +16,7 @@ pub mod knowledge;
 pub mod launcher;
 pub mod lifecycle;
 pub mod localization;
+pub mod panel;
 pub mod prompts;
 // Administrative workflows are contract-tested; an authenticated control route is not yet wired.
 #[cfg_attr(not(test), allow(dead_code))]

@@ -468,6 +468,7 @@ impl ApplicationLifecycle {
             .into()),
         };
         let (server_lifecycle, server) = ServerLifecycle::bind(server).await?;
+        let force_silent = game_link.as_ref().is_some_and(|link| link.force_silent);
         let game_link = match game_link {
             Some(config) => Some(GameLinkLifecycle::bind(config).await?),
             None => None,
@@ -606,6 +607,7 @@ impl ApplicationLifecycle {
                 .expect("timeline lock poisoned")
                 .observe_context_epoch(id);
             let worker = MessageHandler {
+                force_silent,
                 character: characters.get(id).expect("hardcoded character exists"),
                 registry: Arc::clone(&registry),
                 generator: Arc::clone(&generator),

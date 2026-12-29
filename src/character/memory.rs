@@ -292,7 +292,104 @@ pub struct CharacterMemories {
     records: BTreeMap<MemoryId, MemoryRecord>,
 }
 
+/// A player-authored fact proposed with a reply. Only the owning character
+/// can admit it, using the same guarded commit as the spoken answer.
+#[derive(Debug, Clone)]
+pub(crate) struct AutoFact {
+    pub content: String,
+    pub priority: MemoryPriority,
+    pub capacity: usize,
+    pub maintain: bool,
+    pub expires: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AutoMemory {
+    pub fact: Option<AutoFact>,
+    pub hits: BTreeSet<MemoryId>,
+    pub counts: BTreeMap<MemoryId, u32>,
+    pub renewals: Vec<(MemoryRecord, u64)>,
+}
 impl CharacterMemories {
+    pub(crate) fn apply_recall(&self, recall: &AutoMemory) -> Vec<MemoryChange> {
+        let mut changes = recall
+            .fact
+            .as_ref()
+            .map_or_else(Vec::new, |fact| self.admit_fact(fact, &recall.counts));
+        for (expected, until) in &recall.renewals {
+            if expected.protected
+                || expected.priority == MemoryPriority::Critical
+                || expected.kind != MemoryKind::Fact
+                || expected.state != MemoryState::Active
+                || expected.expires_at_unix_ms.is_none_or(|at| at >= *until)
+                || self.get(expected.id) != Some(expected)
+                || changes
+                    .iter()
+                    .any(|change| matches!(change,MemoryChange::Upsert(r) if r.id==expected.id))
+            {
+                continue;
+            }
+            let mut updated = expected.clone();
+            updated.expires_at_unix_ms = Some(*until);
+            changes.push(MemoryChange::Upsert(updated));
+        }
+        changes
+    }
+    pub(crate) fn admit_fact(
+        &self,
+        fact: &AutoFact,
+        counts: &BTreeMap<MemoryId, u32>,
+    ) -> Vec<MemoryChange> {
+        let text = normalized_content(&fact.content);
+        if self.records.len() >= MAX_RETAINED_MEMORIES
+            || self
+                .records
+                .values()
+                .any(|m| normalized_content(&m.content) == text)
+        {
+            return Vec::new();
+        }
+        let mut commands = Vec::new();
+        let current = self.list();
+        if current.len() >= fact.capacity {
+            if !fact.maintain || current.len() != fact.capacity || fact.capacity < 2 {
+                return Vec::new();
+            }
+            let Some(victim) = current
+                .iter()
+                .filter(|m| {
+                    !m.protected
+                        && m.priority != MemoryPriority::Critical
+                        && m.priority <= fact.priority
+                })
+                .min_by_key(|m| {
+                    (
+                        m.priority,
+                        counts.get(&m.id).copied().unwrap_or_default(),
+                        m.id,
+                    )
+                })
+            else {
+                return Vec::new();
+            };
+            commands.push(MemoryCommand::Forget { id: victim.id });
+        }
+        commands.push(MemoryCommand::Add {
+            priority: fact.priority,
+            content: fact.content.clone(),
+        });
+        let Ok(mut changes) = self.resolve(&commands) else {
+            return Vec::new();
+        };
+        if let Some(MemoryChange::Upsert(new)) = changes.last_mut()
+            && self.get(new.id).is_none()
+        {
+            new.expires_at_unix_ms = fact.expires;
+            changes
+        } else {
+            Vec::new()
+        }
+    }
     pub(crate) fn ensure_unique(&self) -> Result<(), &'static str> {
         let mut facts = BTreeSet::new();
         let mut islands = BTreeSet::new();

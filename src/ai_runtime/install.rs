@@ -501,7 +501,7 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
         let host = crate::ai_runtime::PythonHostConfig {
             python_executable: std::env::var("NEUROMITA_TEST_PYTHON")
-                .unwrap_or_else(|_| "python3".into())
+                .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.to_owned())
                 .into(),
             sdk_root: root.clone(),
             plugins_directory: root.join("plugins/builtin"),

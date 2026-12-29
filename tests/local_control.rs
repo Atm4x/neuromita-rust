@@ -106,6 +106,21 @@ impl Fixture {
         configure: impl FnOnce(&mut ServerConfig),
         enabled: bool,
     ) -> Self {
+        Self::with_link(
+            queue,
+            configure,
+            enabled,
+            GameLinkConfig::new("127.0.0.1:0".parse().unwrap()),
+        )
+        .await
+    }
+
+    async fn with_link(
+        queue: usize,
+        configure: impl FnOnce(&mut ServerConfig),
+        enabled: bool,
+        link: GameLinkConfig,
+    ) -> Self {
         let serial = APPLICATION.lock().await;
         let preset = GenerationPreset::new(ProviderTemplate::Gemini(
             GeminiTemplate::google(
@@ -133,7 +148,7 @@ impl Fixture {
         if enabled {
             config.voice = Arc::new(FixtureVoice);
         }
-        config.game_link = Some(GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+        config.game_link = Some(link);
         let app = bounded(ApplicationLifecycle::start(config)).await.unwrap();
         bounded(SettingsApi::flush()).await.unwrap();
         if enabled {
@@ -158,6 +173,130 @@ impl Fixture {
 
     async fn shutdown(self) {
         bounded(self.app.shutdown()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "manual Unity client smoke test on localhost:43827"]
+async fn unity_live_client() {
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_target(false)
+        .try_init();
+    let mut fixture = Fixture::with_link(8, |_| {}, false, GameLinkConfig::unity()).await;
+    println!("Unity listener ready");
+    let deadline = tokio::time::sleep(Duration::from_secs(3600));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            Some(call) = fixture.calls.recv() => {
+                println!("Rust received a generation request for {}", call.context.character_id);
+                call.finish("收到啦！我看到了你的消息，暗号是 728。");
+            }
+        }
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn unity_action_dialogue() {
+    check_unity_dialogue(false, "Hello", "Hello", false).await;
+}
+
+#[tokio::test]
+async fn unity_voice_is_available_until_the_connection_closes() {
+    check_unity_dialogue(true, "Hello", "Hello", false).await;
+}
+
+#[tokio::test]
+async fn unity_cappie_wave_preserves_voice_and_polling() {
+    check_unity_dialogue(true, "/动作 4", "卡皮，向我挥挥手打个招呼吧。", true).await;
+}
+
+#[tokio::test]
+async fn unity_cappie_wave_works_without_voice() {
+    check_unity_dialogue(false, "/动作4", "卡皮，向我挥挥手打个招呼吧。", true).await;
+}
+
+async fn check_unity_dialogue(enabled: bool, input: &str, expected: &str, wave: bool) {
+    let mut fixture = Fixture::with_voice(8, |_| {}, enabled).await;
+    let stream = TcpStream::connect(fixture.app.game_link().unwrap().address())
+        .await
+        .unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read).lines();
+    write
+        .write_all(&line(json!({"action":"hello","client_role":"game"})))
+        .await
+        .unwrap();
+    write
+        .write_all(&line(json!({"action":"get_settings"})))
+        .await
+        .unwrap();
+    write.write_all(&line(json!({"action":"create_task","type":"answer","character":"Cappie","req_id":"unity-test","data":{"message":input}}))).await.unwrap();
+    let mut frames = Vec::new();
+    for _ in 0..3 {
+        let raw = bounded(reader.next_line()).await.unwrap().unwrap();
+        frames.push(serde_json::from_str::<Value>(&raw).unwrap());
+    }
+    assert_eq!(frames[0]["type"], "hello_ack");
+    assert_eq!(frames[1]["type"], "loaded_settings");
+    assert_eq!(frames[2]["body"]["data"]["req_id"], "unity-test");
+    assert_eq!(frames[2]["status"], "PENDING", "{}", frames[2]);
+    let call = fixture.call().await;
+    assert!(call.context.history.events.iter().any(|event| matches!(
+        &event.content,
+        neuromita::timeline::EventContent::PlayerMessage { text } if &**text == expected
+    )));
+    call.finish("Hello from Rust");
+    let raw = bounded(reader.next_line()).await.unwrap().unwrap();
+    let done: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(done["uid"], frames[2]["uid"]);
+    assert_eq!(done["status"], "SUCCESS", "{done}");
+    assert_eq!(done["body"]["result"]["response_protocol_version"], 3);
+    assert_eq!(done["body"]["result"]["response"], "Hello from Rust");
+    let result = &done["body"]["result"];
+    assert_eq!(result["segments"][0]["text"], "Hello from Rust");
+    assert_eq!(
+        result["segments"][0]["animations"],
+        if wave {
+            json!(["Mita Hello"])
+        } else {
+            Value::Null
+        }
+    );
+    assert_eq!(result["voiceover_path"], result["audio_path"]);
+    let path = std::path::Path::new(result["voiceover_path"].as_str().unwrap());
+    if enabled {
+        assert!(path.is_absolute());
+        assert_eq!(std::fs::read(path).unwrap(), b"RIFF-fixture-wave");
+        write
+            .write_all(&line(
+                json!({"action":"get_task_status","task_uid":done["uid"]}),
+            ))
+            .await
+            .unwrap();
+        let raw = bounded(reader.next_line()).await.unwrap().unwrap();
+        let polled: Value = serde_json::from_str(&raw).unwrap();
+        // Only the original delivery may play audio or trigger a gesture.
+        assert_eq!(polled["uid"], done["uid"]);
+        assert_eq!(polled["status"], "SUCCESS");
+        assert_eq!(polled["replayed"], true);
+        assert_eq!(
+            polled["result"]["segments"],
+            json!([{"text":"Hello from Rust"}])
+        );
+        assert_eq!(polled["result"]["voiceover_path"], "");
+        assert_eq!(polled["result"]["audio_path"], "");
+        assert_eq!(std::fs::read(path).unwrap(), b"RIFF-fixture-wave");
+    } else {
+        assert_eq!(result["voiceover_path"], "");
+    }
+    drop(write);
+    fixture.shutdown().await;
+    if enabled {
+        assert!(!path.exists());
     }
 }
 

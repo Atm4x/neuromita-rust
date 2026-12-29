@@ -1,0 +1,48 @@
+import { Ink, Label, Small, Push, Entry, Setting } from "kit.slint";
+
+export struct VoiceSettings {
+    engines: [string], selected: int, detail: string, game: bool, chat: bool,
+    volume: int, speed: int, timeout: int, actor: string, speaker: string,
+    bindable: bool, ready: bool,
+}
+export component SpeechPage inherits VerticalLayout {
+    in property <VoiceSettings> options;
+    in property <bool> enabled;
+    in property <string> status;
+    in-out property <string> text;
+    callback action(string,int);
+    spacing: 12px;
+    HorizontalLayout {
+        height: 38px; spacing: 7px;
+        for engine[i] in root.options.engines: Push {
+            label: engine; selected: i == root.options.selected; enabled: root.enabled;
+            activated => { root.action("engine",i); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Push { label: "刷新"; compact: true; enabled: root.enabled; activated => { root.action("open",0); } }
+    }
+    Small { text: root.options.detail; color: root.options.selected == 2 ? Ink.warn : Ink.purple; }
+    HorizontalLayout {
+        spacing: 10px;
+        Setting { title: "游戏对话"; note: "由游戏播放角色回复"; on: root.options.game; enabled: root.enabled; edit(v) => { root.action("game",v); } }
+        Setting { title: "单独聊天"; note: "由面板播放新回复"; on: root.options.chat; enabled: root.enabled; edit(v) => { root.action("chat",v); } }
+    }
+    HorizontalLayout {
+        spacing: 10px;
+        Setting { title: root.options.actor + "的音色"; note: "跟随当前对话角色"; value: root.options.speaker; value-width: 85px; enabled: root.enabled && root.options.bindable; edit(v) => { root.action("bind",v); } }
+        Setting { title: "音量"; note: "仅影响角色语音"; value: root.options.volume + "%"; enabled: root.enabled; minus-enabled: root.options.volume > 0; plus-enabled: root.options.volume < 100; edit(v) => { root.action("volume",v); } }
+    }
+    HorizontalLayout {
+        spacing: 10px;
+        Setting { title: "语速"; note: root.options.selected == 1 ? "本地变速会改变音调" : "100% 为标准速度"; value: root.options.speed + "%"; enabled: root.enabled; minus-enabled: root.options.speed > 50; plus-enabled: root.options.speed < 200; edit(v) => { root.action("speed",v); } }
+        Setting { title: "对话超时"; note: "超时保留文字回复"; value: root.options.selected == 0 ? "12 秒" : root.options.timeout + " 秒"; enabled: root.enabled && root.options.selected != 0; minus-enabled: root.options.timeout > 5; plus-enabled: root.options.timeout < 45; edit(v) => { root.action("timeout",v); } }
+    }
+    HorizontalLayout {
+        spacing: 8px; height: 40px;
+        Entry { horizontal-stretch: 1; prompt: "输入 1 至 120 字试听内容"; value <=> root.text; enabled: root.enabled; }
+        Push { label: root.options.selected == 2 ? "API 试听" : "试听"; enabled: root.enabled && root.options.ready; activated => { root.action("preview",0); } }
+        if root.options.selected == 1: Push { label: "释放模型"; enabled: root.enabled; activated => { root.action("unload",0); } }
+    }
+    Small { text: root.status; }
+    Rectangle { vertical-stretch: 1; }
+}

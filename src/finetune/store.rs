@@ -307,9 +307,8 @@ impl FineTuneStore {
             let _ = fs::remove_file(&temporary);
             return Err(FineTuneError::NoMatchingSamples);
         }
-        match fs::hard_link(&temporary, output) {
+        match crate::adapters::exclusive::publish_new(&temporary, output) {
             Ok(()) => {
-                let _ = fs::remove_file(&temporary);
                 report.output = output.to_path_buf();
                 Ok(report)
             }

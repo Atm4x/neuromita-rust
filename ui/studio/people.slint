@@ -1,0 +1,125 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { ActionSurface } from "../components/controls.slint";
+import { Card, Push, Label, Glyph, Small, Portrait, ProfileCard, Ink, InfoRow } from "kit.slint";
+
+component PersonItem inherits ActionSurface {
+    in property <ProfileCard> person;
+    border-radius: 10px;
+    border-color: root.selected ? #9c567e : root.has-focus ? Ink.pink : transparent;
+    border-width: 1px;
+    background: root.selected ? #42283f : root.hovered ? Ink.raised : transparent;
+    label: person.name;
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 11px; spacing: 11px;
+        Portrait { key: root.person.key; surface: root.selected ? #42283f : root.hovered ? Ink.raised : Ink.panel; edge: min(43px,root.height - 10px); y: (parent.height - self.height)/2; }
+        VerticalLayout {
+            alignment: center; spacing: 5px; horizontal-stretch: 1;
+            HorizontalLayout {
+                spacing: 6px;
+                Label { text: root.person.name; font-size: 15px; font-weight: 650; horizontal-stretch: 1; }
+                Small { text: root.person.hint; color: root.person.live ? Ink.good : root.person.selected ? Ink.pink : Ink.faint; font-size: 11px; }
+            }
+            Small { text: root.person.interests; font-size: 12px; }
+        }
+    }
+}
+export component People inherits HorizontalLayout {
+    in property <[ProfileCard]> profiles;
+    in property <bool> connected;
+    in property <bool> pinned;
+    in property <bool> busy;
+    in property <string> summary;
+    in-out property <int> show;
+    private property <ProfileCard> detail: profiles[show];
+    callback choose(int);
+    callback insert(string);
+    callback navigate(int);
+    spacing: 15px;
+    Card {
+        width: min(323px,root.width * 0.35);
+        VerticalLayout {
+            padding: 9px; spacing: 4px;
+            HorizontalLayout {
+                height: 38px; padding-left: 10px; padding-right: 10px;
+                Label { text: "全部角色"; font-weight: 650; horizontal-stretch: 1; }
+                Small { text: root.summary; color: Ink.purple; }
+            }
+            ListView {
+                vertical-stretch: 1;
+                for p in root.profiles: PersonItem {
+                    width: parent.width;
+                    person: p; selected: p.index == root.show;
+                    height: min(69px,max(46px,(root.height - 64px)/max(1,root.profiles.length)));
+                    activated => { root.show = p.index; }
+                }
+            }
+        }
+    }
+    VerticalLayout {
+        spacing: 12px;
+        Card {
+            height: root.height < 570px ? 130px : 163px;
+            background: #34233f;
+            border-color: #764564;
+            HorizontalLayout {
+                padding: 21px; spacing: 21px;
+                Portrait { key: root.detail.key; surface: #34233f; edge: root.height < 570px ? 78px : 106px; y: (parent.height - self.height)/2; }
+                VerticalLayout {
+                    horizontal-stretch: 1; alignment: center; spacing: 8px;
+                    Label { text: root.detail.name; font-size: 26px; font-weight: 800; }
+                    Small { text: root.detail.key + "     /     " + root.detail.interests; color: #f2c4df; }
+                    Small { text: root.detail.caption; color: root.detail.live ? Ink.good : Ink.dim; }
+                }
+            }
+        }
+        Card {
+            vertical-stretch: 1;
+            ScrollView {
+                x: 6px; y: 5px; width: parent.width - 12px; height: parent.height - 10px;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    alignment: start; padding: 15px; spacing: root.height < 570px ? 10px : 16px;
+                    HorizontalLayout {
+                        height: 23px; spacing: 8px;
+                        Glyph { text: "\u{f2bb}"; color: Ink.pink; }
+                        Label { text: "角色档案"; font-size: 16px; font-weight: 700; horizontal-stretch: 1; }
+                        Small { text: "回复偏好   " + root.detail.style; color: Ink.purple; }
+                    }
+                    Text { text: root.detail.intro; min-width: 0px; font-size: 15px; wrap: word-wrap; color: Ink.hi; }
+                    Rectangle { height: 1px; background: Ink.line; }
+                    Label { text: root.detail.capability; font-weight: 650; color: #efb7d2; }
+                    Text { text: root.detail.wardrobe; min-width: 0px; font-size: 14px; wrap: word-wrap; color: Ink.dim; }
+                    Rectangle { height: 1px; background: Ink.line; }
+                    HorizontalLayout {
+                        height: 32px; spacing: 6px;
+                        Label { text: "可以这样开场"; font-weight: 650; color: Ink.purple; horizontal-stretch: 1; }
+                        if root.detail.selected: Push {
+                            label: "填入对话"; compact: true; enabled: !root.busy;
+                            activated => { root.insert(root.detail.starter); }
+                        }
+                    }
+                    Text { text: root.detail.starter; min-width: 0px; font-size: 14px; wrap: word-wrap; color: Ink.hi; }
+                    Rectangle { height: 1px; background: Ink.line; }
+                    HorizontalLayout {
+                        height: 22px; spacing: 8px;
+                        Glyph { text: "\u{f080}"; color: Ink.pink; }
+                        Label { text: "本次运行"; font-weight: 650; horizontal-stretch: 1; }
+                        Small { text: root.detail.session; color: Ink.dim; }
+                    }
+                    if root.detail.available != "": Small { text: root.detail.available; color: Ink.good; }
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 42px; spacing: 8px;
+            if root.connected: Push { y: 2px; label: "跟随游戏"; enabled: root.pinned && !root.busy; selected: !root.pinned; activated => { root.choose(-1); } }
+            if !root.connected: Small { text: "仅切换聊天对象，不会自动发消息"; horizontal-stretch: 1; }
+            Rectangle { horizontal-stretch: 1; }
+            Push { y: 2px; compact: false; label: "角色设置"; activated => { root.navigate(7); } }
+            Push { y: 2px; primary: true; label: root.connected ? (!root.detail.native ? "仅限沙盒" : !root.detail.live ? "尚未入场" : root.detail.selected && root.pinned ? "进入对话" : "指定角色") : "进入对话";
+                enabled: root.detail.allow && !root.busy;
+                activated => { root.choose(root.detail.index); }
+            }
+        }
+    }
+}

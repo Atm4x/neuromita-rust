@@ -12,8 +12,8 @@ use crate::{
     },
     games::GamePolicy,
     generation::{
-        GenerationError, GenerationObserver, GenerationRequest, LlmConversation, PreparedRequest,
-        PresetCatalog, ProviderReply, ResponseGenerator,
+        GenerationError, GenerationObserver, GenerationRequest, PreparedRequest, PresetCatalog,
+        ProviderReply, ResponseGenerator,
     },
     knowledge::KnowledgeRetrieval,
     settings::SettingsOwner,
@@ -21,8 +21,23 @@ use crate::{
     voice::{VoiceError, VoiceOptions, VoiceProvider},
 };
 
+fn voice_enabled(
+    source: RequestSource,
+    voice: &crate::settings::VoiceSettings,
+    silent: bool,
+) -> bool {
+    !silent
+        && match source {
+            RequestSource::Game(_) => voice.in_game,
+            RequestSource::Presenter | RequestSource::Scheduler | RequestSource::Client(_) => {
+                voice.in_launcher
+            }
+        }
+}
+
 #[derive(Clone)]
 pub(crate) struct MessageHandler {
+    pub(crate) force_silent: bool,
     pub(crate) character: CharacterHandle,
     pub(crate) registry: Arc<RequestRegistry>,
     pub(crate) generator: Arc<ResponseGenerator>,
@@ -140,11 +155,7 @@ impl MessageHandler {
             }
         };
         let voice_settings = settings.values.voice.clone();
-        let voice_enabled = match message.source() {
-            RequestSource::Presenter | RequestSource::Scheduler => voice_settings.in_launcher,
-            RequestSource::Client(_) => voice_settings.in_launcher,
-            RequestSource::Game(_) => voice_settings.in_game,
-        };
+        let voice_enabled = voice_enabled(message.source(), &voice_settings, self.force_silent);
         if self.prompts.is_none()
             && settings
                 .values
@@ -166,6 +177,10 @@ impl MessageHandler {
                 .prompt_set
                 .as_deref();
             let variables = std::collections::BTreeMap::from([
+                (
+                    "PERSONA_TOPIC".to_owned(),
+                    serde_json::json!(crate::generation::LlmConversation::prompt_topic(&context)),
+                ),
                 (
                     "attitude".to_owned(),
                     serde_json::json!(context.state.attitude),
@@ -219,10 +234,29 @@ impl MessageHandler {
             }
         }
         context.runtime_context = message.game_context().cloned().map(Arc::new);
-        let voice_options = voice_enabled.then_some(VoiceOptions {
-            voice: voice_settings.voice,
-            volume: voice_settings.volume,
-        });
+        let voice_options = match self
+            .voice
+            .desktop_plan(matches!(message.source(), RequestSource::Game(_)))
+        {
+            Some(crate::voice::VoicePlan::Synthesize(opt))
+                if !self.force_silent
+                    && matches!(
+                        message.source(),
+                        RequestSource::Game(_) | RequestSource::Presenter
+                    )
+                    && !context
+                        .runtime_context
+                        .as_ref()
+                        .is_some_and(|c| c.native.remote.is_some()) =>
+            {
+                Some(opt)
+            }
+            Some(_) => None,
+            None => voice_enabled.then_some(VoiceOptions {
+                voice: voice_settings.voice,
+                volume: voice_settings.volume,
+            }),
+        };
         let acceptance = AcceptanceContext {
             anchor: context.anchor,
             intent: context.focus.intent,
@@ -231,7 +265,13 @@ impl MessageHandler {
             game: context.game_key,
             game_guard: context.game_guard,
         };
-        record.prepared(context.clone());
+        let mut diagnostic_context = context.clone();
+        if let Some(runtime) = &mut diagnostic_context.runtime_context
+            && runtime.native.camera.is_some()
+        {
+            Arc::make_mut(runtime).native.camera = None;
+        }
+        record.prepared(diagnostic_context);
         let preset_id = settings
             .values
             .selected_preset(message.character_id(), message.intent());
@@ -255,7 +295,13 @@ impl MessageHandler {
         let mut observer = self
             .finetune
             .as_ref()
-            .filter(|collector| collector.enabled())
+            .filter(|collector| {
+                collector.enabled()
+                    && context
+                        .runtime_context
+                        .as_ref()
+                        .is_none_or(|r| r.native.camera.is_none())
+            })
             .map(|collector| {
                 collector.observer(CaptureScope {
                     request_id: id,
@@ -280,9 +326,8 @@ impl MessageHandler {
                 GenerationRun::Cancelled
             }
             response = async {
-                let query = LlmConversation::memory_query(&context);
-                let selected = self.knowledge
-                    .select_with_islands(context.character_id, &context.memories, &context.memory_islands, &query)
+                let (selected,auto_memory) = self.knowledge
+                    .prepare(&context)
                     .await
                     .map_err(|error| GenerationError::Response(
                         format!("knowledge retrieval failed: {error}")
@@ -292,7 +337,9 @@ impl MessageHandler {
                     record: &record,
                     capture: observer.as_mut(),
                 };
-                self.generator.generate_observed(request, &mut combined).await
+                let mut proposal=self.generator.generate_observed(request, &mut combined).await?;
+                proposal.auto_memory=auto_memory;
+                Ok(proposal)
             } => GenerationRun::Response(response),
         };
         let capture = self.persist_observation(observer.as_ref());
@@ -348,9 +395,10 @@ impl MessageHandler {
                     return;
                 }
                 let voice = Arc::clone(&self.voice);
+                let character = record.snapshot().metadata.character_id;
                 let mut voice_task =
                     tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                        voice.synthesize(text, options).await
+                        voice.synthesize_for(character, text, options).await
                     }));
                 let result = tokio::select! {
                     biased;
@@ -433,6 +481,11 @@ impl MessageHandler {
             Ok(audio) => (audio, None),
             Err(error) => (None, Some(error)),
         };
+        #[cfg(feature = "sqlite-system")]
+        let usage = proposed
+            .auto_memory
+            .as_ref()
+            .map(|a| (acceptance.anchor.branch_id, a.hits.clone()));
         let accepted = match self
             .character
             .accept(id, acceptance, proposed, audio, message.audience().clone())
@@ -465,6 +518,11 @@ impl MessageHandler {
                 return;
             }
         };
+        #[cfg(feature = "sqlite-system")]
+        if let Some((branch, ids)) = usage {
+            self.knowledge
+                .record_hits(message.character_id(), branch, &ids);
+        }
         record.mark_applied();
         if let Some(invite) = accepted.game_invite.clone()
             && (!invite.auto_gated || self.games.auto_reactions)
@@ -595,6 +653,31 @@ impl Drop for WorkGuard {
             self.0.finish(RequestOutcome::InternalError(
                 self.0.failure("request worker stopped unexpectedly".into()),
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod voice_route_tests {
+    use super::{RequestSource, voice_enabled};
+    use crate::settings::AppSettings;
+    use uuid::Uuid;
+
+    #[test]
+    fn studio_route_silent_override_covers_every_source_and_setting() {
+        let mut profile = AppSettings::initial_profile().voice;
+        for (local, game) in [(false, false), (false, true), (true, false), (true, true)] {
+            profile.in_game = game;
+            profile.in_launcher = local;
+            for (source, enabled) in [
+                (RequestSource::Presenter, local),
+                (RequestSource::Scheduler, local),
+                (RequestSource::Client(Uuid::nil()), local),
+                (RequestSource::Game(Uuid::nil()), game),
+            ] {
+                assert_eq!(voice_enabled(source, &profile, false), enabled);
+                assert!(!voice_enabled(source, &profile, true));
+            }
         }
     }
 }

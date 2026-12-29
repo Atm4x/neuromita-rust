@@ -1,0 +1,676 @@
+import { ScrollView, ListView } from "std-widgets.slint";
+import { Ink, Label, Small, Glyph, Card, Push, ProfileCard, Story, Portrait, InfoRow, Entry, Viewer, Setting } from "studio/kit.slint";
+
+import { Navigation, Welcome } from "studio/shell.slint";
+import { People } from "studio/people.slint";
+import { ChatPage, Line } from "studio/dialog.slint";
+import { ApiPage, PresetRow, PresetMeta } from "studio/presets.slint";
+import { SpeechPage, VoiceSettings } from "studio/speech.slint";
+import { RecallPage, RecallRow, RecallSetting } from "studio/recall.slint";
+import { ReadingRoom, Album, PhotoRow } from "studio/library.slint";
+
+export struct ToolRow { number: string, title: string, code: string, note: string, active: bool, chain: bool, actions: [string] }
+
+export component Studio inherits Window {
+    title: "NeuroMita   ·   米塔控制台";
+    icon: @image-url("../assets/launcher_ui/NM_Logo.png");
+    background: Ink.base;
+    min-width: 952px; min-height: 660px;
+    preferred-width: 1260px; preferred-height: 820px;
+    default-font-family: "Microsoft YaHei UI";
+
+    in-out property <int> page;
+    in property <[RecallSetting]> recall-options;
+    in property <[RecallRow]> recall-rows;
+    in property <[RecallRow]> recall-hits;
+    in property <[RecallRow]> recall-categories;
+    in property <[RecallRow]> recall-alarms;
+    in-out property <int> recall-category: -1;
+    in-out property <string> category-text;
+    in-out property <string> alarm-text;
+    in-out property <string> alarm-delay;
+    in property <bool> alarm-enabled;
+    in property <[string]> recall-profiles;
+    in property <string> recall-status;
+    in-out property <string> recall-text;
+    in-out property <string> recall-query;
+    in-out property <string> recall-preset;
+    in-out property <int> recall-edit: -1;
+    in-out property <int> recall-priority: 1;
+    in-out property <int> recall-section;
+    callback recall(string,int,int);
+    in property <bool> tts;
+    in property <VoiceSettings> voice-options;
+    in property <string> voice-state;
+    in-out property <string> voice-text: "你好，今天一起去零点环城走走吧。";
+    callback speech(string,int);
+    in-out property <bool> alternate;
+    in-out property <string> search;
+    in-out property <string> draft;
+    in property <bool> online;
+    in property <bool> trial;
+    in-out property <bool> inspecting;
+    in property <bool> connected;
+    in property <bool> ready;
+    in property <bool> busy;
+    in property <bool> service-busy;
+    in property <bool> error;
+    in property <string> message: "正在连接本机服务…";
+    in property <string> status: "检查中";
+    in property <string> scene-title: "等待游戏";
+    in property <string> scene-info: "进入「米塔选择」后可同步场景";
+    in property <string> outfit: "尚未同步";
+    in property <string> model: "等待后端";
+    in property <string> vision: "等待后端";
+    in property <string> detail;
+    in property <[Line]> turns;
+    in property <[Line]> logs;
+    in property <[ToolRow]> tools;
+    in property <string> count;
+    in property <string> empty-text;
+    in property <string> combination;
+    in-out property <bool> composing;
+    in-out property <bool> only-now;
+    callback compose(string);
+    in property <bool> controllable;
+    in property <bool> syncing;
+    in property <string> sync-age;
+    in property <bool> camera-enabled;
+    in property <image> local-photo;
+    in property <image> server-photo;
+    in property <bool> local-image;
+    in property <bool> server-image;
+    in property <string> local-tag: "未采集";
+    in property <string> server-tag: "未接收";
+    in property <string> local-info;
+    in property <string> server-info;
+    in property <bool> previewing;
+    in property <bool> waiting;
+    in property <bool> frozen;
+    in property <bool> identifying;
+    in property <bool> confirm-photo;
+    in property <string> camera-text;
+    in property <bool> camera;
+    in property <bool> demand;
+    in property <bool> continuous;
+    in property <bool> direct;
+    in property <int> seconds;
+    in property <int> quality;
+    in property <int> vision-detail;
+    in property <int> capacity;
+    in property <int> frames;
+    in property <bool> dirty;
+    in property <bool> confirm-settings;
+    in property <string> confirm-text;
+    in property <bool> automatic;
+    in property <int> rounds;
+    in property <int> turn-limit;
+    in property <int> continues;
+    in property <ProfileCard> chosen;
+    in property <[ProfileCard]> profiles;
+    in property <bool> pinned;
+    in property <string> roster-summary;
+    in property <string> scope;
+    in property <string> preview-hint;
+    in property <[PresetRow]> api-entries;
+    in property <[string]> api-templates;
+    in property <int> api-active;
+    in property <int> api-kind;
+    in property <PresetMeta> api-meta;
+    in-out property <string> api-name;
+    in-out property <string> api-address;
+    in-out property <string> api-model;
+    in-out property <string> api-secret;
+    in-out property <string> api-filter;
+    in property <bool> api-dirty;
+    in property <bool> api-reveal;
+    in property <bool> api-working;
+    in property <bool> api-confirmed;
+    in property <bool> api-failed;
+    in property <bool> api-available;
+    in property <string> api-hint;
+    in property <bool> history-open;
+    in property <bool> history-loading;
+    in property <bool> sending;
+    in property <[Line]> records;
+    in-out property <string> history-search;
+    callback chat-action(string);
+    callback api(string,int);
+    callback change-tab(int);
+    in property <[Story]> news;
+    in property <[Story]> entries;
+    in property <[PhotoRow]> photos;
+    in property <image> gallery-image;
+    in property <int> gallery-position;
+    in property <string> gallery-caption;
+    in property <bool> gallery-loaded;
+    in property <bool> saved;
+    in-out property <int> selected-person;
+    in-out property <int> selected-entry;
+    in-out property <int> pref-tab;
+    in-out property <int> edit-person;
+    in property <int> home-role;
+    in property <int> temperature;
+    in property <string> temperature-text;
+    in property <int> tokens;
+    in property <int> poll-interval;
+    in property <bool> timestamps;
+    in property <[string]> styles;
+    private property <[string]> names: ["首页", "沙盒对话", "米塔摄像头", "衣柜", "动作与表情", "道具与场景", "互动邀请", "设置", "运行日志", "米塔角色", "版本动态", "相册", "使用指南"];
+    private property <bool> allow: online && !busy && !service-busy && (!connected || (ready && !syncing));
+    callback target(int);
+    callback insert(string);
+    callback open-photo(int);
+    callback refresh-album();
+    callback news-item(int);
+    callback navigate(int);
+    callback launch(string);
+    callback reload();
+    pure callback inspect-draft(int, string) -> string;
+    callback submit();
+    callback quick(string);
+    callback filter();
+    callback operate(int,int);
+    callback photo(string);
+    callback option(string,int);
+    public function scroll-down() {
+        talk.scroll-down();
+    }
+
+    rail := Navigation {
+        trial: root.trial;
+        tts: root.tts;
+        x: 0px; y: 0px; height: root.height; width: root.width < 1080px ? 180px : 211px;
+        page: root.page; online: root.online; connected: root.connected; chosen: root.chosen;
+        navigate(page) => { if page == 7 { root.change-tab(0); } root.navigate(page); }
+    }
+    Rectangle { x: rail.width; y: 0px; width: 1px; height: root.height; background: Ink.line; }
+    Rectangle {
+        x: rail.width + 1px; y: 0px; height: root.height; width: root.width - self.x;
+            if root.page == 0: Welcome {
+                trial: root.trial;
+                online: root.online; connected: root.connected; ready: root.ready; busy: root.busy || root.service-busy;
+                chosen: root.chosen; news: root.news; detail: root.message; error: root.error;
+                status: root.status; model: root.model; game-title: root.scene-title;
+                scene-info: root.ready ? root.scene-info + "  ·  " + root.outfit : root.scene-info;
+                navigate(page) => { if page == 7 { root.change-tab(0); } root.navigate(page); }
+                news-item(index) => { root.news-item(index); }
+                launch(code) => { root.launch(code); }
+            }
+            Rectangle {
+            visible: root.page != 0;
+            VerticalLayout {
+                padding-left: 23px; padding-right: 23px; padding-top: 18px; padding-bottom: 10px; spacing: 12px;
+                if root.page != 1: HorizontalLayout {
+                    height: root.page == 7 ? 32px : 51px; spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 3px;
+                        Label { text: root.names[root.page]; font-size: 23px; font-weight: 700; }
+                        if root.page != 7: Small { text: root.ready ? root.scene-title + "   ·   " + root.scene-info : root.scope; }
+                    }
+                    if root.page != 7: HorizontalLayout {
+                        spacing: 6px;
+                        Glyph { text: "\u{f111}"; font-size: 8px; width: 10px; color: root.ready ? Ink.good : root.connected ? Ink.warn : Ink.faint; }
+                        Label { text: root.status; color: root.ready ? Ink.good : Ink.dim; }
+                    }
+                    if root.page != 9 && root.page != 7: Push {
+                        y: (parent.height - self.height)/2; label: root.chosen.name; icon: "\u{f362}";
+                        activated => { root.navigate(9); }
+                    }
+                    if root.page != 7: Push { y: (parent.height - self.height) / 2;
+                        label: root.connected ? (root.syncing ? "同步中…" : "同步场景") : root.online ? "启动游戏" : "启动后端";
+                        icon: root.connected ? "\u{f2f1}" : "\u{f04b}"; enabled: !root.syncing && !root.busy && !root.service-busy;
+                        activated => { if root.connected { root.reload(); } else { root.launch(root.online ? "game" : "start"); } }
+                    }
+                }
+                body := Rectangle {
+                vertical-stretch: 1; horizontal-stretch: 1; min-width: 0px; min-height: 0px; preferred-width: 0px; preferred-height: 0px;
+                Rectangle {
+                    visible: root.page == 1;
+                    talk := ChatPage {
+                        person: root.chosen; online: root.online; ready: root.ready; connected: root.connected;
+                        pinned: root.pinned; sending: root.sending; allow: root.allow; camera: root.camera-enabled;
+                        history: root.history-open; reading: root.history-loading; turns: root.turns;
+                        records: root.records; warning: root.error ? root.message : "";
+                        draft <=> root.draft; search <=> root.history-search;
+                        testing <=> root.inspecting;
+                        inspect(line) => { return root.inspect-draft(root.selected-person,line); }
+                        send => { root.submit(); }
+                        action(code) => { root.chat-action(code); }
+                        navigate(page) => { root.navigate(page); }
+                    }
+                }
+                if root.page == 2: VerticalLayout {
+                    spacing: 12px;
+                    HorizontalLayout {
+                        height: 36px; spacing: 10px;
+                        Small { text: root.preview-hint; horizontal-stretch: 1; }
+                        Push { y: (parent.height - self.height) / 2; label: "查看相册"; icon: "\u{f302}"; compact: true; activated => { root.navigate(11); } }
+                        Small { text: root.vision; color: Ink.purple; }
+                        Push { y: (parent.height - self.height) / 2; label: "相机设置"; icon: "\u{f1de}"; compact: true; activated => { root.pref-tab = 2; root.navigate(7); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 13px; vertical-stretch: 1;
+                        Viewer {
+                            title: "本地预览"; tag: root.local-tag;
+                            photo: root.local-photo; has-photo: root.local-image;
+                            caption: root.local-info;
+                            empty-label: !root.online ? "等待后端" : !root.camera-enabled ? "相机已关闭" : !root.ready ? "请先进入游戏场景" : "等待角色镜头";
+                        }
+                        Viewer {
+                            title: "后端实收"; tag: root.server-tag;
+                            photo: root.server-photo; has-photo: root.server-image;
+                            caption: root.server-info;
+                            empty-label: root.server-tag == "等待发送" ? "本地预览不会自动发送" : "未收到有效画面";
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 9px; height: 40px; alignment: start;
+                        Push { y: (parent.height - self.height) / 2;
+                            primary: true; label: root.waiting ? "拍摄中…" : "本地拍一张"; icon: "\u{f030}";
+                            enabled: root.previewing && !root.waiting && !root.identifying && !root.confirm-photo;
+                            activated => { root.photo("capture"); }
+                        }
+                        Push { y: (parent.height - self.height) / 2;
+                            label: "继续跟随"; enabled: (root.frozen || root.waiting) && !root.identifying;
+                            activated => { root.photo("follow"); }
+                        }
+                        Push { y: (parent.height - self.height) / 2; label: root.saved ? "已存入相册" : "存入相册";
+                            enabled: root.frozen && !root.saved && !root.identifying && !root.confirm-photo;
+                            activated => { root.photo("save"); }
+                        }
+                        if !root.confirm-photo: Push { y: (parent.height - self.height) / 2;
+                            label: root.identifying ? "识别中…" : "单次识别";
+                            enabled: root.previewing && root.local-image && !root.waiting && !root.busy;
+                            activated => { root.photo("ask"); }
+                        }
+                        if root.confirm-photo: Push { y: (parent.height - self.height) / 2;
+                            label: "确认发送 1 张"; primary: true; enabled: !root.busy;
+                            activated => { root.photo("send"); }
+                        }
+                        if root.confirm-photo: Push { y: (parent.height - self.height) / 2; label: "取消"; activated => { root.photo("cancel"); } }
+                    }
+                    Small {
+                        color: root.confirm-photo ? Ink.warn : Ink.dim;
+                        text: root.confirm-photo ? "将发送左侧定格图（" + root.vision + "），可能产生一次费用，不进入对话。" :
+                            "本地拍照只定格在内存。点「单次识别」并确认发送后，右侧显示后端收到的画面。";
+                    }
+                    Card {
+                        height: min(145px, body.height * 0.24);
+                        VerticalLayout {
+                            padding: 14px; spacing: 8px;
+                            Label { text: "识别与传输记录"; font-weight: 700; }
+                            ScrollView {
+                                content-width: self.visible-width;
+                                VerticalLayout {
+                                    Text { text: root.camera-text; wrap: word-wrap; color: Ink.dim; min-width: 0px; font-size: 14px; }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.page >= 3 && root.page <= 6: VerticalLayout {
+                    spacing: 10px;
+                    HorizontalLayout {
+                        height: 38px; spacing: 8px;
+                        for title[i] in ["衣柜", "动作与表情", "道具与场景", "互动邀请"]: Push {
+                            label: title; selected: root.page == i + 3; horizontal-stretch: 1;
+                            activated => { root.navigate(i + 3); }
+                        }
+                        Push { label: "玩法"; icon: "\u{f059}"; flat: true; activated => { root.navigate(12); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px; height: 41px;
+                        if root.page == 4 || root.page == 5: Push { y: (parent.height - self.height) / 2;
+                            label: root.page == 4 ? "动作" : "随身与附近"; selected: !root.alternate;
+                            activated => { root.alternate = false; root.search = ""; root.filter(); }
+                        }
+                        if root.page == 4 || root.page == 5: Push { y: (parent.height - self.height) / 2;
+                            label: root.page == 4 ? "表情与效果" : "场景互动"; selected: root.alternate;
+                            activated => { root.alternate = true; root.search = ""; root.filter(); }
+                        }
+                        if root.page == 3: Label { text: "当前服装    " + root.outfit; color: Ink.pink; font-weight: 600; max-width: 210px; }
+                        if root.page == 6: Push { y: (parent.height - self.height) / 2;
+                            label: "许可状态"; enabled: root.controllable && root.allow;
+                            activated => { root.quick("许可状态"); }
+                        }
+                        if root.page == 6: Push { y: (parent.height - self.height) / 2;
+                            label: "取消许可"; enabled: root.controllable && root.allow;
+                            activated => { root.quick("取消许可"); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.page <= 4 && root.ready: Push {
+                            compact: true; label: root.composing ? "退出组合" : "组合"; selected: root.composing;
+                            y: (parent.height - self.height)/2; enabled: !root.busy;
+                            activated => { root.compose("toggle"); }
+                        }
+                        if root.ready: Push { compact: true; label: "只看可用"; selected: root.only-now;
+                            y: (parent.height - self.height)/2;
+                            activated => { root.only-now = !root.only-now; root.filter(); }
+                        }
+                        Small { text: root.count; min-width: 50px; horizontal-alignment: center; }
+                        Entry {
+                            value <=> root.search; prompt: "搜索名称或编号"; icon: "\u{f002}";
+                            width: min(245px, body.width * 0.25);
+                            changed => { root.filter(); }
+                        }
+                    }
+                    if root.composing && root.page <= 4: Card {
+                        height: 52px; background: #282138; border-color: #745480;
+                        HorizontalLayout {
+                            padding-left: 13px; padding-right: 10px; spacing: 6px;
+                            Small { text: root.combination == "" ? "点「加入」选择表情、换装和动作，最多两步" : root.combination; horizontal-stretch: 1; color: Ink.purple; }
+                            Push { y: (parent.height - self.height)/2; label: "移除末项"; compact: true; enabled: root.combination != ""; activated => { root.compose("undo"); } }
+                            Push { y: (parent.height - self.height)/2; label: "清空"; compact: true; enabled: root.combination != ""; activated => { root.compose("clear"); } }
+                            Push { y: (parent.height - self.height)/2; label: "填入对话"; primary: true; compact: true; enabled: root.combination != "" && root.allow; activated => { root.compose("insert"); } }
+                        }
+                    }
+                    if !root.composing || root.page > 4: Small { text:
+                        !root.chosen.native || root.page == 3 ? root.chosen.wardrobe :
+                        !root.ready ? "当前只可浏览参考目录。进入游戏后同步角色和可用操作。" :
+                        !root.controllable ? "正在等待可用场景。" :
+                        root.page == 4 ? "按钮会跟随姿势和可用动作变化。需要连续动作时，可在对话里一次说完。" :
+                        root.page == 5 ? "根据游戏当前回报列出。手持限制、占用和前置互动由游戏检查。" :
+                        "发出邀请后，到游戏互动菜单接受。距离、空手状态和动作冷却仍由游戏判断。";
+                    }
+                    Card {
+                        vertical-stretch: 1;
+                        if root.tools.length == 0: Label { text: root.empty-text; color: Ink.dim; horizontal-alignment: center; }
+                        ListView {
+                            x: 9px; y: 6px; width: parent.width - 18px; height: parent.height - 12px;
+                            for item[i] in root.tools: Rectangle {
+                                height: 63px; width: parent.width;
+                                border-radius: 8px; background: item.active ? #442c45 : mod(i, 2) == 0 ? #ffffff04 : transparent;
+                                HorizontalLayout {
+                                    spacing: 10px; padding-left: 12px; padding-right: 10px;
+                                    Small { text: item.number; width: 27px; color: item.active ? Ink.pink : Ink.faint; }
+                                    VerticalLayout {
+                                        alignment: center; spacing: 4px; horizontal-stretch: 1;
+                                        Label { text: item.title; color: item.active ? Ink.pink : Ink.hi; font-weight: 600; }
+                                        if item.code != "": Small { text: item.code; color: Ink.faint; font-size: 12px; }
+                                        if root.page == 6 && item.note != "": Small {
+                                            text: item.note; wrap: word-wrap; overflow: clip;
+                                            min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+                                        }
+                                    }
+                                    if root.page != 6: Small { text: item.active ? "正在穿" : root.ready && item.actions.length == 0 ? "" : item.note; color: item.active ? Ink.pink : Ink.dim; max-width: body.width * 0.36; }
+                                    for action[k] in item.actions: Push { y: (parent.height - self.height) / 2;
+                                        compact: true; label: root.composing ? (item.chain ? "加入" : "单独执行") : action;
+                                        enabled: root.allow && root.controllable && (!root.composing || item.chain);
+                                        activated => { if root.composing { root.operate(i, -1); } else { root.operate(i, k); } }
+                                    }
+                                    if item.actions.length == 0 && !item.active: Small { text: root.ready ? "不可用" : "仅预览"; color: Ink.faint; width: 62px; horizontal-alignment: center; }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 34px; spacing: 7px;
+                        Small { text: root.sync-age; horizontal-stretch: 1; }
+                        if root.composing: Small { text: "换装占一步，可叠加一个表情"; color: Ink.purple; }
+                        Push { y: (parent.height - self.height) / 2; label: "起身"; compact: true; enabled: root.controllable && root.allow; activated => { root.quick("起身"); } }
+                        Push { y: (parent.height - self.height) / 2; label: "查看对话  ›"; compact: true; activated => { root.navigate(1); } }
+                    }
+                }
+                if root.page == 7: VerticalLayout {
+                    spacing: 12px;
+                    HorizontalLayout {
+                        height: 38px; spacing: 7px;
+                        for name[i] in ["API 预设", "对话", "米塔摄像头", "角色", "游戏", "记忆与 RAG", "语音"]: Push {
+                            compact: true;
+                            label: name; selected: root.pref-tab == i; activated => { root.change-tab(i); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.dirty && root.pref-tab != 0: Small { text: "有未保存的修改"; color: Ink.warn; }
+                    }
+                    if root.pref-tab == 0: ApiPage {
+                        entries: root.api-entries; templates: root.api-templates; active: root.api-active;
+                        kind: root.api-kind; meta: root.api-meta; name <=> root.api-name;
+                        address <=> root.api-address; model <=> root.api-model; secret <=> root.api-secret;
+                        filter <=> root.api-filter; dirty: root.api-dirty; reveal: root.api-reveal;
+                        working: root.api-working; confirmed: root.api-confirmed; failed: root.api-failed;
+                        available: root.api-available; hint: root.api-hint;
+                        action(code,index) => { root.api(code,index); }
+                    }
+                    if root.pref-tab == 1: VerticalLayout {
+                        spacing: 11px; alignment: start;
+                        HorizontalLayout { spacing: 11px;
+                            Setting { title: "采样温度"; note: "数值越高，表达的变化越大"; value: root.temperature-text; horizontal-stretch: 1;
+                                enabled: root.online; minus-enabled: root.temperature > 0; plus-enabled: root.temperature < 15; edit(v) => { root.option("temperature",v); } }
+                            Setting { title: "回复长度上限"; note: "每次回复允许生成的词元数"; value: root.tokens + ""; horizontal-stretch: 1;
+                                enabled: root.online; minus-enabled: root.tokens > 64; plus-enabled: root.tokens < 2048; edit(v) => { root.option("tokens",v); } }
+                        }
+                            Setting { title: "消息时间"; note: "在对话中显示本地时间"; horizontal-stretch: 1; on: root.timestamps;
+                                enabled: root.online; edit(v) => { root.option("timestamps",v); } }
+                        Setting { title: "自动同步场景"; note: "仅同步游戏状态，不发送对话，不调用模型"; value: root.poll-interval + " 秒";
+                            enabled: root.online; minus-enabled: root.poll-interval > 5; plus-enabled: root.poll-interval < 60; edit(v) => { root.option("poll",v); } }
+                    }
+                    if root.pref-tab == 2: VerticalLayout {
+                        spacing: 11px; alignment: start;
+                        HorizontalLayout {
+                            spacing: 11px;
+                            Setting {
+                                horizontal-stretch: 1; title: "米塔摄像头"; note: "允许角色镜头和游戏内预览";
+                                on: root.camera; enabled: root.online; edit(v) => { root.option("camera",v); }
+                            }
+                            Setting {
+                                horizontal-stretch: 1; title: "按需拍摄"; note: "在对话里让她看一看时拍摄";
+                                on: root.demand; enabled: root.online && root.camera; edit(v) => { root.option("demand",v); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 11px;
+                            Setting {
+                                horizontal-stretch: 1; title: "连续取帧"; note: "对话可能随附画面并产生费用";
+                                on: root.continuous; enabled: root.online && root.camera; edit(v) => { root.option("continuous",v); }
+                            }
+                            Setting {
+                                horizontal-stretch: 1; title: "对话模型直接看图"; note: root.direct ? "需要当前对话模型支持图像" : "先由视觉模型描述，再交给对话模型";
+                                on: root.direct; enabled: root.online && root.camera; edit(v) => { root.option("direct",v); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 11px;
+                            Setting {
+                                horizontal-stretch: 1; title: "连续采集间隔"; note: "1 至 60 秒";
+                                value: root.seconds + " 秒"; enabled: root.online && root.camera;
+                                minus-enabled: root.seconds > 1; plus-enabled: root.seconds < 60; edit(v) => { root.option("interval",v); }
+                            }
+                            Setting {
+                                horizontal-stretch: 1; title: "连续采集质量"; note: "按需拍摄使用高清画面";
+                                value: root.quality + "%"; enabled: root.online && root.camera;
+                                minus-enabled: root.quality > 20; plus-enabled: root.quality < 95; edit(v) => { root.option("quality",v); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 11px;
+                            Setting {
+                                horizontal-stretch: 1; title: "游戏缓存"; note: "保留最近 1 至 12 帧";
+                                value: root.capacity + " 帧"; enabled: root.online && root.camera;
+                                minus-enabled: root.capacity > 1; plus-enabled: root.capacity < 12; edit(v) => { root.option("buffer",v); }
+                            }
+                            Setting {
+                                horizontal-stretch: 1; title: "对话附图上限"; note: "最多 3 帧，不超过缓存数";
+                                value: root.frames + " 帧"; enabled: root.online && root.camera;
+                                minus-enabled: root.frames > 1; plus-enabled: root.frames < min(3, root.capacity); edit(v) => { root.option("frames",v); }
+                            }
+                        }
+                        Setting {
+                            title: "识图详略"; note: "用于单次识别和游戏看图。详细模式补充人物细节、背景和可读文字";
+                            value: root.vision-detail == 0 ? "简短" : root.vision-detail == 1 ? "标准" : "详细";
+                            enabled: root.online && root.camera;
+                            minus-enabled: root.vision-detail > 0; plus-enabled: root.vision-detail < 2;
+                            edit(v) => { root.option("detail",v); }
+                        }
+                    }
+                    if root.pref-tab == 3: HorizontalLayout {
+                        spacing: 13px; vertical-stretch: 1;
+                        Card {
+                            width: min(302px,body.width * 0.34);
+                            ListView {
+                                x: 7px; y: 7px; width: parent.width - 14px; height: parent.height - 14px;
+                                for p in root.profiles: Push {
+                                    width: parent.width;
+                                    label: p.name + (root.home-role == p.index ? "    ·    默认" : "");
+                                    selected: root.edit-person == p.index; flat: !self.selected;
+                                    activated => { root.edit-person = p.index; }
+                                }
+                            }
+                        }
+                        Card {
+                            horizontal-stretch: 1;
+                            VerticalLayout {
+                                padding: 19px; spacing: 14px; alignment: start;
+                                HorizontalLayout {
+                                    height: 68px; spacing: 14px;
+                                    Portrait { key: root.profiles[root.edit-person].key; edge: 60px; y: (parent.height - self.height)/2; }
+                                    VerticalLayout { alignment: center; spacing: 5px; horizontal-stretch: 1;
+                                        Label { text: root.profiles[root.edit-person].name; font-size: 21px; font-weight: 720; }
+                                        Small { text: root.profiles[root.edit-person].interests; }
+                                    }
+                                }
+                                Rectangle { height: 1px; background: Ink.line; }
+                                Label { text: "回复风格"; font-weight: 650; }
+                                HorizontalLayout { spacing: 8px; height: 38px;
+                                    for style[i] in root.styles: Push {
+                                        label: style; horizontal-stretch: 1; enabled: root.online;
+                                        selected: root.profiles[root.edit-person].style == style;
+                                        activated => { root.option("style",i); }
+                                    }
+                                }
+                                Small { text: "保存后只影响这位角色，从下次对话开始生效。"; }
+                                Rectangle { height: 1px; background: Ink.line; }
+                                Label { text: "默认沙盒角色"; font-weight: 650; }
+                                HorizontalLayout { height: 38px; spacing: 10px;
+                                    Label { text: root.profiles[root.home-role].name; color: Ink.pink; horizontal-stretch: 1; }
+                                    Push { label: root.edit-person == root.home-role ? "已是默认" : "设为默认"; enabled: root.online && root.edit-person != root.home-role;
+                                        activated => { root.option("home",root.edit-person); } }
+                                }
+                            }
+                        }
+                    }
+                    if root.pref-tab == 4: VerticalLayout {
+                        spacing: 11px; alignment: start;
+                        HorizontalLayout {
+                            height: 26px; spacing: 10px;
+                            Label { text: "游戏内对话"; font-size: 16px; font-weight: 700; horizontal-stretch: 1; }
+                            Small { text: root.connected ? "保存后同步给当前游戏" : "保存后将在下次连接时应用"; color: Ink.purple; }
+                        }
+                        HorizontalLayout {
+                            spacing: 11px;
+                            Setting { title: "自动对话"; note: "允许游戏安排后续对话"; horizontal-stretch: 1;
+                                on: root.automatic; enabled: root.online; edit(v) => { root.option("automatic",v); } }
+                            Setting { title: "自动轮数"; note: "每轮 1 至 24 次"; horizontal-stretch: 1; value: root.rounds + "";
+                                enabled: root.online && root.automatic; minus-enabled: root.rounds > 1; plus-enabled: root.rounds < 24;
+                                edit(v) => { root.option("rounds",v); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 11px;
+                            Setting { title: "对话链上限"; note: "累计 1 至 200 次发言"; horizontal-stretch: 1; value: root.turn-limit + "";
+                                enabled: root.online && root.automatic; minus-enabled: root.turn-limit > 1; plus-enabled: root.turn-limit < 200;
+                                edit(v) => { root.option("turns",v); } }
+                            Setting { title: "连续发言上限"; note: "允许续接 0 至 12 次"; horizontal-stretch: 1; value: root.continues + "";
+                                enabled: root.online && root.automatic; minus-enabled: root.continues > 0; plus-enabled: root.continues < 12;
+                                edit(v) => { root.option("continues",v); } }
+                        }
+                        Card {
+                            height: 130px;
+                            VerticalLayout { padding: 15px; spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Glyph { text: "\u{f11b}"; color: Ink.pink; }
+                                    Label { text: "当前游戏"; font-weight: 700; horizontal-stretch: 1; }
+                                    Small { text: root.connected ? root.roster-summary : "未进入游戏"; }
+                                }
+                                InfoRow { title: "面板目标"; value: root.connected ? (root.pinned ? "指定   /   " + root.chosen.name : "跟随游戏") : "等待连接"; }
+                                Small { text: "自动发言由游戏触发，可能产生对话费用。沙盒使用独立的文字对话。"; }
+                            }
+                        }
+                    }
+                    if root.pref-tab == 6: SpeechPage {
+                        enabled: root.online && !root.busy; options: root.voice-options; status: root.voice-state;
+                        text <=> root.voice-text;
+                        action(code,v) => { root.speech(code,v); }
+                    }
+                    if root.pref-tab == 5: RecallPage {
+                        enabled: root.online && !root.busy; actor: root.chosen.name;
+                        status: root.recall-status; options: root.recall-options; records: root.recall-rows; results: root.recall-hits;
+                        profiles: root.recall-profiles; text <=> root.recall-text; query <=> root.recall-query; preset <=> root.recall-preset;
+                        editing <=> root.recall-edit; priority <=> root.recall-priority; section <=> root.recall-section;
+                        categories: root.recall-categories; alarms: root.recall-alarms; category <=> root.recall-category; category-text <=> root.category-text;
+                        alarm-text <=> root.alarm-text; alarm-delay <=> root.alarm-delay; alarm-enabled: root.alarm-enabled;
+                        action(code,i,v) => { root.recall(code,i,v); }
+                    }
+                    if root.pref-tab != 0 && root.pref-tab != 3 && root.pref-tab < 5: Rectangle { vertical-stretch: 1; }
+                    if root.pref-tab != 0 && root.pref-tab < 5: Small {
+                        text: root.confirm-settings ? root.confirm-text :
+                            "对话模型   " + root.model + "      当前视觉   " + root.vision;
+                        color: root.confirm-settings ? Ink.warn : Ink.dim;
+                    }
+                    if root.pref-tab != 0 && root.pref-tab < 5: HorizontalLayout {
+                        height: 41px; spacing: 10px;
+                        Push { y: (parent.height - self.height)/2; label: "本机检查"; icon: "\u{f46c}"; enabled: !root.busy && !root.service-busy; activated => { root.launch("check"); } }
+                        Push { y: (parent.height - self.height) / 2; label: "恢复默认"; enabled: root.online && !root.busy; activated => { root.option("defaults",0); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        Push { y: (parent.height - self.height) / 2; label: "放弃修改"; enabled: root.dirty && !root.busy; activated => { root.option("discard",0); } }
+                        Push { y: (parent.height - self.height) / 2;
+                            label: root.confirm-settings ? "确认并保存" : "保存并应用"; primary: true;
+                            enabled: root.online && !root.busy && root.dirty;
+                            activated => { root.option("apply",0); }
+                        }
+                    }
+                }
+                if root.page == 8: VerticalLayout {
+                    spacing: 12px;
+                    HorizontalLayout {
+                        height: 40px; spacing: 8px;
+                        Small { text: "最近的连接、场景和请求，按时间倒序排列。"; horizontal-stretch: 1; }
+                        Entry { value <=> root.search; icon: "\u{f002}"; prompt: "搜索日志"; width: min(260px,body.width * 0.35); changed => { root.filter(); } }
+                    }
+                    Card {
+                        vertical-stretch: 1;
+                        if root.logs.length == 0: Label { text: "暂无记录"; color: Ink.dim; horizontal-alignment: center; }
+                        ListView {
+                            x: 12px; y: 9px; width: parent.width - 24px; height: parent.height - 18px;
+                            for entry in root.logs: Rectangle {
+                                height: 44px; width: parent.width;
+                                HorizontalLayout {
+                                    padding-left: 5px; spacing: 12px;
+                                    Small { text: entry.time; color: Ink.purple; width: 70px; }
+                                    Label { text: entry.body; horizontal-stretch: 1; }
+                                }
+                                Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line; }
+                            }
+                        }
+                    }
+                }
+                if root.page == 9: People {
+                    profiles: root.profiles; show <=> root.selected-person; connected: root.connected; pinned: root.pinned;
+                    busy: root.busy || root.service-busy || root.syncing; summary: root.roster-summary;
+                    choose(index) => { root.target(index); }
+                    insert(cmd) => { root.insert(cmd); }
+                    navigate(page) => { root.pref-tab = 3; root.edit-person = root.selected-person; root.navigate(page); }
+                }
+                if root.page == 10 || root.page == 12: ReadingRoom {
+                    entries: root.entries; guides: root.page == 12; query <=> root.search; show <=> root.selected-entry;
+                    navigate(page) => { root.navigate(page); }
+                    insert(cmd) => { root.insert(cmd); }
+                    filter => { root.filter(); }
+                }
+                if root.page == 11: Album {
+                    items: root.photos; image-data: root.gallery-image; show: root.gallery-position;
+                    caption: root.gallery-caption; loaded: root.gallery-loaded;
+                    refresh => { root.refresh-album(); }
+                    shoot => { root.navigate(2); }
+                    open(i) => { root.open-photo(i); }
+                }
+                }
+                if root.page != 1 && (root.page != 7 || root.pref-tab != 0): HorizontalLayout {
+                    height: 30px; spacing: 8px;
+                    Glyph { text: root.error ? "\u{f071}" : "\u{f05a}"; color: root.error ? Ink.warn : Ink.purple; font-size: 13px; }
+                    Small { text: root.message; color: root.error ? Ink.warn : Ink.dim; horizontal-stretch: 1; }
+                }
+            }
+            }
+    }
+}

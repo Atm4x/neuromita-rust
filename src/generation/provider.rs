@@ -89,7 +89,8 @@ pub struct PreparedRequest {
     pub max_output_tokens: Option<u32>,
     /// The provider-neutral prompt used to produce `payload_json`.
     pub prompt: Arc<[PromptMessage]>,
-    /// The exact JSON bytes sent as the request body.
+    /// The text request. Transient Native camera attachments and their
+    /// descriptions are deliberately omitted from diagnostics.
     pub payload_json: Arc<str>,
     pub captured_at: SystemTime,
 }
@@ -125,16 +126,41 @@ impl std::ops::Deref for GenerationInput {
 
 impl ProposedResponse {
     pub fn from_structured(structured: StructuredResponse) -> Result<Self, GenerationError> {
+        Self::from_player_turn(structured, &[], &[])
+    }
+    fn from_player_turn(
+        mut structured: StructuredResponse,
+        gestures: &[super::cappie::Gesture],
+        outfits: &[String],
+    ) -> Result<Self, GenerationError> {
+        let (actions, outfit) = if (!gestures.is_empty() || !outfits.is_empty())
+            && let [segment] = structured.segments.as_mut_slice()
+        {
+            super::cappie::presentation(&mut segment.text, gestures, outfits)
+        } else {
+            (vec![], None)
+        };
         structured.validate()?;
         structured.ensure_supported_effects()?;
         let text = structured.full_text();
         let effects = structured.proposed_effects()?;
-        let segments = structured
+        let mut segments: Vec<_> = structured
             .segments
             .iter()
             .map(crate::turn::ResponseSegment::sanitized_for_persistence)
             .collect();
-        Ok(Self::validated(text, segments, effects))
+        // Only the typed cue can reach the presentation segment. Arbitrary
+        // structured commands are still subject to the normal effect checks.
+        let live_emotions = actions.iter().any(|g| g.field() == "emotions");
+        for gesture in actions {
+            gesture.apply(&mut segments[0]);
+        }
+        if let Some(outfit) = outfit {
+            segments[0].clothes.push(outfit);
+        }
+        let mut response = Self::validated(text, segments, effects);
+        response.live_emotions = live_emotions;
+        Ok(response)
     }
 }
 
@@ -193,14 +219,77 @@ impl ResponseGenerator {
             .providers
             .get(&kind)
             .ok_or(GenerationError::Unavailable(kind))?;
+        let gestures = match &template {
+            ProviderTemplate::OpenAi(t) if t.is_dialogue_text() => super::cappie::available(
+                request.context.character_id,
+                request.context.runtime_context.as_deref(),
+            ),
+            _ => Vec::new(),
+        };
+        let outfits = match &template {
+            ProviderTemplate::OpenAi(t) if t.is_dialogue_text() => super::cappie::wardrobe(
+                request.context.character_id,
+                request.context.runtime_context.as_deref(),
+            ),
+            _ => Vec::new(),
+        };
         let input = GenerationInput {
             context: request.context,
             prepared_knowledge: request.prepared_knowledge,
         };
-        let structured = provider
-            .generate_observed(input, template, observer)
-            .await?;
-        match ProposedResponse::from_structured(structured) {
+        let native = input
+            .context
+            .runtime_context
+            .as_ref()
+            // Remote turns share text sanitization only. Their context never
+            // supplies a live actor, wardrobe, invitation or gesture catalog.
+            .filter(|r| {
+                r.native.actor == Some(input.context.character_id) || r.native.remote.is_some()
+            });
+        let controlled = native.is_some()
+            && matches!(
+                &template, ProviderTemplate::OpenAi(t) if t.is_dialogue_text()
+            );
+        let fitting = native.and_then(|r| r.native.fitting.clone());
+        let invitation = native.and_then(|r| r.native.invitation.clone());
+        let choosing = native
+            .and_then(|r| r.native.focus)
+            .is_some_and(|f| f.choose_outfit);
+        let mut structured = if let Some(reply) = native
+            .filter(|r| !controlled || r.native.action_brief.is_none())
+            .and_then(|r| r.native.local_reply.as_deref())
+        {
+            StructuredResponse::spoken(reply)
+        } else {
+            provider
+                .generate_observed(input, template, observer)
+                .await?
+        };
+        if controlled
+            && choosing
+            && !outfits.is_empty()
+            && let [segment] = structured.segments.as_mut_slice()
+        {
+            segment.text = super::cappie::context::chosen_outfit(&segment.text, outfits.len());
+        }
+        if controlled
+            && let Some(invitation) = invitation
+            && let [segment] = structured.segments.as_mut_slice()
+        {
+            segment.text = invitation.resolve(&segment.text);
+        }
+        if controlled
+            && let Some(approval) = fitting
+            && let [segment] = structured.segments.as_mut_slice()
+        {
+            segment.text = approval.resolve(&segment.text);
+        }
+        if controlled && gestures.is_empty() && outfits.is_empty() {
+            for segment in &mut structured.segments {
+                super::cappie::presentation(&mut segment.text, &[], &[]);
+            }
+        }
+        match ProposedResponse::from_player_turn(structured, &gestures, &outfits) {
             Ok(response) => Ok(response),
             Err(error) => {
                 observer.failed(&error);
@@ -213,3 +302,113 @@ impl ResponseGenerator {
 struct NoopObserver;
 
 impl GenerationObserver for NoopObserver {}
+
+#[cfg(test)]
+mod cappie_tests {
+    use super::*;
+    use crate::generation::cappie::{CLAP, JUMP, WAVE};
+
+    #[test]
+    fn acceptance_face_and_body_use_separate_fields_and_clean_history() {
+        for (name, channel, expected) in [
+            ("微笑", "emotions", "smile"),
+            ("脸红", "face_params", "Shy"),
+            ("取消爱心眼", "face_params", "LoveEyesOff"),
+        ] {
+            let face =
+                crate::generation::cappie::Gesture::shortcut(&format!("/表情 {name}")).unwrap();
+            let reply = StructuredResponse::spoken(format!(
+                "[[{}+wave>clap]] 好呀！",
+                face.token().trim_matches(['[', ']'])
+            ));
+            let result =
+                ProposedResponse::from_player_turn(reply, &[face, WAVE, CLAP], &[]).unwrap();
+            assert_eq!(&**result.text(), "好呀！");
+            let live = &result.segments()[0];
+            assert_eq!(live.animations, [WAVE.clip(), CLAP.clip()]);
+            let wire = serde_json::to_value(live).unwrap();
+            assert_eq!(wire[channel][0], expected);
+            let saved = &result.persistent_segments()[0];
+            assert!(
+                saved.animations.is_empty()
+                    && saved.emotions.is_empty()
+                    && saved.face_params.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_cappie_actions_are_atomic_and_live_only() {
+        let options = ["base".to_string(), "CatMelody".to_string()];
+        for (tag, allowed, clothes, clips) in [
+            (
+                "wear:2>wave",
+                &[WAVE, CLAP][..],
+                vec!["CatMelody"],
+                vec![WAVE.clip()],
+            ),
+            (
+                "wave>clap",
+                &[WAVE, CLAP],
+                vec![],
+                vec![WAVE.clip(), CLAP.clip()],
+            ),
+            ("wave>clap", &[WAVE], vec![], vec![]),
+            ("wear:3>wave", &[WAVE], vec![], vec![]),
+            ("wear:2>wave", &[], vec![], vec![]),
+            ("wave>clap>jump", &[WAVE, CLAP], vec![], vec![]),
+            ("wave>wave", &[WAVE], vec![], vec![]),
+        ] {
+            let input = StructuredResponse::spoken(format!("[[{tag}]] 好呀。"));
+            let turn = ProposedResponse::from_player_turn(input, allowed, &options).unwrap();
+            assert_eq!(&**turn.text(), "好呀。");
+            let frame = &turn.segments()[0];
+            assert_eq!(frame.animations, clips);
+            assert_eq!(frame.clothes, clothes);
+            let saved = frame.sanitized_for_persistence();
+            assert!(saved.animations.is_empty() && saved.clothes.is_empty());
+        }
+    }
+
+    #[test]
+    fn wardrobe_tag_only_affects_the_live_frame() {
+        let options = ["base".to_owned(), "CatMelody".to_owned()];
+        for (tag, expected) in [
+            ("[[wear:2]]", Some("CatMelody")),
+            ("[[wear:1]]", Some("base")),
+            ("[[wear:0]]", None),
+            ("[[wear:3]]", None),
+            ("[[wear:CatMelody]]", None),
+            ("[[wear:2]][[wave]]", None),
+            ("[[none]]", None),
+        ] {
+            let input = StructuredResponse::spoken(format!("{tag} 好呀。"));
+            let turn = ProposedResponse::from_player_turn(input, &[WAVE], &options).unwrap();
+            assert_eq!(&**turn.text(), "好呀。");
+            let frame = &turn.segments()[0];
+            assert_eq!(
+                frame.clothes.iter().map(String::as_str).collect::<Vec<_>>(),
+                expected.into_iter().collect::<Vec<_>>()
+            );
+            assert!(frame.sanitized_for_persistence().clothes.is_empty());
+            assert!(frame.animations.is_empty());
+        }
+    }
+    #[test]
+    fn cue_is_only_in_the_live_segment_not_history_or_voice() {
+        for action in [WAVE, CLAP, JUMP] {
+            let mut answer = StructuredResponse::spoken("");
+            answer.segments[0].text = format!("{} 你好！", action.token());
+            let turn = ProposedResponse::from_player_turn(answer, &[action], &[]).unwrap();
+            assert_eq!(&**turn.text(), "你好！");
+            let first = &turn.segments()[0];
+            assert_eq!(first.text, "你好！");
+            assert_eq!(first.animations, [action.clip()]);
+            assert!(first.sanitized_for_persistence().animations.is_empty());
+            assert!(turn.effects().is_empty());
+        }
+        let mut unsafe_reply = StructuredResponse::spoken("[[wave]] 你好！");
+        unsafe_reply.segments[0].animations.push("arbitrary".into());
+        assert!(ProposedResponse::from_player_turn(unsafe_reply, &[WAVE], &[]).is_err());
+    }
+}

@@ -130,8 +130,33 @@ pub(crate) fn project_history(
     listener: CharacterId,
     target: Option<(EventId, TurnIntent)>,
 ) -> (Vec<LlmMessage>, bool) {
-    let entries = view.context_entries();
+    project_window(view, listener, target, None)
+}
+fn project_window(
+    view: &MitaView,
+    listener: CharacterId,
+    target: Option<(EventId, TurnIntent)>,
+    window: Option<usize>,
+) -> (Vec<LlmMessage>, bool) {
+    let mut entries = view.context_entries();
     let target_id = target.map(|(id, _)| id);
+    if let Some(limit) = window {
+        let mut left = limit;
+        entries.reverse();
+        entries.retain(|entry| {
+            let id = match entry {
+                ContextEntry::Message(m) => m.event_id,
+                ContextEntry::World(w) => w.event_id,
+            };
+            if left > 0 {
+                left -= 1;
+                true
+            } else {
+                Some(id) == target_id
+            }
+        });
+        entries.reverse();
+    }
     let position = entries.iter().position(|entry| match entry {
         ContextEntry::Message(message) => Some(message.event_id) == target_id,
         ContextEntry::World(event) => Some(event.event_id) == target_id,
@@ -207,6 +232,25 @@ pub(crate) fn project_history(
 }
 
 impl LlmConversation {
+    // A ReplyRequest has empty guidance. Retrieve only its own known player
+    // message, without pulling a different participant's private timeline.
+    pub(crate) fn prompt_topic(context: &CharacterContext) -> String {
+        if let TurnIntent::Reply(target) = context.focus.intent {
+            return context
+                .view
+                .context_entries()
+                .into_iter()
+                .find_map(|e| match e {
+                    ContextEntry::Message(m) if m.event_id == target => {
+                        message_text(&m.fields).map(|s| s.to_string())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+        }
+        context.current_input.to_string()
+    }
+
     pub(crate) fn memory_query(context: &CharacterContext) -> String {
         let focus = match context.focus.intent {
             TurnIntent::Reply(id) | TurnIntent::React(id) => Some((id, context.focus.intent)),
@@ -265,12 +309,19 @@ impl LlmConversation {
         context: &CharacterContext,
         prepared_knowledge: &Option<String>,
     ) -> Self {
+        Self::from_window(context, prepared_knowledge, None)
+    }
+    pub(crate) fn from_window(
+        context: &CharacterContext,
+        prepared_knowledge: &Option<String>,
+        window: Option<usize>,
+    ) -> Self {
         let focus = match context.focus.intent {
             TurnIntent::Reply(id) | TurnIntent::React(id) => Some((id, context.focus.intent)),
             TurnIntent::Initiate => None,
         };
         let (mut messages, target_present) =
-            project_history(&context.view, context.character_id, focus);
+            project_window(&context.view, context.character_id, focus, window);
         if !context.working_state.is_empty() {
             let state = &context.working_state;
             let mut handoff = vec![
@@ -339,7 +390,7 @@ impl LlmConversation {
                 text: format!(
                     "[LIVE GAME SNAPSHOT]\nExternal runtime observation, revision {}. Data for the current turn.\n{}\n[/LIVE GAME SNAPSHOT]",
                     runtime.revision,
-                    runtime.render()
+                    super::cappie::context::snapshot(runtime)
                 ),
             });
         }

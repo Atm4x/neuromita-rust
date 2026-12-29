@@ -1,0 +1,233 @@
+import { ActionSurface } from "../components/controls.slint";
+import { Ink, Small, Label, Glyph, Push, Card, Portrait, ProfileCard, Story } from "kit.slint";
+
+component NavChoice inherits ActionSurface {
+    in property <bool> compact;
+    in property <string> subtitle;
+    in property <string> icon;
+    height: root.compact ? 39px : 50px;
+    border-radius: 11px;
+    background: self.selected ? #78375d : self.pressed ? #3c2b45 : self.hovered ? #242238 : transparent;
+    border-color: self.selected ? #bd588880 : self.has-focus ? Ink.pink : transparent;
+    border-width: 1px;
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 9px; spacing: 13px;
+        Glyph { width: 21px; text: root.icon; color: root.selected ? #ffe1f0 : #ceacc6; font-size: 16px; }
+        VerticalLayout {
+            horizontal-stretch: 1; alignment: center; spacing: 2px;
+            Label { font-size: 14px; font-weight: 650; color: root.selected ? white : #e9dce7; text: root.label; }
+            if !root.compact: Small { font-size: 11px; color: root.selected ? #f6cadc : #a698b5; text: root.subtitle; }
+        }
+        if root.selected: Glyph { text: "\u{f105}"; color: #ffcbe4; font-size: 12px; }
+    }
+}
+export component Navigation inherits Rectangle {
+    in property <bool> tts;
+    in property <int> page;
+    in property <bool> online;
+    in property <bool> trial;
+    in property <bool> connected;
+    in property <ProfileCard> chosen;
+    callback navigate(int);
+    private property <bool> compact: self.height < 735px;
+    background: #0e101f;
+    VerticalLayout {
+        padding: root.width < 194px ? 10px : 14px; spacing: root.compact ? 3px : 5px;
+        HorizontalLayout {
+            padding-left: 7px; height: root.compact ? 55px : 66px; spacing: 10px;
+            Image { source: @image-url("../../assets/launcher_ui/NM_Logo.png"); width: 40px; height: 40px; y: (parent.height - self.height)/2; image-fit: contain; }
+            VerticalLayout {
+                alignment: center; spacing: 4px;
+                Label { text: "NeuroMita"; font-size: root.compact ? 17px : 19px; font-weight: 800; }
+                Small { text: root.trial ? "Rust · 测试档" : (root.online ? "Rust · 正式档" : "Rust · 未连接"); font-size: 11px; color: Ink.pink; font-weight: 600; }
+            }
+        }
+        Rectangle { height: 1px; background: #3d2d48; }
+        Rectangle { height: root.compact ? 3px : 7px; }
+        for item in [
+            {page: 0, name: "首页", desc: "游戏启动与服务", icon: "\u{f015}"},
+            {page: 7, name: "设置", desc: "API、对话与镜头", icon: "\u{f013}"},
+            {page: 9, name: "米塔角色", desc: "角色档案与切换", icon: "\u{f500}"},
+            {page: 1, name: root.connected ? "游戏对话" : "沙盒对话", desc: "与当前角色对话", icon: "\u{f0c3}"},
+            {page: 3, name: "游戏互动", desc: "衣柜、动作、道具、邀请", icon: "\u{f11b}"},
+            {page: 2, name: "米塔摄像头", desc: "镜头与画面识别", icon: "\u{f030}"},
+            {page: 11, name: "相册", desc: "本机游戏照片", icon: "\u{f302}"},
+            {page: 12, name: "使用指南", desc: "玩法与常用指令", icon: "\u{f518}"}
+        ]: NavChoice {
+            compact: root.compact; icon: item.icon; label: item.name; subtitle: item.desc;
+            selected: item.page == root.page || (item.page == 3 && root.page >= 3 && root.page <= 6);
+            activated => { root.navigate(item.page); }
+        }
+        Rectangle { vertical-stretch: 1; }
+        Rectangle { height: 1px; background: Ink.line; }
+        switcher := ActionSurface {
+            height: 55px; label: "切换角色"; border-radius: 10px; background: self.hovered ? Ink.raised : transparent;
+            activated => { root.navigate(9); }
+            HorizontalLayout {
+                padding-left: 8px; padding-right: 6px; spacing: 10px;
+                Portrait { key: root.chosen.key; surface: switcher.hovered ? Ink.raised : #0e101f; edge: 34px; y: (parent.height - self.height)/2; }
+                VerticalLayout {
+                    alignment: center; spacing: 3px; horizontal-stretch: 1;
+                    Label { text: root.chosen.name; font-weight: 650; }
+                    Small { text: root.online ? (root.connected ? "游戏已连接" : "后端运行中") : "后端未连接"; font-size: 11px;
+                        color: root.online ? Ink.good : Ink.dim; }
+                }
+                Glyph { text: "\u{f362}"; color: Ink.faint; font-size: 12px; }
+            }
+        }
+        HorizontalLayout { height: 22px; spacing: 5px; padding-left: 9px;
+            Glyph { text: "\u{f6a9}"; font-size: 11px; }
+            Small { text: root.tts ? "TTS 已开启" : "TTS 已关闭"; font-size: 12px; horizontal-stretch: 1; }
+            Small { text: "简中"; font-size: 11px; color: Ink.purple; }
+        }
+    }
+}
+
+component StatusCard inherits Rectangle {
+    in property <string> heading;
+    in property <string> status;
+    in property <string> icon;
+    in property <color> tint;
+    in property <bool> active;
+    horizontal-stretch: 1;
+    border-width: 1px; border-color: #ffffff20; border-radius: 14px;
+    background: #121324ed;
+    VerticalLayout {
+        padding: 15px; spacing: 9px; alignment: center;
+        HorizontalLayout {
+            spacing: 8px; height: 22px;
+            Glyph { text: root.icon; color: root.tint; font-size: 18px; }
+            Label { text: root.heading; font-size: 15px; font-weight: 650; horizontal-stretch: 1; }
+            Glyph { text: root.active ? "\u{f058}" : "\u{f111}"; color: root.active ? Ink.good : Ink.faint; font-size: root.active ? 14px : 8px; }
+        }
+        Small { text: root.status; color: #d0bbd0; }
+    }
+}
+export component Welcome inherits Rectangle {
+    in property <bool> online;
+    in property <bool> trial;
+    in property <bool> connected;
+    in property <bool> ready;
+    in property <bool> busy;
+    in property <string> status;
+    in property <string> model;
+    in property <string> game-title;
+    in property <string> scene-info;
+    in property <ProfileCard> chosen;
+    in property <[Story]> news;
+    in property <string> detail;
+    in property <bool> error;
+    callback navigate(int);
+    callback launch(string);
+    callback news-item(int);
+    private property <bool> flyout;
+    private property <bool> compact: self.width < 855px;
+    clip: true;
+    background: #100818;
+    Image { width: parent.width; height: parent.height; image-fit: fill; image-rendering: smooth; source: @image-url("../../assets/launcher_ui/bg.jpg"); }
+    Rectangle { background: @linear-gradient(180deg, #06041133 0%, #06041100 55%, #0b091885 74%, #0a0917fa 100%); }
+    VerticalLayout {
+        padding: root.compact ? 25px : 37px; padding-bottom: 14px;
+        spacing: 13px;
+        HorizontalLayout {
+            height: 64px; spacing: 12px;
+            VerticalLayout {
+                horizontal-stretch: 1; spacing: 5px;
+                Label { text: root.trial ? "独立测试档" : "欢迎回来！"; font-size: 35px; font-weight: 800; }
+                Label { text: root.ready ? root.game-title + "  ·  " + root.scene-info : (root.trial ? "记忆和对话分开保存，API 预设共用。" : "和米塔一起，探索不一样的 MiSide。"); font-size: 15px; color: #ddc6d8; }
+            }
+            VerticalLayout {
+                alignment: center;
+                Push { compact: root.compact; label: root.trial ? "返回正式档" : "新建空白测试档";
+                    icon: root.trial ? "\u{f2ea}" : "\u{f0c3}";
+                    enabled: !root.busy && !root.connected;
+                    activated => { root.launch(root.trial ? "normal" : "fresh"); }
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            height: root.compact ? 205px : 223px; spacing: root.compact ? 15px : 23px;
+            VerticalLayout {
+                spacing: 13px; horizontal-stretch: 1;
+                HorizontalLayout {
+                    height: root.compact ? 36px : 42px; spacing: 8px; alignment: start;
+                    Push { compact: root.compact; label: root.chosen.name + "   /   切换"; icon: "\u{f007}"; activated => { root.navigate(9); } }
+                    Push { compact: root.compact; label: root.connected ? "游戏对话" : "沙盒对话"; icon: "\u{f086}"; activated => { root.navigate(1); } }
+                    if !root.compact: Push { label: "游戏互动"; icon: "\u{f11b}"; activated => { root.navigate(3); } }
+                }
+                HorizontalLayout {
+                    spacing: 12px; vertical-stretch: 1;
+                    StatusCard { heading: "Rust 后端"; icon: "\u{f233}"; tint: #ffbd72; active: root.online;
+                        status: root.online ? "运行中  ·  " + root.model : "等待启动"; }
+                    StatusCard { heading: "Unity 客户端"; icon: "\u{f1b2}"; tint: #f5edff; active: root.connected;
+                        status: root.connected ? root.status : "Native  ·  已安装"; }
+                }
+                HorizontalLayout {
+                    height: root.compact ? 55px : 61px; spacing: 1px;
+                    launch-main := ActionSurface {
+                        horizontal-stretch: 1;
+                        label: root.busy ? "正在处理…" : root.connected ? (root.ready ? "进入对话" : "等待进入场景") : "启动游戏";
+                        enabled: !root.busy && (!root.connected || root.ready);
+                        border-radius: 0px; border-top-left-radius: 13px; border-bottom-left-radius: 13px;
+                        background: !self.enabled ? #763456 : self.hovered ? #d75791 : #bc4078;
+                        activated => { if root.connected { root.navigate(1); } else { root.launch("game"); } }
+                        HorizontalLayout { alignment: center; spacing: 12px;
+                            Glyph { text: root.connected ? "\u{f086}" : "\u{f04b}"; color: white; font-size: 16px; }
+                            Label { text: launch-main.label; color: white; font-size: 20px; font-weight: 750; }
+                        }
+                    }
+                    ActionSurface {
+                        width: 55px; label: "更多启动选项";
+                        border-radius: 0px; border-top-right-radius: 13px; border-bottom-right-radius: 13px;
+                        background: self.hovered ? #d45790 : #a73a69;
+                        activated => { root.flyout = !root.flyout; }
+                        Glyph { text: root.flyout ? "\u{f077}" : "\u{f078}"; color: white; width: 100%; height: 100%; }
+                    }
+                }
+            }
+            Card {
+                width: root.compact ? 223px : min(310px,root.width * 0.30);
+                background: #110f21ed; border-color: #b6628b55;
+                VerticalLayout {
+                    padding: 15px; spacing: 4px;
+                    HorizontalLayout {
+                        height: 29px; spacing: 7px;
+                        Glyph { text: "\u{f022}"; color: Ink.pink; }
+                        Label { text: "版本动态"; font-size: 14px; font-weight: 700; color: #ffacce; horizontal-stretch: 1; }
+                        Push { label: "全部 ›"; compact: true; flat: true; activated => { root.navigate(10); } }
+                    }
+                    for item[i] in root.news: ActionSurface {
+                        vertical-stretch: 1; border-radius: 6px;
+                        label: item.title; background: self.hovered ? #ffffff08 : transparent;
+                        activated => { root.news-item(i); }
+                        Rectangle { y: 0px; height: 1px; background: #5c354e; }
+                        VerticalLayout {
+                            padding-left: 4px; alignment: center; spacing: 3px;
+                            Label { text: item.title; font-size: 13px; font-weight: 650; }
+                            Small { text: item.summary; font-size: 11px; }
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalLayout { height: 26px; spacing: 7px;
+            Glyph { text: root.error ? "\u{f071}" : "\u{f05a}"; color: root.error ? Ink.warn : Ink.purple; font-size: 12px; }
+            Small { text: root.detail; color: root.error ? Ink.warn : #cbbed0; horizontal-stretch: 1; }
+        }
+    }
+    if root.flyout: TouchArea { clicked => { root.flyout = false; } }
+    if root.flyout: Card {
+        width: 245px; height: 198px;
+        x: root.width - (root.compact ? 263px : min(310px,root.width * 0.30) + 60px) - self.width;
+        y: parent.height - self.height - (root.compact ? 116px : 122px);
+        border-color: #844968; background: #211b30;
+        VerticalLayout { padding: 10px; spacing: 3px;
+            Push { compact: true; flat: true; label: "仅启动后端"; icon: "\u{f04b}"; enabled: !root.online && !root.busy; activated => { root.flyout = false; root.launch("start"); } }
+            Push { compact: true; flat: true; label: "停止后端"; icon: "\u{f04d}"; enabled: root.online && !root.busy && !root.connected; activated => { root.flyout = false; root.launch("stop"); } }
+            Push { compact: true; flat: true; label: "检查本地文件和预设"; icon: "\u{f46c}"; enabled: !root.busy; activated => { root.flyout = false; root.launch("check"); } }
+            Push { compact: true; flat: true; label: "设置"; icon: "\u{f013}"; activated => { root.flyout = false; root.navigate(7); } }
+            Push { compact: true; flat: true; label: "查看运行日志"; icon: "\u{f03a}"; activated => { root.flyout = false; root.navigate(8); } }
+        }
+    }
+}

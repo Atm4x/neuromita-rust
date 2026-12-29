@@ -1,4 +1,5 @@
 //! Infrastructure adapters for external provider protocols.
+pub(crate) mod exclusive;
 pub mod gemini_embedding;
 pub mod python_embedding;
 pub mod python_reranker;

@@ -22,6 +22,10 @@ use tokio::sync::mpsc;
 
 pub struct Options {
     pub model: String,
+    pub openai_endpoint: Option<String>,
+    pub openai_output: Option<String>,
+    pub unity_port: Option<u16>,
+    pub serve: bool,
     character: CharacterId,
     message: Option<String>,
     pub listen: std::net::SocketAddr,
@@ -37,10 +41,18 @@ impl Options {
     pub fn parse() -> io::Result<Option<Self>> {
         let mut args = std::env::args().skip(1);
         let mut values = HashMap::new();
+        let mut serve = false;
         while let Some(argument) = args.next() {
+            if argument == "--serve" {
+                if serve {
+                    return Err(invalid("duplicate argument"));
+                }
+                serve = true;
+                continue;
+            }
             if argument == "--help" {
                 println!(
-                    "neuromita --model MODEL --character Crazy|Kind --listen HOST:PORT [--message TEXT] [--data-dir PATH] [--finetune-config PATH]\n\nRequired environment: GEMINI_API_KEY\nNetwork command: test followed by newline\nInteractive commands: /cancel REQUEST_UUID, /character Crazy|Kind, /diagnostics ..., /dataset status, /game start|place|random|fire|turn|auto|close|view, /reminders, /reminder add|timer|update|delete|enable|disable|retry|zone|now ..., /quit\n\n{}",
+                    "neuromita --model MODEL --character Crazy|Kind --listen HOST:PORT [--message TEXT] [--data-dir PATH] [--finetune-config PATH]\n\nUse --serve for a headless Unity listener (default 127.0.0.1:43827); --unity-port PORT overrides the port. --serve excludes --message.\nRequired environment: GEMINI_API_KEY by default, or OPENAI_API_KEY with --openai-endpoint FULL_CHAT_COMPLETIONS_URL [--openai-output object|text] (default object)\nNetwork command: test followed by newline\nInteractive commands: /cancel REQUEST_UUID, /character Crazy|Kind, /diagnostics ..., /dataset status, /game start|place|random|fire|turn|auto|close|view, /reminders, /reminder add|timer|update|delete|enable|disable|retry|zone|now ..., /quit\n\n{}",
                     crate::settings_cli::HELP
                 );
                 return Ok(None);
@@ -48,6 +60,9 @@ impl Options {
             if !matches!(
                 argument.as_str(),
                 "--model"
+                    | "--openai-endpoint"
+                    | "--openai-output"
+                    | "--unity-port"
                     | "--character"
                     | "--message"
                     | "--listen"
@@ -76,7 +91,20 @@ impl Options {
             .ok_or_else(|| invalid("--listen is required"))?
             .parse()
             .map_err(|_| invalid("invalid listen address"))?;
+        if values.contains_key("--openai-output") && !values.contains_key("--openai-endpoint") {
+            return Err(invalid("--openai-output requires --openai-endpoint"));
+        }
+        if serve && values.contains_key("--message") {
+            return Err(invalid("--serve cannot be used with --message"));
+        }
         Ok(Some(Self {
+            openai_endpoint: values.remove("--openai-endpoint"),
+            openai_output: values.remove("--openai-output"),
+            unity_port: values
+                .remove("--unity-port")
+                .map(|port| port.parse().map_err(|_| invalid("invalid Unity port")))
+                .transpose()?,
+            serve,
             model,
             character,
             message: values.remove("--message"),
@@ -348,7 +376,7 @@ pub async fn run(
         pending.insert(handle.id());
     } else {
         println!(
-            "Gemini model: {}. Character: {character}. Enter a message; /quit to exit.",
+            "Model: {}. Character: {character}. Enter a message; /quit to exit.",
             options.model
         );
     }

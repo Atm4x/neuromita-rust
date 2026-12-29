@@ -1,3 +1,4 @@
+pub(crate) mod cappie;
 mod conversation;
 pub(crate) use conversation::LlmConversation;
 mod credentials;

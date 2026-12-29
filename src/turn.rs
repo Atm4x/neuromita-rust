@@ -112,6 +112,9 @@ impl ResponseSegment {
     /// to anyone who can read the accepted message.
     pub(crate) fn sanitized_for_persistence(&self) -> Self {
         let mut segment = self.clone();
+        segment.face_params.clear();
+        segment.animations.clear();
+        segment.clothes.clear();
         segment.commands.clear();
         segment.start_game = None;
         segment.end_game = None;
@@ -124,6 +127,8 @@ pub struct TurnProposal {
     text: Arc<str>,
     segments: Arc<[ResponseSegment]>,
     effects: Arc<[ResponseEffect]>,
+    pub(crate) live_emotions: bool,
+    pub(crate) auto_memory: Option<crate::memory::AutoMemory>,
 }
 
 impl TurnProposal {
@@ -136,6 +141,8 @@ impl TurnProposal {
             text,
             segments: segments.into(),
             effects: effects.into(),
+            live_emotions: false,
+            auto_memory: None,
         }
     }
     pub fn text(&self) -> &Arc<str> {
@@ -146,5 +153,18 @@ impl TurnProposal {
     }
     pub fn effects(&self) -> &[ResponseEffect] {
         &self.effects
+    }
+
+    pub(crate) fn persistent_segments(&self) -> Vec<ResponseSegment> {
+        self.segments
+            .iter()
+            .map(|segment| {
+                let mut saved = segment.sanitized_for_persistence();
+                if self.live_emotions {
+                    saved.emotions.clear();
+                }
+                saved
+            })
+            .collect()
     }
 }

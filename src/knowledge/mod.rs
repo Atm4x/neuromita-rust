@@ -22,6 +22,8 @@ pub struct KnowledgeRetrieval {
 }
 
 enum KnowledgeMode {
+    #[cfg(feature = "sqlite-system")]
+    Desktop(Arc<crate::panel::recall::Recall>),
     Lexical,
     Semantic {
         retriever: Arc<SemanticMemoryRetriever>,
@@ -30,6 +32,44 @@ enum KnowledgeMode {
 }
 
 impl KnowledgeRetrieval {
+    #[cfg(feature = "sqlite-system")]
+    pub(crate) fn desktop(recall: Arc<crate::panel::recall::Recall>) -> Self {
+        Self {
+            mode: KnowledgeMode::Desktop(recall),
+        }
+    }
+    pub(crate) async fn prepare(
+        &self,
+        context: &crate::character::CharacterContext,
+    ) -> Result<(Option<String>, Option<crate::memory::AutoMemory>), EmbeddingError> {
+        #[cfg(feature = "sqlite-system")]
+        if let KnowledgeMode::Desktop(service) = &self.mode {
+            return Ok(service.prepare(context).await);
+        }
+        let query = crate::generation::LlmConversation::memory_query(context);
+        let selected = self
+            .select_with_islands(
+                context.character_id,
+                &context.memories,
+                &context.memory_islands,
+                &query,
+            )
+            .await?;
+        Ok((selected, None))
+    }
+    #[cfg(feature = "sqlite-system")]
+    pub(crate) fn record_hits(
+        &self,
+        actor: CharacterId,
+        branch: uuid::Uuid,
+        ids: &std::collections::BTreeSet<crate::memory::MemoryId>,
+    ) {
+        if let KnowledgeMode::Desktop(service) = &self.mode
+            && !ids.is_empty()
+        {
+            service.record_hits(actor, branch, ids)
+        }
+    }
     pub fn lexical() -> Self {
         Self {
             mode: KnowledgeMode::Lexical,
@@ -85,6 +125,12 @@ impl KnowledgeRetrieval {
         query: &str,
     ) -> Result<Option<String>, EmbeddingError> {
         let selected = match &self.mode {
+            #[cfg(feature = "sqlite-system")]
+            KnowledgeMode::Desktop(_) => {
+                return Err(EmbeddingError::Configuration(
+                    "Desktop retrieval requires a character snapshot".into(),
+                ));
+            }
             KnowledgeMode::Lexical => render_memory_context(memories, query),
             KnowledgeMode::Semantic { retriever, fusion } => {
                 let result = retriever

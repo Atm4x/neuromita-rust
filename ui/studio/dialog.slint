@@ -1,0 +1,216 @@
+import { ScrollView } from "std-widgets.slint";
+import { ActionSurface } from "../components/controls.slint";
+import { Ink, Label, Small, Glyph, Card, Push, ProfileCard, Portrait, Entry } from "kit.slint";
+
+export struct Line { time: string, body: string, author: string, mine: bool }
+
+component BubbleFrame inherits Rectangle {
+    in property <bool> user;
+    background: transparent; min-width: 0px; min-height: 36px;
+    property <float> w: self.width / 1px;
+    property <float> h: self.height / 1px;
+    Path {
+        width: 100%; height: 100%;
+        fill: root.user ? #58304e : #222335;
+        stroke: root.user ? #874266 : #36364e;
+        stroke-width: 1px;
+        commands: root.user
+            ? "M12 0 H" + (root.w - 20) + " A12 12 0 0 1 " + (root.w - 8) + " 12 V" + (root.h - 12) + " L" + root.w + " " + root.h + " H12 A12 12 0 0 1 0 " + (root.h - 12) + " V12 A12 12 0 0 1 12 0 Z"
+            : "M20 0 H" + (root.w - 12) + " A12 12 0 0 1 " + root.w + " 12 V" + (root.h - 12) + " A12 12 0 0 1 " + (root.w - 12) + " " + root.h + " H0 L8 " + (root.h - 12) + " V12 A12 12 0 0 1 20 0 Z";
+    }
+    @children
+}
+
+
+component Message inherits Rectangle {
+    in property <Line> item;
+    in property <string> actor;
+    horizontal-stretch: 1;
+    height: contents.preferred-height + 4px;
+    private property <length> card-width: min(root.width * 0.76, max(115px,measure.preferred-width + 40px,author.preferred-width + 105px));
+    measure := Text { text: root.item.body; visible: false; font-size: 15px; wrap: no-wrap; }
+    if !root.item.mine: Portrait { edge: 36px; x: 0px; y: parent.height - self.height - 2px; key: root.actor; surface: #131423; }
+    if root.item.mine: Rectangle {
+        x: parent.width - self.width; y: parent.height - self.height - 2px;
+        width: 36px; height: 36px; border-radius: 18px; background: #fb80b6;
+        Label { text: "我"; font-size: 15px; color: #30132a; font-weight: 700; horizontal-alignment: center; }
+    }
+    frame := BubbleFrame {
+        x: root.item.mine ? parent.width - self.width - 44px : 44px;
+        y: 2px; width: root.card-width; height: parent.height - 4px; user: root.item.mine;
+        contents := VerticalLayout {
+            padding-left: root.item.mine ? 13px : 21px; padding-right: root.item.mine ? 21px : 13px;
+            padding-top: 8px; padding-bottom: 10px; spacing: 5px;
+            HorizontalLayout {
+                spacing: 14px;
+                author := Small { text: root.item.author; horizontal-stretch: 1; font-weight: 700; color: root.item.mine ? #ffd2eb : #ff90c3; }
+                if root.item.time != "": Small { text: root.item.time; color: #ffffff82; font-size: 11px; }
+            }
+            Text { text: root.item.body; wrap: char-wrap; color: #f7edf5; font-size: 15px; min-width: 0px; }
+        }
+    }
+}
+
+component Composer inherits Rectangle {
+    in-out property <string> text;
+    in property <bool> enabled;
+    in property <bool> camera;
+    in property <bool> sending;
+    in property <string> prompt;
+    callback send();
+    callback open-camera();
+    forward-focus: input;
+    height: max(58px,min(102px, input.preferred-height + 24px));
+    border-width: 1px; border-radius: 20px; background: #1d1e30;
+    border-color: input.has-focus ? #ad668a : Ink.line;
+    HorizontalLayout {
+        padding-left: 17px; padding-right: 8px; spacing: 9px;
+        Rectangle {
+            min-width: 0px; horizontal-stretch: 1;
+            editor := ScrollView {
+                x: 0px; width: parent.width; height: parent.height - 18px; y: 9px;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height,input.preferred-height);
+                input := TextInput {
+                    text <=> root.text; width: editor.content-width; height: editor.content-height;
+                    single-line: false; font-size: 15px; font-family: "Microsoft YaHei UI";
+                    color: #f7edf5; selection-background-color: #9c4169; selection-foreground-color: white;
+                    wrap: word-wrap; vertical-alignment: center;
+                    key-pressed(e) => {
+                        if (e.text == "\n" || e.text == "\u{000d}") && !e.modifiers.shift {
+                            if root.enabled && !root.sending && root.text != "" { root.send(); }
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    cursor-position-changed(pos) => {
+                        if pos.y + editor.content-y < 0px {
+                            editor.content-y = min(0px, -pos.y);
+                        } else if pos.y + editor.content-y + 23px > editor.visible-height {
+                            editor.content-y = min(0px, max(editor.visible-height - editor.content-height, editor.visible-height - 23px - pos.y));
+                        }
+                    }
+                }
+            }
+            if root.text == "": Label {
+                text: root.prompt; color: Ink.faint; font-size: 15px;
+                x: 0px; width: parent.width; horizontal-alignment: left;
+                TouchArea { clicked => { input.focus(); } }
+            }
+        }
+        if root.camera: ActionSurface {
+            label: "打开米塔摄像头"; width: 32px; height: 32px; y: (parent.height - self.height)/2;
+            Glyph { text: "\u{f030}"; width: parent.width; color: parent.hovered ? Ink.pink : Ink.dim; }
+            activated => { root.open-camera(); }
+        }
+        ActionSurface {
+            label: "发送消息"; width: 42px; height: 42px; y: (parent.height - self.height)/2;
+            enabled: root.enabled && !root.sending && root.text != "";
+            border-radius: 21px;
+            background: !self.enabled ? #643755 : self.pressed ? #a33865 : self.hovered ? #ff8bbc : #e15c96;
+            Glyph { text: root.sending ? "\u{f141}" : "\u{f1d8}"; width: parent.width; color: white; font-size: 17px; }
+            activated => { root.send(); input.focus(); }
+        }
+    }
+}
+
+export component ChatPage inherits VerticalLayout {
+    in property <ProfileCard> person;
+    in property <bool> online;
+    in property <bool> connected;
+    in property <bool> ready;
+    in property <bool> pinned;
+    in property <bool> sending;
+    in property <bool> allow;
+    in property <bool> camera;
+    in property <bool> history;
+    in property <bool> reading;
+    in property <[Line]> turns;
+    in property <[Line]> records;
+    in property <string> warning;
+    in-out property <string> search;
+    in-out property <string> draft;
+    callback send();
+    pure callback inspect(string) -> string;
+    in-out property <bool> testing;
+    callback action(string);
+    callback navigate(int);
+    public function scroll-down(){
+        chat.content-y=min(0px,chat.visible-height - chat.content-height);
+    }
+    spacing: 12px;
+    Card {
+        height: 50px; background: #111222;
+        HorizontalLayout {
+            padding-left: 10px; padding-right: 10px; spacing: 6px;
+            ActionSurface {
+                label: "切换角色"; height: 34px; y: (parent.height - self.height)/2;
+                activated => { root.navigate(9); }
+                HorizontalLayout {
+                    padding-left: 8px; padding-right: 7px; spacing: 8px;
+                    Glyph { text: "\u{f004}"; color: #ff7eb6; width: 15px; font-size: 14px; }
+                    Label { text: "与" + root.person.name + "的对话"; font-weight: 700; min-width: self.preferred-width; }
+                    Glyph { text: "\u{f078}"; width: 12px; font-size: 10px; }
+                }
+            }
+            Small {
+                text: !root.online ? "后端未连接" : root.history ? "本机历史" : !root.connected ? "沙盒"
+                    : !root.ready ? "等待场景" : root.pinned ? "游戏 · 已指定" : "游戏";
+                font-size: 12px; color: root.connected && root.ready ? Ink.good : Ink.dim;
+                horizontal-stretch: 1;
+            }
+            if root.online: Push { compact: true; flat: true; y: (parent.height - self.height)/2;
+                label: root.history ? "返回对话" : "历史"; icon: root.history ? "\u{f060}" : "\u{f1c0}";
+                selected: root.history; activated => { root.action("history"); } }
+            if root.online: Push { compact: true; flat: true; y: (parent.height - self.height)/2; label: "刷新"; icon: "\u{f2f1}";
+                enabled: !root.reading; activated => { root.action("refresh"); } }
+            if root.online && !root.history: Push { compact: true; flat: true; y: (parent.height - self.height)/2; label: "清屏"; icon: "\u{f2ed}";
+                enabled: root.turns.length > 0; activated => { root.action("clear"); } }
+            if !root.online: Push { compact: true; label: "API 预设"; y: (parent.height - self.height)/2; activated => { root.action("settings"); } }
+        }
+    }
+    if root.history: HorizontalLayout {
+        height: 40px; spacing: 14px;
+        Entry { prompt: "搜索对话"; icon: "\u{f002}"; value <=> root.search; horizontal-stretch: 1; changed => { root.action("filter"); } }
+        Small { text: root.reading ? "读取中…" : root.search == "" ? "最近 " + root.records.length + " 条" : "找到 " + root.records.length + " 条"; }
+    }
+    Card {
+        vertical-stretch: 1; background: #131423; clip: true;
+        if (root.history ? root.records.length : root.turns.length) == 0: VerticalLayout {
+            spacing: 13px; alignment: center;
+            HorizontalLayout { alignment: center; Portrait { key: root.person.key; edge: 72px; surface: #131423; } }
+            Small { horizontal-alignment: center; text: root.history ? (root.reading ? "读取中…" : root.search == "" ? "没有可显示的对话记录" : "没有找到相关消息")
+                : root.online ? root.person.name : "请先启动后端"; }
+        }
+        chat := ScrollView {
+            x: 6px; y: 6px; width: parent.width - 12px; height: parent.height - 12px;
+            content-width: self.visible-width;
+            VerticalLayout {
+                padding: 12px; spacing: 12px; alignment: start;
+                for message in (root.history ? root.records : root.turns): Message { item: message; actor: root.person.key; }
+            }
+        }
+        if chat.content-y + chat.content-height > chat.visible-height + 80px: ActionSurface {
+            x: parent.width - 54px; y: parent.height - 50px; width: 34px; height: 34px;
+            label: "回到最新消息"; background: self.hovered ? #724268 : #48304c; border-radius: 17px;
+            Glyph { text: "\u{f063}"; color: #ffcee9; width: parent.width; }
+            activated => { root.scroll-down(); }
+        }
+    }
+    if root.warning != "": Small { text: root.warning; color: Ink.warn; wrap: word-wrap; overflow: clip; }
+    if !root.history: HorizontalLayout {
+        height: 32px; spacing: 10px;
+        Push { compact: true; selected: root.testing;
+            label: root.testing ? "退出试识别" : "本地试识别"; icon: "\u{f0c3}";
+            enabled: !root.sending; activated => {root.testing = !root.testing;}
+        }
+        Small { horizontal-stretch: 1; color: root.testing ? Ink.good : Ink.dim;
+            text: root.testing ? root.inspect(root.draft) : "仅检查单句，试识别期间不会发送消息。"; }
+    }
+    if !root.history: Composer {
+        enabled: root.allow && !root.testing; sending: root.sending; text <=> root.draft;
+        prompt: root.testing ? "输入测试语句，回车不会发送" : "给" + root.person.name + "写点什么…"; camera: !root.testing && root.camera && root.ready;
+        send => { root.send(); }
+        open-camera => { root.navigate(2); }
+    }
+}

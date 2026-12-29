@@ -1,0 +1,151 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { ActionSurface } from "../components/controls.slint";
+import { Card, Label, Small, Glyph, Push, Ink, Story, Entry, Viewer } from "kit.slint";
+
+export component ReadingRoom inherits VerticalLayout {
+    in property <[Story]> entries;
+    in property <bool> guides;
+    in-out property <string> query;
+    in-out property <int> show;
+    callback filter();
+    callback navigate(int);
+    callback insert(string);
+    spacing: 12px;
+    private property <Story> current: entries[show];
+    HorizontalLayout {
+        height: 40px; spacing: 10px;
+        Small { text: root.guides ? "在面板和游戏中使用  ·  指令只填入输入框，发送前可以修改" : "随整包提供的本地更新记录"; horizontal-stretch: 1; }
+        Entry { value <=> root.query; width: min(260px,root.width * 0.35); icon: "\u{f002}"; prompt: root.guides ? "搜索功能或指令" : "搜索更新内容"; changed => { root.filter(); } }
+    }
+    HorizontalLayout {
+        spacing: 14px; vertical-stretch: 1;
+        Card {
+            width: min(340px,root.width * 0.36);
+            if root.entries.length == 0: Small { text: "没有匹配项"; horizontal-alignment: center; }
+            ListView {
+                x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
+                for item[i] in root.entries: ActionSurface {
+                    width: parent.width; height: root.guides ? 72px : 98px;
+                    label: item.title; selected: i == root.show;
+                    border-radius: 10px; border-width: 1px;
+                    border-color: self.selected ? #a65682 : self.has-focus ? Ink.pink : transparent;
+                    background: self.selected ? #42283f : self.hovered ? Ink.raised : transparent;
+                    activated => { root.show = i; }
+                    VerticalLayout {
+                        padding-left: 12px; padding-right: 12px; alignment: center; spacing: 5px;
+                        if !root.guides: Small { text: item.category; color: Ink.pink; font-size: 12px; }
+                        Label { text: item.title; font-size: 15px; font-weight: 650; }
+                        Small { text: item.summary; }
+                    }
+                }
+            }
+        }
+        Card {
+            horizontal-stretch: 1;
+            if root.entries.length == 0: Label { text: "更换关键词，或清空搜索框浏览全部内容。"; horizontal-alignment: center; color: Ink.dim; }
+            if root.entries.length > 0: VerticalLayout {
+                padding: 23px; spacing: 14px;
+                HorizontalLayout {
+                    spacing: 7px; height: 24px;
+                    Glyph { text: root.guides ? "\u{f02e}" : "\u{f022}"; color: Ink.pink; }
+                    Small { text: root.current.category; color: Ink.pink; font-weight: 600; horizontal-stretch: 1; }
+                    Small { text: (root.show + 1) + " / " + root.entries.length; }
+                }
+                Label { text: root.current.title; font-size: 22px; font-weight: 750; }
+                Small { text: root.current.summary; color: Ink.purple; font-size: 14px; }
+                Rectangle { height: 1px; background: Ink.line; }
+                ScrollView {
+                    content-width: self.visible-width;
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: start; spacing: 13px;
+                        Text { text: root.current.body; color: #e7e4f0; font-size: 15px; wrap: word-wrap; min-width: 0px; }
+                        if root.current.cmd != "": Card {
+                            height: 49px; background: #211e36; border-color: #463452;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 8px;
+                                Glyph { text: "\u{f120}"; color: Ink.pink; font-size: 13px; }
+                                Label { text: root.current.cmd; color: #f6c1e0; horizontal-stretch: 1; }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    height: 38px; spacing: 8px;
+                    Push { label: "上一篇"; flat: true; enabled: root.show > 0; activated => { root.show -= 1; } }
+                    Push { label: "下一篇"; flat: true; enabled: root.show + 1 < root.entries.length; activated => { root.show += 1; } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Push { label: "打开功能"; enabled: root.current.page >= 0; activated => { root.navigate(root.current.page); } }
+                    if root.current.cmd != "": Push { label: "填入对话"; primary: true; activated => { root.insert(root.current.cmd); } }
+                }
+            }
+        }
+    }
+}
+export struct PhotoRow { name: string, time: string, size: string }
+export component Album inherits VerticalLayout {
+    in property <[PhotoRow]> items;
+    in property <image> image-data;
+    in property <int> show;
+    in property <string> caption;
+    in property <bool> loaded;
+    callback open(int);
+    callback refresh();
+    callback shoot();
+    spacing: 12px;
+    HorizontalLayout {
+        height: 40px; spacing: 10px;
+        Small { text: "保存在面板旁的 Photos 文件夹  ·  仅在本机查看最近 " + root.items.length + " 张"; horizontal-stretch: 1; }
+        Push { label: "刷新"; icon: "\u{f2f1}"; activated => { root.refresh(); } }
+        Push { label: "去拍照"; icon: "\u{f030}"; primary: true; activated => { root.shoot(); } }
+    }
+    if root.items.length == 0: Card {
+        vertical-stretch: 1;
+        VerticalLayout {
+            alignment: center; spacing: 15px;
+            Glyph { text: "\u{f302}"; width: parent.width; font-size: 42px; color: #745075; }
+            Label { text: "还没有保存的游戏照片"; horizontal-alignment: center; font-size: 20px; font-weight: 750; }
+            Small { text: "在「米塔摄像头」定格一张画面，再点「存入相册」。"; horizontal-alignment: center; }
+            Small { text: "拍照、保存和浏览都不会调用视觉模型。"; horizontal-alignment: center; color: Ink.purple; }
+        }
+    }
+    if root.items.length > 0: HorizontalLayout {
+        vertical-stretch: 1; spacing: 14px;
+        Card {
+            width: min(290px,root.width * 0.33);
+            ListView {
+                x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
+                for photo[i] in root.items: ActionSurface {
+                    width: parent.width; height: 66px;
+                    selected: root.show == i; label: photo.name;
+                    background: self.selected ? #42283f : self.hovered ? Ink.raised : transparent;
+                    border-radius: 8px; border-width: 1px; border-color: self.has-focus ? Ink.pink : transparent;
+                    activated => { root.open(i); }
+                    VerticalLayout {
+                        padding-left: 12px; padding-right: 12px; alignment: center; spacing: 5px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Label { text: photo.name; horizontal-stretch: 1; font-weight: 650; }
+                            Small { text: photo.size; color: Ink.pink; }
+                        }
+                        Small { text: photo.time; }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            spacing: 11px;
+            Viewer {
+                vertical-stretch: 1;
+                photo: root.image-data; has-photo: root.loaded; empty-label: "无法打开这张照片";
+                caption: root.caption; title: root.items[root.show].name; tag: root.items[root.show].time;
+            }
+            HorizontalLayout {
+                spacing: 10px; height: 38px;
+                Push { label: "上一张"; enabled: root.show > 0; activated => { root.open(root.show - 1); } }
+                Small { text: (root.show + 1) + " / " + root.items.length; horizontal-alignment: center; horizontal-stretch: 1; }
+                Push { label: "下一张"; enabled: root.show + 1 < root.items.length; activated => { root.open(root.show + 1); } }
+            }
+        }
+    }
+}

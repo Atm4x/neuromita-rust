@@ -527,6 +527,29 @@ impl PresetCatalog {
         }
     }
 
+    /// Only the Native single-service catalog is mutable here. In-flight requests
+    /// already own their generation preset and keep their original route.
+    pub(crate) fn set_native_service(&self, next: super::openai::OpenAiTemplate) -> bool {
+        let Ok(mut state) = self.state.write() else {
+            return false;
+        };
+        // A persistent application also has a repository for *other*
+        // records. Only replace the reserved runtime slot, never those records.
+        if state.runtime.len() != 1
+            || !state.runtime.contains_key(&PresetId(0))
+            || state.stored.entries.contains_key(&PresetId(0))
+        {
+            return false;
+        }
+        state.runtime.insert(
+            PresetId(0),
+            GenerationPreset::new(super::ProviderTemplate::OpenAi(next)),
+        );
+        let stored = state.stored.clone();
+        self.publish(&mut state, stored);
+        true
+    }
+
     pub fn single(preset: GenerationPreset) -> Self {
         Self::new(BTreeMap::from([(PresetId(0), preset)]))
     }

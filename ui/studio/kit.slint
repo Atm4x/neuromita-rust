@@ -1,0 +1,241 @@
+import { ActionSurface } from "../components/controls.slint";
+import "../../assets/fonts/fontawesome6-solid-6.7.2.ttf";
+
+export global Ink {
+    out property <color> base: #0c0d1b;
+    out property <color> panel: #181a2b;
+    out property <color> raised: #27283c;
+    out property <color> line: #373248;
+    out property <color> hi: #f5f4fc;
+    out property <color> dim: #acb0c9;
+    out property <color> faint: #848aa8;
+    out property <color> pink: #ff96c1;
+    out property <color> purple: #c1b2ff;
+    out property <color> good: #77e2c4;
+    out property <color> warn: #ffcc86;
+}
+
+export component Label inherits Text {
+    font-family: "Microsoft YaHei UI";
+    font-size: 14px;
+    color: Ink.hi;
+    min-width: 0px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Small inherits Label {
+    font-size: 13px;
+    color: Ink.dim;
+}
+
+export component Glyph inherits Text {
+    font-family: "Font Awesome 6 Free Solid";
+    font-weight: 900;
+    font-size: 15px;
+    color: Ink.dim;
+    vertical-alignment: center;
+    horizontal-alignment: center;
+    width: 20px;
+}
+
+export component Card inherits Rectangle {
+    background: Ink.panel;
+    border-width: 1px;
+    border-color: #303246;
+    border-radius: 14px;
+}
+
+export component Push inherits ActionSurface {
+    in property <string> icon;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> flat;
+    in property <bool> compact;
+    height: compact ? 32px : 38px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: !root.enabled ? transparent : root.has-focus ? Ink.pink : root.selected ? #ac8bff88 : primary ? #ffffff20 : flat ? transparent : #ffffff14;
+    opacity: root.enabled ? 1 : 0.52;
+    background: !root.enabled ? #303246 : root.pressed ? #4d3650 : primary ? (root.hovered ? #d84486 : #b74076) :
+        root.selected ? (root.hovered ? #4a3c69 : #392f53) : root.hovered ? #383b55 : flat ? transparent : Ink.raised;
+    HorizontalLayout {
+        padding-left: root.compact ? 11px : 15px;
+        padding-right: root.compact ? 11px : 15px;
+        spacing: 7px; alignment: center;
+        if root.icon != "": Glyph {
+            text: root.icon; font-size: 13px; width: 15px;
+            color: root.primary ? white : root.selected ? Ink.purple : Ink.dim;
+        }
+        Label {
+            text: root.label;
+            font-size: root.compact ? 13px : 14px;
+            font-weight: root.primary ? 700 : 500;
+            color: root.primary ? white : root.selected ? Ink.purple : root.danger ? Ink.pink : Ink.hi;
+            horizontal-alignment: center;
+            min-width: self.preferred-width;
+        }
+    }
+}
+
+export component RailItem inherits ActionSurface {
+    in property <string> icon;
+    height: 42px;
+    border-radius: 10px;
+    background: root.selected ? #392b46 : root.pressed ? #3b3347 : root.hovered ? #24263b : transparent;
+    border-color: root.has-focus ? #fa80bf88 : transparent;
+    HorizontalLayout {
+        padding-left: 15px; padding-right: 14px; spacing: 12px;
+        Glyph { text: root.icon; color: root.selected ? Ink.pink : Ink.faint; }
+        Label { text: root.label; font-weight: root.selected ? 700 : 400;
+            color: root.selected ? #ffbdd9 : #c1c4da; horizontal-stretch: 1; }
+        if root.selected: Rectangle {
+            width: 4px; height: 17px; y: (parent.height - self.height)/2;
+            border-radius: 2px; background: Ink.pink;
+        }
+    }
+}
+
+export component Entry inherits Rectangle {
+    in property <string> prompt;
+    in property <string> icon;
+    in property <bool> enabled: true;
+    in-out property <string> value;
+    callback enter();
+    callback changed();
+    forward-focus: editor;
+    height: 40px;
+    border-radius: 9px; border-width: 1px;
+    background: #131522;
+    border-color: editor.has-focus ? Ink.purple : Ink.line;
+    HorizontalLayout {
+        spacing: 8px; padding-left: 12px; padding-right: 8px;
+        if root.icon != "": Glyph { text: root.icon; font-size: 13px; color: Ink.faint; }
+        Rectangle {
+            horizontal-stretch: 1;
+            if root.value == "": Label { text: root.prompt; color: Ink.faint; x: 0px; width: 100%; horizontal-alignment: left; }
+            editor := TextInput {
+                text <=> root.value; single-line: true;
+                font-family: "Microsoft YaHei UI"; font-size: 14px;
+                vertical-alignment: center; width: 100%; height: 100%;
+                color: Ink.hi; enabled: root.enabled;
+                selection-background-color: #804e8b;
+                selection-foreground-color: white;
+                edited => { root.changed(); }
+                accepted => { root.enter(); }
+            }
+        }
+        if root.value != "" && root.icon != "": ActionSurface {
+            label: "清空"; width: 23px;
+            Glyph { text: "\u{f00d}"; color: parent.hovered ? Ink.hi : Ink.faint; }
+            activated => { root.value = ""; root.changed(); }
+        }
+    }
+}
+
+export component Setting inherits Card {
+    in property <length> value-width: 50px;
+    in property <string> title;
+    in property <string> note;
+    in property <string> value;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    in property <bool> minus-enabled: true;
+    in property <bool> plus-enabled: true;
+    callback edit(int);
+    min-height: 67px;
+    border-radius: 10px;
+    HorizontalLayout {
+        padding-left: 16px; padding-right: 14px; spacing: 7px;
+        VerticalLayout {
+            alignment: center; spacing: 4px; horizontal-stretch: 1;
+            Label { text: root.title; font-weight: 600; }
+            Small { text: root.note; font-size: 12px; }
+        }
+        if root.value == "": Push { y: (parent.height - self.height) / 2;
+            compact: true; width: 75px; enabled: root.enabled;
+            selected: root.on; label: root.on ? "已开启" : "已关闭";
+            activated => { root.edit(0); }
+        }
+        if root.value != "": HorizontalLayout {
+            spacing: 1px;
+            Push { y: (parent.height - self.height) / 2; compact: true; width: 32px; label: "−"; enabled: root.enabled && root.minus-enabled; activated => { root.edit(-1); } }
+                Label { width: root.value-width; text: root.value; horizontal-alignment: center; font-weight: 700; }
+            Push { y: (parent.height - self.height) / 2; compact: true; width: 32px; label: "+"; enabled: root.enabled && root.plus-enabled; activated => { root.edit(1); } }
+        }
+    }
+}
+
+export component Viewer inherits Card {
+    in property <string> title;
+    in property <string> tag;
+    in property <string> empty-label;
+    in property <string> caption;
+    in property <image> photo;
+    in property <bool> has-photo;
+    horizontal-stretch: 1;
+    VerticalLayout {
+        padding: 12px; spacing: 9px;
+        HorizontalLayout {
+            height: 23px; spacing: 8px;
+            Label { text: root.title; font-weight: 700; horizontal-stretch: 1; }
+            Small { text: root.tag; color: root.has-photo ? Ink.good : Ink.purple; }
+        }
+        Rectangle {
+            background: #0c0e18; border-radius: 8px; clip: true;
+            vertical-stretch: 1; min-height: 112px;
+            if root.has-photo: Image { width: 100%; height: 100%; source: root.photo; image-fit: contain; image-rendering: smooth; }
+            if !root.has-photo: VerticalLayout {
+                spacing: 12px; alignment: center;
+                HorizontalLayout {
+                    alignment: center;
+                    Glyph { text: "\u{f03e}"; width: 32px; font-size: 28px; color: #484d68; }
+                }
+                Small { text: root.empty-label; horizontal-alignment: center; }
+            }
+        }
+        Small { text: root.caption; height: 20px; }
+    }
+}
+
+export struct ProfileCard {
+    key: string, name: string, interests: string, intro: string, starter: string,
+    selected: bool, live: bool, native: bool, hint: string, allow: bool,
+    caption: string, index: int, wardrobe: string, capability: string, style: string,
+    session: string, available: string,
+}
+export struct Story { title: string, summary: string, body: string, category: string, cmd: string, page: int }
+export component Portrait inherits Rectangle {
+    in property <string> key;
+    in property <length> edge: 44px;
+    in property <color> surface: Ink.panel;
+    width: edge; height: edge;
+    border-radius: edge * 0.5; clip: true;
+    background: #61325e;
+    private property <bool> fallback: key == "Creepy" || key == "GameMaster" || key == "";
+    if root.fallback: Glyph {
+        text: root.key == "GameMaster" ? "\u{f522}" : root.key == "Creepy" ? "\u{f6fa}" : "\u{f007}";
+        width: 100%; height: 100%; font-size: root.edge * 0.4; color: #ffcee9;
+    }
+    if !root.fallback: Image {
+        width: 100%; height: 100%; image-fit: cover; image-rendering: smooth;
+        source: root.key == "Kind" ? @image-url("../../assets/avatars/kind.png")
+         : root.key == "Crazy" ? @image-url("../../assets/avatars/crazy.png")
+         : root.key == "Gyaru" ? @image-url("../../assets/avatars/gyaru.png")
+         : root.key == "ShortHair" ? @image-url("../../assets/avatars/shorthair.png")
+         : root.key == "Ghost" ? @image-url("../../assets/avatars/ghost.png")
+         : root.key == "Mila" ? @image-url("../../assets/avatars/mila.png")
+         : root.key == "Sleepy" ? @image-url("../../assets/avatars/sleepy.png")
+         : @image-url("../../assets/avatars/cappie.png");
+    }
+    Image { source: @image-url("../components/avatar-mask.svg"); width: 100%; height: 100%; colorize: root.surface.with-alpha(1); image-rendering: smooth; }
+}
+
+export component InfoRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> value;
+    in property <color> accent: Ink.hi;
+    height: 25px; spacing: 8px;
+    Small { text: root.title; min-width: self.preferred-width; }
+    Small { text: root.value; horizontal-stretch: 1; horizontal-alignment: right; color: root.accent; font-weight: 600; }
+}

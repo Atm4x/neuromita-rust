@@ -1,0 +1,179 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Ink, Label, Small, Card, Push, Entry, Setting } from "kit.slint";
+
+export struct RecallSetting { title: string, hint: string, display: string, on: bool, minus: bool, plus: bool }
+export struct RecallRow { title: string, body: string, active: bool, locked: bool, deleted: bool, dated: bool }
+
+export component RecallPage inherits VerticalLayout {
+    in property <bool> enabled;
+    in property <string> actor;
+    in property <string> status;
+    in property <[RecallSetting]> options;
+    in property <[RecallRow]> records;
+    in property <[RecallRow]> results;
+    in property <[RecallRow]> categories;
+    in property <[RecallRow]> alarms;
+    in-out property <int> category;
+    in-out property <string> category-text;
+    in-out property <string> alarm-text;
+    in-out property <string> alarm-delay;
+    in property <bool> alarm-enabled;
+    in property <[string]> profiles;
+    in-out property <string> text;
+    in-out property <string> query;
+    in-out property <string> preset;
+    in-out property <int> editing;
+    in-out property <int> priority;
+    in-out property <int> section;
+    private property <int> confirm: -1;
+    callback action(string,int,int);
+    spacing: 9px;
+    HorizontalLayout {
+        height: 34px; spacing: 6px;
+        for title[i] in ["长期记忆", "检索测试", "检索参数", "检索预设", "分类记忆", "提醒"]: Push {
+            compact: true; label: title; selected: root.section == i;
+            activated => { root.confirm = -1; root.section = i; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Label { text: root.actor; font-weight: 700; color: Ink.pink; }
+        Push { compact: true; label: "刷新"; enabled: root.enabled; activated => { root.confirm = -1; root.action("open",0,0); } }
+    }
+    Small { text: root.status; height: 23px; }
+    if root.section == 0: VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            height: 40px; spacing: 6px;
+            Entry { value <=> root.text; horizontal-stretch: 1; prompt: "写一条只属于当前角色的记忆"; }
+            Push { label: ["低","普通","高","关键"][root.priority]; activated => { root.priority = Math.mod(root.priority + 1, 4); } }
+            Push { primary: true; label: root.editing >= 0 ? "保存修改" : "加入记忆"; enabled: root.enabled && root.text != "";
+                activated => { root.confirm = -1; root.action("write",root.editing,root.priority); } }
+            if root.editing >= 0: Push { label: "取消"; activated => { root.editing = -1; root.text = ""; } }
+        }
+        Small { text: root.records.length == 0 ? "还没有长期记忆。开启自动记忆后，可以对她说“请记住，我最喜欢薄荷茶”。" :
+            "共 " + root.records.length + " 条   ·   遗忘和移除均可恢复。保护或恢复后记忆长期有效。"; }
+        ListView {
+            vertical-stretch: 1;
+            for row[i] in root.records: Rectangle {
+                height: box.preferred-height + 10px;
+                box := Card {
+                    VerticalLayout { padding: 11px; spacing: 6px;
+                        Label { text: row.body; wrap: word-wrap; color: row.active ? Ink.hi : Ink.dim; }
+                        HorizontalLayout { height: 32px; spacing: 6px;
+                            Small { text: row.title; horizontal-stretch: 1; }
+                            if row.active && !row.locked && root.editing < 0: Push { compact: true; label: "编辑"; enabled: root.enabled; activated => { root.action("edit",i,0); } }
+                            if root.editing >= 0 && i != root.editing && row.active && !row.locked: Push { compact: true; label: "并入编辑项";
+                                enabled: root.enabled && root.records[root.editing].body == root.text; activated => { root.action("merge",i,0); } }
+                            if row.active: Push { compact: true; label: row.locked ? "解除保护" : "保护"; enabled: root.enabled; activated => { root.action("protect",i,0); } }
+                            if row.active && !row.locked: Push { compact: true; label: row.dated ? "设为永久" : "30 天"; enabled: root.enabled; activated => { root.action("expiry",i,0); } }
+                            if !row.locked: Push { compact: true; label: row.active ? "遗忘" : "恢复"; enabled: root.enabled; activated => { root.action("state",i,0); } }
+                            if !row.deleted && !row.locked: Push { compact: true; label: root.confirm == i ? "确认移除" : "移除"; danger: true; enabled: root.enabled;
+                                activated => { if root.confirm == i { root.confirm = -1; root.action("remove",i,0); } else { root.confirm = i; } } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if root.section == 1: VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout { height: 40px; spacing: 8px;
+            Entry { value <=> root.query; horizontal-stretch: 1; prompt: "搜索记忆和历史，例如“我爱喝什么？”"; enter => { if root.enabled { root.action("search",0,0); } } }
+            Push { label: "检索"; primary: true; enabled: root.enabled && root.query != ""; activated => { root.action("search",0,0); } }
+        }
+        HorizontalLayout { height: 34px; spacing: 6px;
+            Push { compact: true; label: "预热模型"; enabled: root.enabled; activated => { root.action("warm",0,0); } }
+            Push { compact: true; label: "补全本机索引"; enabled: root.enabled; activated => { root.action("index",0,0); } }
+            Push { compact: true; label: "释放模型"; enabled: root.enabled; activated => { root.action("unload",0,0); } }
+            Small { text: "测试包括近期消息，不调用对话 API。"; horizontal-stretch: 1; }
+        }
+        ListView { vertical-stretch: 1;
+            for row in root.results: Rectangle {
+                height: result.preferred-height + 9px;
+                result := Card {
+                    VerticalLayout { padding: 12px; spacing: 6px;
+                        Small { text: row.title; color: Ink.pink; }
+                        Label { text: row.body; wrap: word-wrap; }
+                    }
+                }
+            }
+        }
+    }
+    if root.section == 2: VerticalLayout {
+        spacing: 6px;
+        Small { text: "调整后自动保存，对全部角色生效。原版库只读，开启后相关记录可能发送到对话 API。"; }
+        ListView { vertical-stretch: 1;
+            for item[i] in root.options: Rectangle {
+                height: 74px;
+                Setting { height: 67px; title: item.title; note: item.hint; value: item.display; value-width: 78px; on: item.on;
+                    enabled: root.enabled; minus-enabled: item.minus; plus-enabled: item.plus;
+                    edit(delta) => { root.action("adjust",i,delta); }
+                }
+            }
+        }
+    }
+    if root.section == 3: VerticalLayout {
+        spacing: 10px;
+        Small { text: "仅保存检索与记忆参数。对话、视觉预设和原版配置保持不变。"; }
+        HorizontalLayout { height: 40px; spacing: 8px;
+            Entry { value <=> root.preset; prompt: "新检索预设名称"; horizontal-stretch: 1; }
+            Push { label: "另存预设"; primary: true; enabled: root.enabled && root.preset != ""; activated => { root.action("save",0,0); } }
+            Push { label: "读取原版参数"; enabled: root.enabled; activated => { root.action("original",0,0); } }
+        }
+        ListView { vertical-stretch: 1;
+            for name[i] in root.profiles: HorizontalLayout {
+                height: 47px; spacing: 8px;
+                Label { text: name; horizontal-stretch: 1; }
+                Push { label: "应用"; compact: true; enabled: root.enabled; activated => { root.action("load",i,0); } }
+            }
+        }
+    }
+    if root.section == 4: VerticalLayout {
+        spacing: 9px;
+        Small { text: "分类记忆会随角色进入每次对话，不占检索名额。遗忘后可在这里恢复。"; }
+        if root.category >= 0: HorizontalLayout { height: 40px; spacing: 8px;
+            Label { text: root.categories[root.category].title; }
+            Entry { value <=> root.category-text; horizontal-stretch: 1; prompt: "填写该类别长期保留的信息"; }
+            Push { label: "保存"; primary: true; enabled: root.enabled && root.category-text != ""; activated => { root.action("keep",root.category,0); } }
+        }
+        ListView { vertical-stretch: 1;
+            for row[i] in root.categories: Rectangle {
+                height: 75px;
+                Card { height: 68px;
+                    HorizontalLayout { padding-left: 13px; padding-right: 13px; spacing: 8px;
+                        VerticalLayout { alignment: center; spacing: 4px; horizontal-stretch: 1;
+                            Label { text: row.title + (row.active ? "" : " · 已遗忘"); font-weight: 600; }
+                            Small { text: row.body == "" ? "尚未填写" : row.body; }
+                        }
+                        if row.active: Push { y: (parent.height - self.height)/2; label: "编辑"; compact: true; enabled: root.enabled && !row.locked; activated => { root.action("category",i,0); } }
+                        if row.body != "": Push { y: (parent.height - self.height)/2; label: row.active ? "遗忘" : "恢复"; compact: true; enabled: root.enabled && !row.locked; activated => { root.action("hide",i,0); } }
+                    }
+                }
+            }
+        }
+    }
+    if root.section == 5: VerticalLayout {
+        spacing: 9px;
+        HorizontalLayout { height: 36px; spacing: 8px;
+            Push { label: root.alarm-enabled ? "全局提醒已开启" : "全局提醒已关闭"; compact: true; selected: root.alarm-enabled; enabled: root.enabled;
+                activated => { root.action("alarm-toggle",0,0); } }
+            Small { text: "请保持后端运行。到期后角色可能调用对话 API，产生费用。"; horizontal-stretch: 1; }
+        }
+        HorizontalLayout { height: 40px; spacing: 7px;
+            Entry { value <=> root.alarm-text; prompt: "提醒内容"; horizontal-stretch: 1; }
+            Entry { value <=> root.alarm-delay; prompt: "分钟"; width: 92px; }
+            Label { text: "分钟后"; }
+            Push { label: "添加提醒"; primary: true; enabled: root.enabled && root.alarm-enabled && root.alarm-text != "" && root.alarm-delay != "";
+                activated => { root.action("schedule",0,0); } }
+        }
+        Small { text: "当前角色有 " + root.alarms.length + " 条待处理提醒"; }
+        ListView { vertical-stretch: 1;
+            for row[i] in root.alarms: HorizontalLayout { height: 64px; spacing: 8px;
+                VerticalLayout { alignment: center; spacing: 4px; horizontal-stretch: 1;
+                    Label { text: row.body; }
+                    Small { text: row.title; }
+                }
+                Push { label: "取消提醒"; compact: true; enabled: root.enabled; activated => { root.action("cancel",i,0); } }
+            }
+        }
+    }
+}

@@ -716,6 +716,19 @@ impl CharacterHandler {
         };
         let mut effects = Vec::with_capacity(proposed.effects().len());
         let current_memories = current.memories;
+        if let Some(recall) = &proposed.auto_memory
+            && !proposed
+                .effects()
+                .iter()
+                .any(|e| matches!(e, ResponseEffect::MutateMemory(_)))
+        {
+            effects.extend(
+                current_memories
+                    .apply_recall(recall)
+                    .into_iter()
+                    .map(AppliedEffect::CharacterMemoryChanged),
+            );
+        }
         for effect in proposed.effects().iter() {
             match effect {
                 ResponseEffect::ChangeCharacterState(delta) => {
@@ -804,11 +817,7 @@ impl CharacterHandler {
             .iter()
             .any(|effect| matches!(effect, ResponseEffect::Game(_)));
         effects.extend(game_effects);
-        let persisted_segments = proposed
-            .segments()
-            .iter()
-            .map(|segment| segment.sanitized_for_persistence())
-            .collect::<Vec<_>>();
+        let persisted_segments = proposed.persistent_segments();
         let accepted = timeline
             .append_reply_tracked(
                 GeneratedReply {
