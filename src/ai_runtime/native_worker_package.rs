@@ -14,12 +14,15 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::{download_sources::GithubReleaseSource, settings::{WorkerExecutionPreference, WorkerGpuIdentity}};
+use crate::{
+    download_sources::GithubReleaseSource,
+    settings::{WorkerExecutionPreference, WorkerGpuIdentity},
+};
 
 use super::{
     native_https::{
         DownloadSize, DownloadStage, NativeHttpsError, NativeHttpsPackageTransfer,
-        NativeTransferProgress, NativeTransferPhase, ensure_not_cancelled,
+        NativeTransferPhase, NativeTransferProgress, ensure_not_cancelled,
     },
     native_model::{
         NativeBackend, NativeModelLaunch, NativeModelProcess, NativeModelSnapshot,
@@ -27,8 +30,7 @@ use super::{
     },
     native_registry::{NativeFileRef, check_path, parse_sha256, safe_relative, verify_file},
     native_vendor_release::{
-        archive_member, bounded_archive_member, get_document,
-        redirects, supported, version_key,
+        archive_member, bounded_archive_member, get_document, redirects, supported, version_key,
     },
     native_worker_runtime,
     native_worker_weights::{
@@ -394,7 +396,9 @@ async fn read_catalog_metadata(
             .map_err(|_| NativeHttpsError::InstallerTask)??;
         return read_archive_metadata(&archive, package, stop).await;
     }
-    Err(NativeHttpsError::Invalid("Install the worker package before discovering its models"))
+    Err(NativeHttpsError::Invalid(
+        "Install the worker package before discovering its models",
+    ))
 }
 
 #[cfg(test)]
@@ -454,7 +458,9 @@ pub struct IndexedCatalog {
 
 impl WorkerPackage {
     pub(super) fn update_from<'a>(&self, releases: &'a [Self]) -> Option<&'a Self> {
-        releases.iter().filter(|candidate| self.can_update_to(candidate))
+        releases
+            .iter()
+            .filter(|candidate| self.can_update_to(candidate))
             .max_by_key(|candidate| candidate.release_version())
     }
 
@@ -467,6 +473,8 @@ impl WorkerPackage {
 
 #[derive(Debug, Serialize)]
 pub struct WorkerPackagePlan {
+    #[serde(skip)]
+    pub settings_revision: Option<u64>,
     pub package: WorkerPackage,
     pub url: String,
     executable: NativeFileRef,
@@ -545,7 +553,10 @@ impl WorkerPackagePlan {
     pub fn initial_recipe_models(&self, requested: Option<&str>) -> Result<Vec<String>, String> {
         let model = match requested {
             Some(id) => {
-                let model = self.models.iter().find(|model| model.model_id == id)
+                let model = self
+                    .models
+                    .iter()
+                    .find(|model| model.model_id == id)
                     .ok_or("Selected model is not declared by this worker")?;
                 if self.uses_local_artifacts(model) {
                     return Err("This worker release does not provide an automatic download for the selected model".into());
@@ -556,7 +567,9 @@ impl WorkerPackagePlan {
             None => None,
         };
         Ok(model
-            .filter(|model| !self.uses_local_artifacts(model) && !self.readiness(model).weights_ready)
+            .filter(|model| {
+                !self.uses_local_artifacts(model) && !self.readiness(model).weights_ready
+            })
             .map(|model| model.model_id.clone())
             .into_iter()
             .collect())
@@ -570,14 +583,23 @@ impl WorkerPackagePlan {
         if self.allows_recipe_model_selection() {
             return Ok(None);
         }
-        self.models.iter().find(|model| {
-            model.model_id == "rvc_v2"
-                && WorkerPurpose::from_declaration(&self.package.package_id, model.service.as_deref())
-                    == Some(WorkerPurpose::VoiceConversion)
-        }).map(Some).ok_or_else(|| "RVC engine model is absent from the worker package".into())
+        self.models
+            .iter()
+            .find(|model| {
+                model.model_id == "rvc_v2"
+                    && WorkerPurpose::from_declaration(
+                        &self.package.package_id,
+                        model.service.as_deref(),
+                    ) == Some(WorkerPurpose::VoiceConversion)
+            })
+            .map(Some)
+            .ok_or_else(|| "RVC engine model is absent from the worker package".into())
     }
 
-    pub(super) fn resolved_recipe_models(&self, selected: &[String]) -> Result<Vec<String>, String> {
+    pub(super) fn resolved_recipe_models(
+        &self,
+        selected: &[String],
+    ) -> Result<Vec<String>, String> {
         let mut models = selected.to_vec();
         if let Some(required) = self.required_recipe_model()?
             && !models.contains(&required.model_id)
@@ -590,26 +612,44 @@ impl WorkerPackagePlan {
     fn backend_candidates(&self) -> &'static [NativeBackend] {
         match self.package.package_id.as_str() {
             "silero-tts" => &[NativeBackend::Flex, NativeBackend::Cpu],
-            "f5-tts" | "fish-speech-1.5" | "omnivoice" => &[NativeBackend::Cuda, NativeBackend::Wgpu, NativeBackend::Trt],
-            _ => &[NativeBackend::Cuda, NativeBackend::Wgpu, NativeBackend::Trt, NativeBackend::Cpu, NativeBackend::Flex, NativeBackend::Onnx],
+            "f5-tts" | "fish-speech-1.5" | "omnivoice" => {
+                &[NativeBackend::Cuda, NativeBackend::Wgpu, NativeBackend::Trt]
+            }
+            _ => &[
+                NativeBackend::Cuda,
+                NativeBackend::Wgpu,
+                NativeBackend::Trt,
+                NativeBackend::Cpu,
+                NativeBackend::Flex,
+                NativeBackend::Onnx,
+            ],
         }
     }
 
     pub fn preferred_backend(&self) -> Option<NativeBackend> {
-        self.installation_backend().or_else(|| self.backends.first().map(|backend| backend.backend))
+        self.installation_backend()
+            .or_else(|| self.backends.first().map(|backend| backend.backend))
     }
 
     pub(crate) fn profile_backend_ready(&self, backend: NativeBackend) -> (bool, bool) {
-        let execution = self.execution_preference(backend, None)
+        let execution = self
+            .execution_preference(backend, None)
             .map(|choice| self.resolve_execution(choice));
         self.execution_facts(execution.as_ref().ok())
     }
 
     pub fn installation_backend(&self) -> Option<NativeBackend> {
         let candidates = self.backend_candidates();
-        candidates.iter().copied().find(|backend| {
-            self.profile_backend_ready(*backend) == (true, true)
-        }).or_else(|| candidates.iter().copied().find(|backend| self.execution_preference(*backend, None).is_ok()))
+        candidates
+            .iter()
+            .copied()
+            .find(|backend| self.profile_backend_ready(*backend) == (true, true))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|backend| self.execution_preference(*backend, None).is_ok())
+            })
     }
 
     pub(crate) fn suggested_speech_execution(
@@ -646,7 +686,10 @@ impl WorkerPackagePlan {
     ) -> Vec<(WorkerBackendDependency, bool)> {
         let mut dependencies = Vec::new();
         if backend.backend == NativeBackend::Trt {
-            dependencies.push((WorkerBackendDependency::TensorRtRtx, self.tensorrt.is_some()));
+            dependencies.push((
+                WorkerBackendDependency::TensorRtRtx,
+                self.tensorrt.is_some(),
+            ));
         }
         if backend.needs_cuda_runtime {
             let ready = if backend.backend == NativeBackend::Cuda {
@@ -784,20 +827,38 @@ impl WorkerPackagePlan {
         backend: NativeBackend,
         gpu_luid: Option<&str>,
     ) -> Result<WorkerExecutionPreference, String> {
-        let backend_plan = self.backends.iter().find(|item| item.backend == backend)
+        let backend_plan = self
+            .backends
+            .iter()
+            .find(|item| item.backend == backend)
             .ok_or("Worker backend is not listed in the approved package")?;
         if !backend_plan.uses_gpu() && gpu_luid.is_some() {
             return Err("CPU execution does not accept a GPU selection".into());
         }
-        let gpu = gpu_luid.map(|luid| {
-            let mut matches = backend_plan.adapters.iter().filter(|adapter| adapter.luid == luid);
-            let adapter = matches.next().ok_or("Selected GPU is unavailable for this backend")?;
-            if matches.next().is_some() || !adapter.selectable() {
-                return Err("Worker cannot select this physical GPU on the chosen backend");
-            }
-            adapter.identity.ok_or("Selected GPU has no persistent physical identifier")
-        }).transpose()?;
-        let gpu = gpu.or_else(|| backend_plan.adapters.iter().find(|adapter| adapter.selectable()).and_then(|adapter| adapter.identity));
+        let gpu = gpu_luid
+            .map(|luid| {
+                let mut matches = backend_plan
+                    .adapters
+                    .iter()
+                    .filter(|adapter| adapter.luid == luid);
+                let adapter = matches
+                    .next()
+                    .ok_or("Selected GPU is unavailable for this backend")?;
+                if matches.next().is_some() || !adapter.selectable() {
+                    return Err("Worker cannot select this physical GPU on the chosen backend");
+                }
+                adapter
+                    .identity
+                    .ok_or("Selected GPU has no persistent physical identifier")
+            })
+            .transpose()?;
+        let gpu = gpu.or_else(|| {
+            backend_plan
+                .adapters
+                .iter()
+                .find(|adapter| adapter.selectable())
+                .and_then(|adapter| adapter.identity)
+        });
         let preference = WorkerExecutionPreference { backend, gpu };
         if !self.host_supported || !self.resolve_execution(preference).available {
             return Err("Worker execution is unavailable on this host".into());
@@ -849,7 +910,10 @@ fn optional_artifacts(package: &str) -> &'static [&'static str] {
 }
 
 #[allow(dead_code)]
-pub(super) async fn list(source: &GithubReleaseSource, stop: &CancellationToken) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
+pub(super) async fn list(
+    source: &GithubReleaseSource,
+    stop: &CancellationToken,
+) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
     if !supported() {
         return Ok(Vec::new());
     }
@@ -936,7 +1000,9 @@ impl WorkerPackage {
 
     pub(super) fn has_retained_archive(&self, root: &Path) -> bool {
         super::native_worker_store::installed(root, self).unwrap_or(false)
-            && self.installed_dir(root).is_ok_and(|dir| check_path(&dir.join(INSTALLED_ARCHIVE), false).is_ok())
+            && self
+                .installed_dir(root)
+                .is_ok_and(|dir| check_path(&dir.join(INSTALLED_ARCHIVE), false).is_ok())
     }
 }
 
@@ -1114,7 +1180,9 @@ fn backend_view(
     adapters.sort_by_key(|adapter| {
         let sm = if matches!(backend, NativeBackend::Cuda | NativeBackend::Trt) {
             adapter.cuda_compute_capability.unwrap_or_default()
-        } else { (0, 0) };
+        } else {
+            (0, 0)
+        };
         std::cmp::Reverse((adapter.selectable(), sm, adapter.dedicated_memory_bytes))
     });
     WorkerBackend {
@@ -1192,14 +1260,31 @@ impl IndexedWorkerModel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum WorkerProbe {
-    Beats { wav_path: PathBuf },
-    Silero { text: String, speaker: String },
+    Beats {
+        wav_path: PathBuf,
+    },
+    Silero {
+        text: String,
+        speaker: String,
+    },
     FishTensorRtPrecompile {
         text: String,
         wav_path: PathBuf,
         reference_text: String,
         max_new_tokens: u32,
     },
+}
+
+struct InputSnapshot(PathBuf);
+
+impl Drop for InputSnapshot {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(%error, "cannot remove native worker input snapshot");
+        }
+    }
 }
 
 pub(super) struct IndexedWorkerSession {
@@ -1218,40 +1303,63 @@ impl IndexedWorkerSession {
         }
     }
 
-    pub(super) fn belongs_to(&self, package_id: &str) -> bool { self.package_id == package_id }
+    pub(super) fn belongs_to(&self, package_id: &str) -> bool {
+        self.package_id == package_id
+    }
 
     pub(super) fn asr_capabilities(&self) -> Option<super::speech::AsrCapabilities> {
         self.process.asr_capabilities()
     }
 
     pub(super) async fn invalidate_asr_stream(&mut self) {
-        self.process.invalidate(super::native_model::NativeFailure::Protocol).await;
+        self.process
+            .invalidate(super::native_model::NativeFailure::Protocol)
+            .await;
     }
 
-    pub(super) async fn asr_stream_command(&mut self, command: &'static str, payload: serde_json::Value) -> Result<serde_json::Value, super::native_model::NativeModelError> {
+    pub(super) async fn asr_stream_command(
+        &mut self,
+        command: &'static str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, super::native_model::NativeModelError> {
         self.process.asr_stream_command(command, payload).await
     }
 
-    pub(super) async fn asr_stream_packet(&mut self, mut payload: serde_json::Value, pcm: &[i16]) -> Result<serde_json::Value, super::native_model::NativeModelError> {
-        let limit = self.process.asr_capabilities().and_then(|caps| caps.streaming)
-            .ok_or(super::native_model::NativeModelError::Phase)?.max_packet_samples;
+    pub(super) async fn asr_stream_packet(
+        &mut self,
+        mut payload: serde_json::Value,
+        pcm: &[i16],
+    ) -> Result<serde_json::Value, super::native_model::NativeModelError> {
+        let limit = self
+            .process
+            .asr_capabilities()
+            .and_then(|caps| caps.streaming)
+            .ok_or(super::native_model::NativeModelError::Phase)?
+            .max_packet_samples;
         if pcm.is_empty() || pcm.len() > limit {
             return Err(super::native_model::NativeModelError::Protocol);
         }
         if self.process.uses_inline_asr_pcm() {
             let bytes: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
-            payload["input"] = json!({"sample_count": pcm.len(), "pcm_i16le_base64": STANDARD.encode(bytes)});
+            payload["input"] =
+                json!({"sample_count": pcm.len(), "pcm_i16le_base64": STANDARD.encode(bytes)});
             return self.asr_stream_command("stream_push", payload).await;
         }
-        let bytes = pcm.iter().flat_map(|sample| (f32::from(*sample) / 32768.0).to_le_bytes()).collect::<Vec<_>>();
+        let bytes = pcm
+            .iter()
+            .flat_map(|sample| (f32::from(*sample) / 32768.0).to_le_bytes())
+            .collect::<Vec<_>>();
         let name = format!("{}.f32", uuid::Uuid::new_v4());
-        let path = self.directories.package.join(&name);
-        std::fs::write(&path, &bytes)?;
-        let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
-        payload["input"] = serde_json::json!({"file_name":name,"size_bytes":bytes.len(),"sha256":sha256});
-        let result = self.asr_stream_command("stream_push", payload).await;
-        let _ = std::fs::remove_file(path);
-        result
+        let snapshot = InputSnapshot(self.directories.package.join(&name));
+        std::fs::write(&snapshot.0, &bytes)?;
+        let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        payload["input"] =
+            serde_json::json!({"file_name":name,"size_bytes":bytes.len(),"sha256":sha256});
+        self.asr_stream_command("stream_push", payload).await
     }
 
     pub(super) fn snapshot(&self) -> NativeModelSnapshot {
@@ -1338,21 +1446,35 @@ impl IndexedWorkerSession {
                     json!({"kind":"silero","sample_rate_hz":8000,"sample_count":samples.len(),"peak_pcm16":peak}),
                 )
             }
-            (Some(VendorWorkerContract::FishSpeech), WorkerProbe::FishTensorRtPrecompile {
-                text, wav_path, reference_text, max_new_tokens,
-            }) => {
+            (
+                Some(VendorWorkerContract::FishSpeech),
+                WorkerProbe::FishTensorRtPrecompile {
+                    text,
+                    wav_path,
+                    reference_text,
+                    max_new_tokens,
+                },
+            ) => {
                 if !(1..=2048).contains(&max_new_tokens)
                     || [&text, &reference_text].iter().any(|value| {
                         value.trim().is_empty() || value.len() > 4096 || value.contains('\0')
                     })
                 {
-                    return Err("Invalid prompt, reference transcript or token limit for Fish Speech".into());
+                    return Err(
+                        "Invalid prompt, reference transcript or token limit for Fish Speech"
+                            .into(),
+                    );
                 }
                 check_path(&wav_path, false).map_err(|error| error.to_string())?;
                 let mut wav = Vec::new();
                 let reference_limit = super::voice_set::MAX_REFERENCE;
-                tokio::fs::File::open(wav_path).await.map_err(|error| error.to_string())?
-                    .take(reference_limit + 1).read_to_end(&mut wav).await.map_err(|error| error.to_string())?;
+                tokio::fs::File::open(wav_path)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .take(reference_limit + 1)
+                    .read_to_end(&mut wav)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 if wav.len() as u64 > reference_limit {
                     return Err("Fish Speech reference WAV exceeds 8 MiB".into());
                 }
@@ -1374,20 +1496,23 @@ impl IndexedWorkerSession {
             .map_err(|error| error.to_string())
     }
 
-    pub(super) fn write_input(&self, wav: &[u8]) -> Result<NativeFileRef, String> {
+    fn write_input(&self, wav: &[u8]) -> Result<(NativeFileRef, InputSnapshot), String> {
         let file_name = format!("{}.wav", uuid::Uuid::new_v4());
-        std::fs::write(self.directories.package.join(&file_name), wav)
-            .map_err(|error| error.to_string())?;
+        let snapshot = InputSnapshot(self.directories.package.join(&file_name));
+        std::fs::write(&snapshot.0, wav).map_err(|error| error.to_string())?;
         let sha256: String = ring::digest::digest(&ring::digest::SHA256, wav)
             .as_ref()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        Ok(NativeFileRef {
-            path: file_name,
-            size_bytes: wav.len() as u64,
-            sha256,
-        })
+        Ok((
+            NativeFileRef {
+                path: file_name,
+                size_bytes: wav.len() as u64,
+                sha256,
+            },
+            snapshot,
+        ))
     }
 
     pub(super) async fn infer_wav(
@@ -1406,18 +1531,16 @@ impl IndexedWorkerSession {
         wav: &[u8],
         precompile: bool,
     ) -> Result<serde_json::Value, String> {
-        let file = self.write_input(wav)?;
+        let (file, _snapshot) = self.write_input(wav)?;
         payload[field] = serde_json::json!({"file_name":file.path,"size_bytes":file.size_bytes,"sha256":file.sha256});
-        let result = if precompile {
-            self.process.precompile(payload).await.map_err(|error| error.to_string())
+        if precompile {
+            self.process
+                .precompile(payload)
+                .await
+                .map_err(|error| error.to_string())
         } else {
             self.infer(payload).await
-        };
-        let path = self.directories.package.join(file.path);
-        if let Err(error) = std::fs::remove_file(path) {
-            tracing::debug!(%error, "cannot remove native worker input snapshot");
         }
-        result
     }
 
     pub(super) fn read_output(&self, audio: &serde_json::Value) -> Result<Vec<u8>, String> {
@@ -1695,7 +1818,10 @@ impl PackageMetadata {
     ) -> Result<(), NativeHttpsError> {
         let mut complete = request.clone();
         for (argument, artifact) in &candidates {
-            complete.local_artifacts.entry(argument.clone()).or_insert_with(|| artifact.clone());
+            complete
+                .local_artifacts
+                .entry(argument.clone())
+                .or_insert_with(|| artifact.clone());
         }
         if self.preview_model(root, package, &complete).is_ok() {
             *request = complete;
@@ -1706,7 +1832,9 @@ impl PackageMetadata {
         // independently valid publisher plan, not an incomplete local plan.
         self.preview_model(root, package, request)?;
         for (argument, artifact) in candidates {
-            if request.local_artifacts.contains_key(&argument) { continue; }
+            if request.local_artifacts.contains_key(&argument) {
+                continue;
+            }
             request.local_artifacts.insert(argument.clone(), artifact);
             if self.preview_model(root, package, request).is_err() {
                 request.local_artifacts.remove(&argument);
@@ -1791,18 +1919,29 @@ fn project_model(
             ));
         }
         for (argument, pins) in &plan.compatible_local {
-            if pins.is_empty() || pins.len() > 8
+            if pins.is_empty()
+                || pins.len() > 8
                 || !plan.downloads.iter().any(|file| &file.argument == argument)
-                || pins.iter().any(|file| file.size_bytes == 0 || parse_sha256(&file.sha256).is_err())
+                || pins
+                    .iter()
+                    .any(|file| file.size_bytes == 0 || parse_sha256(&file.sha256).is_err())
             {
                 return Err(NativeHttpsError::Invalid("invalid compatible artifact pin"));
             }
         }
         for item in &mut plan.downloads {
             if let Some(local) = request.local_artifacts.get(&item.argument)
-                && (local.file.sha256 != item.file.sha256 || local.file.size_bytes != item.file.size_bytes)
-                && plan.compatible_local.get(&item.argument).is_some_and(|pins| pins.iter()
-                    .any(|pin| pin.sha256 == local.file.sha256 && pin.size_bytes == local.file.size_bytes))
+                && (local.file.sha256 != item.file.sha256
+                    || local.file.size_bytes != item.file.size_bytes)
+                && plan
+                    .compatible_local
+                    .get(&item.argument)
+                    .is_some_and(|pins| {
+                        pins.iter().any(|pin| {
+                            pin.sha256 == local.file.sha256
+                                && pin.size_bytes == local.file.size_bytes
+                        })
+                    })
             {
                 item.file.sha256.clone_from(&local.file.sha256);
                 item.file.size_bytes = local.file.size_bytes;
@@ -1958,11 +2097,28 @@ async fn prepare(
             .await
             .map_err(|_| NativeHttpsError::InstallerTask)??;
         installed_archive
-    } else if super::native_worker_store::discovery_archive(root, &package.package_id)?.try_exists()? && verify_file(super::native_worker_store::discovery_archive(root, &package.package_id)?.parent().unwrap(), &NativeFileRef { path: "discovery.zip".into(), ..package.archive.clone() }).is_ok() {
+    } else if super::native_worker_store::discovery_archive(root, &package.package_id)?
+        .try_exists()?
+        && verify_file(
+            super::native_worker_store::discovery_archive(root, &package.package_id)?
+                .parent()
+                .unwrap(),
+            &NativeFileRef {
+                path: "discovery.zip".into(),
+                ..package.archive.clone()
+            },
+        )
+        .is_ok()
+    {
         let cached = super::native_worker_store::discovery_archive(root, &package.package_id)?;
-        let expected = NativeFileRef { path: cached.file_name().unwrap().to_string_lossy().into_owned(), ..package.archive.clone() };
+        let expected = NativeFileRef {
+            path: cached.file_name().unwrap().to_string_lossy().into_owned(),
+            ..package.archive.clone()
+        };
         let parent = cached.parent().unwrap().to_owned();
-        tokio::task::spawn_blocking(move || verify_file(&parent, &expected)).await.map_err(|_| NativeHttpsError::InstallerTask)??;
+        tokio::task::spawn_blocking(move || verify_file(&parent, &expected))
+            .await
+            .map_err(|_| NativeHttpsError::InstallerTask)??;
         let archive = stage.root.join("package.zip");
         tokio::fs::hard_link(cached, &archive).await?;
         archive
@@ -1999,15 +2155,24 @@ async fn prepare(
 
 pub(super) async fn cache_archive(
     source: &GithubReleaseSource,
-    root: &Path, package: &WorkerPackage, stop: &CancellationToken,
+    root: &Path,
+    package: &WorkerPackage,
+    stop: &CancellationToken,
     progress: &tokio::sync::mpsc::UnboundedSender<NativeTransferProgress>,
 ) -> Result<bool, NativeHttpsError> {
-    if package.has_retained_archive(root) { return Ok(true); }
+    if package.has_retained_archive(root) {
+        return Ok(true);
+    }
     let cached = super::native_worker_store::discovery_archive(root, &package.package_id)?;
     let staged = prepare(source, root, package, stop, progress).await?;
     if cached.try_exists()? {
-        let expected = NativeFileRef { path: "discovery.zip".into(), ..package.archive.clone() };
-        if verify_file(cached.parent().unwrap(), &expected).is_ok() { return Ok(true); }
+        let expected = NativeFileRef {
+            path: "discovery.zip".into(),
+            ..package.archive.clone()
+        };
+        if verify_file(cached.parent().unwrap(), &expected).is_ok() {
+            return Ok(true);
+        }
         std::fs::remove_file(&cached)?;
     }
     ensure_not_cancelled(stop)?;
@@ -2020,14 +2185,29 @@ pub(super) async fn cache_archive(
 
 pub(super) async fn cached_recipe_plan(
     source: &GithubReleaseSource,
-    root: &Path, package: WorkerPackage, hardware: &SystemHardware, stop: &CancellationToken,
+    root: &Path,
+    package: WorkerPackage,
+    hardware: &SystemHardware,
+    stop: &CancellationToken,
 ) -> Result<(WorkerPackagePlan, PackageMetadata), NativeHttpsError> {
     let archive = super::native_worker_store::discovery_archive(root, &package.package_id)?;
     let parent = archive.parent().unwrap().to_owned();
-    let expected = NativeFileRef { path: archive.file_name().unwrap().to_string_lossy().into_owned(), ..package.archive.clone() };
-    tokio::task::spawn_blocking(move || verify_file(&parent, &expected)).await.map_err(|_| NativeHttpsError::InstallerTask)??;
+    let expected = NativeFileRef {
+        path: archive.file_name().unwrap().to_string_lossy().into_owned(),
+        ..package.archive.clone()
+    };
+    tokio::task::spawn_blocking(move || verify_file(&parent, &expected))
+        .await
+        .map_err(|_| NativeHttpsError::InstallerTask)??;
     let metadata = read_archive_metadata(&archive, &package, stop).await?;
-    let plan = project_plan(source, package, &metadata.manifest, metadata.model_plan.as_deref(), metadata.origin, hardware)?;
+    let plan = project_plan(
+        source,
+        package,
+        &metadata.manifest,
+        metadata.model_plan.as_deref(),
+        metadata.origin,
+        hardware,
+    )?;
     Ok((plan, metadata))
 }
 
@@ -2132,6 +2312,7 @@ fn project_plan(
         .filter(|model| supported_model_variant(&package.package_id, &model.model_id))
         .collect();
     Ok(WorkerPackagePlan {
+        settings_revision: None,
         url: source.asset_url(&package.archive.path),
         package,
         executable: m.executable.clone(),
@@ -2166,7 +2347,11 @@ pub(super) async fn install(
     progress: &tokio::sync::mpsc::UnboundedSender<NativeTransferProgress>,
 ) -> Result<bool, NativeHttpsError> {
     let staged = prepare(source, root, package, stop, progress).await?;
-    let _ = progress.send(NativeTransferProgress { phase: NativeTransferPhase::Publishing, transferred_bytes: package.archive.size_bytes, planned_bytes: Some(package.archive.size_bytes) });
+    let _ = progress.send(NativeTransferProgress {
+        phase: NativeTransferPhase::Publishing,
+        transferred_bytes: package.archive.size_bytes,
+        planned_bytes: Some(package.archive.size_bytes),
+    });
     let backends = package_backends(&staged.manifest)?;
     if backend.is_some_and(|backend| !backends.contains(&backend)) {
         return Err(NativeHttpsError::Invalid(
@@ -2175,7 +2360,10 @@ pub(super) async fn install(
     }
     use super::native_worker_store as slots;
     let active = slots::active_package(root, &package.package_id)?;
-    if active.as_ref().is_some_and(|old| old != package && !old.can_update_to(package)) {
+    if active
+        .as_ref()
+        .is_some_and(|old| old != package && !old.can_update_to(package))
+    {
         return Err(NativeHttpsError::Invalid("worker downgrade is not allowed"));
     }
     let target_slot = package.worker_dir(root)?;
@@ -2183,13 +2371,17 @@ pub(super) async fn install(
     let files = std::iter::once(&staged.manifest.executable).chain(&staged.manifest.runtime_files);
     if slots::descriptor(&target_slot)?.as_ref() == Some(package) {
         check_path(&target, true)?;
-        for file in files { verify_file(&target, file)?; }
+        for file in files {
+            verify_file(&target, file)?;
+        }
         if tokio::fs::read(target.join(staged.manifest_path)).await? != staged.manifest_bytes {
             return Err(NativeHttpsError::Integrity);
         }
         if let (Some(path), Some(bytes)) = (&staged.manifest.install_plan, &staged.model_plan)
             && tokio::fs::read(target.join(path)).await? != *bytes
-        { return Err(NativeHttpsError::Integrity); }
+        {
+            return Err(NativeHttpsError::Integrity);
+        }
         let cached = target.join(INSTALLED_ARCHIVE);
         if staged.archive != cached {
             ensure_not_cancelled(stop)?;
@@ -2210,14 +2402,19 @@ pub(super) async fn install(
     slots::write_descriptor(&staged.stage.package, package)?;
     ensure_not_cancelled(stop)?;
     if target_slot.try_exists()? {
-        if active.as_ref() == Some(package) { return Err(NativeHttpsError::Integrity); }
+        if active.as_ref() == Some(package) {
+            return Err(NativeHttpsError::Integrity);
+        }
         check_path(&target_slot, true)?;
         std::fs::remove_dir_all(&target_slot)?;
     }
     std::fs::create_dir_all(target_slot.parent().unwrap())?;
     std::fs::rename(&staged.archive, payload.join(INSTALLED_ARCHIVE))?;
     std::fs::rename(&staged.stage.package, target_slot)?;
-    let _ = std::fs::remove_file(super::native_worker_store::discovery_archive(root, &package.package_id)?);
+    let _ = std::fs::remove_file(super::native_worker_store::discovery_archive(
+        root,
+        &package.package_id,
+    )?);
     Ok(false)
 }
 
@@ -2243,6 +2440,21 @@ pub(super) fn installed(root: &Path, package: &WorkerPackage) -> bool {
 mod tests {
     use super::*;
     use crate::ai_runtime::system_hardware::{CudaDevice, SystemAdapter};
+
+    #[test]
+    fn cancelled_worker_input_removes_only_its_snapshot() {
+        let path = std::env::temp_dir().join(format!("speech-input-{}.wav", uuid::Uuid::new_v4()));
+        let mut pending = Box::pin(async {
+            let snapshot = InputSnapshot(path.clone());
+            std::fs::write(&snapshot.0, b"fixture").unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert!(path.is_file());
+        drop(pending);
+        assert!(!path.exists());
+    }
 
     fn synthetic_plan(
         family: &str,
@@ -2310,9 +2522,13 @@ mod tests {
             WorkerRecipeEntry, WorkerRecipeModel, WorkerRecipePlan, WorkerRecipeSelection,
         };
 
-        let mut package = synthetic_plan("rvc-v2", "rvc_v2", NativeBackend::Cpu, "voice_conversion");
+        let mut package =
+            synthetic_plan("rvc-v2", "rvc_v2", NativeBackend::Cpu, "voice_conversion");
         package.service_installations.push(receipt(
-            "rvc_v2", "rvc-v2", super::super::AiService::VoiceConversion, true,
+            "rvc_v2",
+            "rvc-v2",
+            super::super::AiService::VoiceConversion,
+            true,
         ));
         let selected = package.initial_recipe_models(None).unwrap();
         assert!(selected.is_empty());
@@ -2329,7 +2545,10 @@ mod tests {
             },
             entries: vec![WorkerRecipeEntry {
                 package: package.package.clone(),
-                execution: WorkerExecutionPreference { backend: NativeBackend::Cpu, gpu: None },
+                execution: WorkerExecutionPreference {
+                    backend: NativeBackend::Cpu,
+                    gpu: None,
+                },
                 recommended: false,
                 installed: true,
                 destination: Default::default(),
@@ -2379,19 +2598,53 @@ mod tests {
             "compatible_local":{"--vocos-weights":[{"size_bytes":1,"sha256":"c".repeat(64)}]}
         }]})).unwrap();
         let mut request = WorkerModelRequest {
-            package_id: package.package_id.clone(), archive_sha256: package.archive.sha256.clone(),
-            model_id: "f5_tts_ru".into(), tensorrt: None,
-            local_artifacts: BTreeMap::from([("--vocos-weights".into(), LocalWorkerArtifact {
-                file: NativeFileRef { path: "prior.safetensors".into(), size_bytes: 1, sha256: "c".repeat(64) },
-                source: None, retained: true,
-            })]),
+            package_id: package.package_id.clone(),
+            archive_sha256: package.archive.sha256.clone(),
+            model_id: "f5_tts_ru".into(),
+            tensorrt: None,
+            local_artifacts: BTreeMap::from([(
+                "--vocos-weights".into(),
+                LocalWorkerArtifact {
+                    file: NativeFileRef {
+                        path: "prior.safetensors".into(),
+                        size_bytes: 1,
+                        sha256: "c".repeat(64),
+                    },
+                    source: None,
+                    retained: true,
+                },
+            )]),
         };
-        let admitted = project_model(Path::new("."), &package, &request, &manifest, Some(&published)).unwrap();
+        let admitted = project_model(
+            Path::new("."),
+            &package,
+            &request,
+            &manifest,
+            Some(&published),
+        )
+        .unwrap();
         assert_eq!(admitted.weights.downloads[0].file.sha256, "c".repeat(64));
-        assert_eq!(admitted.weights.downloads[0].file.path, "vocos/model.safetensors");
+        assert_eq!(
+            admitted.weights.downloads[0].file.path,
+            "vocos/model.safetensors"
+        );
         assert!(admitted.weights.downloads[0].url.is_none());
-        request.local_artifacts.get_mut("--vocos-weights").unwrap().file.sha256 = "d".repeat(64);
-        assert!(project_model(Path::new("."), &package, &request, &manifest, Some(&published)).is_err());
+        request
+            .local_artifacts
+            .get_mut("--vocos-weights")
+            .unwrap()
+            .file
+            .sha256 = "d".repeat(64);
+        assert!(
+            project_model(
+                Path::new("."),
+                &package,
+                &request,
+                &manifest,
+                Some(&published)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2406,28 +2659,55 @@ mod tests {
         })).unwrap();
         let metadata = PackageMetadata {
             manifest: parse_manifest(&manifest_bytes, &package).unwrap(),
-            manifest_bytes, manifest_path: manifest_path(&package), model_plan: None,
+            manifest_bytes,
+            manifest_path: manifest_path(&package),
+            model_plan: None,
             origin: WorkerMetadataOrigin::VerifiedArchive,
         };
         let mut request = WorkerModelRequest {
-            package_id: package.package_id.clone(), archive_sha256: package.archive.sha256.clone(),
-            model_id: "f5_tts_ru".into(), tensorrt: None, local_artifacts: Default::default(),
+            package_id: package.package_id.clone(),
+            archive_sha256: package.archive.sha256.clone(),
+            model_id: "f5_tts_ru".into(),
+            tensorrt: None,
+            local_artifacts: Default::default(),
         };
         let mut candidates = BTreeMap::new();
-        for (argument, path) in [("--vocos-weights", "vocos.bin"), ("--checkpoint", "checkpoint.bin")] {
-            candidates.insert(argument.into(), LocalWorkerArtifact {
-                file: NativeFileRef { path: path.into(), size_bytes: 1, sha256: "b".repeat(64) },
-                source: Some(PathBuf::from(path)), retained: true,
-            });
+        for (argument, path) in [
+            ("--vocos-weights", "vocos.bin"),
+            ("--checkpoint", "checkpoint.bin"),
+        ] {
+            candidates.insert(
+                argument.into(),
+                LocalWorkerArtifact {
+                    file: NativeFileRef {
+                        path: path.into(),
+                        size_bytes: 1,
+                        sha256: "b".repeat(64),
+                    },
+                    source: Some(PathBuf::from(path)),
+                    retained: true,
+                },
+            );
         }
         let mut incomplete = candidates.clone();
         incomplete.remove("--checkpoint");
-        assert!(metadata.retain_verified_inputs(Path::new("."), &package, &mut request, incomplete).is_err());
+        assert!(
+            metadata
+                .retain_verified_inputs(Path::new("."), &package, &mut request, incomplete)
+                .is_err()
+        );
         assert!(request.local_artifacts.is_empty());
-        metadata.retain_verified_inputs(Path::new("."), &package, &mut request, candidates).unwrap();
-        let model = metadata.preview_model(Path::new("."), &package, &request).unwrap();
+        metadata
+            .retain_verified_inputs(Path::new("."), &package, &mut request, candidates)
+            .unwrap();
+        let model = metadata
+            .preview_model(Path::new("."), &package, &request)
+            .unwrap();
         assert_eq!(request.local_artifacts.len(), 2);
-        assert_eq!(model.weights.download_size_bytes(&request.local_artifacts), 0);
+        assert_eq!(
+            model.weights.download_size_bytes(&request.local_artifacts),
+            0
+        );
     }
 
     #[test]
@@ -2495,16 +2775,31 @@ mod tests {
                 .unwrap()
                 .contains(RVC_WEIGHT_REVISION))
         );
-        request.local_artifacts.insert("--hubert".into(), super::super::native_worker_weights::LocalWorkerArtifact {
-            file: NativeFileRef { path: "hubert_base.pt".into(), size_bytes: 1, sha256: "a".repeat(64) },
-            source: None, retained: true,
-        });
-        assert!(metadata.preview_model(Path::new("."), &package, &request).is_err());
+        request.local_artifacts.insert(
+            "--hubert".into(),
+            super::super::native_worker_weights::LocalWorkerArtifact {
+                file: NativeFileRef {
+                    path: "hubert_base.pt".into(),
+                    size_bytes: 1,
+                    sha256: "a".repeat(64),
+                },
+                source: None,
+                retained: true,
+            },
+        );
+        assert!(
+            metadata
+                .preview_model(Path::new("."), &package, &request)
+                .is_err()
+        );
     }
 
     #[test]
     fn resource_readiness_is_scoped_to_worker_and_model() {
-        use crate::{ai_runtime::AiService, presentation::ai_hub_catalog::{UnifiedHubCatalog, indexed_speech_choices}};
+        use crate::{
+            ai_runtime::AiService,
+            presentation::ai_hub_catalog::{UnifiedHubCatalog, indexed_speech_choices},
+        };
         let id = "v3_en";
         let mut plan = synthetic_plan("silero-tts", id, NativeBackend::Cpu, "tts");
         let mut failed = receipt(id, "silero-tts", AiService::Tts, false);
@@ -2516,12 +2811,19 @@ mod tests {
         plan.service_installations[0].weights_ready = true;
         plan.service_installations[0].verification_error = None;
         let archive = plan.package.archive.sha256.clone();
-        let indexed = IndexedCatalog { packages: vec![plan], ..Default::default() };
+        let indexed = IndexedCatalog {
+            packages: vec![plan],
+            ..Default::default()
+        };
         let choices = indexed_speech_choices(&indexed, AiService::Tts);
         assert_eq!(choices.len(), 1);
         assert_eq!(choices[0].identity.worker_id(), Some("silero-tts"));
         let catalog = UnifiedHubCatalog::from_indexed(&indexed);
-        let entry = catalog.entries.iter().find(|entry| entry.service == "tts").unwrap();
+        let entry = catalog
+            .entries
+            .iter()
+            .find(|entry| entry.service == "tts")
+            .unwrap();
         assert_eq!(entry.indexed_key.as_ref().unwrap().archive_sha256, archive);
         assert_eq!(entry.installations.len(), 1);
         assert_eq!(entry.installations[0].model.package_id, "silero-tts");
@@ -2593,6 +2895,7 @@ mod tests {
                 dedicated_memory_bytes: 0,
                 luid: [ordinal as u8; 8],
                 pci_address: None,
+                physical_device_key: None,
                 cuda: Some(CudaDevice {
                     ordinal,
                     major,
@@ -2619,20 +2922,56 @@ mod tests {
 
     #[test]
     fn default_gpu_picks_physical_device_by_sm_then_memory() {
-        fn adapter(ordinal: i32, sm: (i32,i32), memory: u64) -> SystemAdapter {
-            SystemAdapter { name: format!("GPU {ordinal}"), vendor_id: 0x10de, device_id: ordinal as u32,
-                dedicated_memory_bytes: memory, luid: [ordinal as u8;8], pci_address: Some(PciAddress {domain:0,bus:ordinal as u8+1,device:0,function:0}),
-                cuda:Some(CudaDevice {ordinal,major:sm.0,minor:sm.1}) }
+        fn adapter(ordinal: i32, sm: (i32, i32), memory: u64) -> SystemAdapter {
+            SystemAdapter {
+                name: format!("GPU {ordinal}"),
+                vendor_id: 0x10de,
+                device_id: ordinal as u32,
+                dedicated_memory_bytes: memory,
+                luid: [ordinal as u8; 8],
+                pci_address: Some(PciAddress {
+                    domain: 0,
+                    bus: ordinal as u8 + 1,
+                    device: 0,
+                    function: 0,
+                }),
+                physical_device_key: None,
+                cuda: Some(CudaDevice {
+                    ordinal,
+                    major: sm.0,
+                    minor: sm.1,
+                }),
+            }
         }
-        let hardware = SystemHardware { adapters:vec![adapter(0,(8,6),24),adapter(1,(8,9),8),adapter(2,(8,9),16)],errors:vec![] };
-        let mut plan = synthetic_plan("f5-tts","f5_tts_ru",NativeBackend::Cuda,"tts");
-        plan.backends = vec![backend_view("f5-tts",NativeBackend::Cuda,&BTreeMap::new(),&hardware),backend_view("f5-tts",NativeBackend::Wgpu,&BTreeMap::new(),&hardware)];
-        assert_eq!(plan.backends[0].adapters[0].cuda_ordinal,Some(2));
-        assert_eq!(plan.backends[1].adapters[0].cuda_ordinal,Some(0));
-        let choice=plan.execution_preference(NativeBackend::Cuda,None).unwrap();
-        assert_eq!(plan.resolve_execution(choice).gpu_luid.as_deref(),Some("0202020202020202"));
-        let explicit=plan.execution_preference(NativeBackend::Cuda,Some("0101010101010101")).unwrap();
-        assert_eq!(plan.resolve_execution(explicit).gpu_luid.as_deref(),Some("0101010101010101"));
+        let hardware = SystemHardware {
+            adapters: vec![
+                adapter(0, (8, 6), 24),
+                adapter(1, (8, 9), 8),
+                adapter(2, (8, 9), 16),
+            ],
+            errors: vec![],
+        };
+        let mut plan = synthetic_plan("f5-tts", "f5_tts_ru", NativeBackend::Cuda, "tts");
+        plan.backends = vec![
+            backend_view("f5-tts", NativeBackend::Cuda, &BTreeMap::new(), &hardware),
+            backend_view("f5-tts", NativeBackend::Wgpu, &BTreeMap::new(), &hardware),
+        ];
+        assert_eq!(plan.backends[0].adapters[0].cuda_ordinal, Some(2));
+        assert_eq!(plan.backends[1].adapters[0].cuda_ordinal, Some(0));
+        let choice = plan
+            .execution_preference(NativeBackend::Cuda, None)
+            .unwrap();
+        assert_eq!(
+            plan.resolve_execution(choice).gpu_luid.as_deref(),
+            Some("0202020202020202")
+        );
+        let explicit = plan
+            .execution_preference(NativeBackend::Cuda, Some("0101010101010101"))
+            .unwrap();
+        assert_eq!(
+            plan.resolve_execution(explicit).gpu_luid.as_deref(),
+            Some("0101010101010101")
+        );
     }
 
     #[test]
@@ -2750,6 +3089,7 @@ mod tests {
         let hardware = SystemHardware {
             adapters: vec![
                 SystemAdapter {
+                    physical_device_key: None,
                     name: "GPU A".into(),
                     vendor_id: 0x1002,
                     device_id: 1,
@@ -2764,6 +3104,7 @@ mod tests {
                     cuda: None,
                 },
                 SystemAdapter {
+                    physical_device_key: None,
                     name: "GPU B".into(),
                     vendor_id: 0x10de,
                     device_id: 2,

@@ -1,6 +1,6 @@
 # Общая система миграций Core
 
-2026-11-02. Минимальный исполнитель с полноценными контрактами для независимых модулей. Реализация — [migration](../src/migration.rs), [service](../src/migration/service.rs), [startup](../src/migration/startup.rs). Пример двух независимых модулей с разными типами данных — [тесты](../tests/migration_system.rs).
+2026-11-02. Минимальный исполнитель с полноценными контрактами для независимых модулей. Реализация — [migration](../src/migration.rs), [service](../src/migration/service.rs), [startup](../src/migration/startup.rs). Пример двух независимых модулей с разными типами данных — [тесты](../tests/configuration/migration_system.rs).
 
 - [x] VersionedData, MigrationSchema, MigrationStep, MigrationStore и общий MigrationService.
 - [x] Проверка плана, полная проверка пути до исполнения, отсутствие fallback и неоднозначных шагов.

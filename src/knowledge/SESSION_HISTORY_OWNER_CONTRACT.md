@@ -2,7 +2,7 @@
 
 ## Verified source boundary
 
-- Agent A baseline: `8d1d2e9dd965cfabaf25008466e3847bef5e426d` (PR #248). This tree has `src/timeline/portable_operations.rs` with one guarded append of exact `CharacterMemoryChanged` and `CharacterVariablesChanged` drafts. It **does not contain** `src/timeline/storage/archive.rs` or the native `tests/timeline_archive.rs` from Agent B.
+- Agent A baseline: `8d1d2e9dd965cfabaf25008466e3847bef5e426d` (PR #248). This tree has `src/timeline/portable_operations.rs` with one guarded append of exact `CharacterMemoryChanged` and `CharacterVariablesChanged` drafts. It **does not contain** `src/timeline/storage/archive.rs` or the native `tests/timeline_files/timeline_archive.rs` from Agent B.
 - Agent B observed owner branch: `codex/timeline-b46-native-tool-cancel-20261107` at `b98177f5c1c792720d5042e9ef3590e99fb8946b` (PR #247). It is **diverged**, not a parent of Agent A's branch; GitHub compare `A...B` reported 47 commits ahead / 38 behind and merge base `66e603d7ae3916c6f1f74089ecff3a8b40db2049`.
 - Agent B `src/timeline/storage/archive.rs` exports exact **whole SessionId** branch facts, receipts and referenced binary assets. `prepare_import` is private; exposed `import_memory` / `import_sqlite` reject existing SessionId and perform a separate install. `import_assets` writes content-addressed files before the canonical database commit; unreachable assets can remain on failure. `archive_install_with_provenance` uses its own SQLite transaction. None of these calls can join an Agent A `append_guarded` on an already selected character branch.
 

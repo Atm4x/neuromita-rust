@@ -7,12 +7,13 @@ use serde_json::Value;
 use super::{PromptError, expression};
 use crate::generation_contract::ResponseSegment;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PostDslProgram {
     rules: Vec<Rule>,
     debug_display: BTreeMap<String, String>,
     defaults: BTreeMap<String, Value>,
     custom_params: Vec<CustomParam>,
+    roleplay_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -305,7 +306,21 @@ impl PostDslProgram {
             debug_display,
             defaults,
             custom_params: Vec::new(),
+            roleplay_enabled: None,
         })
+    }
+
+    pub(crate) fn filter_spoken_actions(&self, text: &mut String) {
+        if self.roleplay_enabled == Some(false)
+            && let Some(spoken) = crate::settings::RoleplayMode::without_actions(text)
+        {
+            *text = spoken;
+        }
+    }
+
+    pub(crate) fn with_roleplay(mut self, enabled: bool) -> Self {
+        self.roleplay_enabled = Some(enabled);
+        self
     }
 
     pub fn with_custom_params(mut self, params: &[Value]) -> Result<Self, PromptError> {
@@ -366,10 +381,14 @@ impl PostDslProgram {
     ) -> Result<PostDslResult, PromptError> {
         let mut vars = self.defaults.clone();
         vars.extend(context.clone());
+        if let Some(enabled) = self.roleplay_enabled {
+            vars.insert("roleplay_enabled".into(), Value::Bool(enabled));
+        }
         let mut updates = BTreeMap::new();
         let mut logs = Vec::new();
         let mut remaining_matches = 10_000;
         for segment in &mut segments {
+            self.filter_spoken_actions(&mut segment.text);
             let mut locals = BTreeMap::new();
             let mut declared = BTreeSet::new();
             for rule in &self.rules {
@@ -681,8 +700,19 @@ mod tests {
             "secret_trial".into(),
             Value::Bool(true),
         )]));
-        let result = program.apply(response.segments, response.custom_fields, &BTreeMap::new()).unwrap();
-        assert_eq!(result.segments.iter().map(|s| s.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "), "Greetings!");
+        let result = program
+            .apply(response.segments, response.custom_fields, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            result
+                .segments
+                .iter()
+                .map(|s| s.text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "Greetings!"
+        );
         assert_eq!(result.variables["Love"], 15.0);
         assert_eq!(result.variables["secretTrial"], true);
         assert_eq!(program.debug_display()["Love"], "Love");
@@ -719,8 +749,19 @@ mod tests {
             ("alpha".into(), Value::from(5)),
             ("beta".into(), Value::from(2)),
         ]));
-        let result = program.apply(response.segments, response.custom_fields, &BTreeMap::new()).unwrap();
-        assert_eq!(result.segments.iter().map(|s| s.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "), "1");
+        let result = program
+            .apply(response.segments, response.custom_fields, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            result
+                .segments
+                .iter()
+                .map(|s| s.text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "1"
+        );
         assert_eq!(result.variables["answer"], 9.0);
     }
 
@@ -752,8 +793,19 @@ mod tests {
             "love_change".into(),
             Value::from(2),
         )]));
-        let processed = program.apply(response.segments, response.custom_fields, &BTreeMap::new()).unwrap();
-        assert_eq!(processed.segments.iter().map(|s| s.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "), "Hello");
+        let processed = program
+            .apply(response.segments, response.custom_fields, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            processed
+                .segments
+                .iter()
+                .map(|s| s.text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "Hello"
+        );
         assert_eq!(processed.variables["Love"], 12.0);
     }
 
@@ -784,7 +836,9 @@ mod tests {
             ("love_change".into(), Value::from(100)),
             ("secret_trial".into(), Value::from(true)),
         ]));
-        let result = program.apply(response.segments, response.custom_fields, &BTreeMap::new()).unwrap();
+        let result = program
+            .apply(response.segments, response.custom_fields, &BTreeMap::new())
+            .unwrap();
         assert_eq!(result.variables["Love"], Value::from(106.0));
         assert_eq!(result.variables["secret_trial"], Value::Bool(true));
     }
@@ -800,7 +854,11 @@ mod tests {
             Value::from(7)
         );
         let result = program
-            .apply(vec![ResponseSegment::spoken("hello")], None, &BTreeMap::new())
+            .apply(
+                vec![ResponseSegment::spoken("hello")],
+                None,
+                &BTreeMap::new(),
+            )
             .unwrap();
         assert_eq!(result.logs, ["info: 4"]);
     }
@@ -835,8 +893,20 @@ mod tests {
         .unwrap();
         let character_state = BTreeMap::from([("Love".into(), Value::from(7))]);
         let source = StructuredResponse::spoken("change: +2");
-        let preview = program.apply(source.segments.clone(), source.custom_fields.clone(), &character_state).unwrap();
-        let replay = program.apply(source.segments.clone(), source.custom_fields.clone(), &character_state).unwrap();
+        let preview = program
+            .apply(
+                source.segments.clone(),
+                source.custom_fields.clone(),
+                &character_state,
+            )
+            .unwrap();
+        let replay = program
+            .apply(
+                source.segments.clone(),
+                source.custom_fields.clone(),
+                &character_state,
+            )
+            .unwrap();
         assert_eq!(preview.variables, replay.variables);
         assert_eq!(preview.segments, replay.segments);
         assert_eq!(preview.variables["Love"].as_i64(), Some(9));
@@ -847,7 +917,11 @@ mod tests {
             "unsupported_field".into(),
             Value::Bool(true),
         )]));
-        assert!(program.apply(invalid.segments, invalid.custom_fields, &character_state).is_err());
+        assert!(
+            program
+                .apply(invalid.segments, invalid.custom_fields, &character_state)
+                .is_err()
+        );
         assert_eq!(character_state["Love"], Value::from(7));
     }
 

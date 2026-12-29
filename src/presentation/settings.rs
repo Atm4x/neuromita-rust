@@ -6,11 +6,11 @@ use crate::{
     character::CharacterId,
     generation::ToolSettings,
     settings::{
-        AppSettings, AsrPreferences, CharacterSettings, GuideLevel,
-        InterfaceSettings, Language, MemorySettings, OnboardingSettings, OperationPresets,
-        PresetId, PresetSelection, SettingsArea, SettingsError, SettingsOwner,
-        SettingsSnapshot, SettingsTransfer, SpeechModelReference, SpeechSettings,
-        StructuredDisplayMode, TtsPreferences, VoiceSettings, Volume,
+        AppSettings, AsrPreferences, CharacterSettings, GuideLevel, InterfaceSettings, Language,
+        MemorySettings, OnboardingSettings, OperationPresets, PresetId, PresetSelection,
+        SettingsArea, SettingsDomain, SettingsError, SettingsOwner, SettingsSnapshot,
+        SettingsTransfer, SpeechModelReference, SpeechSettings, StructuredDisplayMode,
+        TtsPreferences, VoiceSettings, Volume,
     },
 };
 
@@ -24,13 +24,22 @@ pub struct ObservedProperty<T> {
 
 impl<T> Clone for ObservedProperty<T> {
     fn clone(&self) -> Self {
-        Self { source: self.source.clone(), project: Arc::clone(&self.project) }
+        Self {
+            source: self.source.clone(),
+            project: Arc::clone(&self.project),
+        }
     }
 }
 
 impl<T: Clone + PartialEq> ObservedProperty<T> {
-    fn new(owner: &SettingsOwner, project: impl Fn(&AppSettings) -> T + Send + Sync + 'static) -> Self {
-        Self { source: owner.subscribe(), project: Arc::new(project) }
+    fn new(
+        owner: &SettingsOwner,
+        project: impl Fn(&AppSettings) -> T + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            source: owner.subscribe(),
+            project: Arc::new(project),
+        }
     }
     pub fn get(&self) -> T {
         (self.project)(&self.source.borrow().values)
@@ -131,6 +140,10 @@ pub struct AsrSettingsPresenter {
 }
 
 impl AsrSettingsPresenter {
+    pub fn observe_device(&self) -> watch::Receiver<crate::settings::AsrDeviceSnapshot> {
+        self.preferences.owner.observe_asr_device()
+    }
+
     pub(crate) fn policy_stamp(&self) -> (AsrPreferences, u64) {
         self.preferences.owner.asr_policy()
     }
@@ -139,57 +152,64 @@ impl AsrSettingsPresenter {
     /// The caller explicitly requests an enabled-state edit or leaves it unchanged.
     pub fn save_preferences(
         &self,
-        mut value: AsrPreferences,
+        value: AsrPreferences,
         language: Option<String>,
         enabled: Option<bool>,
     ) -> Result<(), SettingsError> {
-        if language.as_ref().is_some_and(|language| language.len() > 32) {
-            return Err(SettingsError::Validation("invalid ASR model language".into()));
-        }
-        self.preferences.owner.edit_checked::<SpeechSettings>(|settings| {
-            value.enabled = enabled.unwrap_or(settings.asr.enabled);
-            value.model_languages = std::mem::take(&mut settings.asr.model_languages);
-            if let Some(language) = language
-                && let Some(model) = settings.model_ref(crate::ai_contract::AiService::Asr)
-            {
-                value.model_languages.insert(model.model_id.clone(), language);
-            }
-            settings.asr = value;
-            Ok(())
-        }).map(|_| ())
+        self.preferences
+            .owner
+            .commit_asr_preferences(None, value, language, enabled)
+    }
+
+    pub fn save_preferences_at(
+        &self,
+        expected: u64,
+        value: AsrPreferences,
+        language: Option<String>,
+    ) -> Result<(), SettingsError> {
+        self.preferences
+            .owner
+            .commit_asr_preferences(Some(expected), value, language, None)
     }
 }
 
 impl TtsSettingsPresenter {
-    pub fn save_preferences(&self, mut value: TtsPreferences) -> Result<(), SettingsError> {
+    pub fn save_preferences(&self, value: TtsPreferences) -> Result<(), SettingsError> {
+        self.owner.commit_tts_preferences(None, value)
+    }
+
+    pub fn save_preferences_at(
+        &self,
+        expected: u64,
+        value: TtsPreferences,
+    ) -> Result<(), SettingsError> {
+        self.owner.commit_tts_preferences(Some(expected), value)
+    }
+
+    pub fn save_character_voice(
+        &self,
+        character: Option<CharacterId>,
+        voice_id: String,
+    ) -> Result<(), SettingsError> {
+        if voice_id.len() > 512 {
+            return Err(SettingsError::Validation("invalid voice ID".into()));
+        }
         self.owner
             .edit_checked::<SpeechSettings>(|settings| {
-                value.default_voice_id = std::mem::take(&mut settings.tts.default_voice_id);
-                value.character_voice_ids = std::mem::take(&mut settings.tts.character_voice_ids);
-                settings.tts = value;
+                if let Some(character) = character {
+                    settings.tts.character_voice_ids.insert(character, voice_id);
+                } else {
+                    settings.tts.default_voice_id = voice_id;
+                }
                 Ok(())
             })
             .map(|_| ())
     }
-
-    pub fn save_character_voice(&self, character: Option<CharacterId>, voice_id: String) -> Result<(), SettingsError> {
-        if voice_id.len() > 512 {
-            return Err(SettingsError::Validation("invalid voice ID".into()));
-        }
-        self.owner.edit_checked::<SpeechSettings>(|settings| {
-            if let Some(character) = character {
-                settings.tts.character_voice_ids.insert(character, voice_id);
-            } else {
-                settings.tts.default_voice_id = voice_id;
-            }
-            Ok(())
-        }).map(|_| ())
-    }
 }
 
 mod catalog;
-pub use catalog::{CatalogProperty, PresetsSettingsPresenter};
 pub(crate) use catalog::catalog_error;
+pub use catalog::{CatalogProperty, PresetsSettingsPresenter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -234,42 +254,76 @@ impl CharacterProfileOperation {
     fn profile(&self, character: CharacterId) -> Result<CharacterProfileSnapshot, SettingsError> {
         let source = self.presets.observe();
         let snapshot = source.borrow();
-        Ok(CharacterProfileSnapshot { character, revision: snapshot.revision, settings: snapshot.assignments.profile(character) })
+        Ok(CharacterProfileSnapshot {
+            character,
+            revision: snapshot.revision,
+            settings: snapshot.assignments.profile(character),
+        })
     }
 
-    fn change(&self, character: CharacterId, expected: Option<u64>, edit: impl FnOnce(&mut CharacterSettings)) -> Result<CharacterProfileSnapshot, SettingsError> {
+    fn change(
+        &self,
+        character: CharacterId,
+        expected: Option<u64>,
+        edit: impl FnOnce(&mut CharacterSettings),
+    ) -> Result<CharacterProfileSnapshot, SettingsError> {
         let mut profile = self.profile(character)?;
         edit(&mut profile.settings);
         if let Some(name) = profile.settings.prompt_set.as_deref() {
-            self.prompts.as_ref()
-                .ok_or_else(|| SettingsError::Validation("Prompt catalog is not configured".into()))?
+            self.prompts
+                .as_ref()
+                .ok_or_else(|| {
+                    SettingsError::Validation("Prompt catalog is not configured".into())
+                })?
                 .resolve_set(character, Some(name))
                 .map_err(|error| SettingsError::Validation(error.to_string()))?;
         }
-        profile.revision = self.presets.save_profile(character, Some(expected.unwrap_or(profile.revision)), profile.settings.clone()).map_err(catalog_error)?;
+        profile.revision = self
+            .presets
+            .save_profile(
+                character,
+                Some(expected.unwrap_or(profile.revision)),
+                profile.settings.clone(),
+            )
+            .map_err(catalog_error)?;
         Ok(profile)
     }
 
     fn property<T: Clone + PartialEq + 'static>(
-        &self, character: CharacterId,
+        &self,
+        character: CharacterId,
         read: impl Fn(&CharacterSettings) -> T + Send + Sync + 'static,
         write: impl Fn(&mut CharacterSettings, T) + Send + Sync + 'static,
     ) -> CatalogProperty<T> {
         let operation = self.clone();
-        CatalogProperty::new(&self.presets,
+        CatalogProperty::new(
+            &self.presets,
             move |routes| read(&routes.profile(character)),
-            move |value| operation.change(character, None, |profile| write(profile, value)).map(|_| ()))
+            move |value| {
+                operation
+                    .change(character, None, |profile| write(profile, value))
+                    .map(|_| ())
+            },
+        )
     }
 }
 
 impl CharacterSettingsPresenter {
     fn new(operation: &CharacterProfileOperation, character: CharacterId) -> Self {
         Self {
-            prompt_set: operation.property(character, |s| s.prompt_set.clone(), |s, v| s.prompt_set = v),
+            prompt_set: operation.property(
+                character,
+                |s| s.prompt_set.clone(),
+                |s, v| s.prompt_set = v,
+            ),
             assignments: operation.property(character, |s| s.presets, |s, v| s.presets = v),
             reply: operation.property(character, |s| s.presets.reply, |s, v| s.presets.reply = v),
             react: operation.property(character, |s| s.presets.react, |s, v| s.presets.react = v),
-            initiate: operation.property(character, |s| s.presets.initiate, |s, v| s.presets.initiate = v),
+            initiate: operation.property(
+                character,
+                |s| s.presets.initiate,
+                |s, v| s.presets.initiate = v,
+            ),
         }
     }
 }
@@ -303,17 +357,24 @@ pub struct CharactersSettingsPresenter {
 
 impl CharactersSettingsPresenter {
     fn new(operation: CharacterProfileOperation) -> Self {
-        let characters = CharacterId::ALL.into_iter()
+        let characters = CharacterId::ALL
+            .into_iter()
             .map(|id| (id, CharacterSettingsPresenter::new(&operation, id)))
             .collect();
-        Self { operation, characters }
+        Self {
+            operation,
+            characters,
+        }
     }
 
     pub fn for_character(&self, character: CharacterId) -> &CharacterSettingsPresenter {
         &self.characters[&character]
     }
 
-    pub fn profile(&self, character: CharacterId) -> Result<CharacterProfileSnapshot, SettingsError> {
+    pub fn profile(
+        &self,
+        character: CharacterId,
+    ) -> Result<CharacterProfileSnapshot, SettingsError> {
         self.operation.profile(character)
     }
 
@@ -323,7 +384,10 @@ impl CharactersSettingsPresenter {
         expected: &CharacterProfileSnapshot,
         edited: CharacterSettings,
     ) -> Result<CharacterProfileSnapshot, SettingsError> {
-        self.operation.change(expected.character, Some(expected.revision), |profile| *profile = edited)
+        self.operation
+            .change(expected.character, Some(expected.revision), |profile| {
+                *profile = edited
+            })
     }
 
     /// Commit against the caller's displayed revision without constructing a second profile snapshot.
@@ -333,7 +397,8 @@ impl CharactersSettingsPresenter {
         revision: u64,
         edited: CharacterSettings,
     ) -> Result<CharacterProfileSnapshot, SettingsError> {
-        self.operation.change(character, Some(revision), |profile| *profile = edited)
+        self.operation
+            .change(character, Some(revision), |profile| *profile = edited)
     }
 }
 
@@ -354,7 +419,7 @@ pub struct InterfaceSettingsPresenter {
 impl InterfaceSettingsPresenter {
     pub async fn save_language(&self, language: Language) -> Result<(), SettingsError> {
         self.language.set(language)?;
-        self.owner.flush().await
+        self.owner.flush_domain(SettingsDomain::Preferences).await
     }
 
     pub fn set_font_size(&self, size: u16) -> Result<(), SettingsError> {
@@ -372,15 +437,19 @@ impl InterfaceSettingsPresenter {
 /// Revision-checked edits of the native settings sections exposed by desktop forms.
 #[derive(Debug, Clone)]
 pub enum StandardSettingsEdit {
+    RequestArchive(crate::settings::RequestArchiveSettings),
     InterfaceFontSize(u16),
     ChatPresentation(crate::settings::ChatPresentationSettings),
     Capture(crate::settings::CaptureSettings),
     History(crate::settings::HistoryGenerationSettings),
+    RetrievalProfiles(crate::settings::RetrievalProfiles),
     Tools(ToolSettings),
     Memory(MemorySettings),
+    MemoryProfile(crate::settings::MemoryProfile),
     Mcp(crate::settings::McpSettings),
     GameLink(crate::settings::GameLinkSettings),
     Minigames(crate::settings::MinigameSettings),
+    Dialogue(crate::settings::DialogueSettings),
     Beats(crate::settings::BeatSettings),
     Reminders(crate::settings::RemindersSettings),
 }
@@ -389,13 +458,17 @@ impl StandardSettingsEdit {
         match self {
             Self::InterfaceFontSize(v) => values.interface.font_size = *v,
             Self::ChatPresentation(v) => values.interface.chat_presentation = *v,
+            Self::RequestArchive(v) => values.request_archive = *v,
             Self::Capture(v) => values.capture = v.clone(),
             Self::History(v) => values.history_generation = *v,
+            Self::RetrievalProfiles(v) => values.retrieval_profiles = v.clone(),
             Self::Tools(v) => values.tools = v.clone(),
             Self::Memory(v) => values.memory = *v,
+            Self::MemoryProfile(profile) => profile.apply(values),
             Self::Mcp(v) => values.mcp = v.clone(),
             Self::GameLink(v) => values.game_link = *v,
             Self::Minigames(v) => values.minigames = *v,
+            Self::Dialogue(v) => values.dialogue = *v,
             Self::Beats(v) => values.beats = v.clone(),
             Self::Reminders(v) => values.reminders = v.clone(),
         }
@@ -424,37 +497,60 @@ impl SettingsPresenter {
         license_accepted: bool,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipeInstallOutcome, String> {
-        native.install_reviewed_worker_recipe(selection, revision, license_accepted, cancel, self.knowledge_runtime.as_deref()).await
+        native
+            .install_reviewed_worker_recipe(
+                selection,
+                revision,
+                license_accepted,
+                cancel,
+                self.knowledge_runtime.as_deref(),
+            )
+            .await
     }
 
     pub fn set_tool_option(&self, option: ToolOption, enabled: bool) -> Result<(), SettingsError> {
-        self.owner.edit::<ToolSettings>(|settings| {
-            match option {
-                ToolOption::Enabled => settings.enabled = enabled,
-                ToolOption::Calculator => settings.calculator = enabled,
-                ToolOption::MemorySearch => settings.memory_search = enabled,
-                ToolOption::WebSearch => settings.web.search_enabled = enabled,
-                ToolOption::WebReader => settings.web.reader_enabled = enabled,
-            }
-            if matches!(option, ToolOption::WebSearch | ToolOption::WebReader) {
-                settings.web.enabled = settings.web.search_enabled || settings.web.reader_enabled;
-            }
-        }).map(|_| ())
+        self.owner
+            .edit::<ToolSettings>(|settings| {
+                match option {
+                    ToolOption::Enabled => settings.enabled = enabled,
+                    ToolOption::Calculator => settings.calculator = enabled,
+                    ToolOption::MemorySearch => settings.memory_search = enabled,
+                    ToolOption::WebSearch => settings.web.search_enabled = enabled,
+                    ToolOption::WebReader => settings.web.reader_enabled = enabled,
+                }
+                if matches!(option, ToolOption::WebSearch | ToolOption::WebReader) {
+                    settings.web.enabled =
+                        settings.web.search_enabled || settings.web.reader_enabled;
+                }
+            })
+            .map(|_| ())
     }
 
     pub fn set_tool_depth(&self, depth: u8) -> Result<(), SettingsError> {
         if !(1..=5).contains(&depth) {
-            return Err(SettingsError::Validation("Tool chain depth must be between 1 and 5".into()));
+            return Err(SettingsError::Validation(
+                "Tool chain depth must be between 1 and 5".into(),
+            ));
         }
-        self.owner.edit::<ToolSettings>(|settings| settings.max_depth = depth).map(|_| ())
+        self.owner
+            .edit::<ToolSettings>(|settings| settings.max_depth = depth)
+            .map(|_| ())
     }
 
     pub fn set_memory_dedup_enabled(&self, enabled: bool) -> Result<(), SettingsError> {
-        self.owner.edit::<MemorySettings>(|settings| settings.model_add_dedup_enabled = enabled).map(|_| ())
+        self.owner
+            .edit::<MemorySettings>(|settings| settings.model_add_dedup_enabled = enabled)
+            .map(|_| ())
     }
 
     pub fn set_memory_dedup_threshold(&self, threshold: u16) -> Result<(), SettingsError> {
-        self.owner.edit::<MemorySettings>(|settings| settings.threshold_per_mille = threshold).map(|_| ())
+        self.owner
+            .edit::<MemorySettings>(|settings| settings.threshold_per_mille = threshold)
+            .map(|_| ())
+    }
+
+    pub fn enable_asr_at(&self, expected: u64) -> Result<(), SettingsError> {
+        self.owner.enable_asr_at(expected)
     }
 
     pub fn set_asr_enabled(&self, enabled: bool) -> Result<(), SettingsError> {
@@ -489,15 +585,12 @@ impl SettingsPresenter {
         native: &super::NativeHubApi,
         selection: Option<crate::ai_runtime::voice_set::VoiceSetReference>,
     ) -> Result<(), String> {
+        let before = self.snapshot().map_err(|e| e.to_string())?;
         if let Some(selection) = &selection {
             native.validate_voice_set(selection).await?;
         }
         self.owner
-            .edit_checked::<SpeechSettings>(|speech| {
-                speech.voice_set = selection;
-                Ok(())
-            })
-            .map(|_| ())
+            .commit_voice_set(before.revision, selection)
             .map_err(|e| e.to_string())
     }
     pub async fn select_rvc_model(
@@ -522,11 +615,15 @@ impl SettingsPresenter {
         model: &SpeechModelReference,
         enabled: bool,
     ) -> Result<(), String> {
+        let revision = self.snapshot().map_err(|e| e.to_string())?.revision;
         native.validate_tts_conversion(model, enabled).await?;
         self.owner
-            .edit_checked::<SpeechSettings>(|speech| speech.set_rvc_enabled(model, enabled))
+            .commit_tts_conversion(revision, model, enabled)
             .map_err(|e| e.to_string())?;
-        self.owner.flush().await.map_err(|e| e.to_string())
+        self.owner
+            .flush_domain(SettingsDomain::Machine)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn select_speech_model(
@@ -535,9 +632,7 @@ impl SettingsPresenter {
         service: crate::ai_runtime::AiService,
         model: Option<SpeechModelReference>,
     ) -> Result<(), String> {
-        let previous = self.snapshot()
-            .map_err(|error| error.to_string())?
-            .values.speech.model_for(service);
+        let revision = self.snapshot().map_err(|error| error.to_string())?.revision;
         let suggestion = if let Some(model) = &model {
             if model.implementation != crate::settings::WorkerImplementation::Rust {
                 return Err("Local speech selection requires an official native model".into());
@@ -552,9 +647,12 @@ impl SettingsPresenter {
             None
         };
         self.owner
-            .commit_speech_selection(service, previous, model, suggestion)
+            .commit_speech_selection_since(revision, service, model, suggestion)
             .map_err(|error| error.to_string())?;
-        self.owner.flush().await.map_err(|error| error.to_string())
+        self.owner
+            .flush_domain(SettingsDomain::Machine)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub async fn select_indexed_knowledge_model(
@@ -609,7 +707,7 @@ impl SettingsPresenter {
             .await
     }
 
-    async fn apply_native_knowledge(
+    pub async fn apply_native_knowledge(
         &self,
         native: &super::NativeHubApi,
         expected: Option<crate::settings::NativeKnowledgeSelection>,
@@ -655,30 +753,65 @@ impl SettingsPresenter {
         self
     }
 
-    pub async fn save_standard(&self, revision: u64, edit: StandardSettingsEdit) -> Result<(), SettingsError> {
+    pub async fn save_standard(
+        &self,
+        revision: u64,
+        edit: StandardSettingsEdit,
+    ) -> Result<(), SettingsError> {
         match edit {
             StandardSettingsEdit::InterfaceFontSize(v) => {
-                let mut interface = self.snapshot()?.values.interface.clone();
-                interface.font_size = v;
-                self.owner.replace(revision, interface)?;
+                self.owner.apply_font_size(revision, v)?;
             }
             StandardSettingsEdit::ChatPresentation(v) => {
-                v.validate()?;
-                let mut interface = self.snapshot()?.values.interface.clone();
-                interface.chat_presentation = v;
-                self.owner.replace(revision, interface)?;
+                self.owner.apply_chat_presentation(revision, v)?;
             }
-            StandardSettingsEdit::Capture(v) => { self.owner.replace(revision, v)?; }
-            StandardSettingsEdit::History(v) => { self.owner.replace(revision, v)?; }
-            StandardSettingsEdit::Tools(v) => { self.owner.replace(revision, v)?; }
-            StandardSettingsEdit::Memory(v) => { self.owner.replace(revision, v)?; }
-            StandardSettingsEdit::Mcp(v) => { self.owner.replace(revision, v)?; }
-            StandardSettingsEdit::GameLink(v) => { self.owner.replace(revision, v)?; }
-            StandardSettingsEdit::Minigames(v) => { self.owner.replace(revision, v)?; }
-            StandardSettingsEdit::Beats(v) => { self.owner.replace(revision, v)?; }
-            StandardSettingsEdit::Reminders(v) => { self.owner.replace(revision, v)?; }
+            StandardSettingsEdit::RequestArchive(v) => {
+                return self.owner.replace_and_flush(revision, v).await;
+            }
+            StandardSettingsEdit::Capture(v) => {
+                return self.owner.replace_and_flush(revision, v).await;
+            }
+            StandardSettingsEdit::RetrievalProfiles(v) => {
+                return self.owner.replace_and_flush(revision, v).await;
+            }
+            StandardSettingsEdit::History(v) => {
+                return self.owner.replace_and_flush(revision, v).await;
+            }
+            StandardSettingsEdit::Tools(v) => {
+                return self.owner.replace_and_flush(revision, v).await;
+            }
+            StandardSettingsEdit::Memory(v) => {
+                return self.owner.replace_and_flush(revision, v).await;
+            }
+            StandardSettingsEdit::MemoryProfile(profile) => {
+                self.owner.apply_memory_profile(revision, profile)?
+            }
+            StandardSettingsEdit::Mcp(v) => {
+                return self.owner.replace_and_flush(revision, v).await;
+            }
+            StandardSettingsEdit::GameLink(v) => {
+                return self.owner.replace_and_flush(revision, v).await;
+            }
+            StandardSettingsEdit::Minigames(v) => {
+                return self.owner.replace_and_flush(revision, v).await;
+            }
+            StandardSettingsEdit::Dialogue(v) => {
+                return self.owner.replace_and_flush(revision, v).await;
+            }
+            StandardSettingsEdit::Beats(v) => {
+                return self.owner.replace_and_flush(revision, v).await;
+            }
+            StandardSettingsEdit::Reminders(v) => {
+                return self.owner.replace_and_flush(revision, v).await;
+            }
         }
-        self.owner.flush().await
+        self.owner.flush_domain(SettingsDomain::Preferences).await
+    }
+
+    pub async fn set_local_control_enabled(&self, enabled: bool) -> Result<(), SettingsError> {
+        self.owner
+            .edit::<crate::settings::LocalControlSettings>(|settings| settings.enabled = enabled)?;
+        self.owner.flush_domain(SettingsDomain::Access).await
     }
 
     pub fn set_mcp(&self, value: crate::settings::McpSettings) -> Result<(), SettingsError> {
@@ -695,12 +828,24 @@ impl SettingsPresenter {
 
     #[cfg(test)]
     fn test_presets() -> Arc<crate::generation::PresetCatalog> {
-        use crate::generation::{GenerationPreset, ProviderTemplate, PresetCatalog, gemini::{GeminiTemplate, GenerationSettings}};
-        let preset = GenerationPreset::new(ProviderTemplate::Gemini(GeminiTemplate::google(
-            "settings-fixture", "fixture-key", GenerationSettings::new(0.0, 100, std::time::Duration::from_secs(5)).unwrap(),
-        ).unwrap()));
-        Arc::new(PresetCatalog::new([0, 5, 7, 9, 42].into_iter()
-            .map(|id| (PresetId(id), preset.clone())).collect()))
+        use crate::generation::{
+            GenerationPreset, PresetCatalog, ProviderTemplate,
+            gemini::{GeminiTemplate, GenerationSettings},
+        };
+        let preset = GenerationPreset::new(ProviderTemplate::Gemini(
+            GeminiTemplate::google(
+                "settings-fixture",
+                "fixture-key",
+                GenerationSettings::new(0.0, 100, std::time::Duration::from_secs(5)).unwrap(),
+            )
+            .unwrap(),
+        ));
+        Arc::new(PresetCatalog::new(
+            [0, 5, 7, 9, 42]
+                .into_iter()
+                .map(|id| (PresetId(id), preset.clone()))
+                .collect(),
+        ))
     }
 
     pub(crate) fn new(
@@ -788,7 +933,8 @@ impl SettingsPresenter {
                 state: ObservedProperty::new(&owner, |settings| settings.memory),
             },
             characters: CharactersSettingsPresenter::new(CharacterProfileOperation {
-                presets, prompts,
+                presets,
+                prompts,
             }),
             tts: TtsSettingsPresenter {
                 owner: Arc::clone(&owner),
@@ -908,26 +1054,64 @@ impl SettingsPresenter {
     pub fn observe(&self) -> Result<watch::Receiver<Arc<SettingsSnapshot>>, SettingsError> {
         self.owner.observe()
     }
-    pub fn persistence_for(&self, domain: crate::settings::SettingsDomain) -> Result<crate::settings::PersistenceState, SettingsError> {
+    pub fn persistence_for(
+        &self,
+        domain: crate::settings::SettingsDomain,
+    ) -> Result<crate::settings::PersistenceState, SettingsError> {
         self.owner.persistence_for(domain)
     }
-    pub fn export_profile(&self, include_requirements: bool) -> Result<SettingsTransfer, SettingsError> {
-        if !include_requirements { return self.export(); }
+    pub fn export_profile(
+        &self,
+        include_requirements: bool,
+    ) -> Result<SettingsTransfer, SettingsError> {
+        if !include_requirements {
+            return self.export();
+        }
         let snapshot = self.snapshot()?;
-        Ok(SettingsTransfer::with_requirements(crate::settings::StoredSettings {
-            revision: snapshot.revision, settings: snapshot.values.clone(),
-        })?)
+        Ok(SettingsTransfer::with_requirements(
+            crate::settings::StoredSettings {
+                revision: snapshot.revision,
+                settings: snapshot.values.clone(),
+            },
+        )?)
     }
 
     pub async fn review_profile(
-        &self, profile: &SettingsTransfer, native: Option<&super::NativeHubApi>,
+        &self,
+        profile: &SettingsTransfer,
+        native: Option<&super::NativeHubApi>,
     ) -> Result<Option<super::ai_hub_catalog::ProfileReview>, String> {
-        let Some(list) = profile.requirements() else { return Ok(None); };
-        let catalog = native.ok_or("AI Hub unavailable")?.indexed_catalog().await?;
-        Ok(Some(super::ai_hub_catalog::ProfileReview::inspect(list, &catalog)))
+        let Some(list) = profile.requirements() else {
+            return Ok(None);
+        };
+        let catalog = native
+            .ok_or("AI Hub unavailable")?
+            .indexed_catalog()
+            .await?;
+        Ok(Some(super::ai_hub_catalog::ProfileReview::inspect(
+            list, &catalog,
+        )))
     }
 
-    pub async fn apply_profile(&self, expected: u64, profile: SettingsTransfer) -> Result<u64, SettingsError> {
+    pub async fn apply_python_folder(
+        &self,
+        review: crate::settings::PythonFolderReview,
+    ) -> Result<crate::settings::PythonUndo, SettingsError> {
+        self.owner.apply_python_folder(review).await
+    }
+
+    pub async fn undo_python_folder(
+        &self,
+        undo: crate::settings::PythonUndo,
+    ) -> Result<(), SettingsError> {
+        self.owner.undo_python_folder(undo).await
+    }
+
+    pub async fn apply_profile(
+        &self,
+        expected: u64,
+        profile: SettingsTransfer,
+    ) -> Result<u64, SettingsError> {
         let applied = self.import(expected, profile)?;
         self.owner.flush().await?;
         Ok(applied.revision)
@@ -1165,6 +1349,151 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_asr_enable_rejects_replaced_input_but_ignores_tts_edits() {
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
+        let select = |name: &str| {
+            presenter
+                .asr
+                .model
+                .set(Some(SpeechModelReference::rust(name, "gigaam-v3")))
+                .unwrap();
+        };
+        select("first");
+        let base = presenter.snapshot().unwrap().revision;
+        for name in ["second", "first"] {
+            select(name);
+            assert!(matches!(
+                presenter.enable_asr_at(base),
+                Err(SettingsError::Conflict { .. })
+            ));
+            assert!(!presenter.asr.preferences.get().enabled);
+        }
+
+        let before_device = presenter.snapshot().unwrap().revision;
+        let mut asr = presenter.asr.preferences.get();
+        asr.device_id = "another".into();
+        presenter.asr.preferences.set(asr).unwrap();
+        assert!(matches!(
+            presenter.enable_asr_at(before_device),
+            Err(SettingsError::Conflict { .. })
+        ));
+        let current = presenter.snapshot().unwrap().revision;
+        let mut tts = presenter.tts.preferences.get();
+        tts.local_lazy_init = !tts.local_lazy_init;
+        presenter.tts.save_preferences(tts).unwrap();
+        presenter.enable_asr_at(current).unwrap();
+        assert!(presenter.asr.preferences.get().enabled);
+        presenter.set_asr_enabled(false).unwrap();
+        assert!(matches!(
+            presenter.enable_asr_at(current),
+            Err(SettingsError::Conflict { .. })
+        ));
+        assert!(!presenter.asr.preferences.get().enabled);
+    }
+
+    #[tokio::test]
+    async fn speech_drafts_merge_across_services_but_reject_stale_preferences_and_models() {
+        use crate::ai_contract::AiService;
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
+        let base = owner.snapshot_all().unwrap();
+        let mut tts = base.values.speech.tts.clone();
+        let mut asr = base.values.speech.asr.clone();
+        let revision = base.revision;
+        tts.local_lazy_init = !tts.local_lazy_init;
+        asr.device_id = "fixture".into();
+        presenter
+            .tts
+            .save_preferences_at(revision, tts.clone())
+            .unwrap();
+        presenter
+            .asr
+            .save_preferences_at(revision, asr.clone(), None)
+            .unwrap();
+        assert!(matches!(
+            presenter
+                .tts
+                .save_preferences_at(revision, TtsPreferences::default()),
+            Err(SettingsError::Conflict { .. })
+        ));
+        assert_eq!(presenter.tts.preferences.get(), tts);
+        assert_eq!(presenter.asr.preferences.get(), asr);
+
+        let prior = owner.snapshot_all().unwrap().revision;
+        let model = SpeechModelReference::rust("first", "gigaam-v3");
+        for next in [Some(model), None] {
+            owner
+                .edit_checked::<SpeechSettings>(|s| s.select_model(AiService::Asr, next))
+                .unwrap();
+        }
+        assert!(matches!(
+            presenter
+                .asr
+                .save_preferences_at(prior, asr, Some("ru".into())),
+            Err(SettingsError::Conflict { .. })
+        ));
+        presenter.tts.save_preferences_at(prior, tts).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tts_draft_preserves_independent_voices_and_fences_preference_aba() {
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let presenter = SettingsPresenter::for_test(lifecycle.owner());
+        let base = presenter.snapshot().unwrap();
+        let mut draft = base.values.speech.tts.clone();
+        draft.telegram_wait_seconds += 1;
+        let tts = &presenter.tts;
+        tts.save_character_voice(None, "default-id".into()).unwrap();
+        tts.save_character_voice(Some(CharacterId::Kind), "kind-id".into())
+            .unwrap();
+        tts.save_preferences_at(base.revision, draft.clone())
+            .unwrap();
+        let saved = tts.preferences.get();
+        assert_eq!(saved.telegram_wait_seconds, draft.telegram_wait_seconds);
+        assert_eq!(saved.default_voice_id, "default-id");
+        assert_eq!(saved.character_voice_ids[&CharacterId::Kind], "kind-id");
+
+        let prior = presenter.snapshot().unwrap().revision;
+        let mut other = saved.clone();
+        other.local_lazy_init = !other.local_lazy_init;
+        tts.save_preferences(other).unwrap();
+        tts.save_preferences(saved.clone()).unwrap();
+        assert!(matches!(
+            tts.save_preferences_at(prior, draft),
+            Err(SettingsError::Conflict { .. })
+        ));
+        assert_eq!(tts.preferences.get(), saved);
+
+        let prior = presenter.snapshot().unwrap().revision;
+        tts.model
+            .set(Some(SpeechModelReference::rust("voice", "f5-tts")))
+            .unwrap();
+        tts.model.set(None).unwrap();
+        assert!(matches!(
+            tts.save_preferences_at(prior, saved),
+            Err(SettingsError::Conflict { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn tts_asr_preferences_round_trip_through_settings_owner() {
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
             source: SettingsSource::initial(AppSettings::initial_profile()),
@@ -1245,12 +1574,28 @@ mod tests {
         assert!(matches!(error, SettingsError::Conflict { .. }));
 
         let bindings = presenter.characters.for_character(CharacterId::Crazy);
-        assert!(matches!(bindings.reply.set(PresetSelection::Specific(PresetId(24))), Err(SettingsError::Validation(_))));
-        assert!(matches!(bindings.prompt_set.set(Some("Missing".into())), Err(SettingsError::Validation(_))));
+        assert!(matches!(
+            bindings.reply.set(PresetSelection::Specific(PresetId(24))),
+            Err(SettingsError::Validation(_))
+        ));
+        assert!(matches!(
+            bindings.prompt_set.set(Some("Missing".into())),
+            Err(SettingsError::Validation(_))
+        ));
         let mut missing_preset = accepted.settings().clone();
         missing_preset.presets.reply = PresetSelection::Specific(PresetId(24));
-        assert!(matches!(presenter.characters.save_profile_at(CharacterId::Crazy, accepted.revision(), missing_preset), Err(SettingsError::Validation(_))));
-        assert_eq!(presenter.characters.profile(CharacterId::Crazy).unwrap(), accepted);
+        assert!(matches!(
+            presenter.characters.save_profile_at(
+                CharacterId::Crazy,
+                accepted.revision(),
+                missing_preset
+            ),
+            Err(SettingsError::Validation(_))
+        ));
+        assert_eq!(
+            presenter.characters.profile(CharacterId::Crazy).unwrap(),
+            accepted
+        );
 
         let mut invalid = accepted.settings().clone();
         invalid.prompt_set = Some("../invalid".into());
@@ -1315,7 +1660,11 @@ mod tests {
 
         presenter.set_memory_dedup_enabled(true).unwrap();
         presenter.set_memory_dedup_threshold(920).unwrap();
-        let enabled = MemorySettings { model_add_dedup_enabled: true, threshold_per_mille: 920 };
+        let enabled = MemorySettings {
+            model_add_dedup_enabled: true,
+            threshold_per_mille: 920,
+            ..Default::default()
+        };
         assert_eq!(observer.next().await.unwrap(), enabled);
         assert_eq!(owner.snapshot_all().unwrap().values.memory, enabled);
 
@@ -1324,18 +1673,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standard_interface_drafts_merge_with_language_but_fence_same_field_aba() {
+        use crate::lifecycle::Lifecycle;
+        use tokio_util::sync::CancellationToken;
+        let repository = Arc::new(MemorySettingsRepository::new());
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: repository.clone(),
+        })
+        .await
+        .unwrap();
+        let presenter = SettingsPresenter::for_test(lifecycle.owner());
+        let stop = CancellationToken::new();
+        let cancelled = stop.clone();
+        let task = tokio::spawn(async move { lifecycle.run(cancelled).await });
+        let base = presenter.snapshot().unwrap();
+        let font = base.values.interface.font_size;
+        let mut chat = base.values.interface.chat_presentation;
+        chat.show_timestamps = !chat.show_timestamps;
+        presenter
+            .interface
+            .save_language(Language::English)
+            .await
+            .unwrap();
+        presenter
+            .save_standard(
+                base.revision,
+                StandardSettingsEdit::InterfaceFontSize(font + 1),
+            )
+            .await
+            .unwrap();
+        presenter
+            .save_standard(base.revision, StandardSettingsEdit::ChatPresentation(chat))
+            .await
+            .unwrap();
+        let current = presenter.snapshot().unwrap();
+        assert_eq!(current.values.interface.language, Language::English);
+        assert_eq!(current.values.interface.font_size, font + 1);
+        assert_eq!(current.values.interface.chat_presentation, chat);
+        assert_eq!(current.revision, base.revision + 3);
+        presenter.interface.set_font_size(font).unwrap();
+        presenter
+            .save_standard(
+                current.revision,
+                StandardSettingsEdit::ChatPresentation(base.values.interface.chat_presentation),
+            )
+            .await
+            .unwrap();
+        for edit in [
+            StandardSettingsEdit::InterfaceFontSize(font + 2),
+            StandardSettingsEdit::ChatPresentation(chat),
+        ] {
+            assert!(matches!(
+                presenter.save_standard(base.revision, edit).await,
+                Err(SettingsError::Conflict { .. })
+            ));
+        }
+        let final_state = presenter.snapshot().unwrap();
+        assert_eq!(final_state.revision, current.revision + 2);
+        stop.cancel();
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            crate::settings::SettingsRepository::load(&*repository)
+                .unwrap()
+                .settings,
+            final_state.values
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_profile_merges_with_dedup_and_search_but_invalidates_whole_drafts() {
+        use crate::lifecycle::Lifecycle;
+        use crate::settings::{MemoryProfile, SettingsRepository};
+        use tokio_util::sync::CancellationToken;
+
+        let repository = Arc::new(MemorySettingsRepository::new());
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: repository.clone(),
+        })
+        .await
+        .unwrap();
+        let presenter = SettingsPresenter::for_test(lifecycle.owner());
+        let stop = CancellationToken::new();
+        let cancelled = stop.clone();
+        let task = tokio::spawn(async move { lifecycle.run(cancelled).await });
+        let base = presenter.snapshot().unwrap();
+        presenter.set_memory_dedup_threshold(920).unwrap();
+        let mut history = base.values.history_generation;
+        history.search_memory = !history.search_memory;
+        presenter
+            .save_standard(base.revision, StandardSettingsEdit::History(history))
+            .await
+            .unwrap();
+        let draft = presenter.snapshot().unwrap();
+        presenter
+            .save_standard(
+                base.revision,
+                StandardSettingsEdit::MemoryProfile(MemoryProfile::Large),
+            )
+            .await
+            .unwrap();
+        let saved = repository.load().unwrap();
+        assert_eq!(saved.revision, draft.revision + 1);
+        assert_eq!(
+            MemoryProfile::detect(&saved.settings),
+            Some(MemoryProfile::Large)
+        );
+        assert_eq!(saved.settings.memory.threshold_per_mille, 920);
+        assert_eq!(
+            saved.settings.history_generation.search_memory,
+            history.search_memory
+        );
+        for edit in [
+            StandardSettingsEdit::History(history),
+            StandardSettingsEdit::Memory(draft.values.memory),
+        ] {
+            assert!(matches!(
+                presenter.save_standard(draft.revision, edit).await,
+                Err(SettingsError::Conflict { .. })
+            ));
+        }
+        assert_eq!(presenter.snapshot().unwrap().values, saved.settings);
+        stop.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn concurrent_field_edits_preserve_unrelated_values_and_fence_section_drafts() {
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
             source: SettingsSource::initial(AppSettings::initial_profile()),
             repository: Arc::new(MemorySettingsRepository::new()),
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let owner = lifecycle.owner();
         let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
         let second = SettingsPresenter::for_test(Arc::clone(&owner));
         for _ in 0..12 {
             presenter.set_memory_dedup_enabled(false).unwrap();
             presenter.set_memory_dedup_threshold(800).unwrap();
-            presenter.set_tool_option(ToolOption::Calculator, false).unwrap();
+            presenter
+                .set_tool_option(ToolOption::Calculator, false)
+                .unwrap();
             presenter.set_tool_depth(2).unwrap();
             let base = presenter.snapshot().unwrap();
             let barrier = std::sync::Barrier::new(2);
@@ -1343,7 +1823,9 @@ mod tests {
                 let left = scope.spawn(|| {
                     barrier.wait();
                     presenter.set_memory_dedup_enabled(true).unwrap();
-                    presenter.set_tool_option(ToolOption::Calculator, true).unwrap();
+                    presenter
+                        .set_tool_option(ToolOption::Calculator, true)
+                        .unwrap();
                 });
                 let right = scope.spawn(|| {
                     barrier.wait();
@@ -1358,9 +1840,21 @@ mod tests {
             assert_eq!(actual.values.memory.threshold_per_mille, 920);
             assert!(actual.values.tools.calculator);
             assert_eq!(actual.values.tools.max_depth, 4);
-            assert!(matches!(presenter.save_standard(base.revision, StandardSettingsEdit::Memory(base.values.memory)).await, Err(SettingsError::Conflict { .. })));
+            assert!(matches!(
+                presenter
+                    .save_standard(
+                        base.revision,
+                        StandardSettingsEdit::Memory(base.values.memory)
+                    )
+                    .await,
+                Err(SettingsError::Conflict { .. })
+            ));
             assert!(presenter.set_tool_depth(0).is_err());
-            assert!(presenter.set_tool_option(ToolOption::WebSearch, true).is_err());
+            assert!(
+                presenter
+                    .set_tool_option(ToolOption::WebSearch, true)
+                    .is_err()
+            );
             assert_eq!(presenter.snapshot().unwrap().values, actual.values);
         }
     }
@@ -1414,13 +1908,18 @@ mod tests {
         presenter.presets.active.set(Some(PresetId(5))).unwrap();
         assert_eq!(active.next().await.unwrap(), Some(PresetId(5)));
         assert_eq!(
-            catalog.observe().borrow().assignments.resolve(CharacterId::Crazy, Some(crate::interaction::TurnIntent::Initiate)),
+            catalog.observe().borrow().assignments.resolve(
+                CharacterId::Crazy,
+                Some(crate::interaction::TurnIntent::Initiate)
+            ),
             Some(PresetId(5))
         );
         assert_eq!(
             catalog.observe().borrow().assignments.resolve(
                 CharacterId::Crazy,
-                Some(crate::interaction::TurnIntent::React(crate::identity::EventId::new()))
+                Some(crate::interaction::TurnIntent::React(
+                    crate::identity::EventId::new()
+                ))
             ),
             Some(PresetId(9))
         );

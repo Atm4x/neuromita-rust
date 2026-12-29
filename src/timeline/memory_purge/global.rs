@@ -1,5 +1,8 @@
 use super::*;
-use crate::{memory::MemoryCommand, request::TimelineFence, timeline::domain};
+use crate::{
+    memory::MemoryCommand,
+    timeline::{TimelineFence, domain},
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +49,20 @@ pub(crate) struct GlobalBatch {
 }
 
 impl SessionTimeline {
+    fn assert_global_maintenance(&self) -> Result<(), TimelineError> {
+        self.assert_sandbox_write()?;
+        // The independent Sandbox stays writable while Unity owns Hardcore.
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository
+            && repository.is_sandbox_view()
+        {
+            return Err(TimelineError::Invalid(
+                "global maintenance requires the main Sandbox timeline",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn review_global(
         &self,
         action: GlobalAction,
@@ -75,6 +92,7 @@ impl SessionTimeline {
         action: GlobalAction,
         prepare: bool,
     ) -> Result<GlobalBatch, TimelineError> {
+        self.assert_global_maintenance()?;
         let fence = TimelineFence {
             at: self.anchor(),
             selection: self.selection(),
@@ -164,6 +182,10 @@ impl GlobalBatch {
         timeline: &std::sync::Mutex<SessionTimeline>,
         root: &Path,
     ) -> Result<Option<PathBuf>, String> {
+        {
+            let owner = timeline.lock().map_err(|_| "Timeline unavailable")?;
+            self.validate(&owner).map_err(|e| e.to_string())?;
+        }
         let backup = if self.groups.is_empty() {
             None
         } else {
@@ -175,7 +197,7 @@ impl GlobalBatch {
                 let file = dir.join(format!("{}-{index}.json", group.character));
                 let payload =
                     serde_json::to_vec_pretty(&group.backup()).map_err(|e| e.to_string())?;
-                crate::adapters::memory_backup::persist_exclusive_backup(&file, &payload)
+                crate::timeline::storage::memory_backup::persist_exclusive_backup(&file, &payload)
                     .map_err(|e| e.to_string())?;
             }
             Some(dir)
@@ -185,14 +207,21 @@ impl GlobalBatch {
         Ok(backup)
     }
 
-    fn commit(self, timeline: &mut SessionTimeline) -> Result<(), TimelineError> {
+    fn validate(&self, timeline: &SessionTimeline) -> Result<(), TimelineError> {
+        timeline.assert_global_maintenance()?;
         let fence = self.review.fence;
         timeline.assert_selection(fence.selection)?;
         if timeline.anchor() != fence.at {
             return Err(TimelineError::ConcurrentWrite);
         }
+        Ok(())
+    }
+
+    fn commit(self, timeline: &mut SessionTimeline) -> Result<(), TimelineError> {
+        self.validate(timeline)?;
+        let fence = self.review.fence;
         let reset = self.review.action == GlobalAction::ResetHistories;
-        timeline.store.append_guarded(
+        timeline.store.append_sandbox(
             timeline.branch,
             fence.at.through,
             &format!("global-maintenance:{}", uuid::Uuid::new_v4()),

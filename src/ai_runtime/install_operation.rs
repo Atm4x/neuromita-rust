@@ -122,9 +122,21 @@ struct Snapshot {
     completed: bool,
 }
 
+// Release ownership when the writer goes away, even if a concurrent
+// fork temporarily retains a copy of the lock descriptor until exec.
+struct JournalLock {
+    file: File,
+}
+
+impl Drop for JournalLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 pub struct InstallOperation {
     file: File,
-    _owner: File,
+    _owner: JournalLock,
     fingerprint: String,
     snapshot: Snapshot,
 }
@@ -163,7 +175,7 @@ fn ensure_child_directory(path: &Path) -> Result<(), InstallOperationError> {
     }
 }
 
-fn open_owner(path: &Path) -> Result<File, InstallOperationError> {
+fn open_owner(path: &Path) -> Result<JournalLock, InstallOperationError> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_file() || meta.len() != 0)
     {
@@ -179,7 +191,7 @@ fn open_owner(path: &Path) -> Result<File, InstallOperationError> {
         return Err(InstallOperationError::Corrupted);
     }
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(JournalLock { file }),
         Err(std::fs::TryLockError::WouldBlock) => Err(InstallOperationError::Busy),
         Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }
@@ -685,6 +697,27 @@ mod tests {
         assert_ne!(next.operation_id(), first);
         assert_eq!(next.stage_state(0).unwrap(), StageState::Pending);
         next.start(0).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inherited_descriptor_does_not_extend_installation_ownership() {
+        let (root, digest, stages) = fixture();
+        let writer = InstallOperation::open(&root, &digest, stages.clone()).unwrap();
+        // Keep the same open file description alive, as a concurrent fork
+        // does until the new program closes inherited descriptors on exec.
+        let inherited = writer._owner.file.try_clone().unwrap();
+        assert!(matches!(
+            InstallOperation::open(&root, &digest, stages.clone()),
+            Err(InstallOperationError::Busy)
+        ));
+        let id = writer.operation_id();
+        drop(writer);
+        let reopened = InstallOperation::open(&root, &digest, stages).unwrap();
+        assert_eq!(reopened.operation_id(), id);
+        drop(reopened);
+        drop(inherited);
         std::fs::remove_dir_all(root).unwrap();
     }
 

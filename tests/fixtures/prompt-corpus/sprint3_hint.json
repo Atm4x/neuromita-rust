@@ -1,0 +1,32 @@
+{
+  "mini": [
+    [
+      "  - \"hint\" — короткое задание игроку на экране (до 45 символов). Обращайся только к игроку. Если действие недоступно или решение за Митой, пропусти поле. Не пиши здесь заметки Мите.",
+      "  - \"hint\" — строка с подсказкой для игрока (максимум 45 символов)."
+    ],
+    [
+      "      \"commands\": [\"walkto,TVTumb\"],\n      \"movement_modes\": [\"StandStill\"],\n      \"music\": [\"Music 3 Tamagochi\"]",
+      "      \"commands\": [\"walkto,TVTumb\"],\n      \"movement_modes\": [\"StandStill\"],\n      \"hint\": \"Найди занятие с Митой\",\n      \"music\": [\"Music 3 Tamagochi\"]"
+    ],
+    [
+      "      \"hint\": \"Расскажи Мите, зачем ты вошёл в подвал\",",
+      "      \"hint\": \"Объяснись с Митой\","
+    ]
+  ],
+  "crazy_default": [
+    [
+      "В hint обращайся только к игроку (до 45 символов). Если игрок может передать оружие Мите, подойдёт «Передай оружие Мите».\nЕсли игрок уже сделал предложение и решение за тобой, пропусти hint. Не пиши в нём указания себе.",
+      "Поле hint — короткий текст задания, который высвечивается игроку (лимит 45 символов),\nнапример «Поиграй с Митой»."
+    ]
+  ],
+  "shared": [
+    [
+      "      \"hint\": \"optional task for the player\",",
+      "      \"hint\": \"hint text\","
+    ],
+    [
+      "\"hint\" is a short HUD objective addressed only to the player (up to 45 characters), independent of \"target\". Use an imperative in the player's language for an action the player can take now. Never write instructions or private notes to Mita here. Omit \"hint\" when there is no player task or only Mita needs to decide.\nExample if the player can open the door: {\"text\":\"Впустишь меня?\",\"hint\":\"Открой дверь Мите\"}\nExample if Mita needs to decide: {\"text\":\"Я подумаю.\"}\n\n",
+      ""
+    ]
+  ]
+}

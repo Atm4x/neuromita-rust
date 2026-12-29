@@ -39,6 +39,7 @@ async fn b83_foreign_knowledge_change_rejects_post_dispatch_acceptance(
         .await
         .unwrap();
     let gate = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     gate.before_provider(
@@ -112,7 +113,11 @@ async fn b83_foreign_knowledge_change_rejects_post_dispatch_acceptance(
         turn: context.turn,
         game: context.game_key,
         game_guard: context.game_guard,
-        require_exact_timeline_prefix: false,
+        require_current_history: false,
+        qualitative_relationships: false,
+        player_relationship: None,
+        memory_capacity: None,
+        retrieved_facts: Vec::new(),
     };
     let mut structured = crate::generation::StructuredResponse::spoken("post-dispatch response");
     structured.attitude_change = 4.0;
@@ -121,7 +126,6 @@ async fn b83_foreign_knowledge_change_rejects_post_dispatch_acceptance(
             handle.id(),
             acceptance,
             crate::generation::ProposedResponse::from_structured(structured).unwrap(),
-            None,
             crate::timeline::conversation::ConversationAudience::private_to(CharacterId::Crazy),
         )
         .await;
@@ -267,9 +271,10 @@ async fn b83_run_real_message_handler_provider(change: Option<B82ForeignKnowledg
         )
     };
     let worker = crate::request::MessageHandler {
-        character: characters.get(CharacterId::Crazy).unwrap(),
+        characters: characters.clone(),
         registry: Arc::clone(&fixture.api.registry),
         generator: Arc::new(generator),
+        isolated_history: false,
         knowledge: Arc::new(crate::knowledge::runtime::KnowledgeRuntime::for_test(
             Arc::new(crate::knowledge::KnowledgeRetrieval::lexical()),
         )),
@@ -282,6 +287,7 @@ async fn b83_run_real_message_handler_provider(change: Option<B82ForeignKnowledg
         games: Arc::new(crate::games::GamePolicy::default()),
         assets: None,
         dispatch_fence: Arc::new(TimelineRequestIngress {
+            isolated_history: false,
             timeline: Arc::clone(&fixture.timeline),
         }),
     };

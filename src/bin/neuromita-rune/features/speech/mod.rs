@@ -1,8 +1,12 @@
 //! Speech presentation owner: local drafts, observed session and scoped review.
+use crate::desktop::components::scoped_combobox::ScopedComboboxState;
 use crate::desktop_common::contracts::ChatOrigin;
+use neuromita::ai_runtime::AiService;
 use neuromita::{
     audio::{
-        controller::{SpeechSessionObservation, SpeechSessionPhase, SpeechSessionSnapshot, SpeechSessionStamp},
+        controller::{
+            SpeechSessionObservation, SpeechSessionPhase, SpeechSessionSnapshot, SpeechSessionStamp,
+        },
         input_catalog::AudioInputDevice,
         monitor::MonitorSnapshot,
         transcript_bridge::RoutedPartial,
@@ -14,11 +18,9 @@ use rune::TextEdit;
 use rune_kit::ComboboxOption;
 #[cfg(test)]
 use rune_kit::ComboboxState;
-use crate::desktop::components::scoped_combobox::ScopedComboboxState;
-use neuromita::ai_runtime::AiService;
 use std::collections::BTreeMap;
-mod monitor;
 pub(in crate::desktop) mod microphone;
+mod monitor;
 pub(in crate::desktop) mod view;
 use monitor::MonitorUi;
 
@@ -222,7 +224,9 @@ impl SpeechFeature {
             return false;
         }
         let identity_changed = next.generation != self.session.generation;
-        if identity_changed || next.snapshot.phase != self.session.snapshot.phase { self.microphone.invalidate(); }
+        if identity_changed || next.snapshot.phase != self.session.snapshot.phase {
+            self.microphone.invalidate();
+        }
         if identity_changed || next.snapshot.phase != SpeechSessionPhase::Listening {
             self.set_partial(None);
         }
@@ -244,15 +248,26 @@ impl SpeechFeature {
     }
 
     pub fn microphone_binding(&self, enabled: bool) -> Option<microphone::Binding> {
-        self.microphone.binding(&self.session.snapshot.phase, enabled)
+        self.microphone
+            .binding(&self.session.snapshot.phase, enabled)
     }
 
-    pub fn microphone_submitted(&mut self, binding: microphone::Binding, ticket: uuid::Uuid, enabled: bool) -> bool {
-        self.microphone.submitted(binding, ticket, &self.session.snapshot.phase, enabled)
+    pub fn microphone_submitted(
+        &mut self,
+        binding: microphone::Binding,
+        ticket: uuid::Uuid,
+        enabled: bool,
+    ) -> bool {
+        self.microphone
+            .submitted(binding, ticket, &self.session.snapshot.phase, enabled)
     }
 
-    pub fn microphone_finished(&mut self, ticket: uuid::Uuid) -> bool { self.microphone.finish(ticket) }
-    pub fn invalidate_microphone(&mut self) { self.microphone.invalidate(); }
+    pub fn microphone_finished(&mut self, ticket: uuid::Uuid) -> bool {
+        self.microphone.finish(ticket)
+    }
+    pub fn invalidate_microphone(&mut self) {
+        self.microphone.invalidate();
+    }
 
     pub fn close_popups(&mut self) {
         self.device_combo.retire();
@@ -276,6 +291,7 @@ impl SpeechFeature {
         }
     }
     pub fn observe(&mut self, p: &AsrPreferences) {
+        self.monitor.select(&p.audio_backend, &p.device_id);
         for n in Number::ALL {
             let value = n.get(p);
             if self.observed.insert(n, value) != Some(value) {
@@ -342,6 +358,17 @@ pub enum InputPicker {
 }
 
 impl InputPicker {
+    pub fn admits_model(
+        self,
+        rendered: Option<&neuromita::settings::SpeechModelReference>,
+        current: Option<&neuromita::settings::SpeechModelReference>,
+    ) -> bool {
+        match self {
+            Self::Language | Self::Recognition => rendered == current,
+            Self::Device | Self::Backend | Self::Mode => true,
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Self::Device => "settings-asr-device",
@@ -396,9 +423,13 @@ impl SpeechFeature {
         &self.session.snapshot
     }
 
-    pub fn session_stamp(&self) -> SpeechSessionStamp { self.session.stamp() }
+    pub fn session_stamp(&self) -> SpeechSessionStamp {
+        self.session.stamp()
+    }
 
-    pub fn manual_hold_available(&self) -> bool { self.session.manual_hold }
+    pub fn manual_hold_available(&self) -> bool {
+        self.session.manual_hold
+    }
     pub fn monitor(&self) -> &MonitorUi {
         &self.monitor
     }
@@ -484,7 +515,10 @@ impl SpeechFeature {
                 InputChoice::Backend(id.into())
             }
             InputPicker::Backend => return None,
-            InputPicker::Mode => InputChoice::Mode(id.into()),
+            InputPicker::Mode => {
+                neuromita::audio::controller::CaptureMode::configured(id)?;
+                InputChoice::Mode(id.into())
+            }
             InputPicker::Recognition => InputChoice::Recognition(match id {
                 "batch" => AsrRecognitionMode::Batch,
                 "streaming" if streaming_supported == Some(true) => AsrRecognitionMode::Streaming,
@@ -517,6 +551,9 @@ impl SpeechFeature {
         origin: Option<ChatOrigin>,
         value: Option<RoutedPartial>,
     ) -> bool {
+        if value.is_some() && self.session.snapshot.phase != SpeechSessionPhase::Listening {
+            return false;
+        }
         if value.as_ref().is_some_and(|p| {
             origin
                 != Some(ChatOrigin {
@@ -652,10 +689,12 @@ impl SpeechFeature {
     }
 
     pub fn number_enabled(n: Number, preferences: &AsrPreferences, model_ready: bool) -> bool {
-        if n == Number::Delay {
-            preferences.delayed_send
-        } else {
-            model_ready
+        match n {
+            Number::Delay => preferences.delayed_send,
+            Number::Chunk => {
+                model_ready && preferences.recognition_mode == AsrRecognitionMode::Streaming
+            }
+            _ => model_ready,
         }
     }
 
@@ -701,6 +740,23 @@ impl SpeechFeature {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_profile_chunk_control_requires_streaming_recognition() {
+        let mut preferences = AsrPreferences {
+            recognition_mode: AsrRecognitionMode::Batch,
+            chunk_size: 384,
+            ..Default::default()
+        };
+        let enabled =
+            |p: &AsrPreferences, ready| SpeechFeature::number_enabled(Number::Chunk, p, ready);
+        assert!(!enabled(&preferences, true));
+        preferences.recognition_mode = AsrRecognitionMode::Streaming;
+        assert!(!enabled(&preferences, false));
+        assert!(enabled(&preferences, true));
+        assert_eq!(Number::Chunk.get(&preferences), 384);
+    }
+
     #[test]
     fn numeric_contract_preserves_milliseconds_and_bounds() {
         assert_eq!(Number::Delay.parse("3,5"), Some(3500));
@@ -714,8 +770,10 @@ mod tests {
     }
     #[test]
     fn untouched_display_rounding_does_not_change_persisted_value() {
-        let mut p = AsrPreferences::default();
-        p.min_speech_ms = 345;
+        let p = AsrPreferences {
+            min_speech_ms: 345,
+            ..Default::default()
+        };
         let mut ui = SpeechFeature::default();
         ui.observe(&p);
         assert!(!ui.changed(Number::MinSpeech));
@@ -740,8 +798,10 @@ mod tests {
 
     #[test]
     fn rejected_step_is_not_a_new_draft_and_batch_validation_is_atomic() {
-        let mut p = AsrPreferences::default();
-        p.min_speech_ms = 345;
+        let p = AsrPreferences {
+            min_speech_ms: 345,
+            ..Default::default()
+        };
         let mut speech = SpeechFeature::default();
         speech.observe(&p);
         assert_eq!(
@@ -822,6 +882,41 @@ mod tests {
     }
 
     #[test]
+    fn monitor_callbacks_expire_on_device_and_run_round_trips_only() {
+        let mut speech = SpeechFeature::default();
+        let mut p = AsrPreferences {
+            audio_backend: "pulse".into(),
+            device_id: "one".into(),
+            ..Default::default()
+        };
+        speech.observe(&p);
+        let initial = speech.monitor().generation();
+        p.instant_send = !p.instant_send;
+        speech.observe(&p);
+        assert_eq!(speech.monitor().generation(), initial);
+        for id in ["two", "one"] {
+            p.device_id = id.into();
+            speech.observe(&p);
+        }
+        let idle = speech.monitor().generation();
+        assert_ne!(initial, idle);
+        let mut snapshot = MonitorSnapshot {
+            running: true,
+            device: p.device_id,
+            ..Default::default()
+        };
+        speech.observe_monitor(snapshot.clone());
+        let running = speech.monitor().generation();
+        snapshot.level = 45;
+        speech.observe_monitor(snapshot.clone());
+        assert_eq!(speech.monitor().generation(), running);
+        speech.observe_monitor(MonitorSnapshot::default());
+        assert_ne!(speech.monitor().generation(), idle);
+        speech.observe_monitor(snapshot);
+        assert_ne!(speech.monitor().generation(), running);
+    }
+
+    #[test]
     fn partials_are_scoped_to_the_current_session_and_reset_on_stop() {
         let mut speech = SpeechFeature::default();
         let current = selection(7);
@@ -832,29 +927,59 @@ mod tests {
             selection_revision: current.revision,
             text: " text ".into(),
         };
-        speech.observe_session(neuromita::audio::controller::SpeechSessionObservation { snapshot: SpeechSessionSnapshot {
-            phase: SpeechSessionPhase::Listening,
+        speech.observe_session(neuromita::audio::controller::SpeechSessionObservation {
+            snapshot: SpeechSessionSnapshot {
+                phase: SpeechSessionPhase::Listening,
+                ..Default::default()
+            },
             ..Default::default()
-        }, ..Default::default() });
+        });
         assert!(!speech.observe_partial(Some(selection(8).into()), Some(partial.clone())));
         assert_eq!(speech.live_partial(Some(origin)), None);
-        assert!(speech.observe_partial(Some(origin), Some(partial)));
+        assert!(speech.observe_partial(Some(origin), Some(partial.clone())));
         assert_eq!(speech.live_partial(Some(origin)), Some("text"));
         assert_eq!(speech.live_partial(Some(selection(8).into())), None);
-        speech.observe_session(neuromita::audio::controller::SpeechSessionObservation { snapshot: SpeechSessionSnapshot::default(), ..Default::default() });
-        assert_eq!(speech.live_partial(Some(origin)), None);
-        speech.observe_session(neuromita::audio::controller::SpeechSessionObservation { snapshot: SpeechSessionSnapshot {
-            phase: SpeechSessionPhase::Listening,
+        speech.observe_session(neuromita::audio::controller::SpeechSessionObservation {
+            snapshot: SpeechSessionSnapshot::default(),
             ..Default::default()
-        }, ..Default::default() });
+        });
+        assert!(!speech.observe_partial(Some(origin), Some(partial)));
         assert_eq!(speech.live_partial(Some(origin)), None);
+        speech.observe_session(neuromita::audio::controller::SpeechSessionObservation {
+            snapshot: SpeechSessionSnapshot {
+                phase: SpeechSessionPhase::Listening,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(speech.live_partial(Some(origin)), None);
+    }
+
+    #[test]
+    fn model_bound_pickers_reject_previous_revision() {
+        use neuromita::settings::SpeechModelReference;
+        let first = SpeechModelReference::rust("fixture", "a".repeat(64));
+        let next = SpeechModelReference::rust("fixture", "b".repeat(64));
+        for picker in [InputPicker::Language, InputPicker::Recognition] {
+            assert!(picker.admits_model(Some(&first), Some(&first)));
+            assert!(!picker.admits_model(Some(&first), Some(&next)));
+            assert!(!picker.admits_model(Some(&first), None));
+        }
+        assert!(InputPicker::Device.admits_model(Some(&first), Some(&next)));
     }
 
     #[test]
     fn picker_admits_only_current_devices_and_supported_streaming_mode() {
         let mut speech = SpeechFeature::default();
-        let mut p = AsrPreferences::default();
-        p.audio_backend = "A".into();
+        let p = AsrPreferences {
+            audio_backend: "A".into(),
+            ..Default::default()
+        };
+        assert!(
+            speech
+                .plan_input_choice(InputPicker::Mode, "invalid", &p, None)
+                .is_none()
+        );
         speech.observe_devices(vec![
             AudioInputDevice {
                 backend: "A".into(),

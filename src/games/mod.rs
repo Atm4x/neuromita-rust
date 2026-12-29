@@ -5,8 +5,9 @@
 //! sanitized public facts and the read-only projections handed to the model.
 
 pub mod chess;
-pub mod seabattle;
 mod session;
+
+pub use neuromita_game_rules::games::seabattle;
 
 use std::fmt;
 use std::sync::Arc;
@@ -14,8 +15,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::identity::EventId;
 use crate::identity::BranchId;
+use crate::identity::EventId;
 use seabattle::{Coordinate, Orientation, Phase, ShotResult, Side};
 
 pub use session::{GameError, GameReceipt, GameReply, GameSlot, InviteCause, PendingInvite};

@@ -20,7 +20,9 @@ pub struct CameraDevice {
 }
 
 impl CameraDevice {
-    pub fn id(&self) -> &str { &self.input }
+    pub fn id(&self) -> &str {
+        &self.input
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,7 +34,10 @@ pub enum VideoSource {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureKind { Screen, Webcam }
+pub enum CaptureKind {
+    Screen,
+    Webcam,
+}
 
 impl CaptureKind {
     pub fn allowed(self, settings: &crate::settings::CaptureSettings) -> bool {
@@ -43,7 +48,11 @@ impl CaptureKind {
     }
 
     pub fn check(self, settings: &crate::settings::CaptureSettings) -> Result<(), CaptureError> {
-        if self.allowed(settings) { Ok(()) } else { Err(CaptureError::Disabled) }
+        if self.allowed(settings) {
+            Ok(())
+        } else {
+            Err(CaptureError::Disabled)
+        }
     }
 }
 
@@ -57,18 +66,34 @@ impl VideoSource {
 }
 
 #[derive(Clone, Debug)]
-pub struct CapturedJpeg(Arc<[u8]>);
+pub struct CapturedJpeg(
+    Arc<[u8]>,
+    #[cfg(test)] Option<Arc<std::sync::atomic::AtomicUsize>>,
+);
 
 impl CapturedJpeg {
     pub fn bytes(&self) -> &[u8] {
+        #[cfg(test)]
+        if let Some(reads) = &self.1 {
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked(reads: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self(Arc::from([0xff, 0xd8, 0xff, 0xd9]), Some(reads))
     }
 
     fn new(bytes: Vec<u8>) -> Result<Self, CaptureError> {
         if bytes.is_empty() {
             return Err(CaptureError::InvalidFrame);
         }
-        Ok(Self(bytes.into()))
+        Ok(Self(
+            bytes.into(),
+            #[cfg(test)]
+            None,
+        ))
     }
 }
 
@@ -94,9 +119,14 @@ pub enum CaptureError {
     Io(#[from] std::io::Error),
 }
 
+#[cfg(test)]
+type FrameRequests = tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<CapturedJpeg>>;
+
 #[derive(Clone)]
 pub struct VideoCapture {
     binary: PathBuf,
+    #[cfg(test)]
+    synthetic: Option<FrameRequests>,
 }
 
 impl VideoCapture {
@@ -119,7 +149,11 @@ impl VideoCapture {
 
     /// Explicit FFmpeg dependency for callers that supply a trusted local executable.
     pub fn from_binary(binary: PathBuf) -> Option<Self> {
-        (binary.is_absolute() && binary.is_file()).then_some(Self { binary })
+        (binary.is_absolute() && binary.is_file()).then_some(Self {
+            binary,
+            #[cfg(test)]
+            synthetic: None,
+        })
     }
 
     pub async fn cameras(
@@ -162,6 +196,14 @@ impl VideoCapture {
         if !(1..=MAX_CAPTURE_FRAMES).contains(&count) {
             return Err(CaptureError::InvalidCount);
         }
+        #[cfg(test)]
+        if let Some(requests) = &self.synthetic {
+            assert_eq!(source, &VideoSource::Fixture);
+            assert_eq!(count, 1);
+            let (send, receive) = tokio::sync::oneshot::channel();
+            requests.send(send).map_err(|_| CaptureError::Unavailable)?;
+            return Ok(vec![receive.await.map_err(|_| CaptureError::Cancelled)?]);
+        }
         let input = match source {
             VideoSource::Screen => vec![
                 "-f".into(),
@@ -186,8 +228,16 @@ impl VideoCapture {
             ],
         };
         let (interval_ms, quality, size) = match source {
-            VideoSource::Camera(_) => (settings.camera.interval_ms, settings.camera.jpeg_quality, settings.camera.size),
-            _ => (settings.interval_ms, settings.jpeg_quality, settings.screen_size),
+            VideoSource::Camera(_) => (
+                settings.camera.interval_ms,
+                settings.camera.jpeg_quality,
+                settings.camera.size,
+            ),
+            _ => (
+                settings.interval_ms,
+                settings.jpeg_quality,
+                settings.screen_size,
+            ),
         };
         let mut frames = Vec::with_capacity(usize::from(count));
         let interval = Duration::from_millis(u64::from(interval_ms.clamp(100, 60_000)));
@@ -205,9 +255,18 @@ impl VideoCapture {
     }
 
     #[cfg(test)]
+    pub(crate) fn synthetic(requests: FrameRequests) -> Self {
+        Self {
+            binary: PathBuf::new(),
+            synthetic: Some(requests),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_ffmpeg() -> Self {
         Self {
             binary: "ffmpeg".into(),
+            synthetic: None,
         }
     }
 
@@ -220,7 +279,10 @@ impl VideoCapture {
     ) -> Result<CapturedJpeg, CaptureError> {
         let quality = 31_u32 - u32::from(quality.min(100)) * 29 / 100;
         let mut args = input.to_vec();
-        let scale = format!("scale=w='min(iw,{})':h='min(ih,{})':force_original_aspect_ratio=decrease:force_divisible_by=2", size.width, size.height);
+        let scale = format!(
+            "scale=w='min(iw,{})':h='min(ih,{})':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            size.width, size.height
+        );
         args.extend(
             [
                 "-an",
@@ -353,17 +415,39 @@ mod tests {
 
     #[tokio::test]
     async fn manual_capture_permissions_gate_only_the_selected_source() {
-        let capture = VideoCapture { binary: PathBuf::from("nonexistent-neuromita-test-capture-executable") };
-        let camera = VideoSource::Camera(CameraDevice { name: "fixture".into(), input: "fixture".into() });
+        let capture = VideoCapture {
+            binary: PathBuf::from("nonexistent-neuromita-test-capture-executable"),
+            synthetic: None,
+        };
+        let camera = VideoSource::Camera(CameraDevice {
+            name: "fixture".into(),
+            input: "fixture".into(),
+        });
         let stop = CancellationToken::new();
         let mut settings = crate::settings::AppSettings::initial_profile().capture;
         settings.screen_allowed = false;
-        assert!(matches!(capture.capture(&VideoSource::Screen, 1, &settings, &stop).await, Err(CaptureError::Disabled)));
-        assert!(matches!(capture.capture(&camera, 0, &settings, &stop).await, Err(CaptureError::InvalidCount)));
+        assert!(matches!(
+            capture
+                .capture(&VideoSource::Screen, 1, &settings, &stop)
+                .await,
+            Err(CaptureError::Disabled)
+        ));
+        assert!(matches!(
+            capture.capture(&camera, 0, &settings, &stop).await,
+            Err(CaptureError::InvalidCount)
+        ));
         settings.screen_allowed = true;
         settings.webcam_allowed = false;
-        assert!(matches!(capture.capture(&camera, 1, &settings, &stop).await, Err(CaptureError::Disabled)));
-        assert!(matches!(capture.capture(&VideoSource::Screen, 0, &settings, &stop).await, Err(CaptureError::InvalidCount)));
+        assert!(matches!(
+            capture.capture(&camera, 1, &settings, &stop).await,
+            Err(CaptureError::Disabled)
+        ));
+        assert!(matches!(
+            capture
+                .capture(&VideoSource::Screen, 0, &settings, &stop)
+                .await,
+            Err(CaptureError::InvalidCount)
+        ));
         assert!(!settings.game_camera.enabled);
     }
 

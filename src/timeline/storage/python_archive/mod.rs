@@ -1,5 +1,4 @@
-//! Read-only compatibility boundary for the canonical Python SessionArchive.
-//! It does not publish a Rust Timeline session or silently truncate source IDs/time.
+//! Inspect, bind and atomically import canonical Python SessionArchive documents.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -8,10 +7,9 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
-const MAX_ARCHIVE_BYTES: usize = 96 * 1024 * 1024;
+pub const MAX_ARCHIVE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_BRANCHES: usize = 256;
 const MAX_EVENTS: usize = 100_000;
-const MAX_ASSETS: usize = 256;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PythonArchiveError {
@@ -87,12 +85,17 @@ pub struct PythonDisclosureSite {
 #[derive(Debug, Clone)]
 pub struct InspectedPythonArchive {
     envelope: PythonEnvelope,
+    assets: assets::AssetCatalog,
     pub identities: PythonIdentityPlan,
     pub event_times: BTreeMap<String, ExactPythonTimestamp>,
     disclosure_sites: Vec<PythonDisclosureSite>,
 }
 
 impl InspectedPythonArchive {
+    pub fn asset_sizes(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.assets.values().map(|asset| asset.size)
+    }
+
     /// Re-serialize the Python document without coercing external identity or time precision.
     /// This is a transport-level round-trip, not a Rust Timeline import.
     pub fn to_python_json(&self) -> Result<Vec<u8>, PythonArchiveError> {
@@ -108,9 +111,7 @@ impl InspectedPythonArchive {
     }
 
     /// Every source `EventObserved`, with exact branch-local knowledge before
-    /// disclosure. Both previously known and newly disclosed targets remain
-    /// incompatible with native Timeline: even a redundant disclosure is an
-    /// independent Python event with its own receipt and identity.
+    /// disclosure. Conversion uses this to avoid moving first acquisition time.
     pub fn disclosure_sites(&self) -> &[PythonDisclosureSite] {
         &self.disclosure_sites
     }
@@ -176,7 +177,17 @@ struct PythonAsset {
 
 mod assets;
 mod binding;
+#[cfg(test)]
+mod cartridge_tests;
+mod cartridges;
+pub(crate) use cartridges::valid_id as is_cartridge_owner;
 mod conversion;
+#[cfg(feature = "sqlite-system")]
+mod staging;
+#[cfg(feature = "sqlite-system")]
+pub use staging::require_fresh_timeline;
+#[cfg(feature = "sqlite-system")]
+mod partition;
 pub use conversion::PreparedPythonCanonical;
 mod validation;
 use assets::validate_assets;
@@ -202,9 +213,11 @@ pub fn inspect_python_archive(bytes: &[u8]) -> Result<InspectedPythonArchive, Py
     if envelope.branches.is_empty()
         || envelope.branches.len() > MAX_BRANCHES
         || envelope.events.len() > MAX_EVENTS
-        || envelope.assets.len() > MAX_ASSETS
     {
         return Err(PythonArchiveError::Invalid("archive collection limit"));
+    }
+    if envelope.assets.len() > super::MAX_SESSION_ASSETS {
+        return Err(PythonArchiveError::Invalid("asset count"));
     }
     let branches = envelope
         .branches
@@ -484,7 +497,27 @@ pub fn inspect_python_archive(bytes: &[u8]) -> Result<InspectedPythonArchive, Py
             "event missing operation receipt",
         ));
     }
-    validate_assets(&envelope)?;
+    let assets = validate_assets(&envelope)?;
+    let (identities, event_times) = source_metadata(&envelope)?;
+    disclosure_sites.sort_by(|left, right| {
+        (&left.branch_id, left.sequence, &left.disclosure_event_id).cmp(&(
+            &right.branch_id,
+            right.sequence,
+            &right.disclosure_event_id,
+        ))
+    });
+    Ok(InspectedPythonArchive {
+        envelope,
+        assets,
+        identities,
+        event_times,
+        disclosure_sites,
+    })
+}
+
+fn source_metadata(
+    envelope: &PythonEnvelope,
+) -> Result<(PythonIdentityPlan, BTreeMap<String, ExactPythonTimestamp>), PythonArchiveError> {
     let mut event_times = BTreeMap::new();
     for event in &envelope.events {
         event_times.insert(event.event_id.clone(), exact_time(&event.occurred_at)?);
@@ -530,17 +563,5 @@ pub fn inspect_python_archive(bytes: &[u8]) -> Result<InspectedPythonArchive, Py
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    disclosure_sites.sort_by(|left, right| {
-        (&left.branch_id, left.sequence, &left.disclosure_event_id).cmp(&(
-            &right.branch_id,
-            right.sequence,
-            &right.disclosure_event_id,
-        ))
-    });
-    Ok(InspectedPythonArchive {
-        envelope,
-        identities,
-        event_times,
-        disclosure_sites,
-    })
+    Ok((identities, event_times))
 }

@@ -11,12 +11,12 @@ mod audio_input;
 pub mod character_debug;
 pub mod character_inspector;
 mod characters;
-pub mod memory_graph;
 mod chess;
 mod game_snapshot;
-pub use game_snapshot::GameSnapshot;
+pub mod memory_graph;
 pub use audio_input::AudioInputPresenter;
 pub use character_debug::project_character_debug;
+pub use game_snapshot::GameSnapshot;
 mod chat;
 mod connections;
 mod conversation;
@@ -33,8 +33,8 @@ pub use prompt_folder::{PromptFolderPresenter, PromptInventory};
 pub use selection::{ChatRoster, ChatScope, ChatSelection, ChatSelectionPresenter};
 mod group_dialogue;
 mod launcher_history;
-pub use launcher_history::{ParticipantHistory, AcceptedReplyHistory};
-pub use group_dialogue::{GroupAttemptId, GroupTurn, GroupPhase};
+pub use group_dialogue::{GroupAttemptId, GroupPhase, GroupTurn};
+pub use launcher_history::{AcceptedReplyHistory, ParticipantHistory};
 mod presets;
 mod remote_voice;
 mod telegram;
@@ -46,6 +46,7 @@ mod settings;
 mod speech;
 pub(crate) mod speech_capture;
 mod speech_chat;
+pub(crate) use speech_chat::PlaybackSources;
 pub use speech_chat::{SpeechChatPresenter, SpeechDraftSnapshot, SpeechReview};
 
 pub use characters::{
@@ -58,12 +59,14 @@ pub use chess::ChessAction;
 pub use connections::{ConnectionsPresenter, ServerSnapshot};
 pub use conversation::{
     CapturePreview, ConversationChange, ConversationChangePreview, ConversationError,
-    ConversationHistoryPage, ConversationPresenter, ConversationSnapshot, RegeneratePreview,
+    ConversationHistoryPage, ConversationPresenter, ConversationSnapshot, GroupConversation,
+    PersonalSandboxPresenter, RegeneratePreview,
 };
 pub(crate) use ipc::{PresenterAction, PresenterActionResult, PresenterProbe, PresenterSurface};
 pub(crate) use ipc_admin::{PresenterRead, PresenterWrite};
 pub use presets::{
-    PresetParameterOption, PresetView, ReserveKeyView, PresetsApi, PresetsPresenter, PresetsView, ProviderOption,
+    PresetParameterOption, PresetView, PresetsApi, PresetsPresenter, PresetsView, ProviderOption,
+    ReserveKeyView,
 };
 pub use releases::{
     ReleaseCommandError, ReleaseLoadState, ReleasesLifecycle, ReleasesPresenter, ReleasesSnapshot,
@@ -71,8 +74,9 @@ pub use releases::{
 pub use runtime::{RuntimeObservation, RuntimeStatePresenter};
 pub use settings::{
     AsrSettingsPresenter, BoundProperty, CharacterSettingsPresenter, CharactersSettingsPresenter,
-    InterfaceSettingsPresenter, ObservedProperty, OnboardingSettingsPresenter, PresetSlot, PresetsSettingsPresenter,
-    PropertyObserver, SettingsPresenter, StandardSettingsEdit, ToolOption, TtsSettingsPresenter, VoiceSettingsPresenter,
+    InterfaceSettingsPresenter, ObservedProperty, OnboardingSettingsPresenter, PresetSlot,
+    PresetsSettingsPresenter, PropertyObserver, SettingsPresenter, StandardSettingsEdit,
+    ToolOption, TtsSettingsPresenter, VoiceSettingsPresenter,
 };
 pub use speech::SpeechSessionPresenter;
 
@@ -90,6 +94,7 @@ pub struct GuiPresenter {
     pub releases: ReleasesPresenter,
     pub connections: ConnectionsPresenter,
     pub conversation: ConversationPresenter,
+    pub personal_sandbox: PersonalSandboxPresenter,
     pub chat: ChatPresenter,
     pub settings: std::sync::Arc<SettingsPresenter>,
     pub presets: PresetsPresenter,

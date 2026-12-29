@@ -1,23 +1,32 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io::{self, Write},
+    fs, io,
     path::Path,
 };
 
 use crate::portable::sha256_hex;
 
-use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{MapAccess, SeqAccess, Visitor},
+pub use crate::generation::python_import::catalog::PythonPresetStagePreview;
+use crate::{
+    generation::{
+        StoredPresets,
+        python_import::catalog::{
+            CatalogPlan, MAX_SOURCE_BYTES, normalize_python_preset_source, normalized_python_order,
+            user_id,
+        },
+    },
+    import_json::{InvalidInput, parse_unique_json},
 };
-use serde_json::{Map, Value};
+use serde::Serialize;
+use serde_json::Value;
 use thiserror::Error;
 
 use super::python_schemas::{PythonSchemaAuditError, PythonSchemaDirectoryReview};
-use crate::generation::{PresetId, StoredPresets, python_import::PythonPresetImport};
-
-const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+impl From<InvalidInput> for PythonPresetStageError {
+    fn from(value: InvalidInput) -> Self {
+        Self::Invalid(value.0)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum PythonPresetStageError {
@@ -33,24 +42,6 @@ pub enum PythonPresetStageError {
     SchemaAudit(#[from] PythonSchemaAuditError),
     #[error("output published, but durability sync failed: {0}")]
     PublishedButNotSynced(io::Error),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PythonPresetStagePreview {
-    pub converted_ids: Vec<u32>,
-    pub blocked_ids: Vec<u32>,
-    pub blocked_without_id: usize,
-    /// Unsupported semantic field names only; never expose source values or keys.
-    pub unsupported_fields_by_id: BTreeMap<u32, Vec<String>>,
-    pub template_count: usize,
-    pub preserved_ids: Vec<u32>,
-    pub python_order_imported: bool,
-}
-
-impl PythonPresetStagePreview {
-    pub fn blocked_count(&self) -> usize {
-        self.blocked_ids.len() + self.blocked_without_id
-    }
 }
 
 /// A verified review of Python-only preferences. It is deliberately not a
@@ -76,125 +67,28 @@ pub struct PythonPresetStage {
 }
 
 impl PythonPresetStage {
+    pub fn clean_display_order(source: &mut Value) -> usize {
+        CatalogPlan::clean_display_order(source)
+    }
     pub fn prepare(presets: &[u8], templates: &[u8]) -> Result<Self, PythonPresetStageError> {
-        if presets.len() > MAX_SOURCE_BYTES || templates.len() > MAX_SOURCE_BYTES {
-            return Err(PythonPresetStageError::Invalid(
-                "source JSON exceeds 8 MiB".into(),
-            ));
-        }
-        let source_json = parse_unique_json(presets)?;
-        let preset_json = normalize_python_preset_source(&source_json)?;
-        let template_json = parse_unique_json(templates)?;
-        let sources = preset_json
-            .get("presets")
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                PythonPresetStageError::Invalid("expected current Python presets object".into())
-            })?;
-        let template_ids = template_json
-            .get("templates")
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                PythonPresetStageError::Invalid("expected current Python templates object".into())
-            })?;
-        if sources.is_empty() {
-            return Err(PythonPresetStageError::Invalid(
-                "no Python presets to import".into(),
-            ));
-        }
-        let normalized_presets = serde_json::to_vec(&preset_json)
-            .map_err(|_| PythonPresetStageError::Invalid("cannot encode Python presets".into()))?;
-        let plan = PythonPresetImport::parse(&normalized_presets, templates).map_err(|_| {
-            PythonPresetStageError::Invalid("cannot parse Python preset format".into())
-        })?;
-        let mut blocked_ids = Vec::new();
-        let mut blocked_without_id = 0;
-        let mut unsupported_fields_by_id = BTreeMap::<u32, Vec<String>>::new();
-        let mut valid_ids = Vec::new();
-        let mut occurrences = BTreeMap::<u32, usize>::new();
-        let template_numeric_ids: BTreeSet<u32> = template_ids
-            .keys()
-            .filter_map(|value| value.parse::<u32>().ok())
-            .collect();
-        for source_id in sources.keys() {
-            if let Ok(id) = source_id.parse::<u32>() {
-                *occurrences.entry(id).or_default() += 1;
-            }
-        }
-        for (source_id, source_record) in sources {
-            let id = source_id.parse::<u32>().ok().filter(|id| *id > 0);
-            let unsupported = unrepresented_preset_fields(source_record);
-            if let Some(id) = id
-                && !unsupported.is_empty()
-            {
-                unsupported_fields_by_id
-                    .entry(id)
-                    .or_default()
-                    .extend(unsupported.iter().map(|field| (*field).into()));
-            }
-            if id.is_none()
-                || id.is_some_and(|id| template_numeric_ids.contains(&id))
-                || id.is_some_and(|id| occurrences.get(&id).copied().unwrap_or(0) != 1)
-                || source_record
-                    .get("id")
-                    .is_some_and(|inner| user_id(inner) != id)
-                || !unsupported.is_empty()
-                || plan
-                    .blockers
-                    .iter()
-                    .any(|blocker| blocker.source_id == *source_id)
-                || !id.is_some_and(|id| plan.records.contains_key(&crate::generation::PresetId(id)))
-            {
-                if let Some(id) = id {
-                    blocked_ids.push(id);
-                } else {
-                    blocked_without_id += 1;
-                }
-            } else if let Some(id) = id {
-                valid_ids.push(id);
-            }
-        }
-        valid_ids.sort_unstable();
-        blocked_ids.sort_unstable();
-        let preview = PythonPresetStagePreview {
-            converted_ids: valid_ids.clone(),
-            blocked_ids,
-            blocked_without_id,
-            unsupported_fields_by_id,
-            template_count: template_ids.len(),
-            preserved_ids: Vec::new(),
-            python_order_imported: source_json.get("order").is_some()
-                || source_json.get("custom_order").is_some(),
-        };
-        let files = if preview.blocked_count() == 0 {
-            let order = normalized_python_order(&preset_json, &valid_ids)?;
-            let catalog = plan.catalog_bytes().map_err(|_| {
-                PythonPresetStageError::Invalid("cannot encode preset catalog".into())
-            })?;
-            let imported: StoredPresets = serde_json::from_slice(&catalog).map_err(|_| {
-                PythonPresetStageError::Invalid("invalid converted preset catalog".into())
-            })?;
-            let stored = imported
-                .with_order(&order.into_iter().map(PresetId).collect::<Vec<_>>())
-                .map_err(|_| {
-                    PythonPresetStageError::Invalid("invalid Python preset order".into())
-                })?;
+        let CatalogPlan { preview, converted } = CatalogPlan::prepare(presets, templates)?;
+        let files = if let Some(converted) = converted {
             vec![
                 (
                     "presets.json",
-                    serde_json::to_vec_pretty(&stored).map_err(|_| {
+                    serde_json::to_vec_pretty(&converted.catalog).map_err(|_| {
                         PythonPresetStageError::Invalid("cannot encode preset catalog".into())
                     })?,
                 ),
                 (
                     "preset-credentials.json",
-                    plan.credential_bytes().map_err(|_| {
+                    serde_json::to_vec_pretty(&converted.credentials).map_err(|_| {
                         PythonPresetStageError::Invalid("cannot encode credential store".into())
                     })?,
                 ),
                 (
                     "python-template-import.json",
-                    serde_json::to_vec_pretty(&plan.templates).map_err(|_| {
+                    serde_json::to_vec_pretty(&converted.templates).map_err(|_| {
                         PythonPresetStageError::Invalid("cannot encode template descriptors".into())
                     })?,
                 ),
@@ -384,7 +278,7 @@ impl PythonPresetStage {
         Ok(Self { preview, files })
     }
 
-    pub(super) fn file(&self, name: &str) -> Result<&[u8], PythonPresetStageError> {
+    pub(crate) fn file(&self, name: &str) -> Result<&[u8], PythonPresetStageError> {
         self.files
             .iter()
             .find_map(|(path, bytes)| (*path == name).then_some(bytes.as_slice()))
@@ -400,17 +294,18 @@ impl PythonPresetStage {
     ) -> Result<(), PythonPresetStageError> {
         schemas.require_representable()?;
         schemas.verify_unchanged()?;
-        self.stage_new_directory_inner(destination, Some(schemas))
+        self.stage_new_directory_inner(destination, Some(schemas), crate::portable::space::require)
     }
 
     pub fn stage_new_directory(&self, destination: &Path) -> Result<(), PythonPresetStageError> {
-        self.stage_new_directory_inner(destination, None)
+        self.stage_new_directory_inner(destination, None, crate::portable::space::require)
     }
 
     fn stage_new_directory_inner(
         &self,
         destination: &Path,
         schema_review: Option<&PythonSchemaDirectoryReview>,
+        preflight: impl FnOnce(&Path, u64) -> io::Result<()>,
     ) -> Result<(), PythonPresetStageError> {
         if self.preview.blocked_count() != 0 {
             return Err(PythonPresetStageError::Blocked(
@@ -431,151 +326,34 @@ impl PythonPresetStage {
         if !parent_meta.is_dir() || parent_meta.file_type().is_symlink() {
             return Err(PythonPresetStageError::UnsafeDestination);
         }
-        let sibling = destination.with_file_name(format!(
-            ".python-presets-stage-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        crate::portable::create_private_directory(&sibling)?;
-        let result = (|| -> Result<(), PythonPresetStageError> {
-            for (name, bytes) in &self.files {
-                let mut options = fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut file = options.open(sibling.join(name))?;
-                file.write_all(bytes)?;
-                file.sync_all()?;
-            }
-            if let Some(review) = schema_review {
-                let bytes = serde_json::to_vec_pretty(review).map_err(|_| {
-                    PythonPresetStageError::Invalid("cannot encode schema source inventory".into())
-                })?;
-                let mut options = fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut file = options.open(sibling.join("python-source-schema-inventory.json"))?;
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-                review.verify_unchanged()?;
-            }
-            #[cfg(unix)]
-            fs::File::open(&sibling)?.sync_all()?;
-            if symlink_or_exists(destination) {
-                return Err(PythonPresetStageError::UnsafeDestination);
-            }
-            fs::rename(&sibling, destination)?;
-            #[cfg(unix)]
-            fs::File::open(parent)
-                .and_then(|file| file.sync_all())
-                .map_err(PythonPresetStageError::PublishedButNotSynced)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&sibling);
+        let inventory = schema_review
+            .map(serde_json::to_vec_pretty)
+            .transpose()
+            .map_err(|_| {
+                PythonPresetStageError::Invalid("cannot encode schema source inventory".into())
+            })?;
+        let required = crate::portable::space::total(
+            self.files
+                .iter()
+                .map(|(_, bytes)| bytes.len() as u64)
+                .chain(inventory.iter().map(|bytes| bytes.len() as u64)),
+        )?;
+        preflight(parent, required)?;
+        let stage = super::directory::Stage::create(destination)?;
+        for (name, bytes) in &self.files {
+            crate::portable::file_publication::write_new_private(&stage.path().join(name), bytes)?;
         }
-        result
-    }
-}
-
-fn unrepresented_preset_fields(preset: &Value) -> Vec<&'static str> {
-    let mut fields = Vec::new();
-    for (name, field) in [
-        ("openrouter_routing", "openrouter_routing"),
-        ("model_profiles", "model_profiles"),
-        ("known_models", "known_models"),
-    ] {
-        if preset.get(name).is_some_and(has_nonempty_value) {
-            fields.push(field);
+        if let Some(bytes) = inventory {
+            crate::portable::file_publication::write_new_private(
+                &stage.path().join("python-source-schema-inventory.json"),
+                &bytes,
+            )?;
         }
-    }
-    if preset
-        .get("reserve_keys_distribute")
-        .is_some_and(|value| value != &Value::Bool(false) && !value.is_null())
-    {
-        fields.push("reserve_keys_distribute");
-    }
-    if preset.get("test_url").is_some_and(has_nonempty_value) {
-        fields.push("test_url");
-    }
-    if preset
-        .get("preferred_model")
-        .is_some_and(|value| match value {
-            Value::Null => false,
-            Value::String(preferred) => {
-                !preferred.is_empty()
-                    && preset.get("default_model").and_then(Value::as_str) != Some(preferred)
-            }
-            _ => true,
-        })
-    {
-        fields.push("preferred_model");
-    }
-    let Some(settings) = preset.get("model_settings") else {
-        fields.push("model_settings");
-        return fields;
-    };
-    if !settings.is_object() {
-        fields.push("model_settings");
-        return fields;
-    }
-    if settings
-        .get("schema_override")
-        .is_some_and(|value| !value.is_null() && !value.as_object().is_some_and(|m| m.is_empty()))
-    {
-        fields.push("model_settings.schema_override");
-    }
-    if settings
-        .get("sparse_response")
-        .is_some_and(|value| !value.is_null())
-    {
-        fields.push("model_settings.sparse_response");
-    }
-    if let Some(support) = settings.get("support_overrides") {
-        match support.as_object() {
-            Some(values) if values.keys().any(|key| key != "structured_output") => {
-                fields.push("model_settings.support_overrides");
-            }
-            None if !support.is_null() => fields.push("model_settings.support_overrides"),
-            _ => {}
+        if let Some(review) = schema_review {
+            review.verify_unchanged()?;
         }
+        stage.publish()
     }
-    if let Some(enabled) = settings.get("enabled").and_then(Value::as_array) {
-        let mut unique = BTreeSet::new();
-        if enabled
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|field| !unique.insert(field))
-        {
-            fields.push("model_settings.enabled");
-        }
-    }
-    fields
-}
-
-fn has_nonempty_value(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::String(value) => !value.is_empty(),
-        Value::Array(value) => !value.is_empty(),
-        Value::Object(value) => !value.is_empty(),
-        _ => true,
-    }
-}
-
-fn user_id(value: &Value) -> Option<u32> {
-    let number = match value {
-        Value::Number(number) => number.as_u64()?,
-        Value::String(value) => value.trim().parse::<u64>().ok()?,
-        _ => return None,
-    };
-    u32::try_from(number).ok().filter(|id| *id > 0)
 }
 
 pub(super) fn parse_credentials(
@@ -597,169 +375,45 @@ fn symlink_or_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-struct StrictJson(Value);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preset_transfer::fixtures::{Root, fixture_input};
 
-impl<'de> Deserialize<'de> for StrictJson {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct JsonVisitor;
-        impl<'de> Visitor<'de> for JsonVisitor {
-            type Value = StrictJson;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("JSON without duplicate object keys")
-            }
-            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::Bool(v)))
-            }
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::Number(v.into())))
-            }
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::Number(v.into())))
-            }
-            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(v)
-                    .map(Value::Number)
-                    .map(StrictJson)
-                    .ok_or_else(|| E::custom("nonfinite JSON number"))
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::String(v.into())))
-            }
-            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::String(v)))
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::Null))
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::Null))
-            }
-            fn visit_some<D: Deserializer<'de>>(
-                self,
-                deserializer: D,
-            ) -> Result<Self::Value, D::Error> {
-                StrictJson::deserialize(deserializer)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut values = Vec::new();
-                while let Some(item) = seq.next_element::<StrictJson>()? {
-                    values.push(item.0);
-                }
-                Ok(StrictJson(Value::Array(values)))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut values = Map::new();
-                while let Some((key, val)) = map.next_entry::<String, StrictJson>()? {
-                    if values.insert(key, val.0).is_some() {
-                        return Err(serde::de::Error::custom("duplicate JSON key"));
-                    }
-                }
-                Ok(StrictJson(Value::Object(values)))
-            }
-        }
-        deserializer.deserialize_any(JsonVisitor)
+    #[test]
+    fn stage_preflight_includes_review_sources_and_schema_inventory() {
+        let root = Root::new();
+        let destination = root.path().join("review");
+        let schemas =
+            PythonSchemaDirectoryReview::inspect(&root.path().join("APIModelSchemas")).unwrap();
+        let (presets, templates) = fixture_input(18);
+        let (stage, _) = PythonPresetStage::prepare(&presets, &templates)
+            .unwrap()
+            .with_preferences(br#"{"LAST_API_PRESET_ID":18}"#)
+            .unwrap();
+        let inventory = serde_json::to_vec_pretty(&schemas).unwrap();
+        let size = stage
+            .files
+            .iter()
+            .map(|(_, bytes)| bytes.len())
+            .sum::<usize>()
+            + inventory.len();
+        let result = stage.stage_new_directory_inner(&destination, Some(&schemas), |dir, bytes| {
+            assert_eq!(dir, root.path());
+            assert_eq!(bytes, size as u64);
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+            crate::portable::space::check(bytes, bytes - 1)
+        });
+        assert!(
+            matches!(result, Err(PythonPresetStageError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        stage
+            .stage_new_directory_with_schemas(&destination, &schemas)
+            .unwrap();
+        assert_eq!(
+            fs::read(destination.join("python-source-schema-inventory.json")).unwrap(),
+            inventory
+        );
     }
-}
-
-fn normalize_python_preset_source(source: &Value) -> Result<Value, PythonPresetStageError> {
-    let invalid =
-        || PythonPresetStageError::Invalid("invalid historical Python preset layout".into());
-    let (records, order, derive_sequence_order) = match source {
-        Value::Object(root) if root.contains_key("presets") => {
-            if root.contains_key("custom") || root.contains_key("custom_order") {
-                return Err(invalid());
-            }
-            match root.get("presets") {
-                Some(Value::Object(_)) => return Ok(source.clone()),
-                Some(Value::Array(records)) => (records.clone(), root.get("order").cloned(), true),
-                _ => return Err(invalid()),
-            }
-        }
-        Value::Object(root) if root.contains_key("custom") => {
-            if root.contains_key("order") {
-                return Err(invalid());
-            }
-            let records = root
-                .get("custom")
-                .and_then(Value::as_object)
-                .ok_or_else(invalid)?
-                .values()
-                .cloned()
-                .collect::<Vec<_>>();
-            let order = root.get("custom_order").cloned();
-            if records.len() > 1 && order.as_ref().is_none_or(Value::is_null) {
-                return Err(PythonPresetStageError::Invalid(
-                    "historical custom_order is required to preserve multiple preset positions"
-                        .into(),
-                ));
-            }
-            (records, order, false)
-        }
-        Value::Array(records) => (records.clone(), None, true),
-        _ => return Err(invalid()),
-    };
-    let mut mapped = Map::new();
-    let mut list_order = Vec::with_capacity(records.len());
-    for record in records {
-        let id = record
-            .as_object()
-            .and_then(|entry| entry.get("id"))
-            .and_then(user_id)
-            .ok_or_else(invalid)?;
-        list_order.push(Value::from(id));
-        if mapped.insert(id.to_string(), record).is_some() {
-            return Err(PythonPresetStageError::Invalid(
-                "duplicate Python user preset ID".into(),
-            ));
-        }
-    }
-    let mut canonical = Map::new();
-    canonical.insert("presets".into(), Value::Object(mapped));
-    match order {
-        Some(order) if !order.is_null() => {
-            canonical.insert("order".into(), order);
-        }
-        _ if derive_sequence_order => {
-            canonical.insert("order".into(), Value::Array(list_order));
-        }
-        _ => {}
-    }
-    Ok(Value::Object(canonical))
-}
-
-fn normalized_python_order(
-    source: &Value,
-    converted_ids: &[u32],
-) -> Result<Vec<u32>, PythonPresetStageError> {
-    let user_ids: BTreeSet<u32> = converted_ids.iter().copied().collect();
-    let mut result = Vec::with_capacity(user_ids.len());
-    let mut seen = BTreeSet::new();
-    if let Some(raw) = source.get("order").filter(|value| !value.is_null()) {
-        let values = raw.as_array().ok_or_else(|| {
-            PythonPresetStageError::Invalid("Python preset order must be a list".into())
-        })?;
-        for value in values {
-            let id = user_id(value).ok_or_else(|| {
-                PythonPresetStageError::Invalid("Python preset order has invalid ID".into())
-            })?;
-            if !user_ids.contains(&id) || !seen.insert(id) {
-                return Err(PythonPresetStageError::Invalid(
-                    "Python preset order references an unknown or duplicate user ID".into(),
-                ));
-            }
-            result.push(id);
-        }
-    }
-    result.extend(user_ids.into_iter().filter(|id| !seen.contains(id)));
-    Ok(result)
-}
-
-pub(super) fn parse_unique_json(bytes: &[u8]) -> Result<Value, PythonPresetStageError> {
-    let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    let parsed = StrictJson::deserialize(&mut decoder)
-        .map_err(|_| PythonPresetStageError::Invalid("malformed or duplicate-key JSON".into()))?;
-    decoder
-        .end()
-        .map_err(|_| PythonPresetStageError::Invalid("trailing JSON data".into()))?;
-    Ok(parsed.0)
 }

@@ -2,9 +2,10 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use super::{
-    device::{AudioCapture, DeviceError, DeviceFuture},
+    device::{AudioCapture, DeviceError, DeviceFuture, FIRST_PCM_TIMEOUT, NEXT_PCM_TIMEOUT},
     dsp::{MicrophoneMixer, pcm16},
     input_catalog::AudioInputDevice,
     vad::{FRAME_SAMPLES, MonoPcm16Frame, SAMPLE_RATE_HZ},
@@ -57,9 +58,31 @@ fn selected(backend: &str, identity: &str) -> Result<cpal::Device, DeviceError> 
 struct CaptureFrames<T> {
     samples: mpsc::Receiver<T>,
     failure: watch::Receiver<Option<String>>,
+    deadline: Instant,
 }
 
 impl<T> CaptureFrames<T> {
+    fn new(samples: mpsc::Receiver<T>, failure: watch::Receiver<Option<String>>) -> Self {
+        Self {
+            samples,
+            failure,
+            deadline: Instant::now() + FIRST_PCM_TIMEOUT,
+        }
+    }
+
+    fn check_release(&self) -> Result<(), DeviceError> {
+        if let Some(reason) = self.failure.borrow().as_ref() {
+            return Err(DeviceError::Stopped(reason.clone()));
+        }
+        if self.samples.is_closed() || self.failure.has_changed().is_err() {
+            return Err(DeviceError::Stopped("microphone stream closed".into()));
+        }
+        if self.samples.is_empty() && Instant::now() >= self.deadline {
+            return Err(DeviceError::Stopped("timed out waiting for PCM".into()));
+        }
+        Ok(())
+    }
+
     async fn next(&mut self) -> Result<Option<T>, DeviceError> {
         tokio::select! {
             biased;
@@ -67,7 +90,14 @@ impl<T> CaptureFrames<T> {
                 Ok(error) => Err(DeviceError::Stopped(error.as_ref().expect("waited for an error").clone())),
                 Err(_) => Err(DeviceError::Stopped("microphone stream closed".into())),
             },
-            frame = self.samples.recv() => frame.map(Some).ok_or_else(|| DeviceError::Stopped("microphone stream closed".into())),
+            frame = self.samples.recv() => {
+                let frame = frame.ok_or_else(|| DeviceError::Stopped("microphone stream closed".into()))?;
+                self.deadline = Instant::now() + NEXT_PCM_TIMEOUT;
+                Ok(Some(frame))
+            }
+            _ = tokio::time::sleep_until(self.deadline) => {
+                Err(DeviceError::Stopped("timed out waiting for PCM".into()))
+            }
         }
     }
 }
@@ -96,7 +126,6 @@ impl NativeCapture {
         }
         let (send, samples) = mpsc::channel(64);
         let (fail, failure) = watch::channel(None);
-        let receive = CaptureFrames { samples, failure };
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => input::<f32>(&device, &config.into(), send, fail),
             cpal::SampleFormat::I16 => input::<i16>(&device, &config.into(), send, fail),
@@ -119,12 +148,16 @@ impl NativeCapture {
         stream.play().map_err(error)?;
         Ok(Self {
             _stream: stream,
-            receive,
+            receive: CaptureFrames::new(samples, failure),
         })
     }
 }
 
 impl AudioCapture for NativeCapture {
+    fn check_release(&mut self) -> Result<(), DeviceError> {
+        self.receive.check_release()
+    }
+
     fn next_frame(&mut self) -> DeviceFuture<'_, Option<MonoPcm16Frame>> {
         Box::pin(self.receive.next())
     }
@@ -148,17 +181,20 @@ impl NativeMonitorCapture {
         let sample_rate = config.sample_rate();
         let (send, samples) = mpsc::channel(32);
         let (fail, failure) = watch::channel(None);
-        let receive = CaptureFrames { samples, failure };
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => monitor_input::<f32>(&device, &config.into(), send, fail),
             cpal::SampleFormat::I16 => monitor_input::<i16>(&device, &config.into(), send, fail),
             cpal::SampleFormat::I32 => monitor_input::<i32>(&device, &config.into(), send, fail),
             cpal::SampleFormat::U16 => monitor_input::<u16>(&device, &config.into(), send, fail),
             cpal::SampleFormat::I8 => monitor_input::<i8>(&device, &config.into(), send, fail),
-            cpal::SampleFormat::I24 => monitor_input::<cpal::I24>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::I24 => {
+                monitor_input::<cpal::I24>(&device, &config.into(), send, fail)
+            }
             cpal::SampleFormat::I64 => monitor_input::<i64>(&device, &config.into(), send, fail),
             cpal::SampleFormat::U8 => monitor_input::<u8>(&device, &config.into(), send, fail),
-            cpal::SampleFormat::U24 => monitor_input::<cpal::U24>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::U24 => {
+                monitor_input::<cpal::U24>(&device, &config.into(), send, fail)
+            }
             cpal::SampleFormat::U32 => monitor_input::<u32>(&device, &config.into(), send, fail),
             cpal::SampleFormat::U64 => monitor_input::<u64>(&device, &config.into(), send, fail),
             cpal::SampleFormat::F64 => monitor_input::<f64>(&device, &config.into(), send, fail),
@@ -172,7 +208,7 @@ impl NativeMonitorCapture {
         Ok(Self {
             _stream: stream,
             sample_rate,
-            receive,
+            receive: CaptureFrames::new(samples, failure),
         })
     }
 
@@ -286,7 +322,10 @@ where
                     converter.push(mono, |frame| {
                         if !overloaded && send.try_send(frame).is_err() {
                             overloaded = true;
-                            fail_input(&failure, "microphone consumer is too slow; audio was lost".into());
+                            fail_input(
+                                &failure,
+                                "microphone consumer is too slow; audio was lost".into(),
+                            );
                         }
                     });
                 });
@@ -334,12 +373,39 @@ mod capture_failure_tests {
     async fn disconnect_takes_precedence_over_a_full_pcm_queue() {
         let (send, samples) = mpsc::channel(1);
         let (failure, receive) = watch::channel(None);
-        let mut capture = CaptureFrames { samples, failure: receive };
+        let mut capture = CaptureFrames::new(samples, receive);
         send.try_send([0; FRAME_SAMPLES]).unwrap();
+        capture.check_release().unwrap();
         fail_input(&failure, "device disconnected".into());
+        assert!(matches!(
+            capture.check_release(),
+            Err(DeviceError::Stopped(error)) if error == "device disconnected"
+        ));
         fail_input(&failure, "later error".into());
 
         let result = capture.next().await;
-        assert!(matches!(result, Err(DeviceError::Stopped(error)) if error == "device disconnected"));
+        assert!(
+            matches!(result, Err(DeviceError::Stopped(error)) if error == "device disconnected")
+        );
+    }
+
+    #[tokio::test]
+    async fn speech_profile_stalled_microphone_keeps_deadline_across_cancelled_reads() {
+        let (send, samples) = mpsc::channel(1);
+        let (_failure, receive) = watch::channel(None);
+        let mut capture = CaptureFrames::new(samples, receive);
+        let deadline = capture.deadline;
+        tokio::select! {
+            biased;
+            _ = capture.next() => panic!("no samples yet"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(capture.deadline, deadline);
+        capture.deadline = Instant::now();
+        send.try_send([0; FRAME_SAMPLES]).unwrap();
+        assert_eq!(capture.next().await.unwrap(), Some([0; FRAME_SAMPLES]));
+        assert!(capture.deadline > Instant::now());
+        capture.deadline = Instant::now();
+        assert!(matches!(capture.next().await, Err(DeviceError::Stopped(_))));
     }
 }

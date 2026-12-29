@@ -1,18 +1,30 @@
 use std::sync::Arc;
 
-use crate::reminder_contract::{MAX_TEXT_BYTES, ReminderRequest, ReminderToolCommand, parse_repeat};
 use crate::generation_contract::object_or_json_string;
 pub use crate::generation_contract::{ResponseSegment, SegmentIntent};
+use crate::reminder_contract::{
+    MAX_TEXT_BYTES, ReminderRequest, ReminderToolCommand, parse_repeat,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{GenerationError, ResponseEffect};
-use crate::games::ModelGameAction;
 pub use crate::character_state::CharacterWorkingState as WorkingState;
-use crate::{character_state::CharacterStateDelta, memory::{MemoryCommand, MemoryId, MemoryPriority}};
+use crate::games::ModelGameAction;
+use crate::{
+    character_state::CharacterStateDelta,
+    memory::{MemoryCommand, MemoryId, MemoryPriority, MemoryRelation},
+};
 use uuid::Uuid;
 
 pub const RESPONSE_PROTOCOL_VERSION: u32 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponseMode {
+    Speech,
+    ExactGameplay,
+    GameMasterObservation,
+}
 
 pub use crate::generation_contract::ModelMemoryAddPolicy;
 
@@ -54,6 +66,8 @@ pub struct StructuredResponse {
     pub tool_call: Option<ToolCall>,
     pub custom_fields: Option<Map<String, Value>>,
     pub working_state: Option<WorkingState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_update: Option<crate::relationships::StateUpdate>,
 }
 
 impl StructuredResponse {
@@ -65,16 +79,27 @@ impl StructuredResponse {
     }
 
     pub fn parse(raw: &str) -> Result<Self, GenerationError> {
+        Self::parse_for(raw, ResponseMode::Speech)
+    }
+
+    pub(super) fn parse_for<'a>(
+        raw: &str,
+        scope: impl Into<super::memory_refs::ResponseScope<'a>>,
+    ) -> Result<Self, GenerationError> {
+        let super::memory_refs::ResponseScope { mode, records } = scope.into();
         let raw = raw.trim();
-        let body = raw.split_once('\n').and_then(|(header, rest)| {
-            let tag = header.trim_end().strip_prefix("```")?;
-            if !tag.is_empty() && !tag.eq_ignore_ascii_case("json") {
-                return None;
-            }
-            let (body, end) = rest.rsplit_once('\n')?;
-            (end.trim() == "```").then_some(body)
-        }).unwrap_or(raw);
-        let result: Self = serde_json::from_str(body).map_err(|error| {
+        let body = raw
+            .split_once('\n')
+            .and_then(|(header, rest)| {
+                let tag = header.trim_end().strip_prefix("```")?;
+                if !tag.is_empty() && !tag.eq_ignore_ascii_case("json") {
+                    return None;
+                }
+                let (body, end) = rest.rsplit_once('\n')?;
+                (end.trim() == "```").then_some(body)
+            })
+            .unwrap_or(raw);
+        let mut result: Self = serde_json::from_str(body).map_err(|error| {
             let format = match body.trim_start().chars().next() {
                 None => "empty",
                 Some('`') => "markdown",
@@ -87,12 +112,56 @@ impl StructuredResponse {
                 "invalid structured response v3");
             GenerationError::Response(format!("invalid structured response v3: {error}"))
         })?;
-        result.validate()?;
+        if mode == ResponseMode::GameMasterObservation
+            && !serde_json::from_str::<Value>(body).is_ok_and(|value| value["segments"].is_array())
+        {
+            return Err(GenerationError::Response(
+                "GameMaster observation requires explicit segments".into(),
+            ));
+        }
+        if !records.is_empty()
+            && (result.memory_update.is_some()
+                || result.memory_delete.is_some()
+                || result.memory_merge.is_some())
+        {
+            super::memory_refs::MemoryRefs::new(records).resolve(&mut result)?;
+        }
+        result.validate_for(mode)?;
         Ok(result)
     }
 
     pub fn validate(&self) -> Result<(), GenerationError> {
-        if self.segments.is_empty() || self.full_text().trim().is_empty() {
+        self.validate_for(ResponseMode::Speech)
+    }
+
+    pub(crate) fn validate_for(&self, mode: ResponseMode) -> Result<(), GenerationError> {
+        if let Some(update) = &self.state_update
+            && (mode == ResponseMode::GameMasterObservation
+                || self.tool_call.is_some()
+                || !update.relationships.valid())
+        {
+            return Err(GenerationError::Response(
+                "invalid relationship update".into(),
+            ));
+        }
+        let has_spoken_text = !self.full_text().trim().is_empty();
+        // Exact gameplay permits a deliberate silent action. Whitespace is a malformed
+        // spoken turn and must go through the same bounded repair as missing speech.
+        let has_gameplay_action = mode == ResponseMode::ExactGameplay
+            && self.segments.iter().all(|segment| segment.text.is_empty())
+            && self.segments.iter().any(|segment| {
+                segment
+                    .intents
+                    .iter()
+                    .any(|intent| intent.kind != "hint.show")
+                    || segment
+                        .emotions
+                        .iter()
+                        .chain(&segment.animations)
+                        .chain(&segment.idle_animations)
+                        .any(|value| !value.trim().is_empty())
+            });
+        if mode != ResponseMode::GameMasterObservation && !has_spoken_text && !has_gameplay_action {
             return Err(GenerationError::EmptySpoken);
         }
         if self.segments.iter().any(|segment| {
@@ -205,12 +274,13 @@ impl StructuredResponse {
     }
 
     fn memory_commands(&self) -> Result<Vec<MemoryCommand>, GenerationError> {
-        self.memory_commands_with_policy(ModelMemoryAddPolicy::Ordinary)
+        self.memory_commands_with_policy(ModelMemoryAddPolicy::Ordinary, &[])
     }
 
     fn memory_commands_with_policy(
         &self,
         policy: ModelMemoryAddPolicy,
+        links: &[String],
     ) -> Result<Vec<MemoryCommand>, GenerationError> {
         policy.validate()?;
         let invalid =
@@ -249,7 +319,29 @@ impl StructuredResponse {
             Ok(content.to_owned())
         };
         let mut commands = Vec::new();
-        for raw in self.memory_add.iter().flatten() {
+        if links.len() > 16 {
+            return Err(invalid("too many inline relations"));
+        }
+        let mut grouped = vec![Vec::new(); self.memory_add.as_ref().map_or(0, Vec::len)];
+        for raw in links {
+            let (index, triple) = raw
+                .split_once('|')
+                .ok_or_else(|| invalid("missing memory_add index"))?;
+            let group = index
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| grouped.get_mut(i))
+                .ok_or_else(|| invalid("unknown memory_add index"))?;
+            let link =
+                MemoryRelation::parse_triple(triple).ok_or_else(|| invalid("invalid relation"))?;
+            if group.contains(&link) {
+                return Err(invalid("duplicate relation"));
+            }
+            group.push(link);
+        }
+        for (raw, relations) in self.memory_add.iter().flatten().zip(grouped) {
             let (priority, content) = raw
                 .split_once('|')
                 .and_then(|(tag, text)| priority(tag).map(|p| (p, text)))
@@ -258,6 +350,21 @@ impl StructuredResponse {
                 return Err(invalid("island upsert not implemented"));
             }
             let content = validate_text(content)?;
+            if !relations.is_empty() {
+                let threshold_per_mille = match policy {
+                    ModelMemoryAddPolicy::Ordinary => None,
+                    ModelMemoryAddPolicy::Lexical {
+                        threshold_per_mille,
+                    } => Some(threshold_per_mille),
+                };
+                commands.push(MemoryCommand::AddWithRelations {
+                    priority,
+                    content,
+                    threshold_per_mille,
+                    relations,
+                });
+                continue;
+            }
             commands.push(match policy {
                 ModelMemoryAddPolicy::Ordinary => MemoryCommand::Add { priority, content },
                 ModelMemoryAddPolicy::Lexical {
@@ -272,7 +379,7 @@ impl StructuredResponse {
         for raw in self.memory_update.iter().flatten() {
             let (id, remainder) = raw
                 .split_once('|')
-                .ok_or_else(|| invalid("update requires UUID|content"))?;
+                .ok_or_else(|| invalid("update requires ID|content"))?;
             let id = parse_id(id)?;
             let (priority, content) = remainder
                 .split_once('|')
@@ -316,6 +423,34 @@ impl StructuredResponse {
         &self,
         policy: ModelMemoryAddPolicy,
     ) -> Result<Vec<ResponseEffect>, GenerationError> {
+        self.proposed_effects_for(policy, crate::game_context::GameExecutor::Native, &[])
+    }
+
+    pub(crate) fn filter_unavailable_relationships(
+        &mut self,
+        context: &crate::character::CharacterContext,
+    ) {
+        if self.state_update.is_some()
+            && context.game_executor() == crate::game_context::GameExecutor::Unity
+            && context
+                .runtime_context
+                .as_ref()
+                .is_some_and(|game| game.qualitative_relationships)
+            && !context.player_relationship_enabled()
+        {
+            self.state_update = None;
+            tracing::warn!(target: "neuromita::diagnostics::acceptance",
+                reason = "relationship_update_not_negotiated",
+                "ignored unsolicited relationship update on a read-only Personal turn");
+        }
+    }
+
+    pub(crate) fn proposed_effects_for(
+        &self,
+        policy: ModelMemoryAddPolicy,
+        executor: crate::game_context::GameExecutor,
+        links: &[String],
+    ) -> Result<Vec<ResponseEffect>, GenerationError> {
         policy.validate()?;
         let change = CharacterStateDelta {
             attitude: self.attitude_change,
@@ -329,13 +464,26 @@ impl StructuredResponse {
         if let Some(state) = &self.working_state {
             effects.push(ResponseEffect::ReplaceWorkingState(state.clone()));
         }
-        let memory = self.memory_commands_with_policy(policy)?;
+        if let Some(update) = &self.state_update {
+            if executor != crate::game_context::GameExecutor::Unity || !update.relationships.valid()
+            {
+                return Err(GenerationError::Response(
+                    "unsupported relationship update".into(),
+                ));
+            }
+            effects.push(ResponseEffect::UpdatePlayerRelationship(
+                update.relationships.clone(),
+            ));
+        }
+        let memory = self.memory_commands_with_policy(policy, links)?;
         if !memory.is_empty() {
             effects.push(ResponseEffect::MutateMemory(memory));
         }
-        let game = self.game_actions()?;
-        if !game.is_empty() {
-            effects.push(ResponseEffect::Game(game));
+        if executor == crate::game_context::GameExecutor::Native {
+            let game = self.game_actions()?;
+            if !game.is_empty() {
+                effects.push(ResponseEffect::Game(game));
+            }
         }
         let reminders = self.reminder_requests()?;
         if !reminders.is_empty() {
@@ -422,10 +570,20 @@ impl StructuredResponse {
     }
 
     pub fn ensure_supported_effects(&self) -> Result<(), GenerationError> {
-        if self
-            .segments
-            .iter()
-            .any(ResponseSegment::has_unsupported_non_game_content)
+        self.ensure_supported_effects_for(crate::game_context::GameExecutor::Native)
+    }
+
+    pub(crate) fn ensure_supported_effects_for(
+        &self,
+        executor: crate::game_context::GameExecutor,
+    ) -> Result<(), GenerationError> {
+        use crate::game_context::GameExecutor;
+
+        if (executor == GameExecutor::Native
+            && self
+                .segments
+                .iter()
+                .any(ResponseSegment::has_unsupported_non_game_content))
             || self.image_description.is_some()
             || self.secret_exposed.is_some()
             || self.entities.is_some()
@@ -436,7 +594,25 @@ impl StructuredResponse {
                 "structured response contains fields without an enabled executor".into(),
             ));
         }
-        self.game_actions()?;
+        match executor {
+            GameExecutor::Native => {
+                self.game_actions()?;
+            }
+            GameExecutor::Unity | GameExecutor::Novel => {
+                if self.segments.len() > 64
+                    || self.segments.iter().any(|segment| {
+                        segment.intents.len() > 24
+                            || segment.intents.iter().any(|intent| intent.kind.len() > 128)
+                    })
+                    || serde_json::to_vec(&self.segments)
+                        .map_or(true, |data| data.len() > 64 * 1024)
+                {
+                    return Err(GenerationError::Response(
+                        "Unity response exceeds action limits".into(),
+                    ));
+                }
+            }
+        }
         self.reminder_requests()?;
         Ok(())
     }

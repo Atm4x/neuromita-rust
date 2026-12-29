@@ -38,6 +38,17 @@ impl GlobalUi {
     }
 }
 
+impl State {
+    pub(in crate::desktop) fn global_access(
+        &self,
+    ) -> Option<(neuromita::timeline::selection::TimelineSelection, bool)> {
+        self.chat()
+            .conversation()
+            .snapshot()
+            .map(|view| (view.selection, view.read_only))
+    }
+}
+
 fn submit(s: &mut State, intent: GlobalIntent) {
     let ticket = Uuid::new_v4();
     let applying = matches!(intent, GlobalIntent::Confirm(_));
@@ -49,18 +60,24 @@ fn submit(s: &mut State, intent: GlobalIntent) {
 
 pub(in crate::desktop) fn panel(s: &State, layer: &mut Vec<El>) -> El {
     let ui = &s.characters_ui.global;
+    let access = s.global_access();
     let version = ui.version;
     let epoch = s.character_surface_epoch();
     let section = s.settings_section_read("characters-danger", false).binding;
     let current = move |s: &State| {
         s.character_workspace_current(epoch)
             && s.characters_live()
+            && access.is_some_and(|(_, read_only)| !read_only)
+            && s.global_access() == access
             && s.characters_ui.global.version == version
             && s.characters_ui.global.pending.is_none()
             && section.is_some_and(|b| b.open && s.admits_section(b))
     };
     let enabled = current(s);
     let mut body=col().w_full().gap(10.0).child(label(s.t(i18n("settings.characters.danger-note","Действия затрагивают всех персонажей активной ветки. Журнал событий и другие ветки сохраняются.")),12.0,400.0,DANGER).wrap());
+    if s.game_history_read_only() {
+        body = body.child(label(s.t(i18n("rune.conversation.game-readonly", "Игровая история доступна только для чтения. Режим задаёт Unity. Выбор персонажа меняет только просмотр.")), 12.0, 500.0, MUTED).wrap());
+    }
     for (key, title, action) in [
         (
             "global-reset",
@@ -143,11 +160,11 @@ fn dialog_content(s: &State, current: impl Fn(&State) -> bool + Copy + 'static) 
         let description = match review.action() {
             GlobalAction::ResetHistories => i18n(
                 "settings.characters.global.review-reset",
-                "История чата и рабочий контекст будут сброшены. Незащищённые воспоминания будут помечены удалёнными.",
+                "История чата и рабочий контекст будут сброшены. Незащищённые воспоминания будут помечены удалёнными. Файлы диагностики и резервные копии сохранятся.",
             ),
             GlobalAction::PurgeDeleted => i18n(
                 "settings.characters.global.review-purge",
-                "Помеченные воспоминания будут удалены из текущей памяти. Перед удалением создаётся резервная копия в Backups/Memory.",
+                "Помеченные воспоминания будут удалены из текущей памяти. Перед удалением создаётся копия в Backups/Memory. Файлы диагностики и прежние копии сохранятся.",
             ),
         };
         body = body.child(label(s.t(description), 13.0, 400.0, TEXT).wrap());

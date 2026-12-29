@@ -2,10 +2,11 @@ use super::{
     CredentialReference, GenerationError, GenerationInput, GenerationObserver, GenerationProvider,
     MessageTransform, PreparedRequest, PromptMessage, PromptRole, ProviderFuture, ProviderKind,
     ProviderTemplate, StructuredResponse,
-    conversation::{LlmConversation, LlmRole},
     http::{NativeCall, NativeEvent, ResponseMetadata, StreamUpdate, send_json, send_sse},
     transforms::{TrackedPrompt, apply_tracked_transforms},
 };
+use crate::generation::structured::ResponseMode;
+pub use neuromita_generation::openai::{JsonOutput, OpenAiOptions, OpenAiProtocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -13,125 +14,6 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OpenAiProtocol {
-    Compatible,
-    ProxyApi,
-    Groq,
-    Together,
-    Chutes,
-    KodikRouter,
-    Ollama,
-    Mistral,
-    OpenRouter,
-    Aiio,
-    LmStudio,
-    Responses,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum JsonOutput {
-    Schema,
-    Object,
-    Prompt,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenAiOptions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parameters: Option<super::parameter_schema::Document>,
-    pub send_temperature: bool,
-    pub send_max_output_tokens: bool,
-    pub top_p: Option<f32>,
-    pub presence_penalty: Option<f32>,
-    pub frequency_penalty: Option<f32>,
-    pub output: JsonOutput,
-    pub reasoning_enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing: Option<super::openrouter_routing::OpenRouterRouting>,
-    #[serde(default)]
-    pub stream: bool,
-    #[serde(default = "default_retries")]
-    pub max_retries: u8,
-}
-
-fn default_retries() -> u8 {
-    2
-}
-
-impl OpenAiProtocol {
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Compatible | Self::ProxyApi | Self::Groq | Self::Together | Self::Chutes | Self::KodikRouter | Self::Ollama => "openai_compatible_default",
-            Self::Mistral => "mistral_default",
-            Self::OpenRouter => "openrouter_default",
-            Self::Aiio => "aiio_default",
-            Self::LmStudio => "lmstudio_default",
-            Self::Responses => "openai_responses_default",
-        }
-    }
-    pub fn template_id(self) -> &'static str {
-        match self {
-            Self::Compatible => "compatible",
-            Self::ProxyApi => "proxyapi",
-            Self::Groq => "groq",
-            Self::Together => "together",
-            Self::Chutes => "chutes",
-            Self::KodikRouter => "kodikrouter",
-            Self::Ollama => "ollama",
-            Self::Mistral => "mistral",
-            Self::OpenRouter => "openrouter",
-            Self::Aiio => "aiio",
-            Self::LmStudio => "lmstudio",
-            Self::Responses => "openai",
-        }
-    }
-    pub fn dialect(self) -> &'static str {
-        if self == Self::Responses {
-            "openai_responses"
-        } else {
-            "openai_chat_completions"
-        }
-    }
-
-    pub fn options(self) -> OpenAiOptions {
-        OpenAiOptions {
-            parameters: None,
-            send_temperature: true,
-            send_max_output_tokens: true,
-            top_p: None,
-            presence_penalty: None,
-            frequency_penalty: None,
-            output: match self {
-                Self::Aiio => JsonOutput::Prompt,
-                Self::OpenRouter => JsonOutput::Object,
-                _ => JsonOutput::Schema,
-            },
-            reasoning_enabled: None,
-            routing: (self == Self::OpenRouter).then(super::openrouter_routing::OpenRouterRouting::default),
-            stream: false,
-            max_retries: default_retries(),
-        }
-    }
-    pub fn transforms(self) -> Vec<MessageTransform> {
-        match self {
-            Self::Mistral => vec![
-                MessageTransform::EnsureAlternatingRoles,
-                MessageTransform::EnsureLastMessageUser {
-                    fallback_user_text: ".".into(),
-                },
-            ],
-            Self::Aiio => vec![MessageTransform::SystemToUserPrefix {
-                tag: "[SYSTEM CONTEXT]".into(),
-            }],
-            _ => Vec::new(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,7 +31,7 @@ pub struct OpenAiPresetDefinition {
 
 #[derive(Clone)]
 pub struct OpenAiTemplate {
-    definition: OpenAiPresetDefinition,
+    definition: Arc<OpenAiPresetDefinition>,
     endpoint: reqwest::Url,
     key: Option<Arc<str>>,
 }
@@ -213,7 +95,11 @@ impl OpenAiTemplate {
         )
         .map_err(|error| invalid(&error.to_string()))?;
         let options = &definition.options;
-        if let Some(parameters) = &options.parameters { parameters.compile(super::parameter_schema::Dialect::from_protocol(super::PresetProtocol::OpenAi(definition.protocol)))?; }
+        if let Some(parameters) = &options.parameters {
+            parameters.compile(super::parameter_schema::Dialect::from_protocol(
+                super::PresetProtocol::OpenAi(definition.protocol),
+            ))?;
+        }
         if options
             .top_p
             .is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
@@ -245,7 +131,7 @@ impl OpenAiTemplate {
             ));
         }
         Ok(Self {
-            definition,
+            definition: Arc::new(definition),
             endpoint,
             key: key.map(Arc::from),
         })
@@ -278,56 +164,22 @@ impl OpenAiProvider {
         template: OpenAiTemplate,
         observer: &mut dyn GenerationObserver,
     ) -> Result<StructuredResponse, GenerationError> {
-        let conversation = LlmConversation::from_context_with_window(
-            &input.context,
-            &input.prepared_knowledge,
-            input.history_window.as_ref(),
-        );
+        let mode = input.response_mode();
+        let mut template = template;
+        if mode == ResponseMode::GameMasterObservation {
+            Arc::make_mut(&mut template.definition).options.stream = false;
+        }
         let dialect = if template.definition.protocol == OpenAiProtocol::Responses {
             super::live_multimodal::LiveDialect::OpenAiResponses
         } else {
             super::live_multimodal::LiveDialect::OpenAiChat
         };
-        let media = super::live_multimodal::LiveMedia::prepare(
-            &conversation,
-            &input.context.view,
-            input.assets.as_deref(),
-            dialect,
-        )?;
-        let mut prompt = conversation
-            .system_segments(&input.context, input.prompt.as_ref())
-            .into_iter()
-            .map(|text| PromptMessage {
-                role: PromptRole::System,
-                text: text.into(),
-            })
-            .collect::<Vec<_>>();
-        let mut origins = vec![None; prompt.len()];
-        origins.extend(conversation.messages.iter().map(|m| m.source));
-        prompt.extend(conversation.messages.into_iter().map(|m| PromptMessage {
-            role: match m.role {
-                LlmRole::User => PromptRole::User,
-                LlmRole::Assistant => PromptRole::Assistant,
-            },
-            text: m.text.into(),
-        }));
-        prompt.extend(input.tool_history.iter().cloned());
-        origins.extend(std::iter::repeat_n(None, input.tool_history.len()));
-        if let Some(instructions) = super::tools::advertisement(&input.tool_settings) {
-            origins.insert(0, None);
-            prompt.insert(
-                0,
-                PromptMessage {
-                    role: PromptRole::System,
-                    text: instructions.into(),
-                },
-            );
-        }
+        let (text, media) = input.provider_prompt(dialect)?;
         let (prompt, mut body) = encode(
-            prompt,
-            origins,
+            text.messages,
+            text.origins,
             &template.definition,
-            &input.tool_settings,
+            text.tools,
             &input.native_tool_history,
         );
         if let Some(media) = &media {
@@ -341,6 +193,46 @@ impl OpenAiProvider {
             })?;
             media.attach_tracked(&prompt, contents, dialect)?;
         }
+        let turn = &input.context.turn;
+        let encoded = EncodedRequest {
+            conversation: super::ConversationId::dialogue(
+                turn.owner.session,
+                turn.selection.branch_id,
+                turn.owner.actor,
+            ),
+            prompt,
+            body,
+            media_present: media.is_some(),
+        };
+        self.send_encoded(
+            encoded,
+            template,
+            super::memory_refs::ResponseScope {
+                mode,
+                records: &input.context.memories,
+            },
+            None,
+            input.retries,
+            observer,
+        )
+        .await
+    }
+
+    async fn send_encoded(
+        &self,
+        encoded: EncodedRequest,
+        template: OpenAiTemplate,
+        scope: super::memory_refs::ResponseScope<'_>,
+        permission: Option<super::VirtualPrompt<'_>>,
+        policy: crate::settings::DialogueRetries,
+        observer: &mut dyn GenerationObserver,
+    ) -> Result<StructuredResponse, GenerationError> {
+        let EncodedRequest {
+            conversation,
+            prompt,
+            body,
+            media_present,
+        } = encoded;
         let payload = serde_json::to_string(&body)
             .map_err(|_| GenerationError::Response("cannot encode provider request".into()))?;
         let config = &template.definition;
@@ -350,14 +242,16 @@ impl OpenAiProvider {
             dialect: config.protocol.dialect().into(),
             model: config.model.as_str().into(),
             endpoint: template.endpoint.as_str().into(),
-            temperature: body["temperature"].as_f64().map(|v|v as f32),
-            max_output_tokens: ["max_tokens","max_output_tokens","max_completion_tokens"].into_iter().find_map(|k|body[k].as_u64().and_then(|v|u32::try_from(v).ok())),
+            temperature: body["temperature"].as_f64().map(|v| v as f32),
+            max_output_tokens: ["max_tokens", "max_output_tokens", "max_completion_tokens"]
+                .into_iter()
+                .find_map(|k| body[k].as_u64().and_then(|v| u32::try_from(v).ok())),
             prompt: prompt
                 .iter()
                 .map(TrackedPrompt::message)
                 .collect::<Vec<_>>()
                 .into(),
-            payload_json: if media.is_some() {
+            payload_json: if media_present {
                 "[REDACTED MULTIMODAL ATTACHMENTS]".into()
             } else {
                 payload.as_str().into()
@@ -370,6 +264,7 @@ impl OpenAiProvider {
             .timeout(Duration::from_millis(config.timeout_ms))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload);
+        request = with_session(request, &config.endpoint, conversation)?;
         if let Some(key) = &template.key {
             request = request.bearer_auth(key.as_ref());
         }
@@ -379,10 +274,17 @@ impl OpenAiProvider {
                 .header("X-Title", "NeuroMita");
         }
         match tokio::time::timeout(Duration::from_millis(config.timeout_ms), async {
-            let result = if config.options.stream && config.options.parameters.as_ref().is_none_or(|p|p.streaming()) {
+            let result = if permission.is_none()
+                && config.options.stream
+                && config
+                    .options
+                    .parameters
+                    .as_ref()
+                    .is_none_or(|p| p.streaming())
+            {
                 let result = send_sse(
                     request,
-                    config.options.max_retries,
+                    super::http::RetryPlan::new(config.options.max_retries, policy),
                     observer,
                     |event| stream_event(event, config.protocol),
                     config.protocol != OpenAiProtocol::Responses,
@@ -398,7 +300,7 @@ impl OpenAiProvider {
                     (OpenAiProtocol::Responses, None)
                         if result.finish_reason.as_deref() == Some("completed") =>
                     {
-                        StructuredResponse::parse(&result.text)
+                        StructuredResponse::parse_for(&result.text, scope)
                     }
                     (_, Some(call))
                         if result.finish_reason.as_deref() == Some("tool_calls")
@@ -407,18 +309,22 @@ impl OpenAiProvider {
                         native_structured(call)
                     }
                     (_, None) if result.finish_reason.as_deref() == Some("stop") => {
-                        StructuredResponse::parse(&result.text)
+                        StructuredResponse::parse_for(&result.text, scope)
                     }
                     _ => Err(GenerationError::Response(
                         "provider did not finish stream successfully".into(),
                     )),
                 }
             } else {
-                let bytes = send_json(request, config.options.max_retries, observer, |bytes| {
-                    observe(bytes, config.protocol)
-                })
+                let bytes = send_json(
+                    permission,
+                    request,
+                    super::http::RetryPlan::new(config.options.max_retries, policy),
+                    observer,
+                    |bytes| observe(bytes, config.protocol),
+                )
                 .await?;
-                decode(&bytes, config.protocol)
+                decode(&bytes, config.protocol, scope)
             };
             if let Err(error) = &result
                 && !matches!(error, GenerationError::EmptySpoken)
@@ -439,7 +345,95 @@ impl OpenAiProvider {
     }
 }
 
+fn with_session(
+    request: reqwest::RequestBuilder,
+    endpoint: &str,
+    conversation: super::ConversationId,
+) -> Result<reqwest::RequestBuilder, GenerationError> {
+    let Some(id) = conversation.header_for(endpoint) else {
+        return Ok(request);
+    };
+    let mut value = reqwest::header::HeaderValue::from_bytes(id.as_bytes())
+        .map_err(|_| GenerationError::Response("invalid conversation header".into()))?;
+    value.set_sensitive(true);
+    Ok(request.header(super::opencode::SESSION_HEADER, value))
+}
+
+struct EncodedRequest {
+    conversation: super::ConversationId,
+    prompt: Vec<TrackedPrompt>,
+    body: Value,
+    media_present: bool,
+}
+
+fn encode_virtual(
+    messages: &[PromptMessage],
+    template: &mut OpenAiTemplate,
+    conversation: super::ConversationId,
+) -> EncodedRequest {
+    Arc::make_mut(&mut template.definition).options.stream = false;
+    let (prompt, body) = encode(
+        messages.to_vec(),
+        vec![None; messages.len()],
+        &template.definition,
+        super::provider::ResponseContract::TextOnly,
+        &[],
+    );
+    EncodedRequest {
+        conversation,
+        prompt,
+        body,
+        media_present: false,
+    }
+}
+
 impl GenerationProvider for OpenAiProvider {
+    fn generate_virtual<'a>(
+        &'a self,
+        prompt: super::VirtualPrompt<'a>,
+        template: ProviderTemplate,
+        observer: &'a mut dyn GenerationObserver,
+    ) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            prompt.authorize()?;
+            let ProviderTemplate::OpenAi(mut template) = template else {
+                return Err(GenerationError::Unavailable(template.kind()));
+            };
+            let config = &template.definition;
+            super::VirtualPrompt::check_parameters(
+                config.protocol.template_id(),
+                &config.model,
+                config.options.parameters.as_ref(),
+            )?;
+            let mut encoded = encode_virtual(prompt.messages(), &mut template, prompt.conversation);
+            if let Some(frame) = prompt.frame {
+                let responses = template.definition.protocol == OpenAiProtocol::Responses;
+                let key = if responses { "input" } else { "messages" };
+                let dialect = if responses {
+                    super::live_multimodal::LiveDialect::OpenAiResponses
+                } else {
+                    super::live_multimodal::LiveDialect::OpenAiChat
+                };
+                frame.attach(
+                    encoded.body[key].as_array_mut().ok_or_else(|| {
+                        GenerationError::Response("invalid caption prompt container".into())
+                    })?,
+                    dialect,
+                )?;
+                encoded.media_present = true;
+            }
+            self.send_encoded(
+                encoded,
+                template,
+                ResponseMode::Speech.into(),
+                Some(prompt),
+                Default::default(),
+                observer,
+            )
+            .await
+        })
+    }
+
     fn kind(&self) -> ProviderKind {
         ProviderKind::OpenAi
     }
@@ -474,15 +468,20 @@ fn role(role: PromptRole) -> &'static str {
     }
 }
 
-fn encode(
+fn encode<'a>(
     mut prompt: Vec<PromptMessage>,
     mut origins: Vec<Option<crate::identity::EventId>>,
     config: &OpenAiPresetDefinition,
-    tools: &super::ToolSettings,
+    contract: impl Into<super::provider::ResponseContract<'a>>,
     native_history: &[super::provider::NativeToolExchange],
 ) -> (Vec<TrackedPrompt>, Value) {
+    let contract = contract.into();
     let parameters = config.options.parameters.as_ref();
-    let output = if parameters.is_some_and(|p| !p.structured()) { JsonOutput::Prompt } else { config.options.output };
+    let output = if parameters.is_some_and(|p| !p.structured()) {
+        JsonOutput::Prompt
+    } else {
+        super::opencode::chat_output(&config.endpoint, config.protocol, config.options.output)
+    };
     if output != JsonOutput::Schema {
         let index = prompt
             .iter()
@@ -495,7 +494,7 @@ fn encode(
                 role: PromptRole::System,
                 text: format!(
                     "Return only JSON conforming to this response schema:\n{}",
-                    super::tools::response_schema(tools)
+                    contract.schema()
                 )
                 .into(),
             },
@@ -517,9 +516,20 @@ fn encode(
     // OpenRouter's trailing-system rule is independent of the routing toggle.
     // Do not transform the base prompt as if it were the final wire message
     // when an already completed native tool exchange will be appended.
-    if config.protocol == OpenAiProtocol::OpenRouter && native_history.is_empty()
-        && config.options.routing.as_ref().is_none_or(|r| r.tail_system_to_user) {
-        prompt = apply_tracked_transforms(prompt, &[MessageTransform::TrailingSystemToUserPrefix { tag: "[SYSTEM INFO]".into() }]);
+    if config.protocol == OpenAiProtocol::OpenRouter
+        && native_history.is_empty()
+        && config
+            .options
+            .routing
+            .as_ref()
+            .is_none_or(|r| r.tail_system_to_user)
+    {
+        prompt = apply_tracked_transforms(
+            prompt,
+            &[MessageTransform::TrailingSystemToUserPrefix {
+                tag: "[SYSTEM INFO]".into(),
+            }],
+        );
     }
     let responses = config.protocol == OpenAiProtocol::Responses;
     let messages = prompt.iter().map(|m| if responses { json!({"role":role(m.role),"content":[{"type": if m.role == PromptRole::Assistant {"output_text"} else {"input_text"},"text":m.text()}]}) } else { json!({"role":role(m.role),"content":m.text()}) }).collect::<Vec<_>>();
@@ -541,7 +551,11 @@ fn encode(
         }
     }
     body[if responses { "input" } else { "messages" }] = messages.into();
-    let definitions = if parameters.is_none_or(|p|p.native_tools()) { super::tools::native_definitions(tools) } else { Vec::new() };
+    let definitions = if parameters.is_none_or(|p| p.native_tools()) {
+        contract.definitions()
+    } else {
+        Vec::new()
+    };
     if !definitions.is_empty() {
         body["tools"] = Value::Array(
             definitions
@@ -565,38 +579,39 @@ fn encode(
     }
     let options = &config.options;
     if config.protocol == OpenAiProtocol::OpenRouter
-        && let Some(provider) = options.routing.as_ref().and_then(|r| r.provider_object()) {
+        && let Some(provider) = options.routing.as_ref().and_then(|r| r.provider_object())
+    {
         body["provider"] = provider;
     }
     if parameters.is_none() {
-    if options.send_temperature {
-        body["temperature"] = config.temperature.into();
-    }
-    if options.send_max_output_tokens {
-        body[if responses {
-            "max_output_tokens"
-        } else {
-            "max_tokens"
-        }] = config.max_output_tokens.into();
-    }
-    if let Some(value) = options.top_p {
-        body["top_p"] = value.into();
-    }
-    if let Some(value) = options.presence_penalty {
-        body["presence_penalty"] = value.into();
-    }
-    if let Some(value) = options.frequency_penalty {
-        body["frequency_penalty"] = value.into();
-    }
-    if let Some(value) = options.reasoning_enabled {
-        body["reasoning"] = json!({"enabled":value});
-    }
+        if options.send_temperature {
+            body["temperature"] = config.temperature.into();
+        }
+        if options.send_max_output_tokens {
+            body[if responses {
+                "max_output_tokens"
+            } else {
+                "max_tokens"
+            }] = config.max_output_tokens.into();
+        }
+        if let Some(value) = options.top_p {
+            body["top_p"] = value.into();
+        }
+        if let Some(value) = options.presence_penalty {
+            body["presence_penalty"] = value.into();
+        }
+        if let Some(value) = options.frequency_penalty {
+            body["frequency_penalty"] = value.into();
+        }
+        if let Some(value) = options.reasoning_enabled {
+            body["reasoning"] = json!({"enabled":value});
+        }
     }
     let format = match output {
         JsonOutput::Schema => Some(if responses {
-            json!({"type":"json_schema","name":"neuromita_response","schema":super::tools::response_schema(tools),"strict":false})
+            json!({"type":"json_schema","name":"neuromita_response","schema":contract.schema(),"strict":false})
         } else {
-            json!({"type":"json_schema","json_schema":{"name":"neuromita_response","schema":super::tools::response_schema(tools),"strict":false}})
+            json!({"type":"json_schema","json_schema":{"name":"neuromita_response","schema":contract.schema(),"strict":false}})
         }),
         JsonOutput::Object => Some(json!({"type":"json_object"})),
         JsonOutput::Prompt => None,
@@ -609,7 +624,14 @@ fn encode(
         }
     }
     if let Some(parameters) = parameters {
-        super::parameter_schema::merge(&mut body, parameters.compile(super::parameter_schema::Dialect::from_protocol(super::PresetProtocol::OpenAi(config.protocol))).expect("validated parameter document"));
+        super::parameter_schema::merge(
+            &mut body,
+            parameters
+                .compile(super::parameter_schema::Dialect::from_protocol(
+                    super::PresetProtocol::OpenAi(config.protocol),
+                ))
+                .expect("validated parameter document"),
+        );
     }
     (prompt, body)
 }
@@ -730,6 +752,8 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
                         input_tokens: usage["input_tokens"].as_u64(),
                         output_tokens: usage["output_tokens"].as_u64(),
                         total_tokens: usage["total_tokens"].as_u64(),
+                        cached_input_tokens: usage["input_tokens_details"]["cached_tokens"]
+                            .as_u64(),
                     });
             }
             Some(
@@ -804,7 +828,10 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
                     "unsupported chat stream action".into(),
                 ));
             }
-            if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
+            if let Some(calls) = choice["delta"]["tool_calls"]
+                .as_array()
+                .filter(|calls| !calls.is_empty())
+            {
                 if calls.len() != 1
                     || calls[0]["index"] != 0
                     || calls[0]["type"]
@@ -858,6 +885,7 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
                     input_tokens: usage["prompt_tokens"].as_u64(),
                     output_tokens: usage["completion_tokens"].as_u64(),
                     total_tokens: usage["total_tokens"].as_u64(),
+                    cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64(),
                 });
     }
     Ok(update)
@@ -906,11 +934,21 @@ fn observe(bytes: &[u8], protocol: OpenAiProtocol) -> ResponseMetadata {
             }]
             .as_u64(),
             total_tokens: usage["total_tokens"].as_u64(),
+            cached_input_tokens: usage[if responses {
+                "input_tokens_details"
+            } else {
+                "prompt_tokens_details"
+            }]["cached_tokens"]
+                .as_u64(),
         }),
     }
 }
 
-fn decode(bytes: &[u8], protocol: OpenAiProtocol) -> Result<StructuredResponse, GenerationError> {
+fn decode<'a>(
+    bytes: &[u8],
+    protocol: OpenAiProtocol,
+    scope: impl Into<super::memory_refs::ResponseScope<'a>>,
+) -> Result<StructuredResponse, GenerationError> {
     let body: Value = serde_json::from_slice(bytes)
         .map_err(|_| GenerationError::Response("provider returned invalid JSON".into()))?;
     let metadata = observe(bytes, protocol);
@@ -955,7 +993,7 @@ fn decode(bytes: &[u8], protocol: OpenAiProtocol) -> Result<StructuredResponse, 
         .answer_text
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| GenerationError::Response("provider has no answer text".into()))?;
-    StructuredResponse::parse(&text)
+    StructuredResponse::parse_for(&text, scope)
 }
 
 #[cfg(test)]
@@ -963,66 +1001,344 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opencode_chat_preserves_the_contract_for_manual_and_existing_presets() {
+        let protocol = OpenAiProtocol::Compatible;
+        let mut config = OpenAiPresetDefinition {
+            protocol,
+            endpoint: "https://opencode.ai/inference/go/openai/v1/chat/completions".into(),
+            model: "deepseek-v4.1-flash".into(),
+            credential: None,
+            temperature: 0.7,
+            max_output_tokens: 300,
+            timeout_ms: 1000,
+            options: protocol.options(),
+            transforms: Vec::new(),
+        };
+        let tools = super::super::ToolSettings::default();
+        let encode_chat = |cfg: &OpenAiPresetDefinition| {
+            encode(
+                vec![PromptMessage {
+                    role: PromptRole::User,
+                    text: "hello".into(),
+                }],
+                vec![None],
+                cfg,
+                super::super::tools::ToolAvailability::for_settings(&tools),
+                &[],
+            )
+            .1
+        };
+        let original = config.clone();
+        let body = encode_chat(&config);
+        assert_eq!(body["response_format"], json!({"type":"json_object"}));
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert!(
+            body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("response schema")
+        );
+        assert_eq!(body["messages"][1]["content"], "hello");
+        assert_eq!(config.options, original.options);
+        config.endpoint = "https://example.invalid/inference/go/openai/v1/chat/completions".into();
+        assert_eq!(
+            encode_chat(&config)["response_format"]["type"],
+            "json_schema"
+        );
+        config.endpoint = original.endpoint;
+        config.options.output = JsonOutput::Prompt;
+        assert!(encode_chat(&config).get("response_format").is_none());
+        config.options.output = JsonOutput::Schema;
+        let mut doc = crate::generation::parameter_schema::for_provider("compatible").unwrap();
+        doc.support_overrides.structured_output = Some(false);
+        config.options.parameters = Some(doc);
+        assert!(encode_chat(&config).get("response_format").is_none());
+    }
+
+    #[test]
+    fn go_session_survives_http_replay_without_changing_the_body() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let conversation = crate::generation::ConversationId::cartridge(
+            crate::identity::SessionId::new(),
+            crate::identity::BranchId::new(),
+            "fixture",
+        );
+        let name = "x-opencode-session";
+        for (endpoint, payload) in [
+            (
+                "https://opencode.ai/zen/go/v1/chat/completions",
+                r#"{"messages":[],"stream":true}"#,
+            ),
+            (
+                "https://opencode.ai/zen/go/openai/v1/responses",
+                r#"{"input":[],"tools":[]}"#,
+            ),
+            (
+                "https://opencode.ai/inference/go/openai/v1/responses",
+                r#"{"input":[]}"#,
+            ),
+        ] {
+            let builder =
+                with_session(client.post(endpoint).body(payload), endpoint, conversation).unwrap();
+            let cloned = builder.try_clone().unwrap().build().unwrap();
+            let original = builder.build().unwrap();
+            let value = &original.headers()[name];
+            assert!(value.is_sensitive());
+            assert_eq!(cloned.headers().get(name), Some(value));
+            assert_eq!(
+                cloned.body().unwrap().as_bytes().unwrap(),
+                payload.as_bytes()
+            );
+        }
+        let other = "https://example.invalid/v1/chat/completions";
+        let request = with_session(client.post(other), other, conversation)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(!request.headers().contains_key(name));
+    }
+
+    #[test]
+    fn virtual_prompt_is_text_only_for_chat_and_responses() {
+        for protocol in [OpenAiProtocol::Compatible, OpenAiProtocol::Responses] {
+            for output in [JsonOutput::Schema, JsonOutput::Object, JsonOutput::Prompt] {
+                let mut options = protocol.options();
+                options.output = output;
+                options.stream = true;
+                let definition = OpenAiPresetDefinition {
+                    protocol,
+                    endpoint: "https://fixture.invalid/".into(),
+                    model: "fixture".into(),
+                    credential: None,
+                    temperature: 0.2,
+                    max_output_tokens: 128,
+                    timeout_ms: 100,
+                    options,
+                    transforms: vec![],
+                };
+                let mut template = OpenAiTemplate::new(definition, None).unwrap();
+                let input = [PromptMessage {
+                    role: PromptRole::User,
+                    text: "hello".into(),
+                }];
+                let conversation = crate::generation::ConversationId::cartridge(
+                    crate::identity::SessionId::new(),
+                    crate::identity::BranchId::new(),
+                    "fixture",
+                );
+                let request = encode_virtual(&input, &mut template, conversation);
+                assert!(request.conversation == conversation);
+                assert!(!request.media_present);
+                assert_eq!(request.body["stream"], false);
+                let body = request.body.to_string();
+                assert!(
+                    body.contains("hello") && body.contains("segments") && body.contains("target")
+                );
+                for key in [
+                    "tools",
+                    "tool_choice",
+                    "tool_call",
+                    "memory_add",
+                    "intents",
+                    "reminder",
+                    "animations",
+                ] {
+                    assert!(!body.contains(key), "{key} in {body}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn openrouter_routing_is_protocol_owned_and_tail_rule_is_independent() {
         use super::super::openrouter_routing::{OpenRouterRouting, ProviderSort};
         let protocol = OpenAiProtocol::OpenRouter;
-        let mut config = OpenAiPresetDefinition { protocol, endpoint: "https://example.invalid/v1/chat/completions".into(), model: "test".into(), credential: None, temperature: 0.7, max_output_tokens: 300, timeout_ms: 1000, options: protocol.options(), transforms: Vec::new() };
-        let prompt = || [(PromptRole::System,"instruction"),(PromptRole::User,"hello"),(PromptRole::System,"current context")].into_iter().map(|(role,text)| PromptMessage { role,text:text.into() }).collect();
+        let mut config = OpenAiPresetDefinition {
+            protocol,
+            endpoint: "https://example.invalid/v1/chat/completions".into(),
+            model: "test".into(),
+            credential: None,
+            temperature: 0.7,
+            max_output_tokens: 300,
+            timeout_ms: 1000,
+            options: protocol.options(),
+            transforms: Vec::new(),
+        };
+        let prompt = || {
+            [
+                (PromptRole::System, "instruction"),
+                (PromptRole::User, "hello"),
+                (PromptRole::System, "current context"),
+            ]
+            .into_iter()
+            .map(|(role, text)| PromptMessage {
+                role,
+                text: text.into(),
+            })
+            .collect()
+        };
         let tools = super::super::ToolSettings::default();
-        let (_,body) = encode(prompt(),vec![None;3],&config,&tools,&[]);
+        let (_, body) = encode(
+            prompt(),
+            vec![None; 3],
+            &config,
+            super::super::tools::ToolAvailability::for_settings(&tools),
+            &[],
+        );
         assert!(body.get("provider").is_none());
-        assert_eq!(body["messages"].as_array().unwrap().last().unwrap(), &json!({"role":"user","content":"[SYSTEM INFO] current context"}));
-        config.options.routing = Some(OpenRouterRouting { enabled: true, tail_system_to_user: false, order: vec!["together".into()], sort: Some(ProviderSort::Throughput), ..Default::default() });
-        let (_,body) = encode(prompt(),vec![None;3],&config,&tools,&[]);
-        assert_eq!(body["provider"],json!({"allow_fallbacks":false,"require_parameters":false,"zdr":false,"order":["together"],"sort":"throughput"}));
-        assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"],"system");
+        assert_eq!(
+            body["messages"].as_array().unwrap().last().unwrap(),
+            &json!({"role":"user","content":"[SYSTEM INFO] current context"})
+        );
+        config.options.routing = Some(OpenRouterRouting {
+            enabled: true,
+            tail_system_to_user: false,
+            order: vec!["together".into()],
+            sort: Some(ProviderSort::Throughput),
+            ..Default::default()
+        });
+        let (_, body) = encode(
+            prompt(),
+            vec![None; 3],
+            &config,
+            super::super::tools::ToolAvailability::for_settings(&tools),
+            &[],
+        );
+        assert_eq!(
+            body["provider"],
+            json!({"allow_fallbacks":false,"require_parameters":false,"zdr":false,"order":["together"],"sort":"throughput"})
+        );
+        assert_eq!(
+            body["messages"].as_array().unwrap().last().unwrap()["role"],
+            "system"
+        );
         config.protocol = OpenAiProtocol::Compatible;
-        assert!(OpenAiTemplate::new(config.clone(),None).is_err());
-        let (_,body) = encode(prompt(),vec![None;3],&config,&tools,&[]);
+        assert!(OpenAiTemplate::new(config.clone(), None).is_err());
+        let (_, body) = encode(
+            prompt(),
+            vec![None; 3],
+            &config,
+            super::super::tools::ToolAvailability::for_settings(&tools),
+            &[],
+        );
         assert!(body.get("provider").is_none());
     }
 
     #[test]
     fn edited_pipeline_reopens_and_changes_encoded_messages() {
-        use crate::generation::{JsonPresetRepository, ApplicationPresetCredentials, PresetCatalog, PresetCredentials, PresetConnectionEdit, PresetGenerationEdit, PresetProtocol, PresetDefinition, PresetRecord, SecretKey, MessageTransformKind};
+        use crate::generation::{
+            ApplicationPresetCredentials, JsonPresetRepository, MessageTransformKind,
+            PresetCatalog, PresetConnectionEdit, PresetCredentials, PresetDefinition,
+            PresetGenerationEdit, PresetProtocol, PresetRecord, SecretKey,
+        };
         use std::{collections::BTreeMap, sync::Arc};
         let root = std::env::temp_dir().join(format!("preset-pipeline-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let repository = Arc::new(JsonPresetRepository::new(root.join("presets.json")));
         let credentials = Arc::new(ApplicationPresetCredentials::new(root.join("keys.json")));
-        let credential = credentials.store(&SecretKey::new("fixture-secret")).unwrap();
-        let catalog = PresetCatalog::open(BTreeMap::new(), repository.clone(), credentials.clone()).unwrap();
+        let credential = credentials
+            .store(&SecretKey::new("fixture-secret"))
+            .unwrap();
+        let catalog =
+            PresetCatalog::open(BTreeMap::new(), repository.clone(), credentials.clone()).unwrap();
         let def = OpenAiPresetDefinition {
             protocol: OpenAiProtocol::Ollama,
             endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(),
-            model: "test".into(), credential: Some(credential.clone()), temperature: 0.7,
-            max_output_tokens: 3000, timeout_ms: 1000, options: OpenAiProtocol::Ollama.options(), transforms: Vec::new(),
+            model: "test".into(),
+            credential: Some(credential.clone()),
+            temperature: 0.7,
+            max_output_tokens: 3000,
+            timeout_ms: 1000,
+            options: OpenAiProtocol::Ollama.options(),
+            transforms: Vec::new(),
         };
-        let id = catalog.create(PresetRecord { resilience: Default::default(), name: "local".into(), definition: PresetDefinition::OpenAi(def.clone()) }).unwrap();
+        let id = catalog
+            .create(PresetRecord {
+                manual: false,
+                resilience: Default::default(),
+                name: "local".into(),
+                definition: PresetDefinition::OpenAi(def.clone()),
+            })
+            .unwrap();
         let revision = catalog.observe().borrow().revision;
-        let pipeline = vec![MessageTransform::SystemToUserPrefix { tag: "CUSTOM".into() }, MessageTransformKind::EnsureAlternatingRoles.instantiate()];
-        let edit = || PresetConnectionEdit { resilience: None, key: None, name: "local".into(), connection: Some(PresetGenerationEdit { parameters: None, routing: None,
-            protocol: PresetProtocol::OpenAi(def.protocol), transforms: Some(pipeline.clone()), advanced: None,
-            send_temperature: def.options.send_temperature, send_max_output_tokens: def.options.send_max_output_tokens,
-            stream: def.options.stream, max_retries: def.options.max_retries, endpoint: def.endpoint.clone(), model: def.model.clone(),
-            credential: def.credential.clone(), temperature: def.temperature, max_output_tokens: def.max_output_tokens, timeout_ms: def.timeout_ms,
-        }) };
-        assert!(catalog.update_connection_checked(id, Some(revision+1), edit()).is_err());
-        catalog.update_connection_checked(id, Some(revision), edit()).unwrap();
+        let pipeline = vec![
+            MessageTransform::SystemToUserPrefix {
+                tag: "CUSTOM".into(),
+            },
+            MessageTransformKind::EnsureAlternatingRoles.instantiate(),
+        ];
+        let edit = || PresetConnectionEdit {
+            resilience: None,
+            key: None,
+            name: "local".into(),
+            connection: Some(PresetGenerationEdit {
+                manual: false,
+                parameters: None,
+                routing: None,
+                protocol: PresetProtocol::OpenAi(def.protocol),
+                transforms: Some(pipeline.clone()),
+                advanced: None,
+                send_temperature: def.options.send_temperature,
+                send_max_output_tokens: def.options.send_max_output_tokens,
+                stream: def.options.stream,
+                max_retries: def.options.max_retries,
+                endpoint: def.endpoint.clone(),
+                model: def.model.clone(),
+                credential: def.credential.clone(),
+                temperature: def.temperature,
+                max_output_tokens: def.max_output_tokens,
+                timeout_ms: def.timeout_ms,
+            }),
+        };
+        assert!(
+            catalog
+                .update_connection_checked(id, Some(revision + 1), edit())
+                .is_err()
+        );
+        catalog
+            .update_connection_checked(id, Some(revision), edit())
+            .unwrap();
         drop(catalog);
         let reopened = PresetCatalog::open(BTreeMap::new(), repository, credentials).unwrap();
         let preset = reopened.get(id).unwrap().unwrap();
-        let ProviderTemplate::OpenAi(template) = preset.template() else { panic!("wrong transport") };
+        let ProviderTemplate::OpenAi(template) = preset.template() else {
+            panic!("wrong transport")
+        };
         assert_eq!(template.definition.transforms, pipeline);
         assert_eq!(template.definition.credential.as_ref(), Some(&credential));
         assert_eq!(template.key.as_deref(), Some("fixture-secret"));
-        assert!(!std::fs::read_to_string(root.join("presets.json")).unwrap().contains("fixture-secret"));
-        let prompt = [(PromptRole::System,"instruction"),(PromptRole::User,"hello"),(PromptRole::User,"world")].into_iter().map(|(role,text)| PromptMessage { role,text:text.into() }).collect();
-        let (_,body) = encode(prompt,vec![None;3],&template.definition,&super::super::ToolSettings::default(),&[]);
+        assert!(
+            !std::fs::read_to_string(root.join("presets.json"))
+                .unwrap()
+                .contains("fixture-secret")
+        );
+        let prompt = [
+            (PromptRole::System, "instruction"),
+            (PromptRole::User, "hello"),
+            (PromptRole::User, "world"),
+        ]
+        .into_iter()
+        .map(|(role, text)| PromptMessage {
+            role,
+            text: text.into(),
+        })
+        .collect();
+        let (_, body) = encode(
+            prompt,
+            vec![None; 3],
+            &template.definition,
+            super::super::tools::ToolAvailability::for_settings(
+                &super::super::ToolSettings::default(),
+            ),
+            &[],
+        );
         let messages = body["messages"].as_array().unwrap();
-        assert_eq!(messages.len(),1);
-        assert_eq!(messages[0]["role"],"user");
-        assert_eq!(messages[0]["content"],"CUSTOM instruction\n\nhello\n\nworld");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(
+            messages[0]["content"],
+            "CUSTOM instruction\n\nhello\n\nworld"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1057,7 +1373,9 @@ mod tests {
             prompt,
             vec![None; 3],
             &def,
-            &crate::generation::ToolSettings::default(),
+            super::super::tools::ToolAvailability::for_settings(
+                &crate::generation::ToolSettings::default(),
+            ),
             &[],
         );
         assert_eq!(transformed[0].text(), "stable");
@@ -1066,6 +1384,34 @@ mod tests {
         assert_eq!(body["messages"][0]["content"], "stable");
         assert_eq!(body["messages"][1]["content"], "dynamic");
         assert_eq!(body["messages"][2]["content"], "question");
+    }
+
+    #[test]
+    fn game_master_observation_allows_silent_intents_only_with_explicit_segments() {
+        let reply = |text: &str| {
+            serde_json::to_vec(&json!({"choices":[{"finish_reason":"stop",
+            "message":{"content":text}}]}))
+            .unwrap()
+        };
+        let valid = reply(
+            r#"{"segments":[{"text":"","intents":[{"type":"dialogue.broadcast_system_message","payload":{"message":"Guide"}}]}]}"#,
+        );
+        assert!(decode(&valid, OpenAiProtocol::Compatible, ResponseMode::Speech).is_err());
+        let control = decode(
+            &valid,
+            OpenAiProtocol::Compatible,
+            ResponseMode::GameMasterObservation,
+        )
+        .unwrap();
+        assert_eq!(control.segments[0].intents[0].payload["message"], "Guide");
+        assert!(
+            decode(
+                &reply("{}"),
+                OpenAiProtocol::Compatible,
+                ResponseMode::GameMasterObservation
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1079,7 +1425,8 @@ mod tests {
             assert!(
                 decode(
                     &serde_json::to_vec(&body).unwrap(),
-                    OpenAiProtocol::Compatible
+                    OpenAiProtocol::Compatible,
+                    ResponseMode::Speech,
                 )
                 .is_err()
             );
@@ -1092,10 +1439,46 @@ mod tests {
             assert!(
                 decode(
                     &serde_json::to_vec(&body).unwrap(),
-                    OpenAiProtocol::Responses
+                    OpenAiProtocol::Responses,
+                    ResponseMode::Speech,
                 )
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn opencode_compatible_empty_tool_lists_preserve_only_answer_deltas() {
+        let answer = r#"{"segments":[{"text":"fixture"}]}"#;
+        let mut text = String::new();
+        for delta in [
+            json!({"role":"assistant","reasoning_content":"hidden","content":null,"tool_calls":[]}),
+            json!({"content":answer,"tool_calls":[]}),
+        ] {
+            let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            let step = stream_event(&frame.to_string(), OpenAiProtocol::Compatible).unwrap();
+            assert!(step.native.is_none() && !step.terminal);
+            text.push_str(&step.delta);
+        }
+        assert_eq!(text, answer);
+        let end = json!({"choices":[{"index":0,"delta":{"tool_calls":[]},"finish_reason":"stop"}]});
+        let step = stream_event(&end.to_string(), OpenAiProtocol::Compatible).unwrap();
+        assert!(step.terminal && step.native.is_none());
+        assert_eq!(step.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn compatible_stream_still_validates_nonempty_tool_lists() {
+        let call = json!({"index":0,"id":"t","type":"function","function":{"name":"lookup","arguments":"{}"}});
+        let parse = |calls: Value| {
+            let frame = json!({"choices":[{"index":0,"delta":{"tool_calls":calls}}]});
+            stream_event(&frame.to_string(), OpenAiProtocol::Compatible)
+        };
+        assert!(matches!(
+            parse(json!([call])).unwrap().native,
+            Some(NativeEvent::Start { .. })
+        ));
+        assert!(parse(json!([call, call])).is_err());
+        assert!(parse(json!([{"index":0}])).is_err());
     }
 }

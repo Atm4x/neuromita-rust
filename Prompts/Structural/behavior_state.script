@@ -44,6 +44,7 @@ IF str_high == None THEN
 ENDIF
 
 // Attitude band with ±3 hysteresis so the tone does not flicker on the boundary.
+IF relationships_enabled != True THEN
 IF attitude_band == None THEN
     IF attitude <= att_low THEN
         SET attitude_band = "low"
@@ -74,6 +75,7 @@ ELSEIF attitude_band == "normal" THEN
 ELSE
     SET att_line = LOAD RelationHigh FROM "Structural/VariablesEffects.txt"
 ENDIF
+ENDIF
 
 SET LOCAL bor_line = ""
 IF boredom <= bor_low THEN
@@ -94,7 +96,10 @@ ELSE
 ENDIF
 
 SET LOCAL band = "[Behavior State]\n"
+IF relationships_enabled != True THEN
 SET band = band + "Attitude: " + str(round(attitude, 1)) + "/100 — " + att_line + "\n"
+ENDIF
+
 SET band = band + "Boredom: " + str(round(boredom, 1)) + "/100 — " + bor_line + "\n"
 SET band = band + "Stress: " + str(round(stress, 1)) + "/100 — " + str_line
 IF Love != None THEN
@@ -102,4 +107,7 @@ IF Love != None THEN
 ENDIF
 ADD_CONTEXT_INFO band
 
+IF relationships_enabled == True THEN
+    RETURN "Use relationship history and explicit permissions. Ignore old Attitude thresholds and omit attitude_change. Boredom and stress can still change."
+ENDIF
 RETURN LOAD ChangeRules FROM "Structural/VariablesEffects.txt"

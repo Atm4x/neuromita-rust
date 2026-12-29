@@ -1,21 +1,43 @@
+use super::inspection::{EventInspection, EventTarget};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::identity::{CharacterId, EventId};
 
 use super::{
-    AppendGuard, BranchId, BranchInfo, EventDraft, KnownEvent, RequestEvidence, SessionId,
-    TimelineError, TimelineFact, TimelineStore,
+    AppendGuard, BranchId, BranchInfo, CharacterOwner, EventDraft, KnownEvent, RequestEvidence,
+    SessionId, TimelineError, TimelineFact, TimelineStore,
 };
 
 /// Semantic timeline operations; SQLite and future CFMD must obey identical laws.
 /// Database revisions must never substitute for explicit branch heads.
 pub trait TimelineRepository {
+    fn inspect_events(
+        &self,
+        _character: CharacterId,
+        _active: BranchId,
+        _requested: Option<EventTarget>,
+    ) -> Result<EventInspection, TimelineError> {
+        Err(TimelineError::Conflict)
+    }
+
+    /// Only a repository restricted to one exact instance may supply this binding.
+    fn instance_binding(&self) -> Option<(CharacterOwner, &str, u64)> {
+        None
+    }
+
     fn create_session(
         &mut self,
         session: SessionId,
         root: BranchId,
     ) -> Result<BranchInfo, TimelineError>;
+    fn owners(&self, session: SessionId) -> Result<Vec<CharacterOwner>, TimelineError>;
+    fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError>;
+    fn ensure_primary_owner(
+        &mut self,
+        session: SessionId,
+        template: CharacterId,
+    ) -> Result<CharacterOwner, TimelineError>;
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError>;
     fn world(&self, id: BranchId) -> Result<Vec<TimelineFact>, TimelineError>;
     /// Discover only fork markers for one session and recipient. Does not
@@ -154,7 +176,7 @@ pub trait TimelineRepository {
             ));
         }
         let facts = self.world(branch)?;
-        super::request_evidence::request_evidence(
+        neuromita_timeline::request_evidence(
             facts.iter().take_while(|fact| fact.sequence <= bound),
             character,
             request,
@@ -256,6 +278,19 @@ pub trait TimelineRepository {
         drafts: Vec<EventDraft>,
         guard: AppendGuard,
     ) -> Result<Vec<TimelineFact>, TimelineError>;
+    /// Administrative edits must never run with game-turn authority.
+    /// Repositories without Sandbox support deny maintenance by default.
+    fn append_sandbox(
+        &mut self,
+        _branch: BranchId,
+        _expected_head: u64,
+        _key: &str,
+        _command: Value,
+        _drafts: Vec<EventDraft>,
+        _guard: AppendGuard,
+    ) -> Result<Vec<TimelineFact>, TimelineError> {
+        Err(TimelineError::Conflict)
+    }
     fn context_epoch_at(
         &self,
         branch: BranchId,
@@ -306,12 +341,77 @@ pub trait TimelineRepository {
 }
 
 impl TimelineRepository for TimelineStore {
+    fn inspect_events(
+        &self,
+        character: CharacterId,
+        active: BranchId,
+        requested: Option<EventTarget>,
+    ) -> Result<EventInspection, TimelineError> {
+        use super::inspection::{EventCatalog, EventSource};
+        let sources = self
+            .inspection_branches()
+            .filter_map(|b| {
+                let owner = self
+                    .owners(b.session_id)
+                    .iter()
+                    .copied()
+                    .find(|o| o.is_primary() && o.template() == character)?;
+                Some(EventSource {
+                    target: EventTarget {
+                        branch: b.id,
+                        owner,
+                        epoch: None,
+                    },
+                    through: b.head_sequence,
+                    hardcore: false,
+                })
+            })
+            .collect();
+        let catalog = EventCatalog::resolve(sources, active, requested)?;
+        let facts = self.world(catalog.selected.target.branch)?;
+        let events = super::character_view(&facts, character);
+        let checkpoints = facts
+            .iter()
+            .rev()
+            .take_while(|fact| {
+                !(fact.draft.kind == super::EventKind::CharacterContextReset
+                    && fact.draft.observers.contains(&character))
+            })
+            .filter(|fact| {
+                fact.draft.kind == super::EventKind::Checkpoint && fact.draft.observers.is_empty()
+            })
+            .map(|fact| super::inspection::CheckpointMarker {
+                event: fact.draft.id,
+                branch: fact.branch_id,
+                sequence: fact.sequence,
+            })
+            .collect();
+        Ok(EventInspection {
+            catalog,
+            events,
+            checkpoints,
+        })
+    }
+
     fn create_session(
         &mut self,
         session: SessionId,
         root: BranchId,
     ) -> Result<BranchInfo, TimelineError> {
         TimelineStore::create_session(self, session, root)
+    }
+    fn owners(&self, session: SessionId) -> Result<Vec<CharacterOwner>, TimelineError> {
+        Ok(TimelineStore::owners(self, session).to_vec())
+    }
+    fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError> {
+        TimelineStore::bind_owner(self, owner)
+    }
+    fn ensure_primary_owner(
+        &mut self,
+        session: SessionId,
+        template: CharacterId,
+    ) -> Result<CharacterOwner, TimelineError> {
+        TimelineStore::ensure_primary_owner(self, session, template)
     }
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError> {
         TimelineStore::branch(self, id)
@@ -355,6 +455,17 @@ impl TimelineRepository for TimelineStore {
         drafts: Vec<EventDraft>,
     ) -> Result<Vec<TimelineFact>, TimelineError> {
         TimelineStore::append(self, branch, expected_head, key, command, drafts)
+    }
+    fn append_sandbox(
+        &mut self,
+        branch: BranchId,
+        expected_head: u64,
+        key: &str,
+        command: Value,
+        drafts: Vec<EventDraft>,
+        guard: AppendGuard,
+    ) -> Result<Vec<TimelineFact>, TimelineError> {
+        self.append_guarded(branch, expected_head, key, command, drafts, guard)
     }
     fn append_guarded(
         &mut self,

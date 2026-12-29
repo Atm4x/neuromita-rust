@@ -16,24 +16,27 @@ use crate::reminder_contract::{
         CreateReminder, CreateTimer, DeliveryFailure, DeliveryId, DeliveryOutcome,
         DeliverySettlement, DeliveryState, DueSpec, FiredOccurrence, NextOccurrence,
         ReminderChange, ReminderConfig, ReminderError, ReminderId, ReminderKind, ReminderRecord,
-        ReminderToolCommand, ReminderToolReply, ReminderView, RemindersSnapshot,
-        RepeatRule, UpdateReminder,
+        ReminderToolCommand, ReminderToolReply, ReminderView, RemindersSnapshot, RepeatRule,
+        UpdateReminder,
     },
     time::{TimeZoneId, UtcInstant},
 };
 use crate::{
     identity::{CharacterId, EventId},
-    timeline::reminder::{self, ReminderProjection, resolve_tool},
     request::{
         CancelReason, ChatApiState, ReactRequest, RequestHandle, RequestOutcome, RequestSnapshot,
         RequestSource, RequestState, SubmitError,
     },
     settings::{RemindersSettings, SettingsError, SettingsOwner, SettingsSnapshot},
+    timeline::reminder::{self, ReminderProjection, resolve_tool},
     timeline::{
         SessionTimeline,
         domain::{BranchId, EventDraft, TimelineError, TimelineFact},
     },
 };
+
+mod schedule;
+use schedule::{DeliveryKey, Route, schedules};
 
 /// Static handle published through `ApiBindings`; the owning Core keeps the
 /// single scheduler task alive for the lifetime of the application.
@@ -179,7 +182,7 @@ enum Command {
 }
 
 struct DeliveryEvent {
-    branch: BranchId,
+    route: Route,
     fired: EventId,
     generation: u32,
     outcome: TerminalOutcome,
@@ -202,11 +205,11 @@ fn find_delivery(
     branch: BranchId,
     facts: &[TimelineFact],
     fired: EventId,
-) -> Result<(CharacterId, ReminderProjection), ReminderError> {
+) -> Result<ReminderProjection, ReminderError> {
     for &character in &CharacterId::ALL {
         let projection = ReminderProjection::from_facts(branch, character, facts)?;
         if projection.delivery_by_event(fired).is_some() {
-            return Ok((character, projection));
+            return Ok(projection);
         }
     }
     Err(ReminderError::DeliveryNotFound(DeliveryId(fired)))
@@ -237,14 +240,16 @@ impl TerminalOutcome {
 }
 
 pub(crate) struct ReminderService {
+    index: reminder::ReminderIndex,
+    private: crate::timeline::maintenance::PrivateProjections<ReminderProjection>,
     timeline: Arc<Mutex<SessionTimeline>>,
     chat: Arc<ChatApiState>,
     settings: Arc<SettingsOwner>,
     config: ReminderConfig,
     wake: Arc<Notify>,
     settings_updates: watch::Receiver<Arc<SettingsSnapshot>>,
-    in_flight: HashMap<EventId, RequestHandle>,
-    superseded_in_flight: HashSet<EventId>,
+    in_flight: HashMap<DeliveryKey, RequestHandle>,
+    superseded_in_flight: HashSet<DeliveryKey>,
     monitors: JoinSet<()>,
     commands: mpsc::Receiver<Command>,
     events: mpsc::Receiver<DeliveryEvent>,
@@ -274,6 +279,8 @@ impl ReminderService {
         }));
         let settings_updates = settings.subscribe();
         let service = Self {
+            index: Default::default(),
+            private: Default::default(),
             timeline,
             chat,
             settings,
@@ -346,7 +353,7 @@ impl ReminderService {
         self.publish_closed();
     }
 
-    fn next_deadline(&self) -> Option<UtcInstant> {
+    fn next_deadline(&mut self) -> Option<UtcInstant> {
         if !self.config.start_scheduler {
             return None;
         }
@@ -369,22 +376,25 @@ impl ReminderService {
             Ok(timeline) => timeline,
             Err(_) => return Some(cap),
         };
-        let projections = match Self::projections(&timeline) {
+        let (_, entries) = match schedules(&timeline, &mut self.index, &mut self.private) {
             Ok(value) => value,
             Err(error) => {
                 tracing::warn!(%error, "reminder projection unavailable");
                 return Some(cap);
             }
         };
+        drop(timeline);
         let mut deadline = cap;
-        for (_, projection) in projections {
+        for entry in entries {
+            let projection = entry.projection;
             for delivery in projection.delivery_views().into_iter().filter(|delivery| {
                 matches!(
                     delivery.state,
                     DeliveryState::Pending | DeliveryState::Retrying
                 )
             }) {
-                if self.in_flight.contains_key(&delivery.fired_event_id) {
+                let key = entry.route.key(delivery.fired_event_id);
+                if self.in_flight.contains_key(&key) {
                     continue;
                 }
                 deadline = deadline.min(delivery.next_attempt.unwrap_or(now));
@@ -403,31 +413,17 @@ impl ReminderService {
             .map_err(settings_error)
     }
 
-    fn projections(
-        timeline: &SessionTimeline,
-    ) -> Result<Vec<(CharacterId, ReminderProjection)>, ReminderError> {
-        let selection = timeline.selection();
-        let facts = timeline.reminder_facts(selection).map_err(timeline_error)?;
-        CharacterId::ALL
-            .iter()
-            .map(|&character| {
-                ReminderProjection::from_facts(selection.branch_id, character, &facts)
-                    .map(|projection| (character, projection))
-            })
-            .collect()
-    }
-
-    fn publish(&self) {
+    fn publish(&mut self) {
         match self.snapshot_value(false) {
             Ok(snapshot) => {
                 self.snapshots.send_replace(Arc::new(snapshot));
             }
-            Err(ReminderError::Stopped) => {},
+            Err(ReminderError::Stopped) => {}
             Err(error) => tracing::warn!(%error, "reminder snapshot unavailable"),
         }
     }
 
-    fn publish_closed(&self) {
+    fn publish_closed(&mut self) {
         // Preserve the last published state; never invent a branch or zone
         // when the final read fails during shutdown.
         let mut snapshot = match self.snapshot_value(false) {
@@ -442,19 +438,19 @@ impl ReminderService {
         self.snapshots.send_replace(Arc::new(snapshot));
     }
 
-    fn snapshot_value(&self, closed: bool) -> Result<RemindersSnapshot, ReminderError> {
+    fn snapshot_value(&mut self, closed: bool) -> Result<RemindersSnapshot, ReminderError> {
         let settings = self.read_settings()?;
         let timeline = self
             .timeline
             .lock()
             .map_err(|_| ReminderError::Storage("timeline lock poisoned".into()))?;
         let branch_id = timeline.selection().branch_id;
-        let projections = Self::projections(&timeline)?;
+        let (_, projections) = self.index.refresh(&timeline)?;
         drop(timeline);
         let mut reminders = Vec::new();
         let mut deliveries = Vec::new();
         let mut next_number = 1;
-        for (_, projection) in projections {
+        for projection in projections.values() {
             next_number = next_number.max(projection.next_number());
             reminders.extend(projection.reminder_views());
             deliveries.extend(projection.delivery_views());
@@ -462,14 +458,14 @@ impl ReminderService {
         for delivery in &mut deliveries {
             delivery.request_id = self
                 .in_flight
-                .get(&delivery.fired_event_id)
+                .get(&(None, delivery.fired_event_id))
                 .map(RequestHandle::id);
         }
         for reminder in &mut reminders {
             if let Some(delivery) = &mut reminder.delivery {
                 delivery.request_id = self
                     .in_flight
-                    .get(&delivery.fired_event_id)
+                    .get(&(None, delivery.fired_event_id))
                     .map(RequestHandle::id);
             }
         }
@@ -504,12 +500,18 @@ impl ReminderService {
             .lock()
             .map_err(|_| ReminderError::Storage("timeline lock poisoned".into()))?;
         let selection = timeline.selection();
-        let facts = timeline.reminder_facts(selection).map_err(timeline_error)?;
+        let (mut shared_head, entries) = schedules(&timeline, &mut self.index, &mut self.private)?;
         let mut fired = 0;
-        for &character in &CharacterId::ALL {
-            let projection =
-                ReminderProjection::from_facts(selection.branch_id, character, &facts)?;
-            for record in projection.due_records(now) {
+        for mut entry in entries {
+            let due = entry.projection.due_records(now);
+            if due.is_empty() {
+                continue;
+            }
+            let character = entry.projection.character;
+            let mut private = entry.route.open(&timeline)?;
+            let journal = private.as_mut().unwrap_or(&mut timeline);
+            let head = entry.private_head.as_mut().unwrap_or(&mut shared_head);
+            for record in due {
                 let occurrence = record.next_occurrence;
                 let next = next_occurrence(&record, now)?;
                 let fired_fact = FiredOccurrence {
@@ -525,8 +527,11 @@ impl ReminderService {
                 };
                 let key = format!("reminder-fire:{}:{occurrence}", record.id);
                 let draft = reminder::fired_draft(&fired_fact, now)?;
-                match timeline.append_reminder_facts(selection, &key, vec![draft]) {
-                    Ok(_) => fired += 1,
+                match journal.append_reminder_facts(selection, *head, &key, vec![draft]) {
+                    Ok(facts) => {
+                        *head += facts.len() as u64;
+                        fired += 1;
+                    }
                     Err(error) => {
                         tracing::warn!(%error, reminder = %record.id, "could not commit reminder firing");
                     }
@@ -542,16 +547,16 @@ impl ReminderService {
                 .timeline
                 .lock()
                 .map_err(|_| ReminderError::Storage("timeline lock poisoned".into()))?;
-            let branch = timeline.selection().branch_id;
-            let projections = Self::projections(&timeline)?;
+            let (_, entries) = schedules(&timeline, &mut self.index, &mut self.private)?;
             let mut pending = Vec::new();
-            for (_, projection) in projections {
+            for entry in entries {
+                let projection = entry.projection;
                 for delivery in projection.pending_deliveries(now) {
                     if let Some(fired) = projection.fired_of(delivery.fired_event_id) {
                         let generation = projection
                             .generation_of(delivery.fired_event_id)
                             .unwrap_or_default();
-                        pending.push((branch, generation, delivery, fired));
+                        pending.push((entry.route.clone(), generation, delivery, fired));
                     } else {
                         tracing::error!(
                             delivery = %delivery.id,
@@ -562,13 +567,14 @@ impl ReminderService {
             }
             pending
         };
-        for (branch, generation, delivery, fired) in pending {
-            if self.in_flight.contains_key(&delivery.fired_event_id) {
+        for (route, generation, delivery, fired) in pending {
+            let key = route.key(delivery.fired_event_id);
+            if self.in_flight.contains_key(&key) {
                 continue;
             }
             if delivery.transport_attempts >= self.config.delivery.transport_retry_limit {
                 if let Err(error) = self.settle(
-                    branch,
+                    &route,
                     delivery.fired_event_id,
                     generation,
                     DeliveryOutcome::Blocked,
@@ -590,15 +596,14 @@ impl ReminderService {
                 guidance,
                 RequestSource::Scheduler,
             );
-            match self.chat.send(request) {
+            match self.chat.send(route.request(request)) {
                 Ok(handle) => {
-                    self.in_flight
-                        .insert(delivery.fired_event_id, handle.clone());
-                    self.monitor(branch, delivery.fired_event_id, generation, handle);
+                    self.in_flight.insert(key, handle.clone());
+                    self.monitor(route, delivery.fired_event_id, generation, handle);
                 }
                 Err(SubmitError::QueueFull) => {
                     if let Err(error) = self.record_failure(
-                        branch,
+                        &route,
                         delivery.fired_event_id,
                         generation,
                         "request queue is full",
@@ -615,7 +620,7 @@ impl ReminderService {
                 }
                 Err(error) => {
                     if let Err(error) = self.record_failure(
-                        branch,
+                        &route,
                         delivery.fired_event_id,
                         generation,
                         &error.to_string(),
@@ -629,13 +634,7 @@ impl ReminderService {
         Ok(())
     }
 
-    fn monitor(
-        &mut self,
-        branch: BranchId,
-        fired: EventId,
-        generation: u32,
-        handle: RequestHandle,
-    ) {
+    fn monitor(&mut self, route: Route, fired: EventId, generation: u32, handle: RequestHandle) {
         let events = self.events_tx.clone();
         self.monitors.spawn(async move {
             let Ok(snapshot) = handle.wait().await else {
@@ -643,7 +642,7 @@ impl ReminderService {
             };
             let _ = events
                 .send(DeliveryEvent {
-                    branch,
+                    route,
                     fired,
                     generation,
                     outcome: TerminalOutcome::of(&snapshot),
@@ -654,13 +653,14 @@ impl ReminderService {
 
     fn handle_delivery(&mut self, event: DeliveryEvent) {
         let now = self.config.clock.now();
+        let key = event.route.key(event.fired);
         match event.outcome {
             TerminalOutcome::Delivered => {
-                self.in_flight.remove(&event.fired);
+                self.in_flight.remove(&key);
             }
             TerminalOutcome::Blocked(reason) => {
                 match self.settle(
-                    event.branch,
+                    &event.route,
                     event.fired,
                     event.generation,
                     DeliveryOutcome::Blocked,
@@ -668,10 +668,10 @@ impl ReminderService {
                     now,
                 ) {
                     Ok(()) => {
-                        self.in_flight.remove(&event.fired);
+                        self.in_flight.remove(&key);
                     }
                     Err(ReminderError::InvalidState { .. }) => {
-                        self.in_flight.remove(&event.fired);
+                        self.in_flight.remove(&key);
                     }
                     Err(error) => {
                         // Keep the occurrence marked in flight so a lost
@@ -683,7 +683,7 @@ impl ReminderService {
             }
             TerminalOutcome::Cancelled => {
                 match self.settle(
-                    event.branch,
+                    &event.route,
                     event.fired,
                     event.generation,
                     DeliveryOutcome::Cancelled,
@@ -691,7 +691,7 @@ impl ReminderService {
                     now,
                 ) {
                     Ok(()) | Err(ReminderError::InvalidState { .. }) => {
-                        self.in_flight.remove(&event.fired);
+                        self.in_flight.remove(&key);
                     }
                     Err(error) => {
                         tracing::error!(%error, "could not settle cancelled reminder delivery");
@@ -699,13 +699,13 @@ impl ReminderService {
                 }
             }
             TerminalOutcome::Interrupted(CancelReason::ContextChanged)
-                if self.superseded_in_flight.remove(&event.fired) =>
+                if self.superseded_in_flight.remove(&key) =>
             {
                 // The reminder was updated or deleted while this occurrence
                 // was generating; the stale reply must not be delivered.
-                self.in_flight.remove(&event.fired);
+                self.in_flight.remove(&key);
                 match self.settle(
-                    event.branch,
+                    &event.route,
                     event.fired,
                     event.generation,
                     DeliveryOutcome::Superseded,
@@ -722,9 +722,9 @@ impl ReminderService {
                 }
             }
             TerminalOutcome::Interrupted(CancelReason::ContextChanged) => {
-                self.in_flight.remove(&event.fired);
+                self.in_flight.remove(&key);
                 if let Err(error) = self.record_failure(
-                    event.branch,
+                    &event.route,
                     event.fired,
                     event.generation,
                     "context changed",
@@ -734,7 +734,7 @@ impl ReminderService {
                 }
             }
             TerminalOutcome::Interrupted(_) => {
-                self.in_flight.remove(&event.fired);
+                self.in_flight.remove(&key);
             }
         }
     }
@@ -745,7 +745,7 @@ impl ReminderService {
     /// re-applying the stale transition.
     fn write_transition<F>(
         &mut self,
-        branch: BranchId,
+        route: &Route,
         fired: EventId,
         expected_generation: Option<u32>,
         expect: TransitionExpect,
@@ -759,10 +759,27 @@ impl ReminderService {
                 .timeline
                 .lock()
                 .map_err(|_| ReminderError::Storage("timeline lock poisoned".into()))?;
-            let (head, facts) = timeline
-                .reminder_snapshot_on(branch)
-                .map_err(timeline_error)?;
-            let (character, projection) = find_delivery(branch, &facts, fired)?;
+            let branch = route.branch;
+            let mut private = route.open(&timeline)?;
+            let historical;
+            let (head, projection) =
+                if private.is_none() && timeline.selection().branch_id == branch {
+                    let (head, views) = self.index.refresh(&timeline)?;
+                    let view = views
+                        .values()
+                        .find(|view| view.delivery_by_event(fired).is_some())
+                        .ok_or(ReminderError::DeliveryNotFound(DeliveryId(fired)))?;
+                    (head, view)
+                } else {
+                    // Private journals and historical branches must never feed the live index.
+                    let (head, facts) = private
+                        .as_ref()
+                        .unwrap_or(&timeline)
+                        .reminder_snapshot_on(branch)
+                        .map_err(timeline_error)?;
+                    historical = find_delivery(branch, &facts, fired)?;
+                    (head, &historical)
+                };
             let view = projection
                 .delivery_by_event(fired)
                 .ok_or(ReminderError::DeliveryNotFound(DeliveryId(fired)))?;
@@ -781,8 +798,14 @@ impl ReminderService {
                     state: view.state,
                 });
             }
-            let (key, draft) = build(character, &projection)?;
-            match timeline.append_delivery_transition(branch, head, &key, draft) {
+            let (key, draft) = build(projection.character, projection)?;
+            let result = match &mut private {
+                Some(journal) => {
+                    journal.append_reminder_facts(journal.selection(), head, &key, vec![draft])
+                }
+                None => timeline.append_delivery_transition(branch, head, &key, draft),
+            };
+            match result {
                 Ok(_) => return Ok(()),
                 Err(TimelineError::ConcurrentWrite) if attempt == 0 => continue,
                 Err(error) => return Err(timeline_error(error)),
@@ -795,7 +818,7 @@ impl ReminderService {
 
     fn record_failure(
         &mut self,
-        branch: BranchId,
+        route: &Route,
         fired: EventId,
         generation: u32,
         error: &str,
@@ -805,7 +828,7 @@ impl ReminderService {
         let policy = self.config.delivery;
         let mut exhausted = false;
         let result = self.write_transition(
-            branch,
+            route,
             fired,
             Some(generation),
             TransitionExpect::InFlight,
@@ -837,7 +860,7 @@ impl ReminderService {
         match result {
             Ok(()) => Ok(()),
             Err(_) if exhausted => self.settle(
-                branch,
+                route,
                 fired,
                 generation,
                 DeliveryOutcome::Blocked,
@@ -850,7 +873,7 @@ impl ReminderService {
 
     fn settle(
         &mut self,
-        branch: BranchId,
+        route: &Route,
         fired: EventId,
         generation: u32,
         outcome: DeliveryOutcome,
@@ -858,7 +881,7 @@ impl ReminderService {
         now: UtcInstant,
     ) -> Result<(), ReminderError> {
         self.write_transition(
-            branch,
+            route,
             fired,
             Some(generation),
             TransitionExpect::InFlight,
@@ -885,8 +908,9 @@ impl ReminderService {
     /// reports the interruption, so a stale reply can never be delivered.
     fn supersede_in_flight(&mut self, projection: &ReminderProjection, reminder: ReminderId) {
         for fired in projection.unsettled_deliveries(reminder) {
-            if let Some(handle) = self.in_flight.remove(&fired) {
-                self.superseded_in_flight.insert(fired);
+            let key = (None, fired);
+            if let Some(handle) = self.in_flight.remove(&key) {
+                self.superseded_in_flight.insert(key);
                 let _ = handle.cancel_with_reason(CancelReason::ContextChanged);
             }
         }
@@ -966,9 +990,8 @@ impl ReminderService {
             .lock()
             .map_err(|_| ReminderError::Storage("timeline lock poisoned".into()))?;
         let selection = timeline.selection();
-        let facts = timeline.reminder_facts(selection).map_err(timeline_error)?;
-        let mut projection =
-            ReminderProjection::from_facts(selection.branch_id, input.character, &facts)?;
+        let (head, projections) = self.index.refresh(&timeline)?;
+        let mut projection = projections[&input.character].clone();
         let record = projection.apply_create(
             input.character,
             input.kind,
@@ -983,7 +1006,7 @@ impl ReminderService {
         let draft = reminder::change_draft(&change, None, now)?;
         let key = format!("reminder-create:{}", record.id);
         timeline
-            .append_reminder_facts(selection, &key, vec![draft])
+            .append_reminder_facts(selection, head, &key, vec![draft])
             .map_err(timeline_error)?;
         projection.apply_change(change)?;
         Ok(projection.view(&record))
@@ -1009,9 +1032,8 @@ impl ReminderService {
             .lock()
             .map_err(|_| ReminderError::Storage("timeline lock poisoned".into()))?;
         let selection = timeline.selection();
-        let facts = timeline.reminder_facts(selection).map_err(timeline_error)?;
-        let mut projection =
-            ReminderProjection::from_facts(selection.branch_id, input.character, &facts)?;
+        let (head, projections) = self.index.refresh(&timeline)?;
+        let mut projection = projections[&input.character].clone();
         let previous_schedule = projection
             .record_by_number(input.number)
             .map(|record| record.schedule_revision);
@@ -1020,7 +1042,7 @@ impl ReminderService {
         let draft = reminder::change_draft(&change, None, now)?;
         let key = format!("reminder-update:{}:{}", record.id, record.revision);
         timeline
-            .append_reminder_facts(selection, &key, vec![draft])
+            .append_reminder_facts(selection, head, &key, vec![draft])
             .map_err(timeline_error)?;
         projection.apply_change(change)?;
         let view = projection.view(&record);
@@ -1043,9 +1065,8 @@ impl ReminderService {
             .lock()
             .map_err(|_| ReminderError::Storage("timeline lock poisoned".into()))?;
         let selection = timeline.selection();
-        let facts = timeline.reminder_facts(selection).map_err(timeline_error)?;
-        let mut projection =
-            ReminderProjection::from_facts(selection.branch_id, character, &facts)?;
+        let (head, projections) = self.index.refresh(&timeline)?;
+        let mut projection = projections[&character].clone();
         let record = projection.apply_delete(character, number)?;
         let view = projection.view(&record);
         let change = ReminderChange::Deleted {
@@ -1056,7 +1077,7 @@ impl ReminderService {
         let draft = reminder::change_draft(&change, None, now)?;
         let key = format!("reminder-delete:{}", record.id);
         timeline
-            .append_reminder_facts(selection, &key, vec![draft])
+            .append_reminder_facts(selection, head, &key, vec![draft])
             .map_err(timeline_error)?;
         projection.apply_change(change)?;
         drop(timeline);
@@ -1069,17 +1090,13 @@ impl ReminderService {
             .timeline
             .lock()
             .map_err(|_| ReminderError::Storage("timeline lock poisoned".into()))?;
-        let selection = timeline.selection();
-        let facts = timeline.reminder_facts(selection).map_err(timeline_error)?;
-        Ok(
-            ReminderProjection::from_facts(selection.branch_id, character, &facts)?
-                .reminder_views(),
-        )
+        let (_, projections) = self.index.refresh(&timeline)?;
+        Ok(projections[&character].reminder_views())
     }
 
     fn retry(&mut self, delivery: DeliveryId) -> Result<(), ReminderError> {
         let now = self.config.clock.now();
-        if self.in_flight.contains_key(&delivery.0) {
+        if self.in_flight.contains_key(&(None, delivery.0)) {
             return Err(ReminderError::InvalidState {
                 delivery,
                 state: DeliveryState::Retrying,
@@ -1093,7 +1110,7 @@ impl ReminderService {
             timeline.selection().branch_id
         };
         self.write_transition(
-            branch,
+            &Route::shared(branch),
             delivery.0,
             None,
             TransitionExpect::Blocked,
@@ -1144,9 +1161,8 @@ impl ReminderService {
             .lock()
             .map_err(|_| ReminderError::Storage("timeline lock poisoned".into()))?;
         let selection = timeline.selection();
-        let facts = timeline.reminder_facts(selection).map_err(timeline_error)?;
-        let mut projection =
-            ReminderProjection::from_facts(selection.branch_id, character, &facts)?;
+        let (head, projections) = self.index.refresh(&timeline)?;
+        let mut projection = projections[&character].clone();
         let mut changes = Vec::new();
         let reply = resolve_tool(
             &mut projection,
@@ -1161,12 +1177,17 @@ impl ReminderService {
         for change in &changes {
             drafts.push(reminder::change_draft(change, None, now)?);
         }
-        drafts.push(reminder::tool_result_draft(character, &reply.text, None, now)?);
+        drafts.push(reminder::tool_result_draft(
+            character,
+            &reply.text,
+            None,
+            now,
+        )?);
         // Every tool invocation is its own operation; the key must not depend
         // on clock granularity, otherwise two calls in one instant collide.
         let key = format!("reminder-tool:{}", uuid::Uuid::new_v4());
         timeline
-            .append_reminder_facts(selection, &key, drafts)
+            .append_reminder_facts(selection, head, &key, drafts)
             .map_err(timeline_error)?;
         Ok(reply)
     }

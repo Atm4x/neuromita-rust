@@ -15,6 +15,9 @@ use crate::voice::{AudioArtifact, AudioFormat};
 
 use super::vad::{FRAME_SAMPLES, MonoPcm16Frame};
 
+pub(super) const FIRST_PCM_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const NEXT_PCM_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Error)]
 pub enum DeviceError {
     #[error("invalid audio device configuration: {0}")]
@@ -30,11 +33,20 @@ pub enum DeviceError {
 pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DeviceError>> + Send + 'a>>;
 
 pub trait AudioCapture: Send {
+    /// Reject a hold release if the input has already failed, without consuming PCM.
+    fn check_release(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
     /// Cancellation must preserve any partial PCM frame for the next call.
     fn next_frame(&mut self) -> DeviceFuture<'_, Option<MonoPcm16Frame>>;
 }
 
 impl AudioCapture for Box<dyn AudioCapture> {
+    fn check_release(&mut self) -> Result<(), DeviceError> {
+        self.as_mut().check_release()
+    }
+
     fn next_frame(&mut self) -> DeviceFuture<'_, Option<MonoPcm16Frame>> {
         self.as_mut().next_frame()
     }
@@ -172,17 +184,26 @@ impl FfmpegCapture {
             child,
             stdout: Pcm16Frames::new(stdout),
             live_deadline: (backend != CaptureBackend::Lavfi)
-                .then(|| Instant::now() + Duration::from_secs(8)),
+                .then(|| Instant::now() + FIRST_PCM_TIMEOUT),
         })
     }
 }
 
 impl AudioCapture for FfmpegCapture {
+    fn check_release(&mut self) -> Result<(), DeviceError> {
+        if self.live_deadline.is_some()
+            && let Some(status) = self.child.try_wait()?
+        {
+            return Err(DeviceError::Stopped(format!("capture ended: {status}")));
+        }
+        Ok(())
+    }
+
     fn next_frame(&mut self) -> DeviceFuture<'_, Option<MonoPcm16Frame>> {
         Box::pin(async move {
             if let Some(deadline) = self.live_deadline {
                 if let Some(frame) = self.stdout.next_before(deadline).await? {
-                    self.live_deadline = Some(Instant::now() + Duration::from_secs(5));
+                    self.live_deadline = Some(Instant::now() + NEXT_PCM_TIMEOUT);
                     return Ok(Some(frame));
                 }
                 let reason = self.child.try_wait()?.map_or_else(

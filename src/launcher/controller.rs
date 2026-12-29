@@ -39,7 +39,7 @@ fn has_external_game(status: &SessionStatus) -> bool {
 }
 
 pub struct LauncherController {
-    sender: Option<mpsc::SyncSender<LauncherCommand>>,
+    sender: Option<mpsc::SyncSender<(LauncherCommand, super::LaunchRequest)>>,
     stopped: Arc<AtomicBool>,
     toggle_pending: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
@@ -50,6 +50,15 @@ impl LauncherController {
         config: LauncherConfig,
         publish: impl Fn(LauncherUpdate) + Send + 'static,
     ) -> std::io::Result<Self> {
+        Self::start_with_discovery(config, false, |_| {}, publish)
+    }
+
+    pub fn start_with_discovery(
+        config: LauncherConfig,
+        auto_detect: bool,
+        gallery_changed: impl Fn(Option<std::path::PathBuf>) + Send + 'static,
+        publish: impl Fn(LauncherUpdate) + Send + 'static,
+    ) -> std::io::Result<Self> {
         let (sender, receive) = mpsc::sync_channel(16);
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stop = stopped.clone();
@@ -58,6 +67,10 @@ impl LauncherController {
         let worker = thread::Builder::new()
             .name("launcher-owner".into())
             .spawn(move || {
+                let mut locations = auto_detect
+                    .then(|| super::registration::Registrations::local(config.clone()))
+                    .flatten();
+                let mut last_detection = None;
                 let mut session = LauncherApi::session(config);
                 let mut previous = None;
                 let mut previous_installation = None;
@@ -67,7 +80,26 @@ impl LauncherController {
                 let mut last_scan = Instant::now() - Duration::from_secs(2);
                 while !worker_stop.load(Ordering::Acquire) {
                     let command = receive.recv_timeout(Duration::from_millis(250));
-                    let force_scan = matches!(command, Ok(LauncherCommand::Toggle));
+                    if let Some(locations) = &mut locations
+                        && last_detection
+                            .is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(2))
+                        && matches!(
+                            session.owned_state(),
+                            Ok(OwnedProcessState::Idle | OwnedProcessState::Finished { .. })
+                        )
+                        && matches!(command, Err(mpsc::RecvTimeoutError::Timeout))
+                    {
+                        last_detection = Some(Instant::now());
+                        if let Some((config, photos)) = locations.changed() {
+                            if session.service().config() != &config {
+                                session = LauncherApi::session(config);
+                                previous = None;
+                                last_scan = Instant::now() - Duration::from_secs(2);
+                            }
+                            gallery_changed(photos);
+                        }
+                    }
+                    let force_scan = matches!(command, Ok((LauncherCommand::Toggle, _)));
                     if force_scan {
                         publish(LauncherUpdate {
                             state: session.owned_state().unwrap_or(OwnedProcessState::Idle),
@@ -79,12 +111,12 @@ impl LauncherController {
                         });
                     }
                     let result = match command {
-                        Ok(LauncherCommand::Toggle) => match session.owned_state() {
+                        Ok((LauncherCommand::Toggle, request)) => match session.owned_state() {
                             Ok(OwnedProcessState::Running { .. }) => session.stop().map(|_| ()),
-                            Ok(_) => session.start().map(|_| ()),
+                            Ok(_) => session.start_with(request).map(|_| ()),
                             Err(error) => Err(error),
                         },
-                        Ok(LauncherCommand::OpenLocation) => session.open_location(),
+                        Ok((LauncherCommand::OpenLocation, _)) => session.open_location(),
                         Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
@@ -163,12 +195,20 @@ impl LauncherController {
     }
 
     pub fn submit(&self, command: LauncherCommand) -> Result<(), String> {
+        self.submit_with(command, super::LaunchRequest::new())
+    }
+
+    pub fn submit_with(
+        &self,
+        command: LauncherCommand,
+        request: super::LaunchRequest,
+    ) -> Result<(), String> {
         let sender = self.sender.as_ref().ok_or("launcher is stopped")?;
         let toggle = matches!(command, LauncherCommand::Toggle);
         if toggle && self.toggle_pending.swap(true, Ordering::AcqRel) {
             return Err("launcher operation is already in progress".into());
         }
-        if let Err(error) = sender.try_send(command) {
+        if let Err(error) = sender.try_send((command, request)) {
             if toggle {
                 self.toggle_pending.store(false, Ordering::Release);
             }

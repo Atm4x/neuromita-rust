@@ -61,8 +61,28 @@ pub struct ChatPresenter {
 }
 
 impl ChatPresenter {
+    pub(super) fn archived_reply_text(
+        &self,
+        id: RequestId,
+        owner: CharacterId,
+        compact: bool,
+    ) -> Option<String> {
+        self.api.registry.formatted_answer(id, owner, compact)
+    }
+
     pub fn trace(&self, id: RequestId) -> Option<Arc<crate::request::RequestTrace>> {
         self.api.registry.trace(id)
+    }
+
+    pub async fn remove_archive_copy(
+        &self,
+        copy: crate::request::ArchiveCopy,
+    ) -> std::io::Result<()> {
+        self.api.registry.remove_archive_copy(copy).await
+    }
+
+    pub fn diagnostic_view(&self, id: RequestId) -> Option<crate::request::DiagnosticView> {
+        self.api.registry.diagnostic_view(id)
     }
 
     /// Use the same last-retained-request selection as the desktop GUI. A missing
@@ -72,15 +92,24 @@ impl ChatPresenter {
         character: CharacterId,
     ) -> Result<Option<(RequestId, String)>, serde_json::Error> {
         self.latest_diagnostic_view(character)
-            .map(|view| serde_json::to_value(&view).and_then(|value|serde_json::to_string_pretty(&value)).map(|text| (RequestId(view.request.id), text)))
+            .map(|view| {
+                serde_json::to_value(&view)
+                    .and_then(|value| serde_json::to_string_pretty(&value))
+                    .map(|text| (RequestId(view.request.id), text))
+            })
             .transpose()
     }
 
-    pub fn latest_diagnostic_view(&self, character: CharacterId) -> Option<crate::request::DiagnosticView> {
-        self.snapshot().requests.iter().rev()
-            .find(|row| row.metadata.character_id == character)
-            .and_then(|row| self.trace(row.metadata.id))
-            .map(|trace| trace.view())
+    pub fn latest_diagnostic_view(
+        &self,
+        character: CharacterId,
+    ) -> Option<crate::request::DiagnosticView> {
+        self.api
+            .registry
+            .diagnostics_access(crate::request::DiagnosticScope::character(character))
+            .latest()
+            .ok()
+            .map(|record| record.trace.view())
     }
 
     pub fn reply(
@@ -94,15 +123,48 @@ impl ChatPresenter {
         Ok(self.api.send(request)?)
     }
     pub(crate) fn reply_with_message(
-        &self, character: CharacterId, message: crate::timeline::conversation::ConversationMessage,
+        &self,
+        character: CharacterId,
+        message: crate::timeline::conversation::ConversationMessage,
         fence: TimelineFence,
     ) -> Result<RequestHandle, PresenterError> {
         Ok(self.api.reply_with_message(character, message, fence)?)
     }
-    pub(crate) fn reply_in_group(&self, character:CharacterId, event:EventId, roster:super::ChatRoster, fence:TimelineFence)->Result<RequestHandle,PresenterError> {
-        Ok(self.api.send(ReplyRequest::new(character,event,RequestSource::Presenter)
-            .with_audience(roster.audience(crate::timeline::conversation::ConversationSpeaker::Character(character)))
-            .with_admission_fence(fence))?)
+    pub(super) fn reply_with_group_message(
+        &self,
+        character: CharacterId,
+        message: crate::timeline::conversation::ConversationMessage,
+        roster: super::ChatRoster,
+        fence: TimelineFence,
+    ) -> Result<RequestHandle, PresenterError> {
+        if !roster.is_group() {
+            return self.reply_with_message(character, message, fence);
+        }
+        let request = Self::group_reply(character, message.id, roster);
+        Ok(self.api.reply_with_input(request, message, fence)?)
+    }
+
+    pub(super) fn reply_in_group(
+        &self,
+        character: CharacterId,
+        event: EventId,
+        roster: super::ChatRoster,
+        fence: TimelineFence,
+    ) -> Result<RequestHandle, PresenterError> {
+        Ok(self
+            .api
+            .send(Self::group_reply(character, event, roster).with_admission_fence(fence))?)
+    }
+
+    fn group_reply(
+        character: CharacterId,
+        event: EventId,
+        roster: super::ChatRoster,
+    ) -> ReplyRequest {
+        ReplyRequest::new(character, event, RequestSource::Presenter).with_audience(
+            roster
+                .audience(crate::timeline::conversation::ConversationSpeaker::Character(character)),
+        )
     }
     pub fn react(
         &self,

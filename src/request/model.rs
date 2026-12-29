@@ -1,6 +1,6 @@
 use std::{fmt, sync::Arc};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
@@ -10,14 +10,12 @@ use crate::{
     generation::GenerationError,
     identity::RequestId,
     interaction::TurnIntent,
-    timeline::{
-        ContextAnchor, ContextPosition, EventId, conversation::ConversationAudience,
-        selection::TimelineSelection,
-    },
+    timeline::{ContextPosition, EventId, conversation::ConversationAudience},
     voice::VoiceError,
 };
 
 pub use crate::interaction::RequestSource;
+pub use crate::timeline::TimelineFence;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegenerateProtocol {
@@ -49,13 +47,7 @@ pub trait GenerationCommand: Send + Sync + fmt::Debug {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimelineFence {
-    pub at: ContextAnchor,
-    pub selection: TimelineSelection,
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReplyRequest {
     character_id: CharacterId,
     message: EventId,
@@ -67,6 +59,11 @@ pub struct ReplyRequest {
 }
 
 impl ReplyRequest {
+    pub(crate) fn for_game_retry(mut self, session: uuid::Uuid, fence: TimelineFence) -> Self {
+        self.source = RequestSource::Game(session);
+        self.with_admission_fence(fence)
+    }
+
     pub fn new(character_id: CharacterId, message: EventId, source: RequestSource) -> Self {
         Self {
             character_id,
@@ -127,8 +124,9 @@ impl GenerationCommand for ReplyRequest {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReactRequest {
+    fence: Option<TimelineFence>,
     character_id: CharacterId,
     event: EventId,
     guidance: Arc<str>,
@@ -138,6 +136,16 @@ pub struct ReactRequest {
     game_context: Option<Arc<GameRuntimeContext>>,
 }
 impl ReactRequest {
+    pub(crate) fn for_game_retry(mut self, session: uuid::Uuid, fence: TimelineFence) -> Self {
+        self.source = RequestSource::Game(session);
+        self.with_admission_fence(fence)
+    }
+
+    pub(crate) fn with_admission_fence(mut self, fence: TimelineFence) -> Self {
+        self.fence = Some(fence);
+        self
+    }
+
     pub fn new(
         character: CharacterId,
         event: EventId,
@@ -145,6 +153,7 @@ impl ReactRequest {
         source: RequestSource,
     ) -> Self {
         Self {
+            fence: None,
             character_id: character,
             event,
             guidance: instruction.into(),
@@ -168,6 +177,9 @@ impl ReactRequest {
     }
 }
 impl GenerationCommand for ReactRequest {
+    fn timeline_fence(&self) -> Option<TimelineFence> {
+        self.fence
+    }
     fn character_id(&self) -> CharacterId {
         self.character_id
     }
@@ -191,8 +203,9 @@ impl GenerationCommand for ReactRequest {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InitiateRequest {
+    fence: Option<TimelineFence>,
     character_id: CharacterId,
     guidance: Arc<str>,
     source: RequestSource,
@@ -201,12 +214,18 @@ pub struct InitiateRequest {
     game_context: Option<Arc<GameRuntimeContext>>,
 }
 impl InitiateRequest {
+    pub(crate) fn with_admission_fence(mut self, fence: TimelineFence) -> Self {
+        self.fence = Some(fence);
+        self
+    }
+
     pub fn new(
         character: CharacterId,
         instruction: impl Into<Arc<str>>,
         source: RequestSource,
     ) -> Self {
         Self {
+            fence: None,
             character_id: character,
             guidance: instruction.into(),
             source,
@@ -229,6 +248,9 @@ impl InitiateRequest {
     }
 }
 impl GenerationCommand for InitiateRequest {
+    fn timeline_fence(&self) -> Option<TimelineFence> {
+        self.fence
+    }
     fn character_id(&self) -> CharacterId {
         self.character_id
     }
@@ -271,8 +293,15 @@ pub enum RequestOutcome {
     InternalError(InternalFailure),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InternalFailureKind {
+    ContextChanged,
+    Other,
+}
+
 #[derive(Debug, Clone)]
 pub struct InternalFailure {
+    pub kind: InternalFailureKind,
     pub message: Arc<str>,
     pub partial_text: Option<Arc<str>>,
 }
@@ -284,6 +313,7 @@ impl fmt::Display for InternalFailure {
 impl From<Arc<str>> for InternalFailure {
     fn from(message: Arc<str>) -> Self {
         Self {
+            kind: InternalFailureKind::Other,
             message,
             partial_text: None,
         }
@@ -294,7 +324,7 @@ impl From<Arc<str>> for InternalFailure {
 pub enum ProcessingStage {
     GeneratingText,
     TextReady { text: Arc<str> },
-    GeneratingVoice { text: Arc<str> },
+    GeneratingVoice { text: Arc<str>, event_id: EventId },
     Accepting { text: Arc<str> },
 }
 
@@ -335,6 +365,7 @@ pub struct RequestSnapshot {
     pub streamed_text: Option<Arc<str>>,
     /// Request-local UI presentation. Not a committed Timeline event or accepted effect.
     pub tool_activity: Option<ToolActivity>,
+    pub retrieval_stage: Option<crate::knowledge::history_selection::RetrievalStage>,
     pub revision: u64,
     pub state: RequestState,
     pub dataset: DatasetCapture,
@@ -356,10 +387,22 @@ impl RequestSnapshot {
     pub fn provisional_text(&self) -> Option<&str> {
         match &self.state {
             RequestState::Processing(
-                ProcessingStage::TextReady { text }
-                | ProcessingStage::GeneratingVoice { text }
-                | ProcessingStage::Accepting { text },
+                ProcessingStage::TextReady { text } | ProcessingStage::Accepting { text },
             ) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The committed reply is stable across synthesis, late cancellation and voice failure.
+    pub fn accepted_reply(&self) -> Option<(EventId, &str)> {
+        match &self.state {
+            RequestState::Processing(ProcessingStage::GeneratingVoice { event_id, text }) => {
+                Some((*event_id, text))
+            }
+            RequestState::Finished(
+                RequestOutcome::Success(response)
+                | RequestOutcome::VoiceGenerationFailed { response, .. },
+            ) => Some((response.event_id, &response.text)),
             _ => None,
         }
     }
@@ -378,7 +421,7 @@ impl RequestSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EffectPhase {
     Working,
     Accepting,
@@ -410,7 +453,9 @@ pub enum SubmitError {
     CharacterUnavailable,
     #[error("timeline could not accept the request input")]
     TimelineUnavailable,
-    #[error("assigned generation preset is unavailable; configure or select a preset in Settings > API")]
+    #[error(
+        "assigned generation preset is unavailable; configure or select a preset in Settings > API"
+    )]
     PresetUnavailable,
     #[error("prompt set unavailable: {0}")]
     PromptUnavailable(String),

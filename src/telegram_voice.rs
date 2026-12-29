@@ -4,7 +4,13 @@
 use crate::voice::{
     AudioArtifact, AudioFormat, VoiceError, VoiceFuture, VoiceOptions, VoiceProvider,
 };
-use std::{collections::VecDeque, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use tokio::{
     io::AsyncWriteExt,
     process::Command,
@@ -23,6 +29,8 @@ pub enum TelegramError {
     InvalidCode,
     ExpiredCode,
     InvalidPassword,
+    PythonUnavailable,
+    TelethonUnavailable,
     Unavailable,
     Network,
     Timeout,
@@ -195,11 +203,21 @@ fn normalize_speaker_command(value: &str) -> Result<Option<String>, TelegramErro
     Ok(Some(format!("/speaker {voice}")))
 }
 
-struct Conversation {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Outstanding {
+    #[default]
+    None,
+    One(i64),
+    Uncertain,
+}
+
+#[derive(Default)]
+pub(crate) struct Conversation {
     last_send: Option<Instant>,
     send_times: VecDeque<Instant>,
     speaker: Option<String>,
-    bot_initialized: bool,
+    initialized: Option<Weak<dyn TelegramTransport>>,
+    outstanding: Outstanding,
 }
 
 impl Conversation {
@@ -240,7 +258,7 @@ pub struct TelegramVoiceService {
     decoder: Arc<dyn TelegramDecoder>,
     config: TelegramConfig,
     /// Serializes all work sharing a Telegram bot conversation.
-    conversation: Mutex<Conversation>,
+    conversation: Arc<Mutex<Conversation>>,
 }
 
 impl TelegramVoiceService {
@@ -249,27 +267,35 @@ impl TelegramVoiceService {
         decoder: Arc<dyn TelegramDecoder>,
         config: TelegramConfig,
     ) -> Result<Self, TelegramError> {
+        Self::with_conversation(transport, decoder, config, Arc::default())
+    }
+
+    pub(crate) fn with_conversation(
+        transport: Arc<dyn TelegramTransport>,
+        decoder: Arc<dyn TelegramDecoder>,
+        config: TelegramConfig,
+        conversation: Arc<Mutex<Conversation>>,
+    ) -> Result<Self, TelegramError> {
         config.validate()?;
         Ok(Self {
             transport,
             decoder,
             config,
-            conversation: Mutex::new(Conversation {
-                last_send: None,
-                send_times: VecDeque::new(),
-                speaker: None,
-                bot_initialized: false,
-            }),
+            conversation,
         })
     }
 
-    async fn send(&self, state: &mut Conversation, text: &str) -> Result<i64, TelegramError> {
+    async fn reserve_send(&self, state: &mut Conversation) {
         let due = state.permitted_at(Instant::now(), self.config.interval);
         if let Some(delay) = due.checked_duration_since(Instant::now()) {
             sleep(delay).await;
         }
         // Count uncertain sends: the network can fail after Telegram accepted a message.
         state.record_send(Instant::now());
+    }
+
+    async fn command(&self, state: &mut Conversation, text: &str) -> Result<i64, TelegramError> {
+        self.reserve_send(state).await;
         self.transport.send(&self.config.peer, text).await
     }
 
@@ -280,18 +306,26 @@ impl TelegramVoiceService {
         let mut state = self.conversation.lock().await;
         self.transport.ready().await?;
         let mut watermark = self.transport.latest(&self.config.peer).await?;
-        if !state.bot_initialized {
+        let transport = Arc::downgrade(&self.transport);
+        if !state
+            .initialized
+            .as_ref()
+            .is_some_and(|previous| previous.ptr_eq(&transport))
+        {
+            state.speaker = None;
+            state.initialized = None;
             // All audited bots receive /start; the Silero format is MP3.
-            watermark = watermark.max(self.send(&mut state, "/start").await?);
+            watermark = watermark.max(self.command(&mut state, "/start").await?);
             if self.config.peer.eq_ignore_ascii_case("@silero_voice_bot") {
-                watermark = watermark.max(self.send(&mut state, "/mp3").await?);
+                watermark = watermark.max(self.command(&mut state, "/mp3").await?);
             }
-            state.bot_initialized = true;
+            state.initialized = Some(transport);
         }
         if let Some(command) = normalize_speaker_command(speaker)?
             && state.speaker.as_deref() != Some(command.as_str())
         {
-            watermark = watermark.max(self.send(&mut state, &command).await?);
+            state.speaker = None;
+            watermark = watermark.max(self.command(&mut state, &command).await?);
             state.speaker = Some(command);
         }
         // CrazyMita expects one *prefixed message*, not two separate sends.
@@ -300,7 +334,15 @@ impl TelegramVoiceService {
         } else {
             text.to_owned()
         };
-        let sent = self.send(&mut state, &text).await?;
+        self.reserve_send(&mut state).await;
+        // A dropped send can still reach the bot. Until its audio is identified,
+        // a higher message ID alone cannot distinguish a late, unthreaded reply.
+        let mut previous = std::mem::replace(&mut state.outstanding, Outstanding::Uncertain);
+        let allow_untagged = previous == Outstanding::None;
+        let sent = self.transport.send(&self.config.peer, &text).await?;
+        if allow_untagged {
+            state.outstanding = Outstanding::One(sent);
+        }
         watermark = watermark.max(sent);
         let deadline = Instant::now() + self.config.wait;
         loop {
@@ -310,19 +352,31 @@ impl TelegramVoiceService {
             let mut messages = timeout(left, self.transport.recent(&self.config.peer, watermark))
                 .await
                 .map_err(|_| TelegramError::Timeout)??;
-            messages.sort_by_key(|m| m.id);
-            for msg in messages {
-                if msg.id <= watermark || msg.outgoing || msg.peer != self.config.peer {
-                    continue;
-                }
-                // If Telegram exposes reply metadata, never accept audio that
-                // explicitly answers a previous request that has timed out.
-                if msg.reply_to_id.is_some_and(|id| id != sent) {
-                    continue;
-                }
-                let Some(kind @ (MediaKind::Mp3 | MediaKind::VoiceOgg)) = msg.kind else {
-                    continue;
-                };
+            messages.retain(|msg| {
+                msg.id > watermark
+                    && !msg.outgoing
+                    && msg.peer == self.config.peer
+                    && matches!(msg.kind, Some(MediaKind::Mp3 | MediaKind::VoiceOgg))
+            });
+            if let Outstanding::One(old) = previous
+                && messages.iter().any(|msg| msg.reply_to_id == Some(old))
+            {
+                previous = Outstanding::None;
+                state.outstanding = Outstanding::One(sent);
+            }
+            let exact = messages
+                .iter()
+                .filter(|msg| msg.reply_to_id == Some(sent))
+                .min_by_key(|msg| msg.id);
+            let selected = exact.or_else(|| {
+                let mut untagged = messages.iter().filter(|msg| msg.reply_to_id.is_none());
+                let only = untagged.next()?;
+                (allow_untagged && untagged.next().is_none()).then_some(only)
+            });
+            if let Some(msg) = selected
+                && let Some(kind) = msg.kind
+            {
+                state.outstanding = previous;
                 let left = deadline
                     .checked_duration_since(Instant::now())
                     .ok_or(TelegramError::Timeout)?;
@@ -408,15 +462,14 @@ impl VoiceProvider for TelegramVoiceService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        collections::VecDeque,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::collections::VecDeque;
     #[derive(Default)]
     struct Fake {
         sent: Mutex<Vec<String>>,
+        ids: Mutex<VecDeque<i64>>,
         replies: Mutex<VecDeque<Vec<Incoming>>>,
-        downloads: AtomicUsize,
+        polled: tokio::sync::Notify,
+        downloads: Mutex<Vec<i64>>,
     }
     impl TelegramTransport for Fake {
         fn ready(&self) -> TelegramFuture<'_, ()> {
@@ -428,26 +481,30 @@ mod tests {
         fn send<'a>(&'a self, _: &'a str, msg: &'a str) -> TelegramFuture<'a, i64> {
             Box::pin(async move {
                 self.sent.lock().await.push(msg.into());
-                Ok(11)
+                Ok(self.ids.lock().await.pop_front().unwrap_or(11))
             })
         }
         fn recent<'a>(&'a self, _: &'a str, _: i64) -> TelegramFuture<'a, Vec<Incoming>> {
-            Box::pin(async move { Ok(self.replies.lock().await.pop_front().unwrap_or_default()) })
-        }
-        fn download<'a>(&'a self, _: &'a str, _: i64, _: usize) -> TelegramFuture<'a, Vec<u8>> {
             Box::pin(async move {
-                self.downloads.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![1, 2])
+                self.polled.notify_one();
+                tokio::task::yield_now().await;
+                Ok(self.replies.lock().await.pop_front().unwrap_or_default())
+            })
+        }
+        fn download<'a>(&'a self, _: &'a str, id: i64, _: usize) -> TelegramFuture<'a, Vec<u8>> {
+            Box::pin(async move {
+                self.downloads.lock().await.push(id);
+                Ok(id.to_le_bytes().to_vec())
             })
         }
     }
     struct Decoder;
     impl TelegramDecoder for Decoder {
-        fn decode(&self, _: MediaKind, _: Vec<u8>) -> TelegramFuture<'_, AudioArtifact> {
-            Box::pin(async {
+        fn decode(&self, _: MediaKind, bytes: Vec<u8>) -> TelegramFuture<'_, AudioArtifact> {
+            Box::pin(async move {
                 Ok(AudioArtifact {
                     format: AudioFormat::Wave,
-                    bytes: Arc::from([1_u8, 2]),
+                    bytes: Arc::from(bytes),
                 })
             })
         }
@@ -511,12 +568,7 @@ mod tests {
     #[test]
     fn rolling_rate_limit_includes_commands_and_recovers_after_window() {
         let start = Instant::now();
-        let mut state = Conversation {
-            last_send: None,
-            send_times: VecDeque::new(),
-            speaker: None,
-            bot_initialized: false,
-        };
+        let mut state = Conversation::default();
         for n in 0..20 {
             state.record_send(start + Duration::from_millis(n));
         }
@@ -543,7 +595,7 @@ mod tests {
         ]);
         let artifact = setup(fake.clone()).speak("hello", "mita").await.unwrap();
         assert_eq!(artifact.format, AudioFormat::Wave);
-        assert_eq!(fake.downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(*fake.downloads.lock().await, [13]);
     }
     #[tokio::test]
     async fn no_reply_is_a_failure() {
@@ -616,6 +668,77 @@ mod tests {
         current.reply_to_id = Some(11);
         fake.replies.lock().await.push_back(vec![old, current]);
         setup(fake.clone()).speak("new", "mita").await.unwrap();
-        assert_eq!(fake.downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(*fake.downloads.lock().await, [14]);
+    }
+
+    fn reply(id: i64, sent: i64) -> Incoming {
+        Incoming {
+            reply_to_id: Some(sent),
+            ..audio(id, "@silero_voice_bot")
+        }
+    }
+
+    #[tokio::test]
+    async fn c4_parallel_turns_prefer_their_own_reply_over_unthreaded_audio() {
+        let fake = Arc::new(Fake::default());
+        fake.ids.lock().await.extend([11, 12, 13, 14, 17, 18]);
+        fake.replies.lock().await.extend([
+            vec![audio(15, "@silero_voice_bot"), reply(16, 14)],
+            vec![reply(19, 14), reply(20, 18)],
+        ]);
+        let service = setup(fake.clone());
+        let (first, second) =
+            tokio::join!(service.speak("one", "alice"), service.speak("two", "bob"));
+        assert_eq!(&*first.unwrap().bytes, &16_i64.to_le_bytes());
+        assert_eq!(&*second.unwrap().bytes, &20_i64.to_le_bytes());
+        assert_eq!(*fake.downloads.lock().await, [16, 20]);
+    }
+
+    #[tokio::test]
+    async fn c4_cancelled_turn_cannot_leak_unthreaded_audio_after_reconnect() {
+        let old = Arc::new(Fake::default());
+        let service = setup(old.clone());
+        tokio::select! {
+            _ = old.polled.notified() => {}
+            result = service.speak("abandoned", "mita") => panic!("{result:?}"),
+        }
+        let next = Arc::new(Fake::default());
+        next.ids.lock().await.extend([12, 13, 14, 15, 19]);
+        next.replies.lock().await.extend([
+            vec![audio(16, "@silero_voice_bot"), reply(17, 11)],
+            vec![reply(18, 15)],
+            vec![audio(20, "@silero_voice_bot")],
+        ]);
+        let reconnected = TelegramVoiceService::with_conversation(
+            next.clone(),
+            Arc::new(Decoder),
+            service.config,
+            service.conversation,
+        )
+        .unwrap();
+        reconnected.speak("fresh", "mita").await.unwrap();
+        reconnected.speak("again", "mita").await.unwrap();
+        assert_eq!(*next.downloads.lock().await, [18, 20]);
+        assert_eq!(
+            *next.sent.lock().await,
+            ["/start", "/mp3", "/speaker mita", "fresh", "again"]
+        );
+    }
+
+    #[tokio::test]
+    async fn c4_timeout_does_not_make_late_audio_the_next_result() {
+        let fake = Arc::new(Fake::default());
+        let service = setup(fake.clone());
+        assert_eq!(
+            service.speak("old", "").await.unwrap_err(),
+            TelegramError::Timeout
+        );
+        fake.ids.lock().await.push_back(12);
+        fake.replies
+            .lock()
+            .await
+            .extend([vec![audio(13, "@silero_voice_bot")], vec![reply(14, 12)]]);
+        service.speak("new", "").await.unwrap();
+        assert_eq!(*fake.downloads.lock().await, [14]);
     }
 }

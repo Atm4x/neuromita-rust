@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - "src/onboarding/**"
+      - "tests/onboarding/**"
       - "src/bin/neuromita-rune/**"
       - "localization/**"
       - "Cargo.toml"
@@ -32,6 +33,6 @@ jobs:
           CARGO_INCREMENTAL: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
-          cargo +1.100.0 test --locked --offline --no-default-features --features sqlite-system,mcp --lib onboarding::tests -- --nocapture
-          cargo +1.100.0 test --locked --offline --no-default-features --features sqlite-system,mcp --test onboarding_consent -- --nocapture
-          cargo +1.100.0 test --locked --offline --no-default-features --features sqlite-system,mcp --lib onboarding::wiki::tests -- --nocapture
+          cargo +1.100.0 test --locked --offline -p neuromita --no-default-features --features sqlite-system,mcp --lib onboarding::tests -- --nocapture
+          cargo +1.100.0 test --locked --offline -p neuromita --no-default-features --features sqlite-system,mcp --test onboarding onboarding_consent:: -- --nocapture
+          cargo +1.100.0 test --locked --offline -p neuromita --no-default-features --features sqlite-system,mcp --lib onboarding::wiki::tests -- --nocapture

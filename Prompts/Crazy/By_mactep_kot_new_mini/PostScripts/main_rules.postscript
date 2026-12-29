@@ -2,8 +2,7 @@
 RULE Remove Asterisks
     MATCH REGEX "(\*{1,3})" 
     ACTIONS
-        REMOVE_MATCH
-        LOG "Удалены звёздочки"
+        REPLACE_MATCH WITH default("roleplay_enabled", False) and capture_1 or ""
     END_ACTIONS
 END_RULE
 

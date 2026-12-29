@@ -16,6 +16,9 @@ use uuid::Uuid;
 
 use crate::identity::EventId;
 
+/// Per-attachment limit shared by the desktop profile and offline import checks.
+pub const DESKTOP_ASSET_LIMIT: u64 = 8 * 1024 * 1024;
+
 use super::super::{
     domain::{
         BranchId, EventDraft, EventKind, TimelineError, TimelineFact, TimelineRepository,
@@ -27,24 +30,8 @@ use super::super::{
 const CHUNK: usize = 64 * 1024;
 
 pub use super::super::domain::TimelineAssetRef;
-
-#[derive(Debug, Error)]
-pub enum TimelineAssetError {
-    #[error("invalid Timeline asset reference or media type")]
-    InvalidReference,
-    #[error("Timeline asset root must be an absolute path")]
-    InvalidRoot,
-    #[error("Timeline asset exceeds the configured byte limit")]
-    TooLarge,
-    #[error("Timeline asset is missing")]
-    Missing,
-    #[error("Timeline asset integrity check failed")]
-    Corrupt,
-    #[error("attachment is not present in the current visible message")]
-    NotVisible,
-    #[error("Timeline asset I/O failed: {0}")]
-    Io(#[from] io::Error),
-}
+pub use neuromita_timeline::TimelineAssetError;
+use neuromita_timeline::valid_media_type;
 
 #[derive(Debug, Error)]
 pub enum TimelineAttachmentCommitError {
@@ -86,33 +73,6 @@ impl Drop for StagedFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
-}
-
-impl TimelineAssetRef {
-    pub fn validate(&self) -> Result<(), TimelineAssetError> {
-        if self.digest.len() != 64
-            || !self
-                .digest
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            || !valid_media_type(&self.media_type)
-        {
-            return Err(TimelineAssetError::InvalidReference);
-        }
-        Ok(())
-    }
-}
-
-fn valid_media_type(media_type: &str) -> bool {
-    let Some((major, minor)) = media_type.split_once('/') else {
-        return false;
-    };
-    !major.is_empty()
-        && !minor.is_empty()
-        && media_type.len() <= 127
-        && major.bytes().chain(minor.bytes()).all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.')
-        })
 }
 
 fn real_directory(path: &Path) -> Result<(), TimelineAssetError> {
@@ -338,17 +298,24 @@ impl TimelineAssetStore {
     /// ingress. An unrecognized or corrupt object is never a cleanup candidate.
     #[cfg(feature = "sqlite-system")]
     pub(super) fn identify_orphan_image(
-        &self, candidate: &OrphanAssetCandidate,
+        &self,
+        candidate: &OrphanAssetCandidate,
     ) -> Result<Option<TimelineAssetRef>, TimelineAssetError> {
-        if candidate.size > self.max_bytes { return Ok(None); }
+        if candidate.size > self.max_bytes {
+            return Ok(None);
+        }
         let mut reference = TimelineAssetRef {
-            digest: candidate.digest.clone(), size: candidate.size, media_type: "image/jpeg".into(),
+            digest: candidate.digest.clone(),
+            size: candidate.size,
+            media_type: "image/jpeg".into(),
         };
         let path = self.path_for(&reference)?;
         self.check_object_directories(&path)?;
         real_regular_file(&path)?;
         let mut file = File::open(&path)?;
-        if file.metadata()?.len() != reference.size { return Err(TimelineAssetError::Corrupt); }
+        if file.metadata()?.len() != reference.size {
+            return Err(TimelineAssetError::Corrupt);
+        }
         let mut hashers = ["image/jpeg", "image/png", "image/webp", "image/gif"].map(|mime| {
             let mut context = Context::new(&SHA256);
             context.update(mime.as_bytes());
@@ -359,11 +326,19 @@ impl TimelineAssetStore {
         let mut buffer = [0_u8; CHUNK];
         loop {
             let count = file.read(&mut buffer)?;
-            if count == 0 { break; }
-            remaining = remaining.checked_sub(count as u64).ok_or(TimelineAssetError::Corrupt)?;
-            for (_, hash) in &mut hashers { hash.update(&buffer[..count]); }
+            if count == 0 {
+                break;
+            }
+            remaining = remaining
+                .checked_sub(count as u64)
+                .ok_or(TimelineAssetError::Corrupt)?;
+            for (_, hash) in &mut hashers {
+                hash.update(&buffer[..count]);
+            }
         }
-        if remaining != 0 { return Err(TimelineAssetError::Corrupt); }
+        if remaining != 0 {
+            return Err(TimelineAssetError::Corrupt);
+        }
         for (mime, hash) in hashers {
             if digest_hex(hash.finish()) == reference.digest {
                 reference.media_type = mime.into();
@@ -376,14 +351,19 @@ impl TimelineAssetStore {
     /// Private primitive used only while the profile and canonical DB are
     /// exclusively owned by offline maintenance. Reverify before unlinking.
     #[cfg(feature = "sqlite-system")]
-    pub(super) fn remove_confirmed_image(&self, reference: &TimelineAssetRef) -> Result<Option<io::Error>, TimelineAssetError> {
+    pub(super) fn remove_confirmed_image(
+        &self,
+        reference: &TimelineAssetRef,
+    ) -> Result<Option<io::Error>, TimelineAssetError> {
         self.verify(reference)?;
         let path = self.path_for(reference)?;
         self.check_object_directories(&path)?;
         real_regular_file(&path)?;
         fs::remove_file(&path)?;
         #[cfg(unix)]
-        return Ok(File::open(path.parent().expect("asset shard")).and_then(|dir| dir.sync_all()).err());
+        return Ok(File::open(path.parent().expect("asset shard"))
+            .and_then(|dir| dir.sync_all())
+            .err());
         #[cfg(not(unix))]
         Ok(None)
     }

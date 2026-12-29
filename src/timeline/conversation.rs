@@ -122,26 +122,7 @@ impl Message for ConversationMessage {
     }
 }
 
-pub(crate) fn spoken_text(content: &Value) -> Option<String> {
-    match content {
-        Value::String(text) => Some(text.clone()),
-        Value::Array(segments) => {
-            let parts = segments
-                .iter()
-                .map(|segment| segment.get("text").and_then(Value::as_str))
-                .collect::<Option<Vec<_>>>()?;
-            Some(
-                parts
-                    .iter()
-                    .map(|text| text.trim())
-                    .filter(|text| !text.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
-        }
-        _ => None,
-    }
-}
+pub(crate) use neuromita_timeline::spoken_text;
 
 impl ConversationMessage {
     pub fn new(
@@ -214,7 +195,8 @@ impl ConversationMessage {
             "participants": self.audience.participants.into_iter().map(ConversationSpeaker::identity).collect::<Vec<_>>(),
         }));
         if let Some(provenance) = self.visual_provenance {
-            draft.payload.get_mut("message").expect("message payload")["provenance"] = json!(provenance);
+            draft.payload.get_mut("message").expect("message payload")["provenance"] =
+                json!(provenance);
         }
         if let Some(request_id) = self.request_id {
             draft

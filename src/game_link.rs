@@ -1,6 +1,13 @@
 //! Game-origin command and result channel. A session survives TCP reconnects for
 //! the lifetime of the application; request state is owned by RequestHandle.
 mod camera;
+mod prompt_modes;
+pub(crate) use prompt_modes::PromptModes;
+pub(crate) mod desktop;
+mod unity;
+mod unity_music;
+mod unity_speech;
+pub(crate) use unity::recover_committed_deliveries;
 
 use crate::{
     character::CharacterId,
@@ -69,6 +76,16 @@ impl GameLinkConfig {
     }
 }
 
+/// The original failure and the current game client that confirmed its exact request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnityRetry {
+    pub origin: Uuid,
+    pub recipient: Uuid,
+    pub failed: Uuid,
+    /// Only a recovered failure needs a new notice in a freshly started Rune.
+    pub restored_character: Option<crate::character::CharacterId>,
+}
+
 #[derive(Clone)]
 pub struct GameLinkHandle {
     address: SocketAddr,
@@ -87,18 +104,77 @@ impl GameLinkHandle {
     }
 
     pub fn connected_sessions(&self) -> usize {
-        self.sessions.0.lock().expect("game sessions poisoned").values().filter(|session| session.connection.is_some()).count()
+        self.sessions
+            .0
+            .lock()
+            .expect("game sessions poisoned")
+            .values()
+            .filter(|session| session.connection.is_some())
+            .count()
+    }
+
+    pub(crate) fn owns_failed_unity_request(
+        &self,
+        session: Uuid,
+        request: crate::request::RequestId,
+        turn: crate::timeline::selection::TimelineTurn,
+        hardcore: Option<(&str, u64)>,
+    ) -> bool {
+        !self.lifetime.is_cancelled()
+            && self
+                .sessions
+                .2
+                .owns_failed_request(session, request, turn, hardcore)
+    }
+
+    pub fn cancel_unity_request(
+        &self,
+        session: Uuid,
+        request: crate::request::RequestId,
+    ) -> Result<crate::request::CancelResult, String> {
+        if self.lifetime.is_cancelled() {
+            return Err("GameLink stopped".into());
+        }
+        self.sessions.2.cancel_request(session, request)
+    }
+
+    /// Local session and attempt eligible for a manual retry, if any.
+    pub fn observe_unity_retry(&self) -> watch::Receiver<Option<UnityRetry>> {
+        self.sessions.2.observe_retry()
+    }
+
+    /// Retry a failed Sandbox turn from the local UI. Requires the application's Tokio runtime.
+    pub fn retry_unity_reply(&self, session: Uuid, failed: Uuid) -> Result<Uuid, String> {
+        if self.lifetime.is_cancelled() {
+            return Err("GameLink stopped".into());
+        }
+        self.sessions.2.retry_reply(session, failed)
     }
 
     pub fn beat_cache_view(&self) -> Result<BeatCacheView, String> {
-        if self.lifetime.is_cancelled() { return Err("GameLink stopped".into()); }
-        self.beats.as_ref().ok_or("Beat Sync is not configured")?.view().map_err(|e| e.to_string())
+        if self.lifetime.is_cancelled() {
+            return Err("GameLink stopped".into());
+        }
+        self.beats
+            .as_ref()
+            .ok_or("Beat Sync is not configured")?
+            .view()
+            .map_err(|e| e.to_string())
     }
 
     /// Blocking indexing operation. Desktop callers run it on a blocking worker.
-    pub fn index_beats(&self, cancel: &CancellationToken, progress: impl FnMut(crate::music::batch::BatchSummary)) -> Result<crate::music::batch::BatchSummary, String> {
-        if self.lifetime.is_cancelled() { return Err("GameLink stopped".into()); }
-        self.beats.as_ref().ok_or("Beat Sync is not configured")?.index(cancel, &self.lifetime, progress)
+    pub fn index_beats(
+        &self,
+        cancel: &CancellationToken,
+        progress: impl FnMut(crate::music::batch::BatchSummary),
+    ) -> Result<crate::music::batch::BatchSummary, String> {
+        if self.lifetime.is_cancelled() {
+            return Err("GameLink stopped".into());
+        }
+        self.beats
+            .as_ref()
+            .ok_or("Beat Sync is not configured")?
+            .index(cancel, &self.lifetime, progress)
     }
 
     /// Inspect request and playback state owned by the GameLink session.
@@ -172,11 +248,24 @@ impl GameLinkHandle {
 
 impl crate::character::UnityConnectionPresence for GameLinkHandle {
     fn is_connected(&self) -> bool {
-        self.connected_sessions() != 0
+        self.sessions
+            .0
+            .lock()
+            .expect("game sessions poisoned")
+            .values()
+            .any(|s| s.protocol != SessionProtocol::Observer && s.connection.is_some())
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionProtocol {
+    GameLink,
+    Unity,
+    Observer,
+}
+
 struct Session {
+    protocol: SessionProtocol,
     token: Uuid,
     command_gate: Arc<AsyncMutex<()>>,
     connection: Option<(Uuid, mpsc::Sender<Value>, CancellationToken)>,
@@ -218,10 +307,18 @@ struct PttReport {
     cancelled: bool,
 }
 
-struct Sessions(Mutex<HashMap<Uuid, Session>>, watch::Sender<()>);
+struct Sessions(
+    Mutex<HashMap<Uuid, Session>>,
+    watch::Sender<()>,
+    Arc<unity::Hub>,
+);
 impl Default for Sessions {
     fn default() -> Self {
-        Self(Mutex::new(HashMap::new()), watch::channel(()).0)
+        Self(
+            Mutex::new(HashMap::new()),
+            watch::channel(()).0,
+            Arc::default(),
+        )
     }
 }
 impl Sessions {
@@ -232,6 +329,7 @@ impl Sessions {
         disconnect: CancellationToken,
         max: usize,
         ttl: Duration,
+        protocol: SessionProtocol,
     ) -> Result<(Uuid, Uuid), &'static str> {
         let mut sessions = self.0.lock().expect("game sessions poisoned");
         sessions.retain(|_, session| {
@@ -255,6 +353,7 @@ impl Sessions {
         sessions.insert(
             id,
             Session {
+                protocol,
                 token,
                 command_gate: Arc::new(AsyncMutex::new(())),
                 connection: Some((connection, outbound, disconnect)),
@@ -282,7 +381,7 @@ impl Sessions {
         let _admission = gate.lock().await;
         let mut sessions = self.0.lock().expect("game sessions poisoned");
         let session = sessions.get_mut(&id).ok_or("unknown session")?;
-        if session.token != token {
+        if session.protocol != SessionProtocol::GameLink || session.token != token {
             return Err("invalid session credential");
         }
         if session
@@ -298,7 +397,9 @@ impl Sessions {
         session.connection = Some((connection, outbound, disconnect));
         session.disconnected_at = None;
         session.resume_count = session.resume_count.saturating_add(1);
-        if reconnecting { self.1.send_replace(()); }
+        if reconnecting {
+            self.1.send_replace(());
+        }
         Ok(session
             .receipts
             .values()
@@ -332,18 +433,31 @@ impl Sessions {
         Ok(())
     }
     fn clear(&self, id: Uuid, connection: Uuid) {
-        if let Some(session) = self.0.lock().expect("game sessions poisoned").get_mut(&id)
-            && session
-                .connection
-                .as_ref()
-                .is_some_and(|(active, _, _)| *active == connection)
+        self.2.disconnect(connection);
+        let mut sessions = self.0.lock().expect("game sessions poisoned");
+        let Some(session) = sessions.get_mut(&id) else {
+            return;
+        };
+        if session
+            .connection
+            .as_ref()
+            .is_none_or(|(active, _, _)| *active != connection)
         {
-            session.connection = None;
-            session.disconnected_at = Some(Instant::now());
-            self.1.send_replace(());
+            return;
         }
+        match session.protocol {
+            SessionProtocol::Unity | SessionProtocol::Observer => {
+                sessions.remove(&id);
+            }
+            SessionProtocol::GameLink => {
+                session.connection = None;
+                session.disconnected_at = Some(Instant::now());
+            }
+        }
+        self.1.send_replace(());
     }
     fn disconnect_all(&self) {
+        self.2.disconnect_all();
         let now = Instant::now();
         let mut sessions = self.0.lock().expect("game sessions poisoned");
         let mut changed = false;
@@ -354,7 +468,9 @@ impl Sessions {
                 changed = true;
             }
         }
-        if changed { self.1.send_replace(()); }
+        if changed {
+            self.1.send_replace(());
+        }
     }
     fn context(&self, id: Uuid) -> Result<Arc<GameRuntimeContext>, &'static str> {
         self.0
@@ -461,16 +577,45 @@ impl Sessions {
         session.receipts.insert(command, (fingerprint, result));
         Ok(())
     }
-    async fn broadcast(&self, frame: Value) {
-        let sessions: Vec<Uuid> = self
+    async fn broadcast_prompt_modes(&self, modes: &prompt_modes::Snapshot) {
+        let ids: Vec<_> = self
             .0
             .lock()
             .expect("game sessions poisoned")
             .iter()
-            .filter_map(|(id, session)| session.connection.as_ref().map(|_| *id))
+            .filter(|(_, s)| s.protocol == SessionProtocol::Unity && s.connection.is_some())
+            .map(|(id, _)| *id)
             .collect();
-        for session in sessions {
-            self.push(session, frame.clone()).await;
+        for id in ids {
+            self.push(
+                id,
+                json!({
+                    "type": "prompt_modes", "session_id": id.simple().to_string(),
+                    "prompt_revision": modes.revision, "personal_relationships": modes.personal,
+                }),
+            )
+            .await;
+        }
+    }
+    async fn broadcast_settings(&self, settings: &crate::settings::SettingsSnapshot) {
+        let sessions: Vec<_> = self
+            .0
+            .lock()
+            .expect("game sessions poisoned")
+            .iter()
+            .filter_map(|(id, session)| {
+                session.connection.as_ref().map(|_| (*id, session.protocol))
+            })
+            .collect();
+        for (session, protocol) in sessions {
+            let frame = match protocol {
+                SessionProtocol::GameLink => {
+                    game_settings_frame(settings, None, "game_settings_updated")
+                }
+                SessionProtocol::Unity => unity::settings_frame(settings),
+                SessionProtocol::Observer => continue,
+            };
+            self.push(session, frame).await;
         }
     }
     async fn push(&self, id: Uuid, frame: Value) {
@@ -546,10 +691,21 @@ enum GameCommand {
     },
     Ping {},
     GetGameSettings {},
-    BeginCameraObservation { descriptor: camera::CameraDescriptor },
-    CameraObservationChunk { upload_id: Uuid, frame_index: usize, offset: usize, data_base64: String },
-    CommitCameraObservation { upload_id: Uuid },
-    AbortCameraObservation { upload_id: Uuid },
+    BeginCameraObservation {
+        descriptor: camera::CameraDescriptor,
+    },
+    CameraObservationChunk {
+        upload_id: Uuid,
+        frame_index: usize,
+        offset: usize,
+        data_base64: String,
+    },
+    CommitCameraObservation {
+        upload_id: Uuid,
+    },
+    AbortCameraObservation {
+        upload_id: Uuid,
+    },
     GetMusicBeatStatus {},
     GetMusicBeats {
         request_id: Uuid,
@@ -645,7 +801,7 @@ fn game_settings_frame(
     kind: &str,
 ) -> Value {
     let voice = &snapshot.values.voice;
-    json!({"type":kind,"command_id":command_id,"revision":snapshot.revision,"voice":{"enabled":voice.in_game,"volume":voice.volume,"profile":voice.voice},"game_camera":snapshot.values.capture.game_camera,"requests":{"ignore_requests":snapshot.values.game_link.ignore_requests}})
+    json!({"type":kind,"command_id":command_id,"revision":snapshot.revision,"voice":{"enabled":voice.in_game,"volume":voice.volume,"profile":voice.voice},"game_camera":snapshot.values.capture.effective_game_camera(),"requests":{"ignore_requests":snapshot.values.game_link.ignore_requests}})
 }
 
 fn error(command_id: Option<Uuid>, code: &str, reason: impl std::fmt::Display) -> Value {
@@ -716,43 +872,74 @@ struct GameBeatService {
 impl GameBeatService {
     fn new(config: GameBeatConfig) -> io::Result<Self> {
         let root = Self::canonical_root(&config.media_root)?;
-        Ok(Self::with_scope(BeatScope::Fixed(crate::settings::BeatSettings {
-            media_root: Some(root), enabled: config.enabled,
-        }), config.cache_root))
+        Ok(Self::with_scope(
+            BeatScope::Fixed(crate::settings::BeatSettings {
+                media_root: Some(root),
+                enabled: config.enabled,
+            }),
+            config.cache_root,
+        ))
     }
 
     fn with_scope(scope: BeatScope, cache_root: PathBuf) -> Self {
-        Self { scope, runtime: BeatRuntime::new(BeatCache::new(cache_root)), native: None, permits: Arc::new(Semaphore::new(2)), indexing: Mutex::new(()) }
+        Self {
+            scope,
+            runtime: BeatRuntime::new(BeatCache::new(cache_root)),
+            native: None,
+            permits: Arc::new(Semaphore::new(2)),
+            indexing: Mutex::new(()),
+        }
     }
 
     fn settings(&self) -> io::Result<crate::settings::BeatSettings> {
         match &self.scope {
             BeatScope::Fixed(value) => Ok(value.clone()),
-            BeatScope::Profile(owner) => owner.snapshot::<crate::settings::BeatSettings>().map(|v| v.value).map_err(io::Error::other),
+            BeatScope::Profile(owner) => owner
+                .snapshot::<crate::settings::BeatSettings>()
+                .map(|v| v.value)
+                .map_err(io::Error::other),
         }
     }
 
     fn canonical_root(path: &Path) -> io::Result<PathBuf> {
         let root = std::fs::canonicalize(path)?;
-        if !root.is_dir() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "music root is not a directory")); }
+        if !root.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "music root is not a directory",
+            ));
+        }
         Ok(root)
     }
 
     fn root(settings: &crate::settings::BeatSettings) -> io::Result<PathBuf> {
-        if !settings.enabled { return Err(io::Error::other("Beat Sync is disabled")); }
-        Self::canonical_root(settings.media_root.as_deref().ok_or_else(|| io::Error::other("music directory is not configured"))?)
+        if !settings.enabled {
+            return Err(io::Error::other("Beat Sync is disabled"));
+        }
+        Self::canonical_root(
+            settings
+                .media_root
+                .as_deref()
+                .ok_or_else(|| io::Error::other("music directory is not configured"))?,
+        )
     }
 
     fn backend(&self, requested: BeatBackend) -> BeatBackend {
         if matches!(&self.scope, BeatScope::Profile(_)) && requested == BeatBackend::Auto {
-            if self.beat_this_installed() { BeatBackend::BeatThis } else { BeatBackend::Dsp }
+            if self.beat_this_installed() {
+                BeatBackend::BeatThis
+            } else {
+                BeatBackend::Dsp
+            }
         } else {
             requested
         }
     }
 
     fn beat_this_installed(&self) -> bool {
-        self.native.as_ref().is_some_and(|native| native.beat_worker_installed())
+        self.native
+            .as_ref()
+            .is_some_and(|native| native.beat_worker_installed())
     }
 
     async fn analyze_beat_this(
@@ -762,11 +949,17 @@ impl GameBeatService {
         stop: &CancellationToken,
         settings: &crate::settings::BeatSettings,
     ) -> Result<crate::music::BeatTimeline, String> {
-        let native = self.native.as_ref().ok_or("Beat This backend is unavailable")?;
+        let native = self
+            .native
+            .as_ref()
+            .ok_or("Beat This backend is unavailable")?;
         if self.changed(settings) {
             return Err("Beat analysis cancelled".into());
         }
-        let result = self.runtime.analyze_beat_this(native, media, confidence, stop).await;
+        let result = self
+            .runtime
+            .analyze_beat_this(native, media, confidence, stop)
+            .await;
         if self.changed(settings) {
             return Err("Beat analysis cancelled".into());
         }
@@ -779,26 +972,69 @@ impl GameBeatService {
 
     fn view(&self) -> io::Result<BeatCacheView> {
         let settings = self.settings()?;
-        Ok(BeatCacheView { cache_root: self.runtime.cache.root().to_owned(), ready: Self::root(&settings).is_ok(), enabled: settings.enabled, media_root: settings.media_root, stats: self.runtime.cache.stats()? })
+        Ok(BeatCacheView {
+            cache_root: self.runtime.cache.root().to_owned(),
+            ready: Self::root(&settings).is_ok(),
+            enabled: settings.enabled,
+            media_root: settings.media_root,
+            stats: self.runtime.cache.stats()?,
+        })
     }
 
-    fn index(&self, cancel: &CancellationToken, lifetime: &CancellationToken, progress: impl FnMut(crate::music::batch::BatchSummary)) -> Result<crate::music::batch::BatchSummary, String> {
-        let _index = self.indexing.try_lock().map_err(|_| "Beat indexing already in progress")?;
-        let _permit = self.permits.clone().try_acquire_owned().map_err(|_| "Beat Sync is busy")?;
+    fn index(
+        &self,
+        cancel: &CancellationToken,
+        lifetime: &CancellationToken,
+        progress: impl FnMut(crate::music::batch::BatchSummary),
+    ) -> Result<crate::music::batch::BatchSummary, String> {
+        let _index = self
+            .indexing
+            .try_lock()
+            .map_err(|_| "Beat indexing already in progress")?;
+        let _permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "Beat Sync is busy")?;
         let settings = self.settings().map_err(|e| e.to_string())?;
         let root = Self::root(&settings).map_err(|e| e.to_string())?;
-        let job = MusicJob { request_id: "index", track_name: "", audio_path: "", stream: false, min_confidence: 0.0, backend: BeatBackend::Dsp, enabled: true };
-        self.runtime.index_wav_directory(&root, &job, &|| cancel.is_cancelled() || lifetime.is_cancelled() || self.changed(&settings), progress).map_err(|e| e.to_string())
+        let job = MusicJob {
+            request_id: "index",
+            track_name: "",
+            audio_path: "",
+            stream: false,
+            min_confidence: 0.0,
+            backend: BeatBackend::Dsp,
+            enabled: true,
+        };
+        self.runtime
+            .index_wav_directory(
+                &root,
+                &job,
+                &|| cancel.is_cancelled() || lifetime.is_cancelled() || self.changed(&settings),
+                progress,
+            )
+            .map_err(|e| e.to_string())
     }
 
     fn resolve_source(root: &Path, source: &str) -> io::Result<PathBuf> {
         let path = Path::new(source);
-        let candidate = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
         let resolved = std::fs::canonicalize(candidate)?;
-        if !resolved.starts_with(root) || !resolved.is_file()
-            || resolved.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("wav"))
+        if !resolved.starts_with(root)
+            || !resolved.is_file()
+            || resolved
+                .extension()
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("wav"))
         {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "music source is not an allowed WAV"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "music source is not an allowed WAV",
+            ));
         }
         Ok(resolved)
     }
@@ -818,10 +1054,15 @@ impl Drop for GameLinkLifecycle {
     }
 }
 pub(crate) struct GameLinkServices {
+    pub(crate) prompt_modes: PromptModes,
+    pub(crate) presets: Arc<crate::generation::PresetCatalog>,
+    pub(crate) generator: Arc<crate::generation::ResponseGenerator>,
+    pub(crate) desktop: desktop::Hub,
     pub(crate) settings: Arc<crate::settings::SettingsOwner>,
     pub(crate) timeline: Arc<Mutex<crate::timeline::SessionTimeline>>,
     pub(crate) timeline_assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
     pub(crate) chat: Arc<crate::request::ChatApiState>,
+    pub(crate) speech_capture: crate::presentation::speech_capture::SharedSpeechCapture,
 }
 
 impl GameLinkLifecycle {
@@ -848,7 +1089,10 @@ impl GameLinkLifecycle {
         Self::bind_service(config, Some(Arc::new(service))).await
     }
 
-    async fn bind_service(config: GameLinkConfig, beats: Option<Arc<GameBeatService>>) -> io::Result<(Self, GameLinkHandle)> {
+    async fn bind_service(
+        config: GameLinkConfig,
+        beats: Option<Arc<GameBeatService>>,
+    ) -> io::Result<(Self, GameLinkHandle)> {
         if !config.bind.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -867,7 +1111,12 @@ impl GameLinkLifecycle {
                 beats: beats.clone(),
                 lifetime: lifetime.clone(),
             },
-            GameLinkHandle { address, sessions, beats, lifetime },
+            GameLinkHandle {
+                address,
+                sessions,
+                beats,
+                lifetime,
+            },
         ))
     }
     pub(crate) async fn run_with_api(
@@ -876,8 +1125,18 @@ impl GameLinkLifecycle {
         api: Arc<GameLinkServices>,
     ) -> io::Result<()> {
         let mut settings_updates = api.settings.observe().map_err(io::Error::other)?;
+        let mut presets = api.presets.observe();
+        let initial_presets = presets.borrow_and_update().clone();
+        let mut selected = initial_presets.assignments.prompt_sets.clone();
+        api.prompt_modes.refresh(initial_presets).await?;
         let mut connection_epoch = self.lifetime.child_token();
-        if !settings_updates.borrow().values.game_link.enabled { connection_epoch.cancel(); }
+        let mut settings_revision = {
+            let initial = settings_updates.borrow_and_update();
+            if !initial.values.game_link.enabled {
+                connection_epoch.cancel();
+            }
+            initial.revision
+        };
         let mut connections = JoinSet::new();
         let permits = Arc::new(Semaphore::new(self.config.max_connections.max(1)));
         let camera_validation = Arc::new(Semaphore::new(2));
@@ -886,13 +1145,28 @@ impl GameLinkLifecycle {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
+                changed = presets.changed() => {
+                    if changed.is_err() { break; }
+                    let next = presets.borrow_and_update().clone();
+                    if selected != next.assignments.prompt_sets {
+                        selected.clone_from(&next.assignments.prompt_sets);
+                        let modes = api.prompt_modes.refresh(next).await?;
+                        self.sessions.broadcast_prompt_modes(&modes).await;
+                    }
+                },
                 changed = settings_updates.changed() => {
                     if changed.is_err() { break; }
                     let settings = settings_updates.borrow_and_update().clone();
                     if settings.closed { break; }
+                    // Persistence notifications share the same watch channel as edits.
+                    if settings.revision == settings_revision { continue; }
+                    settings_revision = settings.revision;
+                    if !settings.values.game_link.enabled || settings.values.game_link.ignore_requests {
+                        self.sessions.2.revoke_tasks();
+                    }
                     if settings.values.game_link.enabled {
                         if connection_epoch.is_cancelled() { connection_epoch = self.lifetime.child_token(); }
-                        self.sessions.broadcast(game_settings_frame(&settings, None, "game_settings_updated")).await;
+                        self.sessions.broadcast_settings(&settings).await;
                     } else {
                         connection_epoch.cancel();
                         self.sessions.disconnect_all();
@@ -922,6 +1196,7 @@ impl GameLinkLifecycle {
         Ok::<(), io::Error>(())
         }.await;
         self.lifetime.cancel();
+        self.sessions.2.shutdown();
         connections.abort_all();
         while connections.join_next().await.is_some() {}
         self.sessions.disconnect_all();
@@ -954,6 +1229,7 @@ async fn write_connection<W: AsyncWrite + Unpin>(
     mut rx: mpsc::Receiver<Value>,
     writer_stop: CancellationToken,
     writer_finish: CancellationToken,
+    unity: Option<unity::OutputGuard>,
 ) -> io::Result<()> {
     let _disconnect = writer_stop.clone().drop_guard();
     loop {
@@ -962,6 +1238,13 @@ async fn write_connection<W: AsyncWrite + Unpin>(
             _ = writer_stop.cancelled() => break,
             _ = writer_finish.cancelled(), if !rx.is_closed() => { rx.close(); continue; },
             value = rx.recv() => match value { Some(value) => value, None => break },
+        };
+        let frame = match &unity {
+            Some(guard) => match guard.validate(frame) {
+                Some(frame) => frame,
+                None => continue,
+            },
+            None => frame,
         };
         let mut bytes = serde_json::to_vec(&frame).map_err(io::Error::other)?;
         bytes.push(b'\n');
@@ -988,18 +1271,36 @@ async fn client(
     let (read, write) = stream.into_split();
     let (tx, rx) = mpsc::channel::<Value>(config.outbound_capacity.max(1));
     let connection_stop = stop.child_token();
-    let mut lease = ConnectionLease { sessions: Arc::clone(&sessions), connection, session: None, stop: connection_stop.clone() };
+    let mut lease = ConnectionLease {
+        sessions: Arc::clone(&sessions),
+        connection,
+        session: None,
+        stop: connection_stop.clone(),
+    };
     let writer_stop = connection_stop.clone();
     let finish = CancellationToken::new();
     let writer_finish = finish.clone();
-    let mut writer = tokio::spawn(write_connection(write, rx, writer_stop, writer_finish));
+    let output_guard = unity::OutputGuard::new(connection, &sessions.2, &api);
+    let mut writer = tokio::spawn(write_connection(
+        write,
+        rx,
+        writer_stop,
+        writer_finish,
+        Some(output_guard.clone()),
+    ));
     let mut reader = BufReader::new(read);
     let mut camera_upload: Option<camera::Upload> = None;
+    let mut unity = None;
     let mut partial_line = Vec::new();
     let deadline = tokio::time::Instant::now() + config.handshake_timeout;
     let result = async {
         loop {
             let camera_deadline = camera_upload.as_ref().map(|upload| upload.deadline).unwrap_or(deadline);
+            let limit = if unity.is_some() {
+                config.max_command_bytes.max(unity::MAX_COMMAND_BYTES)
+            } else {
+                config.max_command_bytes
+            };
             let line = tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
@@ -1013,7 +1314,7 @@ async fn client(
                     tx.send(json!({"type":"camera_upload_expired","upload_id":upload_id})).await.map_err(io::Error::other)?;
                     continue;
                 },
-                incoming = read_bounded_line(&mut reader, &mut partial_line, config.max_command_bytes) => match incoming {
+                incoming = read_bounded_line(&mut reader, &mut partial_line, limit) => match incoming {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
                     Err(e) if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds configured limit") => {
@@ -1026,6 +1327,17 @@ async fn client(
             if !api.settings.snapshot_all().is_ok_and(|s| s.values.game_link.enabled) {
                 break;
             }
+            if unity.is_some() || lease.session.is_none() && unity::is_unity_frame(&line) {
+                if unity.is_none() && desktop::requested(&line) {
+                    return desktop::serve(&line, &mut reader, &lease, &api, &config, &tx).await;
+                }
+                let unity = unity.get_or_insert_with(|| {
+                    output_guard.enable();
+                    unity::Connection::default()
+                });
+                unity.handle(&line, &mut lease, &api, &config, beats.as_ref(), &tx).await?;
+                continue;
+            }
             let frame: Frame = match serde_json::from_str(&line) {
                 Ok(frame) => frame,
                 Err(e) => { tx.send(error(None,"invalid_command",e)).await.map_err(io::Error::other)?; continue; }
@@ -1034,7 +1346,7 @@ async fn client(
             match frame.command {
                 GameCommand::Hello {} => {
                     if lease.session.is_some() { tx.send(error(Some(id),"already_connected","session already established")).await.map_err(io::Error::other)?; continue; }
-                    match sessions.create(connection,tx.clone(),connection_stop.clone(),config.max_sessions,config.disconnected_session_ttl) {
+                    match sessions.create(connection,tx.clone(),connection_stop.clone(),config.max_sessions,config.disconnected_session_ttl,SessionProtocol::GameLink) {
                         Ok((session,token)) => { lease.session=Some(session); tx.send(json!({"type":"hello_ack","command_id":id,"session_id":session,"session_token":token})).await.map_err(io::Error::other)?; },
                         Err(e)=>tx.send(error(Some(id),"capacity",e)).await.map_err(io::Error::other)?,
                     }
@@ -1086,7 +1398,7 @@ async fn client(
                                 if api.timeline_assets.is_none() { return Err("Timeline asset owner unavailable".into()); }
                                 sessions.can_record(session,config.max_requests_per_session)?;
                                 let settings = api.settings.snapshot_all().map_err(|e| e.to_string())?;
-                                descriptor.validate(settings.values.capture.game_camera, settings.revision)?;
+                                descriptor.validate(settings.values.capture.effective_game_camera(), settings.revision)?;
                                 let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
                                 let admission = timeline.admission(descriptor.character, timeline.selection()).map_err(|e| e.to_string())?;
                                 if let Some(upload) = &camera_upload {
@@ -1128,7 +1440,7 @@ async fn client(
                                 let upload = camera_upload.as_ref().filter(|upload|upload.id==upload_id).ok_or("unknown camera upload")?;
                                 if !upload.complete() { return Err("camera upload incomplete".into()); }
                                 let settings = api.settings.snapshot_all().map_err(|e|e.to_string())?;
-                                upload.descriptor.validate(settings.values.capture.game_camera,settings.revision)?;
+                                upload.descriptor.validate(settings.values.capture.effective_game_camera(),settings.revision)?;
                                 let admission = upload.admission;
                                 let descriptor = upload.descriptor.clone();
                                 api.timeline.lock().map_err(|_|"timeline poisoned")?.assert_admission(descriptor.character,admission).map_err(|e|e.to_string())?;
@@ -1140,7 +1452,7 @@ async fn client(
                                 if tokio::time::Instant::now() >= deadline { return Err("camera upload expired".into()); }
                                 if connection_stop.is_cancelled() { return Err("game connection closed".into()); }
                                 let settings = api.settings.snapshot_all().map_err(|e|e.to_string())?;
-                                descriptor.validate(settings.values.capture.game_camera,settings.revision)?;
+                                descriptor.validate(settings.values.capture.effective_game_camera(),settings.revision)?;
                                 let mut timeline = api.timeline.lock().map_err(|_|"timeline poisoned")?;
                                 let head = timeline.anchor().through;
                                 let fact = timeline.publish_camera_observation(admission,observation).map_err(|e|e.to_string())?;
@@ -1483,7 +1795,10 @@ async fn client(
     // Normal protocol closure drains queued terminal frames, but never waits
     // indefinitely for a non-reading peer or for detached producer clones.
     finish.cancel();
-    if tokio::time::timeout(Duration::from_secs(2), &mut writer).await.is_err() {
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+        .await
+        .is_err()
+    {
         connection_stop.cancel();
         let _ = writer.await;
     }
@@ -1585,12 +1900,25 @@ mod ownership_linearization_tests {
         let (tx, rx) = mpsc::channel(2);
         let listener = CancellationToken::new();
         let connection = listener.child_token();
-        let task = tokio::spawn(write_connection(writer, rx, connection.clone(), CancellationToken::new()));
+        let task = tokio::spawn(write_connection(
+            writer,
+            rx,
+            connection.clone(),
+            CancellationToken::new(),
+            None,
+        ));
         tx.send(json!({"payload": "x".repeat(4096)})).await.unwrap();
         let mut bytes = [0; 8];
-        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut bytes)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
         connection.cancel();
-        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert!(!listener.is_cancelled());
         assert!(tx.is_closed());
     }
@@ -1603,9 +1931,19 @@ mod ownership_linearization_tests {
         let finish = CancellationToken::new();
         let frame = json!({"type": "terminal"});
         tx.send(frame.clone()).await.unwrap();
-        let task = tokio::spawn(write_connection(writer, rx, connection.clone(), finish.clone()));
+        let task = tokio::spawn(write_connection(
+            writer,
+            rx,
+            connection.clone(),
+            finish.clone(),
+            None,
+        ));
         finish.cancel();
-        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), frame);
@@ -1613,18 +1951,36 @@ mod ownership_linearization_tests {
         assert!(connection.is_cancelled());
     }
 
-
     #[tokio::test]
     async fn interrupted_read_preserves_partial_command() {
         let (mut writer, reader) = tokio::io::duplex(128);
         let mut reader = BufReader::new(reader);
         let mut line = Vec::new();
         writer.write_all(b"partial").await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(20), read_bounded_line(&mut reader, &mut line, 64)).await.is_err());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                read_bounded_line(&mut reader, &mut line, 64)
+            )
+            .await
+            .is_err()
+        );
         assert_eq!(line, b"partial");
         writer.write_all(b" command\nnext\n").await.unwrap();
-        assert_eq!(read_bounded_line(&mut reader, &mut line, 64).await.unwrap().as_deref(), Some("partial command"));
-        assert_eq!(read_bounded_line(&mut reader, &mut line, 64).await.unwrap().as_deref(), Some("next"));
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut line, 64)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("partial command")
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut line, 64)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("next")
+        );
     }
 
     #[tokio::test]
@@ -1635,11 +1991,23 @@ mod ownership_linearization_tests {
         let next = Uuid::new_v4();
         let ttl = Duration::from_secs(60);
         let (old_tx, _old_rx) = mpsc::channel(4);
-        let (id, token) = sessions.create(first, old_tx, CancellationToken::new(), 2, ttl).unwrap();
+        let (id, token) = sessions
+            .create(
+                first,
+                old_tx,
+                CancellationToken::new(),
+                2,
+                ttl,
+                SessionProtocol::GameLink,
+            )
+            .unwrap();
         assert!(updates.has_changed().unwrap());
         updates.borrow_and_update();
         let (new_tx, _new_rx) = mpsc::channel(4);
-        sessions.resume(id, token, next, new_tx, CancellationToken::new(), ttl).await.unwrap();
+        sessions
+            .resume(id, token, next, new_tx, CancellationToken::new(), ttl)
+            .await
+            .unwrap();
         assert!(!updates.has_changed().unwrap());
         sessions.clear(id, first);
         assert!(!updates.has_changed().unwrap());
@@ -1647,7 +2015,17 @@ mod ownership_linearization_tests {
         assert!(updates.has_changed().unwrap());
         updates.borrow_and_update();
         let (reconnect_tx, _reconnect_rx) = mpsc::channel(4);
-        sessions.resume(id, token, first, reconnect_tx, CancellationToken::new(), ttl).await.unwrap();
+        sessions
+            .resume(
+                id,
+                token,
+                first,
+                reconnect_tx,
+                CancellationToken::new(),
+                ttl,
+            )
+            .await
+            .unwrap();
         assert!(updates.has_changed().unwrap());
         updates.borrow_and_update();
         sessions.disconnect_all();
@@ -1670,6 +2048,7 @@ mod ownership_linearization_tests {
                 CancellationToken::new(),
                 2,
                 Duration::from_secs(60),
+                SessionProtocol::GameLink,
             )
             .unwrap();
         let gate = sessions.command_gate(id).unwrap();

@@ -95,6 +95,7 @@ async fn fixture(config: TimelineConfig, queue_capacity: usize, with_preset: boo
         Arc::new(RequestRegistry::new(8)),
         HashMap::from([(CharacterId::Crazy, sender.clone())]),
         Arc::new(TimelineRequestIngress {
+            isolated_history: false,
             timeline: Arc::clone(&timeline),
         }),
         Arc::clone(&settings_owner),
@@ -129,21 +130,54 @@ async fn game_request_policy_blocks_only_new_game_generation() {
     let character = f.source.character;
     let event = f.source.original_input;
     let game = RequestSource::Game(uuid::Uuid::new_v4());
-    assert!(!f.settings_owner.snapshot_all().unwrap().values.game_link.ignore_requests);
-    let before = f.api.send(ReplyRequest::new(character, event, game)).unwrap();
+    assert!(
+        !f.settings_owner
+            .snapshot_all()
+            .unwrap()
+            .values
+            .game_link
+            .ignore_requests
+    );
+    let before = f
+        .api
+        .send(ReplyRequest::new(character, event, game))
+        .unwrap();
     assert_eq!(f.queue.try_recv().unwrap(), before.id());
-    f.settings_owner.edit::<GameLinkSettings>(|v| v.ignore_requests = true).unwrap();
-    assert!(matches!(f.api.send(ReplyRequest::new(character, event, game)), Err(SubmitError::GameRequestsDisabled)));
-    assert!(matches!(f.api.send(ReactRequest::new(character, event, "", game)), Err(SubmitError::GameRequestsDisabled)));
-    assert!(matches!(f.api.send(InitiateRequest::new(character, "", game)), Err(SubmitError::GameRequestsDisabled)));
+    f.settings_owner
+        .edit::<GameLinkSettings>(|v| v.ignore_requests = true)
+        .unwrap();
+    assert!(matches!(
+        f.api.send(ReplyRequest::new(character, event, game)),
+        Err(SubmitError::GameRequestsDisabled)
+    ));
+    assert!(matches!(
+        f.api.send(ReactRequest::new(character, event, "", game)),
+        Err(SubmitError::GameRequestsDisabled)
+    ));
+    assert!(matches!(
+        f.api.send(InitiateRequest::new(character, "", game)),
+        Err(SubmitError::GameRequestsDisabled)
+    ));
     assert!(f.queue.try_recv().is_err());
     assert_eq!(f.timeline.lock().unwrap().anchor(), f.fence.at);
-    let manual = f.api.send(ReplyRequest::new(character, event, RequestSource::Presenter)).unwrap();
+    let manual = f
+        .api
+        .send(ReplyRequest::new(
+            character,
+            event,
+            RequestSource::Presenter,
+        ))
+        .unwrap();
     assert_eq!(f.queue.try_recv().unwrap(), manual.id());
     assert_eq!(before.cancel(), crate::request::CancelResult::Cancelled);
     assert_eq!(manual.cancel(), crate::request::CancelResult::Cancelled);
-    f.settings_owner.edit::<GameLinkSettings>(|v| v.ignore_requests = false).unwrap();
-    let resumed = f.api.send(ReplyRequest::new(character, event, game)).unwrap();
+    f.settings_owner
+        .edit::<GameLinkSettings>(|v| v.ignore_requests = false)
+        .unwrap();
+    let resumed = f
+        .api
+        .send(ReplyRequest::new(character, event, game))
+        .unwrap();
     assert_eq!(f.queue.try_recv().unwrap(), resumed.id());
     assert_eq!(resumed.cancel(), crate::request::CancelResult::Cancelled);
 }
@@ -230,7 +264,10 @@ async fn successful_request_is_queued_once_on_the_exact_child_admission() {
         record.snapshot().metadata.intent,
         TurnIntent::Reply(fixture.source.original_input)
     );
-    assert_eq!(record.admitted_settings().revision, fixture.settings_owner.snapshot_all().unwrap().revision);
+    assert_eq!(
+        record.admitted_settings().revision,
+        fixture.settings_owner.snapshot_all().unwrap().revision
+    );
     assert_eq!(record.admitted_preset().template().model(), "model");
     assert_eq!(
         owner
@@ -656,6 +693,7 @@ async fn provider_dispatch_fence_persists_before_external_call_and_denies_duplic
     assert_eq!(id, handle.id());
     let admission = case.api.registry.get(id).unwrap().admission();
     let fence = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&case.timeline),
     };
     fence
@@ -684,6 +722,7 @@ async fn normal_root_request_never_requires_a_regenerate_dispatch_marker() {
         .unwrap();
     drop(owner);
     let fence = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     fence
@@ -707,6 +746,7 @@ async fn unrelated_request_on_regenerate_child_does_not_consume_dispatch_permit(
         .unwrap();
     drop(owner);
     let fence = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     fence
@@ -1248,6 +1288,7 @@ async fn terminal_provider_failure_sql_abort_remains_repairable_without_replay()
     let record = fixture.api.registry.get(handle.id()).unwrap();
     assert!(record.try_start().is_some());
     let gate = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     gate.before_provider(
@@ -1814,6 +1855,7 @@ async fn orphaned_external_acceptance_survives_aba_reopen_and_archive_without_du
         .unwrap(),
     ));
     let ingress = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&reopened),
     };
     let after =
@@ -2035,7 +2077,10 @@ async fn same_branch_queue_admission_is_one_durable_receipt_and_one_dispatch() {
     );
     assert_eq!(fixture.queue.try_recv().unwrap(), handle.id());
     assert!(fixture.queue.try_recv().is_err());
-    assert_eq!(record.admitted_settings().revision, fixture.settings_owner.snapshot_all().unwrap().revision);
+    assert_eq!(
+        record.admitted_settings().revision,
+        fixture.settings_owner.snapshot_all().unwrap().revision
+    );
     assert_eq!(record.admitted_preset().template().model(), "model");
     let owner = fixture.timeline.lock().unwrap();
     assert_eq!(owner.selection().branch_id, original_branch);
@@ -2064,6 +2109,7 @@ async fn same_branch_queue_admission_is_one_durable_receipt_and_one_dispatch() {
     );
     drop(owner);
     let gate = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     gate.before_provider(
@@ -2276,6 +2322,7 @@ async fn same_branch_history_reset_rejects_provider_dispatch_but_not_cancellatio
         .reset_character_context(fixture.fence.selection, CharacterId::Crazy, EventId::new())
         .unwrap();
     let gate = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     assert!(
@@ -2325,6 +2372,7 @@ async fn same_branch_external_acceptance_before_queue_start_retires_request_trut
     assert_eq!(fixture.queue.try_recv().unwrap(), handle.id());
     let record = fixture.api.registry.get(handle.id()).unwrap();
     TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     }
     .before_provider(
@@ -2411,6 +2459,7 @@ async fn same_branch_request_handle_cancel_races_foreign_acceptance_with_effects
     assert_eq!(fixture.queue.try_recv().unwrap(), handle.id());
     let record = fixture.api.registry.get(handle.id()).unwrap();
     TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     }
     .before_provider(
@@ -2538,6 +2587,7 @@ async fn same_branch_character_handle_acceptance_survives_post_commit_cancel() {
     let record = fixture.api.registry.get(handle.id()).unwrap();
     let message = record.try_start().unwrap();
     let gate = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     gate.before_provider(
@@ -2565,7 +2615,11 @@ async fn same_branch_character_handle_acceptance_survives_post_commit_cancel() {
         turn: context.turn,
         game: context.game_key,
         game_guard: context.game_guard,
-        require_exact_timeline_prefix: false,
+        require_current_history: false,
+        qualitative_relationships: false,
+        player_relationship: None,
+        memory_capacity: None,
+        retrieved_facts: Vec::new(),
     };
     let mut structured = crate::generation::StructuredResponse::spoken("generated response");
     structured.attitude_change = 3.0;
@@ -2574,7 +2628,6 @@ async fn same_branch_character_handle_acceptance_survives_post_commit_cancel() {
             handle.id(),
             acceptance,
             crate::generation::ProposedResponse::from_structured(structured).unwrap(),
-            None,
             crate::timeline::conversation::ConversationAudience::private_to(CharacterId::Crazy),
         )
         .await
@@ -2711,6 +2764,7 @@ async fn b82_foreign_knowledge_change_rejects_dispatch(change: B82ForeignKnowled
     );
     let before = foreign.anchor();
     let gate = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     assert!(
@@ -2779,20 +2833,57 @@ mod b84;
 
 #[tokio::test]
 async fn owned_game_followup_uses_local_admission_and_preserves_origin() {
-    use crate::{games::{GamePolicy, ReactionInvite}, request::RequestSource};
+    use crate::{
+        games::{GamePolicy, ReactionInvite},
+        request::RequestSource,
+    };
     let mut f = fixture(TimelineConfig::Transient, 8, true).await;
     let invite = ReactionInvite {
         event_id: f.source.original_input,
         instruction: Arc::from("match follow-up"),
         auto_gated: true,
     };
-    let disabled = GamePolicy { auto_reactions: false, ..GamePolicy::default() };
-    assert!(f.api.submit_game_invite(&disabled, f.source.character, invite.clone(), RequestSource::GameFollowUp).is_none());
+    let disabled = GamePolicy {
+        auto_reactions: false,
+        ..GamePolicy::default()
+    };
+    assert!(
+        f.api
+            .submit_game_invite(
+                &disabled,
+                f.source.character,
+                invite.clone(),
+                RequestSource::GameFollowUp
+            )
+            .is_none()
+    );
     assert!(f.queue.try_recv().is_err());
     let enabled = GamePolicy::default();
-    let handle = f.api.submit_game_invite(&enabled, f.source.character, invite.clone(), RequestSource::GameFollowUp).unwrap().unwrap();
+    let handle = f
+        .api
+        .submit_game_invite(
+            &enabled,
+            f.source.character,
+            invite.clone(),
+            RequestSource::GameFollowUp,
+        )
+        .unwrap()
+        .unwrap();
     assert_eq!(f.queue.try_recv().unwrap(), handle.id());
-    assert_eq!(handle.snapshot().metadata.source, RequestSource::GameFollowUp);
+    assert_eq!(
+        handle.snapshot().metadata.source,
+        RequestSource::GameFollowUp
+    );
     f.api.close();
-    assert!(f.api.submit_game_invite(&enabled, f.source.character, invite, RequestSource::GameFollowUp).unwrap().is_err());
+    assert!(
+        f.api
+            .submit_game_invite(
+                &enabled,
+                f.source.character,
+                invite,
+                RequestSource::GameFollowUp
+            )
+            .unwrap()
+            .is_err()
+    );
 }

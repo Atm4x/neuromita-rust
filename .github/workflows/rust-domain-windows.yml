@@ -1,0 +1,36 @@
+name: Rust domain libraries on Windows
+
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/config.toml'
+      - 'third_party/cozy-chess/**'
+      - 'tests/fixtures/python-message-transforms.json'
+      - 'tests/fixtures/memory_lexical_python_20261022.json'
+      - 'Prompts/Common/InitialMemories/rooms_knowledge.script'
+      - '.github/workflows/rust-domain-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  domain:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - name: Test domain libraries with SQLite
+        run: cargo +1.100.0 test-domain

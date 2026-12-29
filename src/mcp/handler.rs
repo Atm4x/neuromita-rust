@@ -19,6 +19,7 @@ pub(super) struct NeuroMita {
     pub(super) core_debug: bool,
     pub(super) allow_content: bool,
     pub(super) diagnostic_key: Option<Uuid>,
+    pub(super) install_journal: Option<super::installation_journal::Reader>,
     pub(super) timeout: Duration,
 }
 
@@ -47,7 +48,7 @@ impl ServerHandler for NeuroMita {
         });
         let local_artifacts =
             json!({"type":"object","maxProperties":128,"additionalProperties":local_artifact});
-        Ok(ListToolsResult::with_all_items(vec![
+        let mut tools = vec![
             inspection_tool(
                 "inspect_core",
                 "Read a sanitized Core snapshot.",
@@ -338,7 +339,7 @@ impl ServerHandler for NeuroMita {
                         "draft":{"type":"object","additionalProperties":false,"required":["id","version","name","locale","authors","license","characters"],"properties":{
                             "id":{"type":"string"},"version":{"type":"string"},"name":{"type":"string"},"locale":{"type":"string"},"authors":{"type":"array","items":{"type":"string"}},"license":{"type":"string"},
                             "characters":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["character"],"properties":{
-                                "character":{"type":"string","enum":["Crazy","Kind","Cappie","ShortHair","Mila","Sleepy","Ghost","Creepy","GameMaster"]},
+                                "character":{"type":"string","enum":crate::identity::CharacterId::ALL.into_iter().filter(|id| id.runtime_profile().voice_enabled).collect::<Vec<_>>()},
                                 "short_reference":{"type":["object","null"],"additionalProperties":false,"required":["audio","transcript"],"properties":{"audio":{"type":"string"},"transcript":{"type":"string"}}},
                                 "long_reference":{"type":["object","null"],"additionalProperties":false,"required":["audio","transcript"],"properties":{"audio":{"type":"string"},"transcript":{"type":"string"}}},
                                 "rvc_v2":{"type":["object","null"],"additionalProperties":false,"required":["checkpoint"],"properties":{"checkpoint":{"type":"string"},"index":{"type":["string","null"]}}}
@@ -373,7 +374,7 @@ impl ServerHandler for NeuroMita {
                     "model_id":{"type":"string"},"local_artifacts":local_artifacts
                 })),
             admin_write_tool("presenter_worker_model_install",
-                "Start downloading or importing verified model weights. Local paths require content access. Observe native_download for progress.",
+                "Start downloading or importing verified model weights. Local paths require content access. Poll presenter_worker_install_status with the returned operation_id.",
                 &["package_id","archive_sha256","model_id"], json!({
                     "package_id":{"type":"string"},"archive_sha256":{"type":"string","minLength":64,"maxLength":64},
                     "model_id":{"type":"string"},"local_artifacts":local_artifacts
@@ -406,7 +407,7 @@ impl ServerHandler for NeuroMita {
                         "embedding":{"type":"object","additionalProperties":false,"required":["model_id","package_id"],
                             "properties":{"model_id":{"type":"string"},"package_id":{"type":"string"}}},
                         "cache_entries":{"type":"integer","minimum":1,"maximum":32768},
-                        "fusion":{"type":["string","object"],"description":"vector_only, union, two_stage, or a typed intersect/rrf policy"},
+                        "fusion":{"type":["string","object"],"description":"vector_only, union, two_stage, two_stage_or_union, or a typed intersect/rrf policy"},
                         "reranker":{"type":["object","null"],"description":"Optional model reference, weight_per_mille (0-1000) and limit (1-32)"}
                     }
                 }})),
@@ -439,7 +440,7 @@ impl ServerHandler for NeuroMita {
                 "Start installing the exact CUDA runtime revision. Returns an operation ID for presenter_worker_install_status.",
                 &["revision"], json!({"revision":{"type":"string","minLength":64,"maxLength":64}})),
             inspection_tool("presenter_worker_install_status",
-                "Read current or recent native download progress and terminal outcome by operation ID.",
+                "Read current or recent native transfer progress and terminal outcome by operation_id in this process. For durable evidence across restarts use presenter_installation_journal when available.",
                 &["operation_id"], json!({"operation_id":{"type":"string","format":"uuid"}})),
             inspection_tool("presenter_worker_tensorrt_runtime",
                 "Read the pinned NVIDIA TensorRT-RTX plan and the license URL.",
@@ -517,7 +518,7 @@ impl ServerHandler for NeuroMita {
                 &["character","event_id","version"],json!({"character":{"type":"string"},"event_id":{"type":"string","format":"uuid"},"version":{"type":"object"}})),
             admin_write_tool("presenter_settings_write",
                 "Set a supported GUI settings property using its SettingsPresenter.",
-                &["field","value"],json!({"field":{"type":"string","enum":["language","font_size","hide_private","structured_display","voice_volume","voice_in_launcher","voice_in_game","voice_name","memory_dedup_enabled","memory_dedup_threshold","section_visibility"]},"value":{}})),
+                &["field","value"],json!({"field":{"type":"string","enum":["language","font_size","hide_private","structured_display","voice_volume","voice_in_launcher","voice_in_game","voice_name","memory_dedup_enabled","memory_dedup_threshold","history_generation","section_visibility"]},"value":{}})),
             admin_write_tool("presenter_character_profile_save",
                 "Compare-and-set a complete CharacterSettings profile (prompt and operation preset assignments).",
                 &["character","expected_revision","profile"],json!({"character":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"profile":{"type":"object"}})),
@@ -628,7 +629,16 @@ impl ServerHandler for NeuroMita {
                     })),
                 ]),
             ).with_annotations(ToolAnnotations::new().read_only(false)),
-        ]))
+        ];
+        if self.install_journal.is_some() {
+            tools.push(inspection_tool(
+                "presenter_installation_journal",
+                "Read durable installation evidence by operation_id, including after restart. A recorded completion requires receipt verification. This never resumes work or confirms model readiness.",
+                &["operation_id"],
+                json!({"operation_id":{"type":"string","format":"uuid"}}),
+            ));
+        }
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
@@ -637,6 +647,17 @@ impl ServerHandler for NeuroMita {
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
+        if request.name == "presenter_installation_journal" {
+            let reader = self.install_journal.as_ref().ok_or_else(|| {
+                ErrorData::invalid_params("installation journal unavailable", None)
+            })?;
+            let mut args = args;
+            let id = installation_id(&mut args)?;
+            if !args.is_empty() {
+                return Err(ErrorData::invalid_params("unknown tool arguments", None));
+            }
+            return Ok(reader.read(id).await.into());
+        }
         if matches!(
             request.name.as_ref(),
             "presenter_legacy_models_plan" | "presenter_legacy_models_migrate"
@@ -988,17 +1009,25 @@ impl ServerHandler for NeuroMita {
             ));
         }
         let mut command = command_for_tool(request.name.as_ref(), args)?;
-        if request.name == "presenter_speech_draft" && command["query"]["include_content"] == true
+        if request.name == "presenter_speech_draft"
+            && command["query"]["include_content"] == true
             && let Some(key) = self.diagnostic_key
         {
             command["query"]["authorization"] = json!(key.simple().to_string());
         }
         if request.name == "presenter_speech_review" {
             if !self.allow_content {
-                return Err(ErrorData::invalid_params("speech review requires --allow-content", None));
+                return Err(ErrorData::invalid_params(
+                    "speech review requires --allow-content",
+                    None,
+                ));
             }
-            let key = self.diagnostic_key.ok_or_else(|| ErrorData::invalid_params(
-                "speech review requires embedded MCP content access", None))?;
+            let key = self.diagnostic_key.ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "speech review requires embedded MCP content access",
+                    None,
+                )
+            })?;
             command["change"]["authorization"] = json!(key.simple().to_string());
         }
         if request.name == "presenter_select_character" {
@@ -1015,8 +1044,9 @@ impl ServerHandler for NeuroMita {
         if request.name == "presenter_diagnostic_export" {
             let token = match self.diagnostic_key {
                 Some(key) => key.simple().to_string(),
-                None => std::env::var("NEUROMITA_LOCAL_DIAGNOSTICS_TOKEN")
-                    .map_err(|_| ErrorData::invalid_params("external diagnostic export secret missing", None))?,
+                None => std::env::var("NEUROMITA_LOCAL_DIAGNOSTICS_TOKEN").map_err(|_| {
+                    ErrorData::invalid_params("external diagnostic export secret missing", None)
+                })?,
             };
             if !(32..=256).contains(&token.len()) {
                 return Err(ErrorData::invalid_params(
@@ -1026,13 +1056,19 @@ impl ServerHandler for NeuroMita {
             }
             command["query"]["authorization"] = json!(token);
         }
-        use crate::ai_runtime::{native_model::WORKER_PRECOMPILE_DEADLINE, native_service::INDEXED_WORKER_START_DEADLINE};
+        use crate::ai_runtime::{
+            native_model::WORKER_PRECOMPILE_DEADLINE, native_service::INDEXED_WORKER_START_DEADLINE,
+        };
         let timeout = match request.name.as_ref() {
             "presenter_worker_model_start" => self
                 .timeout
                 .max(INDEXED_WORKER_START_DEADLINE + Duration::from_secs(5)),
-            "presenter_worker_probe" if command["action"]["probe"]["kind"] == "fish_tensor_rt_precompile" => self
-                .timeout.max(WORKER_PRECOMPILE_DEADLINE + Duration::from_secs(5)),
+            "presenter_worker_probe"
+                if command["action"]["probe"]["kind"] == "fish_tensor_rt_precompile" =>
+            {
+                self.timeout
+                    .max(WORKER_PRECOMPILE_DEADLINE + Duration::from_secs(5))
+            }
             _ => self.timeout,
         };
         let response = match call_local_control(self.core, timeout, command).await {
@@ -1152,7 +1188,9 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
         }
         "presenter_profile_import" => {
             let profile = string(&mut args, "profile")?;
-            let expected_revision = args.remove("expected_revision").ok_or_else(|| ErrorData::invalid_params("missing expected_revision", None))?;
+            let expected_revision = args
+                .remove("expected_revision")
+                .ok_or_else(|| ErrorData::invalid_params("missing expected_revision", None))?;
             json!({"command":"presenter_admin_write","change":{"change":"profile_import","profile":profile,"expected_revision":expected_revision}})
         }
         "presenter_settings_read" => {
@@ -1190,13 +1228,24 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
         }
         "presenter_speech_review" => {
             let expected_character = string(&mut args, "expected_character")?;
-            let expected_revision = args.remove("expected_revision").and_then(|v| v.as_u64())
+            let expected_revision = args
+                .remove("expected_revision")
+                .and_then(|v| v.as_u64())
                 .ok_or_else(|| ErrorData::invalid_params("expected_revision must be u64", None))?;
-            let review_revision = args.remove("review_revision").and_then(|v| v.as_u64())
+            let review_revision = args
+                .remove("review_revision")
+                .and_then(|v| v.as_u64())
                 .ok_or_else(|| ErrorData::invalid_params("review_revision must be u64", None))?;
-            let edited = args.remove("edited").filter(|v| v.is_null() || v.as_str()
-                .is_some_and(|s| !s.trim().is_empty() && s.len() <= 65536))
-                .ok_or_else(|| ErrorData::invalid_params("edited text or explicit null required", None))?;
+            let edited = args
+                .remove("edited")
+                .filter(|v| {
+                    v.is_null()
+                        || v.as_str()
+                            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 65536)
+                })
+                .ok_or_else(|| {
+                    ErrorData::invalid_params("edited text or explicit null required", None)
+                })?;
             json!({"command":"presenter_admin_write","change":{
                 "change":"speech_review","expected_character":expected_character,
                 "expected_revision":expected_revision,"review_revision":review_revision,"edited":edited}})
@@ -1792,7 +1841,10 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                                 ErrorData::invalid_params("invalid speech model reference", None)
                             })?;
                         if reference.implementation != crate::settings::WorkerImplementation::Rust
-                            || reference.source.as_ref().is_none_or(|source| !source.valid())
+                            || reference
+                                .source
+                                .as_ref()
+                                .is_none_or(|source| !source.valid())
                         {
                             return Err(ErrorData::invalid_params(
                                 "official native model with exact revision required",
@@ -1856,7 +1908,11 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                             ErrorData::invalid_params("invalid TTS model reference", None)
                         })?;
                     if reference.implementation != crate::settings::WorkerImplementation::Rust
-                        || reference.worker_id().is_none() || reference.source.as_ref().is_none_or(|source| !source.valid())
+                        || reference.worker_id().is_none()
+                        || reference
+                            .source
+                            .as_ref()
+                            .is_none_or(|source| !source.valid())
                     {
                         return Err(ErrorData::invalid_params(
                             "exact native TTS model required",
@@ -2018,7 +2074,7 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
             json!({"command":"presenter_action","action":{"action":"native_cuda_runtime_install","revision":revision}})
         }
         "presenter_worker_install_status" => {
-            let operation_id = string(&mut args, "operation_id")?;
+            let operation_id = installation_id(&mut args)?;
             json!({"command":"presenter_admin_read","query":{"query":"native_download_operation","operation_id":operation_id}})
         }
         "presenter_worker_tensorrt_runtime" => json!({
@@ -2047,7 +2103,10 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                 None
             };
             if args.remove("confirmed") != Some(json!(true)) {
-                return Err(ErrorData::invalid_params("worker removal requires explicit confirmation", None));
+                return Err(ErrorData::invalid_params(
+                    "worker removal requires explicit confirmation",
+                    None,
+                ));
             }
             json!({"command":"presenter_action","action":{"action":"native_worker_remove",
                 "package_id":package_id,"archive_sha256":archive_sha256,"model_id":model_id}})
@@ -2218,6 +2277,14 @@ fn uuid_field(args: &mut Map<String, Value>, key: &str) -> Result<Uuid, ErrorDat
         .map_err(|_| ErrorData::invalid_params(format!("invalid {key} UUID"), None))
 }
 
+fn installation_id(args: &mut Map<String, Value>) -> Result<Uuid, ErrorData> {
+    let id = uuid_field(args, "operation_id")?;
+    if id.is_nil() {
+        return Err(ErrorData::invalid_params("nil operation_id", None));
+    }
+    Ok(id)
+}
+
 fn admin_write_tool(
     name: &'static str,
     description: &'static str,
@@ -2292,6 +2359,7 @@ pub async fn run_stdio() -> Result<(), Box<dyn std::error::Error>> {
         core_debug,
         allow_content,
         diagnostic_key: None,
+        install_journal: None,
         timeout,
     }
     .serve(stdio())
@@ -2310,12 +2378,37 @@ mod tests {
     }
 
     #[test]
+    fn e1_install_status_accepts_only_an_exact_non_nil_uid() {
+        let tool = "presenter_worker_install_status";
+        let id = Uuid::new_v4();
+        for value in [id.to_string(), id.simple().to_string()] {
+            let command = command_for_tool(tool, args(json!({"operation_id":value}))).unwrap();
+            assert_eq!(
+                command,
+                json!({"command":"presenter_admin_read",
+                    "query":{"query":"native_download_operation","operation_id":id}})
+            );
+        }
+        for value in [
+            json!({}),
+            json!({"operation_id":null}),
+            json!({"operation_id":"bad"}),
+            json!({"operation_id":Uuid::nil()}),
+            json!({"operation_id":id,"path":"other-profile"}),
+        ] {
+            assert!(command_for_tool(tool, args(value)).is_err());
+        }
+    }
+
+    #[test]
     fn speech_review_requires_an_explicit_decision() {
-        let mut request = json!({"expected_character":"Crazy","expected_revision":2,"review_revision":7});
+        let mut request =
+            json!({"expected_character":"Crazy","expected_revision":2,"review_revision":7});
         assert!(command_for_tool("presenter_speech_review", args(request.clone())).is_err());
         for edited in [json!("confirmed"), Value::Null] {
             request["edited"] = edited.clone();
-            let command = command_for_tool("presenter_speech_review", args(request.clone())).unwrap();
+            let command =
+                command_for_tool("presenter_speech_review", args(request.clone())).unwrap();
             assert_eq!(command["change"]["review_revision"], 7);
             assert_eq!(command["change"]["edited"], edited);
             assert!(command["change"].get("authorization").is_none());

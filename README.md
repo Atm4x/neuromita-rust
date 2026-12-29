@@ -12,6 +12,12 @@
 
 Актуальные детали: [контракты](future/minimal-contracts.md), [чеклист](future/implementation-checklist.md), [HANDOFF](HANDOFF.md). Исторический первый срез описан [отдельно](future/first-slice.md).
 
+## Быстрая проверка изменений
+
+Из корня проекта запустите `cargo test-domain` для всех десяти библиотек или `cargo test-integration` для интеграционных тестов. При локальной правке выберите одну подсистему, например `cargo test-timeline`, `cargo test-knowledge`, `cargo test-generation` или `cargo test-memory`. Для проверки одного интеграционного сценария укажите группу и фильтр, например `cargo test --locked --offline --test timeline_files timeline_archive::`. Обычный `cargo test --locked --offline` включает приложение, библиотеки и интеграционные тесты.
+
+[Команды для отдельных тестов, замеры и ограничения](docs/build-speed.md)
+
 ## Offline-сборка и передача веб-агенту
 
 Выполнять из каталога проекта, чтобы Cargo прочитал .cargo/config.toml:

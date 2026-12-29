@@ -2,28 +2,27 @@
 //! The embedding port is an abstraction; provider implementations live outside this module.
 
 pub mod actions;
-pub mod document_generation;
-pub mod document_index;
-pub mod embedding;
-pub mod forgotten_recall;
+pub(crate) mod continuity;
 pub(crate) mod generation_fusion;
 pub mod graph;
 pub mod graph_retrieval;
-pub mod history_generation;
 pub mod historical_recall;
+pub mod history_generation;
 pub mod history_retrieval;
+pub mod history_selection;
 pub mod history_window;
 pub mod maintenance;
 pub mod memory_context;
 pub mod memory_transfer;
 pub mod portable_transfer;
-pub mod reranking;
-pub mod retrieval_fusion;
 pub(crate) mod runtime;
-mod scoped_fts;
 pub mod semantic_memory;
 pub mod variable_transfer;
 
+pub use neuromita_knowledge::{
+    document_generation, document_index, embedding, forgotten_recall, reranking, retrieval_fusion,
+};
+use neuromita_knowledge::{memory_names, scoped_fts};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -36,8 +35,8 @@ use crate::{
 use embedding::EmbeddingError;
 use forgotten_recall::{ForgottenRecall, MAX_RECALL_RESULTS};
 use memory_context::{
-    lexical_ranked_scoped, render_memory_context, render_memory_islands,
-    render_ranked_memory_context_scoped, render_relation_context,
+    lexical_ranked_scoped, render_memory_islands, render_ranked_memory_context_scoped,
+    render_relation_context,
 };
 use retrieval_fusion::{FusionConfig, FusionMode, fuse};
 use semantic_memory::{
@@ -242,18 +241,17 @@ impl KnowledgeRetrieval {
     pub(crate) async fn select_joint_semantic_generation(
         &self,
         retrieval: generation_fusion::GenerationRetrieval<'_>,
-        history_fusion: bool,
+        topic: Option<&mut continuity::Topic>,
         turn: crate::timeline::selection::TimelineTurn,
-    ) -> Result<Option<String>, generation_fusion::GenerationFusionError> {
+        trace: &mut history_selection::HistorySelection,
+        progress: &(dyn Fn(history_selection::RetrievalStage) + Sync),
+    ) -> Result<generation_fusion::RenderedSelection, generation_fusion::GenerationFusionError>
+    {
         let KnowledgeMode::Semantic { retriever, fusion } = &self.mode else {
             return Err(generation_fusion::GenerationFusionError::InvalidEvidence);
         };
         generation_fusion::select_semantic_generation(
-            retriever,
-            *fusion,
-            retrieval,
-            history_fusion,
-            turn,
+            retriever, *fusion, retrieval, topic, turn, trace, progress,
         )
         .await
     }
@@ -330,6 +328,13 @@ impl KnowledgeRetrieval {
         }
     }
 
+    pub(crate) fn tracks_character(&self, character: CharacterId) -> bool {
+        match &self.mode {
+            KnowledgeMode::Lexical => false,
+            KnowledgeMode::Semantic { retriever, .. } => retriever.tracks_character(character),
+        }
+    }
+
     pub(crate) fn needs_authoritative_refresh(
         &self,
         character: CharacterId,
@@ -362,7 +367,7 @@ impl KnowledgeRetrieval {
         relations: &[MemoryRelation],
         query: &str,
         turn: crate::timeline::selection::TimelineTurn,
-    ) -> Result<Option<String>, EmbeddingError> {
+    ) -> Result<generation_fusion::RenderedSelection, EmbeddingError> {
         self.select_with_relations_inner(character, memories, islands, relations, query, Some(turn))
             .await
     }
@@ -377,6 +382,7 @@ impl KnowledgeRetrieval {
     ) -> Result<Option<String>, EmbeddingError> {
         self.select_with_relations_inner(character, memories, islands, relations, query, None)
             .await
+            .map(|result| result.text)
     }
 
     async fn select_with_relations_inner(
@@ -387,19 +393,20 @@ impl KnowledgeRetrieval {
         relations: &[MemoryRelation],
         query: &str,
         turn: Option<crate::timeline::selection::TimelineTurn>,
-    ) -> Result<Option<String>, EmbeddingError> {
-        let selected = self
+    ) -> Result<generation_fusion::RenderedSelection, EmbeddingError> {
+        let mut selected = self
             .select_with_islands_inner(character, memories, islands, query, turn)
             .await?;
         let links = match &self.mode {
             KnowledgeMode::Semantic { .. } => render_relation_context(relations, query),
             KnowledgeMode::Lexical => None,
         };
-        Ok(match (selected, links) {
+        selected.text = match (selected.text, links) {
             (Some(text), Some(links)) => Some(format!("{text}\n{links}")),
             (None, Some(links)) => Some(links),
             (text, None) => text,
-        })
+        };
+        Ok(selected)
     }
 
     /// Islands are rendered separately from ranked facts and never embedded.
@@ -413,6 +420,7 @@ impl KnowledgeRetrieval {
     ) -> Result<Option<String>, EmbeddingError> {
         self.select_with_islands_inner(character, memories, islands, query, None)
             .await
+            .map(|result| result.text)
     }
 
     async fn select_with_islands_inner(
@@ -422,9 +430,11 @@ impl KnowledgeRetrieval {
         islands: &[MemoryRecord],
         query: &str,
         turn: Option<crate::timeline::selection::TimelineTurn>,
-    ) -> Result<Option<String>, EmbeddingError> {
-        let selected = match &self.mode {
-            KnowledgeMode::Lexical => render_memory_context(memories, query),
+    ) -> Result<generation_fusion::RenderedSelection, EmbeddingError> {
+        let (selected, ids) = match &self.mode {
+            KnowledgeMode::Lexical => memory_context::render_ranked_memory_context(
+                memory_context::lexical_ranked(memories, query).into_iter(),
+            ),
             KnowledgeMode::Semantic { retriever, fusion } => {
                 let result = retriever
                     .retrieve_with_fusion_at(
@@ -445,14 +455,20 @@ impl KnowledgeRetrieval {
                     cache_hits = result.cost.cache_hits,
                     "knowledge retrieval finished"
                 );
-                result.rendered
+                (result.rendered, result.selected_ids)
             }
         };
+        let reservation = memory_context::MemoryReservation::new(ids, selected.as_deref());
         let islands = render_memory_islands(islands);
-        Ok(match (islands, selected) {
+        let text = match (islands, selected) {
             (Some(islands), Some(facts)) => Some(format!("{islands}\n{facts}")),
             (Some(islands), None) => Some(islands),
             (None, facts) => facts,
+        };
+        Ok(generation_fusion::RenderedSelection {
+            reservation,
+            text,
+            uses_archive: false,
         })
     }
 }
@@ -510,6 +526,8 @@ mod tests {
             kind: crate::memory::MemoryKind::Fact,
             state: crate::memory::MemoryState::Active,
             protected: false,
+            lore_date: None,
+            origin: None,
             expires_at_unix_ms: None,
         }
     }

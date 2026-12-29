@@ -25,7 +25,7 @@ pub mod handoff;
 pub mod install;
 pub(crate) mod reboot_guard;
 
-use crate::portable::PortableDataRoot;
+use crate::portable::{PortableDataRoot, redirected};
 
 const MAX_PACKAGE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_RELEASE_JSON_BYTES: usize = 2 * 1024 * 1024;
@@ -297,19 +297,36 @@ impl UpdateStager {
         }
         self.prepare_directory().await?;
         let digest = asset.sha256();
-        let path = self.stage_directory.join(format!("sha256-{digest}.artifact"));
+        let path = self
+            .stage_directory
+            .join(format!("sha256-{digest}.artifact"));
         tokio::select! {
             _ = cancel.cancelled() => return Err(UpdateError::Cancelled),
             result = self.verify_file(&path, asset) => result
                 .map_err(|_| UpdateError::CorruptStage(path.clone()))?,
         }
-        Ok(StagedArtifact { path, size: asset.size(), sha256: digest, reused: true })
+        Ok(StagedArtifact {
+            path,
+            size: asset.size(),
+            sha256: digest,
+            reused: true,
+        })
     }
 
     pub async fn stage(
         &self,
         asset: &UpdateAsset,
         cancel: &CancellationToken,
+    ) -> Result<StagedArtifact, UpdateError> {
+        self.stage_with_probe(asset, cancel, crate::portable::space::available)
+            .await
+    }
+
+    async fn stage_with_probe(
+        &self,
+        asset: &UpdateAsset,
+        cancel: &CancellationToken,
+        available: impl FnOnce(&Path) -> io::Result<u64> + Send + 'static,
     ) -> Result<StagedArtifact, UpdateError> {
         if cancel.is_cancelled() {
             return Err(UpdateError::Cancelled);
@@ -322,6 +339,12 @@ impl UpdateStager {
         if fs::try_exists(&final_path).await? {
             return self.reuse_verified(asset, cancel).await;
         }
+        let stage = self.stage_directory.clone();
+        let bytes = tokio::select! {
+            _ = cancel.cancelled() => return Err(UpdateError::Cancelled),
+            result = tokio::task::spawn_blocking(move || available(&stage)) => result.map_err(io::Error::other)??,
+        };
+        crate::portable::space::check(asset.size(), bytes)?;
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(UpdateError::Cancelled),
             result = self.client.get(asset.url.clone()).send() => result.map_err(UpdateError::Network)?,
@@ -336,12 +359,16 @@ impl UpdateStager {
         let temp_path = self
             .stage_directory
             .join(format!(".download-{}.part", Uuid::new_v4()));
-        let temporary = TemporaryFile(temp_path);
-        let mut output = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(&temporary.0)
+            .open(&temp_path)
             .await?;
+        let temporary = TemporaryFile {
+            path: temp_path,
+            published: false,
+        };
+        let mut output = file;
         let mut response = response;
         let mut count = 0u64;
         let mut context = Context::new(&SHA256);
@@ -374,8 +401,10 @@ impl UpdateStager {
         if cancel.is_cancelled() {
             return Err(UpdateError::Cancelled);
         }
-        // Hard-link publication fails on collisions; unlike rename it cannot overwrite an existing file.
-        fs::hard_link(&temporary.0, &final_path).await?;
+        let destination = final_path.clone();
+        tokio::task::spawn_blocking(move || temporary.publish(&destination))
+            .await
+            .map_err(io::Error::other)??;
         // Re-verify published bytes so a storage error is never reported as a verified stage.
         self.verify_file(&final_path, asset).await?;
         Ok(StagedArtifact {
@@ -398,7 +427,7 @@ impl UpdateStager {
                 Err(error) => return Err(error.into()),
             }
             let metadata = fs::symlink_metadata(directory).await?;
-            if metadata.file_type().is_symlink() {
+            if redirected(&metadata) {
                 return Err(UpdateError::Symlink(directory.to_path_buf()));
             }
             if !metadata.is_dir() {
@@ -414,7 +443,7 @@ impl UpdateStager {
 
     async fn verify_file(&self, path: &Path, asset: &UpdateAsset) -> Result<(), UpdateError> {
         let metadata = fs::symlink_metadata(path).await?;
-        if !metadata.is_file() || metadata.len() != asset.size {
+        if !metadata.is_file() || redirected(&metadata) || metadata.len() != asset.size {
             return Err(UpdateError::SizeMismatch);
         }
         let mut file = fs::File::open(path).await?;
@@ -434,11 +463,39 @@ impl UpdateStager {
     }
 }
 
-struct TemporaryFile(PathBuf);
+fn copy_exact(source: impl io::Read, output: &mut impl io::Write, size: u64) -> io::Result<()> {
+    let mut limited = io::Read::take(source, size);
+    if io::copy(&mut limited, output)? != size
+        || io::Read::read(&mut limited.into_inner(), &mut [0])? != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "update source size changed during copy",
+        ));
+    }
+    Ok(())
+}
+
+struct TemporaryFile {
+    path: PathBuf,
+    published: bool,
+}
+
+impl TemporaryFile {
+    fn publish(mut self, destination: &Path) -> io::Result<()> {
+        use crate::portable::file_publication::{publish_staged, report_warning};
+        let outcome = publish_staged(&self.path, destination, false)?;
+        self.published = true;
+        report_warning(outcome);
+        Ok(())
+    }
+}
 
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if !self.published {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -553,9 +610,54 @@ mod tests {
         assert!(!first.reused());
         assert!(first.path().starts_with(root.path()));
         assert_eq!(fs::read(first.path()).await.unwrap(), b"safe update");
-        let second = stage.stage(&asset, &token).await.unwrap();
+        let second = stage
+            .stage_with_probe(&asset, &token, |_| {
+                panic!("cached bytes need no new allocation")
+            })
+            .await
+            .unwrap();
         assert!(second.reused());
         assert_eq!(first.path(), second.path());
+        std::fs::remove_dir_all(root.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn insufficient_space_prevents_download_and_retry_keeps_existing_data() {
+        let root = scratch("low-space");
+        let settings = root.path().join("settings.json");
+        fs::write(&settings, b"preserve").await.unwrap();
+        let addr = serve(b"safe update", 11).await;
+        let asset = UpdateAsset::new(
+            "update.zip",
+            &format!("http://{addr}/package"),
+            11,
+            &digest(b"safe update"),
+        )
+        .unwrap();
+        let stage = UpdateStager::new(&root).unwrap();
+        let expected = stage.stage_directory.clone();
+        let token = CancellationToken::new();
+        let result = stage
+            .stage_with_probe(&asset, &token, move |path| {
+                assert_eq!(path, expected);
+                Ok(10)
+            })
+            .await;
+        assert!(
+            matches!(result, Err(UpdateError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+        );
+        assert!(
+            fs::read_dir(&stage.stage_directory)
+                .await
+                .unwrap()
+                .next_entry()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let retry = stage.stage(&asset, &token).await.unwrap();
+        assert!(!retry.reused());
+        assert_eq!(fs::read(settings).await.unwrap(), b"preserve");
         std::fs::remove_dir_all(root.path()).unwrap();
     }
 

@@ -1,10 +1,5 @@
 use std::{
-    collections::VecDeque,
-    io,
-    net::SocketAddr,
-    num::NonZeroUsize,
-    sync::Arc,
-    time::Duration,
+    collections::VecDeque, io, net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -29,15 +24,15 @@ use crate::{
         PresenterWrite,
     },
     request::{
-        DiagnosticLookupError, DiagnosticScope, DiagnosticSection, InitiateRequest,
-        ReactRequest, ReplyRequest, RequestHandle, RequestId,
-        RequestSnapshot, RequestSource, SubmitError,
+        DiagnosticLookupError, DiagnosticScope, DiagnosticSection, InitiateRequest, ReactRequest,
+        ReplyRequest, RequestHandle, RequestId, RequestSnapshot, RequestSource, SubmitError,
     },
     runtime::{self, ApiBindings},
     settings::{SettingsError, VoiceSettings, Volume},
     timeline::conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker},
 };
 
+#[derive(Clone)]
 pub struct ServerConfig {
     pub bind: SocketAddr,
     pub max_clients: NonZeroUsize,
@@ -69,7 +64,8 @@ struct ServerState {
 }
 impl ServerState {
     fn change(&self, edit: impl FnOnce(&mut ServerSnapshot)) {
-        self.updates.send_modify(|snapshot| edit(Arc::make_mut(snapshot)));
+        self.updates
+            .send_modify(|snapshot| edit(Arc::make_mut(snapshot)));
     }
 }
 
@@ -79,14 +75,108 @@ pub struct ServerHandle {
     state: Arc<ServerState>,
 }
 impl ServerHandle {
+    pub(crate) fn new(address: SocketAddr, enabled: bool) -> Self {
+        let (updates, _) = watch::channel(Arc::new(ServerSnapshot {
+            enabled,
+            bound_address: None,
+            running: false,
+            connected_clients: 0,
+            accepted_connections: 0,
+            last_error: None,
+        }));
+        Self {
+            address,
+            state: Arc::new(ServerState { updates }),
+        }
+    }
+
+    pub(crate) async fn bind_configured(&self, config: ServerConfig) -> Option<ServerLifecycle> {
+        match ServerLifecycle::bind_to(config, Arc::clone(&self.state)).await {
+            Ok(server) => Some(server),
+            Err(error) => {
+                self.state
+                    .change(|state| state.last_error = Some(Arc::from(error.to_string())));
+                None
+            }
+        }
+    }
+
+    pub(crate) async fn serve_configured(
+        self,
+        config: ServerConfig,
+        mut listener: Option<ServerLifecycle>,
+        mut settings: watch::Receiver<Arc<crate::settings::SettingsSnapshot>>,
+        stop: CancellationToken,
+        api: Arc<ApiBindings>,
+        probe: PresenterProbe,
+    ) -> io::Result<()> {
+        loop {
+            let enabled = self.snapshot().enabled;
+            let next = if let Some(server) = listener.take() {
+                let cancel = stop.child_token();
+                let run =
+                    server.run_with_presenter(cancel.clone(), api.clone(), Some(probe.clone()));
+                tokio::pin!(run);
+                tokio::select! {
+                    result = &mut run => {
+                        if let Err(error) = result {
+                            self.state.change(|state| state.last_error = Some(Arc::from(error.to_string())));
+                        }
+                        wait_for_local_control_change(&mut settings, enabled, &stop).await
+                    }
+                    next = wait_for_local_control_change(&mut settings, enabled, &stop) => {
+                        cancel.cancel();
+                        run.await?;
+                        next
+                    }
+                }
+            } else {
+                wait_for_local_control_change(&mut settings, enabled, &stop).await
+            };
+            let Some(next) = next else { break };
+            self.update_enabled(next);
+            if next {
+                listener = self.bind_configured(config.clone()).await;
+            }
+        }
+        Ok(())
+    }
+
+    fn update_enabled(&self, enabled: bool) {
+        self.state.change(|state| {
+            state.enabled = enabled;
+            state.last_error = None;
+        });
+    }
+
     pub fn address(&self) -> SocketAddr {
-        self.address
+        self.snapshot().bound_address.unwrap_or(self.address)
     }
     pub fn snapshot(&self) -> Arc<ServerSnapshot> {
         Arc::clone(&self.state.updates.borrow())
     }
     pub fn observe(&self) -> watch::Receiver<Arc<ServerSnapshot>> {
         self.state.updates.subscribe()
+    }
+}
+
+async fn wait_for_local_control_change(
+    settings: &mut watch::Receiver<Arc<crate::settings::SettingsSnapshot>>,
+    enabled: bool,
+    stop: &CancellationToken,
+) -> Option<bool> {
+    loop {
+        if stop.is_cancelled() {
+            return None;
+        }
+        let next = settings.borrow_and_update().values.local_control.enabled;
+        if next != enabled {
+            return Some(next);
+        }
+        tokio::select! {
+            _ = stop.cancelled() => return None,
+            changed = settings.changed() => changed.ok()?,
+        }
     }
 }
 
@@ -97,6 +187,12 @@ pub struct ServerLifecycle {
 }
 impl ServerLifecycle {
     pub async fn bind(config: ServerConfig) -> io::Result<(Self, ServerHandle)> {
+        let handle = ServerHandle::new(config.bind, true);
+        let lifecycle = Self::bind_to(config, Arc::clone(&handle.state)).await?;
+        Ok((lifecycle, handle))
+    }
+
+    async fn bind_to(config: ServerConfig, state: Arc<ServerState>) -> io::Result<Self> {
         if !config.bind.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -116,22 +212,12 @@ impl ServerLifecycle {
         }
         let listener = TcpListener::bind(config.bind).await?;
         let address = listener.local_addr()?;
-        let snapshot = ServerSnapshot {
-            running: false,
-            connected_clients: 0,
-            accepted_connections: 0,
-            last_error: None,
-        };
-        let (updates, _) = watch::channel(Arc::new(snapshot));
-        let state = Arc::new(ServerState { updates });
-        Ok((
-            Self {
-                listener,
-                config: Arc::new(config),
-                state: Arc::clone(&state),
-            },
-            ServerHandle { address, state },
-        ))
+        state.change(|snapshot| snapshot.bound_address = Some(address));
+        Ok(Self {
+            listener,
+            config: Arc::new(config),
+            state,
+        })
     }
 }
 
@@ -159,7 +245,7 @@ impl ServerLifecycle {
         api: Arc<ApiBindings>,
         presenter: Option<PresenterProbe>,
     ) -> io::Result<()> {
-        let clients_stop = CancellationToken::new();
+        let clients_stop = stop.child_token();
         let mut clients: JoinSet<io::Result<()>> = JoinSet::new();
         self.state.change(|state| state.running = true);
         let mut failure = None;
@@ -184,7 +270,7 @@ impl ServerLifecycle {
                             let stop = clients_stop.clone();
                             let api = Arc::clone(&api);
                             let presenter = presenter.clone();
-                            let server = ServerHandle { address: self.listener.local_addr()?, state: Arc::clone(&self.state) };
+                            let server = ServerHandle { address: self.config.bind, state: Arc::clone(&self.state) };
                             clients.spawn(async move {
                                 let _connected = Connected(state);
                                 client(stream, config, stop, api, server, presenter).await
@@ -195,9 +281,13 @@ impl ServerLifecycle {
                 }
             }
         }
+        drop(self.listener);
         clients_stop.cancel();
+        self.state.change(|state| {
+            state.running = false;
+            state.bound_address = None;
+        });
         while clients.join_next().await.is_some() {}
-        self.state.change(|state| state.running = false);
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -324,6 +414,7 @@ commands! {
 #[serde(rename_all = "snake_case")]
 enum DebugScope {
     Capabilities,
+    Features,
     Lifecycle,
     Timeline,
     Character,
@@ -605,7 +696,12 @@ async fn client(
     let (read, write) = stream.into_split();
     let mut reader = BufReader::new(read);
     let (outbound, messages) = mpsc::channel::<Value>(config.outbound_capacity.get());
-    let writer = tokio::spawn(write_messages(write, messages, stop.clone(), config.write_timeout));
+    let writer = tokio::spawn(write_messages(
+        write,
+        messages,
+        stop.clone(),
+        config.write_timeout,
+    ));
     let mut observers = JoinSet::new();
     let mut receipts: VecDeque<Receipt> = VecDeque::new();
     let result = async {
@@ -794,7 +890,7 @@ async fn client(
                     let snapshot = match scope {
                         DebugScope::Capabilities => Ok(json!({
                             "protocol": "local_control_jsonl_v1",
-                            "capabilities": ["lifecycle", "timeline", "character", "requests", "presets", "onboarding"],
+                            "capabilities": ["lifecycle", "timeline", "character", "requests", "presets", "onboarding", "features"],
                             "presenter_surfaces": ["chat", "ai_runtime", "connections", "speech", "releases", "audio_input", "voice", "guide", "presets"],
                             "presenter_action": true,
                             "presenter_conversation": true,
@@ -873,6 +969,27 @@ async fn client(
                                 },
                             }
                         }
+                        DebugScope::Features => api.settings.snapshot_all()
+                            .map(|snapshot| {
+                                let v = &snapshot.values;
+                                let native = v.native_knowledge.0.as_ref();
+                                json!({
+                                    "settings_revision": snapshot.revision,
+                                    "persisted_revision": snapshot.persisted_revision,
+                                    "game_link": {"enabled": v.game_link.enabled, "ignore_requests": v.game_link.ignore_requests,
+                                        "desktop_allowed": v.game_link.desktop_allowed, "desktop_watch_allowed": v.game_link.desktop_watch_allowed},
+                                    "mcp": {"enabled": v.mcp.enabled, "allow_write": v.mcp.allow_write, "allow_content": v.mcp.allow_content},
+                                    "voice": {"in_game": v.voice.in_game, "in_launcher": v.voice.in_launcher,
+                                        "tts": v.speech.tts.enabled, "asr": v.speech.asr.enabled},
+                                    "capture": {"screen_allowed": v.capture.screen_allowed, "webcam_allowed": v.capture.webcam_allowed,
+                                        "game_images_allowed": v.capture.game_images_allowed, "screen_on_send": v.capture.screen_on_send},
+                                    "history": {"mode": v.history_generation.mode, "active_messages": v.history_generation.active_messages,
+                                        "max_results": v.history_generation.max_results, "native_configured": native.is_some(),
+                                        "fusion": native.map(|n| n.fusion),
+                                        "reranker_configured": native.is_some_and(|n| n.reranker.is_some()),
+                                        "memory_dedup": v.memory.model_add_dedup_enabled},
+                                })
+                            }).map_err(|_| "settings unavailable"),
                         DebugScope::Onboarding => api.settings.snapshot_all()
                             .map(|snapshot| json!({
                                 "settings_revision":snapshot.revision,
@@ -1062,7 +1179,10 @@ async fn client(
     drop(outbound);
     let written = writer.await.map_err(io::Error::other)?;
     // A write timeout cancels the client, so an interrupted send must not hide its cause.
-    if written.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::TimedOut) {
+    if written
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+    {
         written
     } else {
         result.and(written)

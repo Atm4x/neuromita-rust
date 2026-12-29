@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 
-use super::{BoundPythonArchive, PythonArchiveError, PythonEvent};
+use super::assets::{contains_python_media, convert_message_content};
+use super::{BoundPythonArchive, PythonArchiveError, PythonEvent, cartridges};
 use crate::identity::{CharacterId, EventId};
 use crate::timeline::domain::{
-    Branch, BranchId, BranchInfo, CausalLink, CausalRelation, EventDraft, EventKind, Receipt,
-    SessionId, SessionProvenance, TimelineAssetRef, TimelineError, TimelineFact,
-    TimelineMessagePart, TimelineStore,
+    ActorKey, Branch, BranchId, BranchInfo, CausalLink, CausalRelation, CharacterOwner, EventDraft,
+    EventKind, Receipt, SessionId, SessionProvenance, TimelineError, TimelineFact, TimelineStore,
 };
 
 /// Detached canonical facts and receipts. No Timeline/SQLite/AssetStore writes take place.
@@ -20,6 +20,30 @@ pub struct PreparedPythonCanonical {
 }
 
 impl PreparedPythonCanonical {
+    pub(super) fn matches_session(&self, destination: &TimelineStore, existing: &[Branch]) -> bool {
+        if destination.session_provenance(self.session) != Some(&self.provenance)
+            || destination.owners(self.session).len() != CharacterId::ALL.len()
+            || CharacterId::ALL
+                .into_iter()
+                .any(|id| destination.primary_owner(self.session, id).is_none())
+        {
+            return false;
+        }
+        let branches = existing
+            .iter()
+            .filter(|branch| branch.info.session_id == self.session)
+            .map(|branch| (branch.info.id, branch))
+            .collect::<HashMap<_, _>>();
+        branches.len() == self.branches.len()
+            && self.branches.iter().all(|expected| {
+                branches.get(&expected.info.id).is_some_and(|actual| {
+                    actual.info == expected.info
+                        && actual.events == expected.events
+                        && actual.receipts == expected.receipts
+                })
+            })
+    }
+
     pub fn session_id(&self) -> SessionId {
         self.session
     }
@@ -29,6 +53,23 @@ impl PreparedPythonCanonical {
             .iter()
             .flat_map(|branch| &branch.events)
             .find(|fact| fact.draft.id == id)
+    }
+
+    #[cfg(feature = "sqlite-system")]
+    pub(crate) fn into_private_receipts(
+        mut self,
+    ) -> Result<Vec<(String, Receipt)>, PythonArchiveError> {
+        if self.branches.len() != 1 {
+            return Err(PythonArchiveError::Invalid("expected one private branch"));
+        }
+        let mut receipts = self
+            .branches
+            .remove(0)
+            .receipts
+            .into_iter()
+            .collect::<Vec<_>>();
+        receipts.sort_by_key(|(_, r)| r.result.first().map(|f| f.sequence));
+        Ok(receipts)
     }
 
     pub fn receipt_count(&self) -> usize {
@@ -44,6 +85,32 @@ impl PreparedPythonCanonical {
 }
 
 impl BoundPythonArchive<'_> {
+    /// A Python session predates native actor identity, so its one-time import
+    /// mints the primary instance each template needs. Nothing else reuses this.
+    fn legacy_primary_owners(session: SessionId) -> Vec<CharacterOwner> {
+        CharacterId::ALL
+            .into_iter()
+            .map(|template| {
+                CharacterOwner::primary(
+                    ActorKey::new(session, crate::identity::ActorId::new()),
+                    template,
+                )
+            })
+            .collect()
+    }
+
+    fn verified_replay(
+        &self,
+        assets: &crate::timeline::storage::assets::TimelineAssetStore,
+    ) -> Result<SessionId, PythonArchiveError> {
+        for reference in self.source.assets.values() {
+            assets
+                .verify(reference)
+                .map_err(|_| PythonArchiveError::Invalid("imported asset missing or corrupt"))?;
+        }
+        Ok(self.native_session())
+    }
+
     /// Revalidate the current destination, stage verified binaries, and atomically
     /// install the complete canonical session with its exact Python provenance.
     /// If native publication fails, staged orphan blobs may remain, but no
@@ -53,12 +120,22 @@ impl BoundPythonArchive<'_> {
         destination: &mut TimelineStore,
         assets: &crate::timeline::storage::assets::TimelineAssetStore,
     ) -> Result<SessionId, PythonArchiveError> {
-        let bound = self.source.bind_memory(destination, &self.observers)?;
+        let (bound, replay) =
+            self.source
+                .check_memory(destination, &self.observers, self.canonical)?;
+        if replay {
+            return bound.verified_replay(assets);
+        }
         let prepared = bound.prepare_canonical()?;
+        let owners = Self::legacy_primary_owners(prepared.session);
         bound.stage_assets(assets)?;
         let session = prepared.session;
         destination
-            .install_archive_branches_with_provenance(prepared.branches, Some(prepared.provenance))
+            .install_archive_branches_with_provenance(
+                prepared.branches,
+                Some(prepared.provenance),
+                owners,
+            )
             .map_err(native_install_error)?;
         Ok(session)
     }
@@ -72,20 +149,40 @@ impl BoundPythonArchive<'_> {
         destination: &mut crate::timeline::storage::SqliteTimelineRepository,
         assets: &crate::timeline::storage::assets::TimelineAssetStore,
     ) -> Result<SessionId, PythonArchiveError> {
-        let bound = self.source.bind_sqlite(destination, &self.observers)?;
+        let (bound, replay) =
+            self.source
+                .check_sqlite_mode(destination, &self.observers, self.canonical)?;
+        if replay {
+            return bound.verified_replay(assets);
+        }
         let prepared = bound.prepare_canonical()?;
+        let owners = Self::legacy_primary_owners(prepared.session);
         bound.stage_assets(assets)?;
         let session = prepared.session;
-        destination
-            .archive_install_with_provenance(prepared.branches, Some(prepared.provenance))
-            .map_err(native_install_error)?;
-        Ok(session)
+        match destination.archive_install_with_provenance(
+            prepared.branches,
+            Some(prepared.provenance),
+            owners,
+        ) {
+            Ok(()) => Ok(session),
+            Err(TimelineError::Conflict) => {
+                // Another writer may have published the same archive after our snapshot.
+                let (winner, replay) =
+                    self.source
+                        .check_sqlite_mode(destination, &self.observers, self.canonical)?;
+                if replay {
+                    winner.verified_replay(assets)
+                } else {
+                    Err(native_install_error(TimelineError::Conflict))
+                }
+            }
+            Err(error) => Err(native_install_error(error)),
+        }
     }
 
     /// Transform only known semantically equivalent Python events to native drafts
     /// and receipts. Verify the detached result with the *native* replay validator.
-    /// Python `EventObserved` remains unsupported: disclosure of an old world
-    /// event cannot be approximated as a native private observation.
+    /// A revelation is a distinct fact at the original disclosure sequence.
     pub fn prepare_canonical(&self) -> Result<PreparedPythonCanonical, PythonArchiveError> {
         let id_map = self
             .source
@@ -109,37 +206,28 @@ impl BoundPythonArchive<'_> {
             .iter()
             .map(|event| (event.event_id.as_str(), event))
             .collect::<HashMap<_, _>>();
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        let asset_catalog = self
-            .source
-            .envelope
-            .assets
-            .iter()
-            .map(|asset| {
-                let size = STANDARD
-                    .decode(&asset.base64)
-                    .map_err(|_| PythonArchiveError::Invalid("verified asset encoding changed"))?
-                    .len();
-                Ok((asset.asset_id.as_str(), (asset.media_type.as_str(), size)))
+        // Python keeps the first learned_at until reset, whereas a native
+        // revelation replaces it. Never silently reorder previously known facts.
+        if self.source.disclosure_sites().iter().any(|site| {
+            site.witnesses.iter().any(|witness| {
+                witness.target_known_before
+                    && !(self.canonical && cartridges::valid_id(&witness.observer_id))
             })
-            .collect::<Result<HashMap<_, _>, PythonArchiveError>>()?;
+        }) {
+            return Err(PythonArchiveError::Invalid(
+                "disclosure would change first acquisition",
+            ));
+        }
         let mut drafts = HashMap::new();
         for event in &self.source.envelope.events {
-            let draft = native_draft(
-                event,
-                &id_map,
-                &self.observers,
-                &branch_map,
-                &self.source.envelope.branches,
-                &event_lookup,
-                &asset_catalog,
-            )?;
+            let draft = native_draft(event, &id_map, self, &branch_map, &event_lookup)?;
             drafts.insert(event.event_id.as_str(), draft);
         }
         let mut receipts: HashMap<&str, HashMap<String, Receipt>> = HashMap::new();
         for operation in &self.source.envelope.operations {
             let mut result = Vec::with_capacity(operation.event_ids.len());
             let mut receipt_drafts = Vec::with_capacity(operation.event_ids.len());
+            let mut audit = Vec::new();
             for source_id in &operation.event_ids {
                 let event = event_lookup
                     .get(source_id.as_str())
@@ -148,6 +236,12 @@ impl BoundPythonArchive<'_> {
                     .get(source_id.as_str())
                     .ok_or(PythonArchiveError::Invalid("receipt native event missing"))?
                     .clone();
+                if self.canonical && cartridges::needs_audit(event, &draft) {
+                    audit.push(json!({
+                        "event_id": event.event_id, "kind": event.kind, "actor_id": event.actor_id,
+                        "observers": event.observers, "links": event.links,
+                    }));
+                }
                 result.push(TimelineFact {
                     session_id: session,
                     branch_id: *branch_map
@@ -158,13 +252,19 @@ impl BoundPythonArchive<'_> {
                 });
                 receipt_drafts.push(draft);
             }
-            let command = operation
+            let mut command = operation
                 .intent
                 .get("command")
                 .cloned()
                 .ok_or(PythonArchiveError::Invalid("receipt command missing"))?;
             if !command.is_object() {
                 return Err(PythonArchiveError::Invalid("receipt command not an object"));
+            }
+            if !audit.is_empty() {
+                if command.get("python_cartridge_events").is_some() {
+                    return Err(PythonArchiveError::Invalid("reserved cartridge audit key"));
+                }
+                command["python_cartridge_events"] = Value::Array(audit);
             }
             receipts
                 .entry(operation.branch_id.as_str())
@@ -249,104 +349,6 @@ impl BoundPythonArchive<'_> {
     }
 }
 
-/// Convert Python's only verified media layout into the canonical typed content.
-/// The same operation serves original messages and presentation revisions.
-fn convert_message_content(
-    payload: &mut serde_json::Map<String, Value>,
-    assets: &HashMap<&str, (&str, usize)>,
-) -> Result<(), PythonArchiveError> {
-    if !payload.contains_key("attachments")
-        && payload
-            .get("content")
-            .and_then(|value| value.get("type"))
-            .and_then(Value::as_str)
-            == Some("image_ref")
-    {
-        let image = payload.remove("content").expect("checked image ref");
-        payload.insert("attachments".into(), Value::Array(vec![image]));
-    }
-    let attachments = payload.remove("attachments");
-    if contains_python_media(&Value::Object(payload.clone())) {
-        return Err(PythonArchiveError::Invalid(
-            "Python media requires typed native conversion",
-        ));
-    }
-    let Some(attachments) = attachments else {
-        let Some(content) = payload.get("content") else {
-            return Ok(());
-        };
-        let parts = crate::timeline::domain::parse_message_content(content).map_err(|_| {
-            PythonArchiveError::Invalid("Python message content is not representable")
-        })?;
-        if parts.iter().any(|part| part.asset().is_some()) {
-            return Err(PythonArchiveError::Invalid(
-                "Python media requires typed native conversion",
-            ));
-        }
-        return Ok(());
-    };
-    let list = attachments
-        .as_array()
-        .filter(|list| !list.is_empty() && list.len() <= 31)
-        .ok_or(PythonArchiveError::Invalid("Python attachment count"))?;
-    let mut parts = Vec::with_capacity(list.len() + 1);
-    match payload.get("content") {
-        Some(Value::String(text)) => parts.push(TimelineMessagePart::Text { text: text.clone() }),
-        None => {}
-        Some(_) => {
-            return Err(PythonArchiveError::Invalid(
-                "Python attachment text is not a string",
-            ));
-        }
-    }
-    for entry in list {
-        let object = entry
-            .as_object()
-            .filter(|value| value.len() == 4)
-            .ok_or(PythonArchiveError::Invalid("Python attachment shape"))?;
-        if object.get("type").and_then(Value::as_str) != Some("image_ref") {
-            return Err(PythonArchiveError::Invalid(
-                "unsupported Python attachment type",
-            ));
-        }
-        let external = object
-            .get("asset_id")
-            .and_then(Value::as_str)
-            .ok_or(PythonArchiveError::Invalid("Python attachment id"))?;
-        let digest = external
-            .strip_prefix("sha256:")
-            .ok_or(PythonArchiveError::Invalid("Python attachment id"))?;
-        let mime = object
-            .get("media_type")
-            .and_then(Value::as_str)
-            .ok_or(PythonArchiveError::Invalid("Python attachment MIME"))?;
-        let size = object
-            .get("byte_size")
-            .and_then(Value::as_u64)
-            .ok_or(PythonArchiveError::Invalid("Python attachment size"))?;
-        if !mime.starts_with("image/")
-            || assets
-                .get(external)
-                .map(|(catalog_mime, len)| *catalog_mime != mime || *len as u64 != size)
-                .unwrap_or(true)
-        {
-            return Err(PythonArchiveError::Invalid("Python attachment mismatch"));
-        }
-        parts.push(TimelineMessagePart::Image {
-            asset: TimelineAssetRef {
-                digest: digest.to_owned(),
-                size,
-                media_type: mime.to_owned(),
-            },
-        });
-    }
-    payload.insert(
-        "content".into(),
-        serde_json::to_value(parts).map_err(|_| PythonArchiveError::Encoding)?,
-    );
-    Ok(())
-}
-
 fn native_install_error(error: TimelineError) -> PythonArchiveError {
     match error {
         TimelineError::Conflict => PythonArchiveError::Invalid("native session identity conflict"),
@@ -357,13 +359,26 @@ fn native_install_error(error: TimelineError) -> PythonArchiveError {
 fn native_draft(
     event: &PythonEvent,
     identities: &HashMap<&str, EventId>,
-    observers: &BTreeMap<String, CharacterId>,
+    bound: &BoundPythonArchive<'_>,
     branches: &HashMap<&str, BranchId>,
-    branch_info: &[super::PythonBranch],
     events: &HashMap<&str, &PythonEvent>,
-    assets: &HashMap<&str, (&str, usize)>,
 ) -> Result<EventDraft, PythonArchiveError> {
-    let kind = match event.kind.as_str() {
+    let observers = &bound.observers;
+    let assets = &bound.source.assets;
+    let branch_info = &bound.source.envelope.branches;
+    let is_cartridge = |key: &str| bound.canonical && cartridges::valid_id(key);
+    let witnessed = event
+        .observers
+        .iter()
+        .filter(|id| !is_cartridge(id))
+        .map(|id| {
+            observers
+                .get(id)
+                .copied()
+                .ok_or(PythonArchiveError::Invalid("unbound Python witness"))
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let mut kind = match event.kind.as_str() {
         "PlayerMessage" => EventKind::PlayerMessage,
         "CharacterMessage" => EventKind::CharacterMessage,
         "CharacterObservation" => EventKind::CharacterObservation,
@@ -379,6 +394,7 @@ fn native_draft(
         "CharacterJoined" => EventKind::CharacterJoined,
         "CharacterLeft" => EventKind::CharacterLeft,
         "CharacterContextReset" => EventKind::CharacterContextReset,
+        "EventObserved" => EventKind::CharacterKnowledgeRevealed,
         "MessageHidden" => EventKind::MessageHidden,
         "MessageRevised" => EventKind::MessageRevised,
         "MessageRestored" => EventKind::MessageRestored,
@@ -393,19 +409,33 @@ fn native_draft(
         .as_object()
         .cloned()
         .ok_or(PythonArchiveError::Invalid("event payload not an object"))?;
-    if matches!(
-        kind,
-        EventKind::PlayerMessage | EventKind::CharacterMessage | EventKind::CharacterObservation
-    ) || (kind == EventKind::SessionNote
-        && (payload.contains_key("content") || payload.contains_key("attachments")))
-    {
-        convert_message_content(&mut payload, assets)?;
-    } else if kind == EventKind::SessionNote {
-        if contains_python_media(&Value::Object(payload.clone())) {
+    if kind == EventKind::CharacterKnowledgeRevealed {
+        // Native knowledge grants are private and system-owned. Splitting a group
+        // or discarding other links would change Python sequence/receipt identity.
+        let [(relation, target)] = event.links.as_slice() else {
+            return Err(PythonArchiveError::Invalid("unsupported disclosure links"));
+        };
+        if relation != "observes"
+            || !payload.is_empty()
+            || event.actor_id.is_some()
+            || witnessed.len() > 1
+        {
             return Err(PythonArchiveError::Invalid(
-                "Python media requires typed native conversion",
+                "unsupported disclosure scope or metadata",
             ));
         }
+        let target = identities
+            .get(target.as_str())
+            .ok_or(PythonArchiveError::Invalid("missing disclosure target"))?;
+        payload.insert("event_ids".into(), json!([target.0]));
+    } else if matches!(
+        kind,
+        EventKind::PlayerMessage
+            | EventKind::CharacterMessage
+            | EventKind::CharacterObservation
+            | EventKind::SessionNote
+    ) {
+        convert_message_content(&mut payload, assets, false)?;
     } else if kind == EventKind::MessageHidden {
         if payload.len() != 1 {
             return Err(PythonArchiveError::Invalid(
@@ -468,10 +498,10 @@ fn native_draft(
                 }
                 changes.remove("message_id");
             }
-            convert_message_content(changes, assets)?;
+            convert_message_content(&mut payload, assets, true)?;
         }
         payload.insert("event_id".into(), json!(target.0.to_string()));
-    } else if contains_python_media(&Value::Object(payload.clone())) {
+    } else if contains_python_media(&event.payload) {
         return Err(PythonArchiveError::Invalid(
             "Python media requires typed native conversion",
         ));
@@ -481,28 +511,24 @@ fn native_draft(
         .as_ref()
         .map(|actor| match actor.as_str() {
             "Player" | "player" => Ok("Player".to_owned()),
+            _ if is_cartridge(actor) => Ok(actor.clone()),
+            "World" if kind == EventKind::SessionNote && !observers.contains_key(actor) => {
+                Ok(actor.clone())
+            }
             _ => observers
                 .get(actor)
                 .map(|id| id.as_str().to_owned())
                 .ok_or(PythonArchiveError::Invalid("unbound Python actor")),
         })
         .transpose()?;
-    let witnessed = event
-        .observers
-        .iter()
-        .map(|id| {
-            observers
-                .get(id)
-                .copied()
-                .ok_or(PythonArchiveError::Invalid("unbound Python witness"))
-        })
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    let links = event
+    let mut links = event
         .links
         .iter()
+        .filter(|(relation, _)| relation != "observes" || witnessed.is_empty())
         .map(|(relation, target)| {
             Ok(CausalLink {
                 relation: match relation.as_str() {
+                    "observes" => CausalRelation::CausedBy,
                     "reply_to" => CausalRelation::ReplyTo,
                     "react_to" => CausalRelation::ReactTo,
                     "caused_by" => CausalRelation::CausedBy,
@@ -514,6 +540,10 @@ fn native_draft(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if bound.canonical {
+        kind = cartridges::native_kind(event, kind, witnessed.is_empty());
+        cartridges::causal_links(event, events, &mut links);
+    }
     if kind == EventKind::BranchCreated {
         let checkpoint = payload
             .get("checkpoint_id")
@@ -559,15 +589,4 @@ fn native_draft(
         occurred_at_unix_ms,
         schema_version: event.schema_version,
     })
-}
-
-fn contains_python_media(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => {
-            map.get("type").and_then(Value::as_str) == Some("image_ref")
-                || map.values().any(contains_python_media)
-        }
-        Value::Array(values) => values.iter().any(contains_python_media),
-        _ => false,
-    }
 }

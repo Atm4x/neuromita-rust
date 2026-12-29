@@ -3,10 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::{
-    identity::CharacterId,
-    timeline::{domain::MessageRole, view::MitaView},
-};
+use crate::{identity::CharacterId, timeline::view::MitaView};
 
 use super::{
     history_retrieval::{self, HistorySearchResult, HistorySearchStatus},
@@ -75,8 +72,7 @@ fn render_history_evidence_with_window(
         return Err(HistoryEvidenceError::StaleSelection);
     }
     if result.hits.len() > max_results
-        || max_results == 0
-        || max_results > 8
+        || !crate::settings::HistoryGenerationSettings::valid_limit(max_results)
         || !(1..=1200).contains(&max_content_chars)
         || (result.hits.is_empty() && result.status == HistorySearchStatus::Selected)
         || (!result.hits.is_empty() && result.status != HistorySearchStatus::Selected)
@@ -86,7 +82,7 @@ fn render_history_evidence_with_window(
     if result.hits.is_empty() {
         return Ok(None);
     }
-    let current = view.messages();
+    let current = history_retrieval::candidates(view, max_content_chars);
     let mut seen = BTreeSet::new();
     let mut lines = vec![
         "[RETRIEVED TIMELINE EVIDENCE]".to_owned(),
@@ -103,7 +99,6 @@ fn render_history_evidence_with_window(
         }
         let Some(message) = current.iter().find(|message| {
             message.event_id.0.to_string() == hit.key.id
-                && matches!(message.role, MessageRole::User | MessageRole::Assistant)
                 && window.is_none_or(|window| window.is_archived(message.event_id))
         }) else {
             return Err(HistoryEvidenceError::InvalidEvidence);

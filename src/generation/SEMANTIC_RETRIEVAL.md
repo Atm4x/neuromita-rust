@@ -14,7 +14,7 @@ Baseline: `SomeTests` at `1ca1d128fe3d3e0034335016a5d41f42eb998d22`. The indepen
 
 ## Measured fixture quality and request cost
 
-The deterministic **synthetic** fixture in `tests/semantic_retrieval.rs` gives the query `хочу согреться` and two memories: high-priority `картина` versus low-priority `ромашковый чай`. Neither has an exact matching query token. Lexical first rank is the unrelated high-priority memory; mocked semantic first rank is tea: **Recall@1 0/1 → 1/1** on this one synthetic case. This is an integration regression fixture, **not evidence of actual Gemini model recall**.
+The deterministic **synthetic** fixture in `tests/retrieval/semantic_retrieval.rs` gives the query `хочу согреться` and two memories: high-priority `картина` versus low-priority `ромашковый чай`. Neither has an exact matching query token. Lexical first rank is the unrelated high-priority memory; mocked semantic first rank is tea: **Recall@1 0/1 → 1/1** on this one synthetic case. This is an integration regression fixture, **not evidence of actual Gemini model recall**.
 
 With two records, semantic cold lookup invokes **2 provider requests / 3 embedded texts** (one query, one document batch containing two records); warmed lookup invokes **1 request / 1 text**. Lexical uses **0 embedding calls**. A full cold set of 256 records through Gemini's 64-document batches would use 5 requests (1 query + 4 document batches); default 512-entry cache holds one such set, not every historical version. `RetrievalCost` also reports cache hits and submitted Unicode characters; `tracing` emits these counts, not memory content or secrets. Dollars, provider billing tokens and representative live-model quality have **not** been measured; no values are invented.
 

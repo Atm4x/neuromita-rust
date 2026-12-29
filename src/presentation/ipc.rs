@@ -343,8 +343,9 @@ pub(super) fn request_status_json(row: &super::RequestView) -> Value {
         }
         _ => None,
     };
-    let (state, stage, outcome, event_id) = match &row.snapshot.state {
-        RequestState::Pending => ("pending", None, None, None),
+    let event_id = row.snapshot.accepted_reply().map(|(id, _)| id);
+    let (state, stage, outcome) = match &row.snapshot.state {
+        RequestState::Pending => ("pending", None, None),
         RequestState::Processing(stage) => {
             let stage = match stage {
                 ProcessingStage::GeneratingText => "generating_text",
@@ -352,19 +353,17 @@ pub(super) fn request_status_json(row: &super::RequestView) -> Value {
                 ProcessingStage::GeneratingVoice { .. } => "generating_voice",
                 ProcessingStage::Accepting { .. } => "accepting",
             };
-            ("processing", Some(stage), None, None)
+            ("processing", Some(stage), None)
         }
-        RequestState::Cancelled => ("cancelled", None, None, None),
+        RequestState::Cancelled => ("cancelled", None, None),
         RequestState::Finished(result) => {
-            let (outcome, event_id) = match result {
-                RequestOutcome::Success(response) => ("success", Some(response.event_id)),
-                RequestOutcome::VoiceGenerationFailed { response, .. } => {
-                    ("voice_error", Some(response.event_id))
-                }
-                RequestOutcome::TextGenerationFailed(_) => ("text_error", None),
-                RequestOutcome::InternalError(_) => ("internal_error", None),
+            let outcome = match result {
+                RequestOutcome::Success(_) => "success",
+                RequestOutcome::VoiceGenerationFailed { .. } => "voice_error",
+                RequestOutcome::TextGenerationFailed(_) => "text_error",
+                RequestOutcome::InternalError(_) => "internal_error",
             };
-            ("finished", None, Some(outcome), event_id)
+            ("finished", None, Some(outcome))
         }
     };
     json!({
@@ -604,7 +603,9 @@ impl PresenterProbe {
             }
             PresetSelect { preset_id } => {
                 let id = crate::generation::PresetId(preset_id);
-                self.presets.require_configured(id).map_err(|e| e.to_string())?;
+                self.presets
+                    .require_configured(id)
+                    .map_err(|e| e.to_string())?;
                 self.preset_selection
                     .active
                     .set(Some(id))
@@ -634,12 +635,16 @@ impl PresenterProbe {
                 json!({"action":"preset_delete","preset_id":preset_id})
             }
             ToolSetOption { option, enabled } => {
-                self.settings.set_tool_option(option, enabled).map_err(|e| e.to_string())?;
+                self.settings
+                    .set_tool_option(option, enabled)
+                    .map_err(|e| e.to_string())?;
                 json!({"action":"tool_set_option","option":option,"enabled":enabled,
                     "settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision})
             }
             ToolSetDepth { depth } => {
-                self.settings.set_tool_depth(depth).map_err(|e| e.to_string())?;
+                self.settings
+                    .set_tool_depth(depth)
+                    .map_err(|e| e.to_string())?;
                 json!({"action":"tool_set_depth","depth":depth,
                     "settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision})
             }
@@ -809,9 +814,14 @@ impl PresenterProbe {
                 };
                 json!({"action":"speech_save_tts","settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision,"telegram_auth":telegram})
             }
-            SpeechSaveAsr { preferences, language } => {
+            SpeechSaveAsr {
+                preferences,
+                language,
+            } => {
                 let enabled = preferences.enabled;
-                self.settings.asr.save_preferences(preferences, language, Some(enabled))
+                self.settings
+                    .asr
+                    .save_preferences(preferences, language, Some(enabled))
                     .map_err(|e| e.to_string())?;
                 json!({"action":"speech_save_asr","settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision})
             }
@@ -819,7 +829,9 @@ impl PresenterProbe {
                 character,
                 voice_id,
             } => {
-                self.settings.tts.save_character_voice(character, voice_id)
+                self.settings
+                    .tts
+                    .save_character_voice(character, voice_id)
                     .map_err(|e| e.to_string())?;
                 json!({"action":"speech_save_character_voice", "character":character,
                     "settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision})
@@ -1162,9 +1174,18 @@ impl PresenterProbe {
                     .await?;
                 json!({"action":"native_tensor_rt_runtime_install","revision":revision,"operation_id":operation_id})
             }
-            NativeWorkerRemove { package_id, archive_sha256, model_id } => {
-                let native = self.native.as_ref().ok_or("native AI Hub is not configured")?;
-                let warning = native.remove_worker(&package_id, &archive_sha256, model_id.as_deref()).await?;
+            NativeWorkerRemove {
+                package_id,
+                archive_sha256,
+                model_id,
+            } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                let warning = native
+                    .remove_worker(&package_id, &archive_sha256, model_id.as_deref())
+                    .await?;
                 json!({"action":"native_worker_remove","package_id":package_id,
                     "model_id":model_id,"warning":warning})
             }
@@ -1177,11 +1198,12 @@ impl PresenterProbe {
                     .native
                     .as_ref()
                     .ok_or("native AI Hub is not configured")?;
-                let reused = native
-                    .install_worker_package(&package_id, &archive_sha256, backend)
+                let receipt = native
+                    .install_worker_package_receipt(&package_id, &archive_sha256, backend)
                     .await?;
                 json!({"action":"native_worker_package_install","package_id":package_id,
-                    "archive_sha256":archive_sha256,"backend":backend,"reused":reused})
+                    "archive_sha256":archive_sha256,"backend":backend,
+                    "operation_id":receipt.operation_id,"reused":receipt.reused})
             }
             NativeInstall {
                 model_id,
@@ -1271,7 +1293,13 @@ impl PresenterProbe {
                             }
                             _ => None,
                         });
-                    Some(PresetGenerationEdit { parameters: None, routing: None,
+                    let credential = existing_credential.or(template
+                        .matches_origin(&endpoint)
+                        .then_some(template.credential));
+                    Some(PresetGenerationEdit {
+                        manual: false,
+                        parameters: None,
+                        routing: None,
                         transforms: None,
                         advanced: None,
                         protocol: template.protocol,
@@ -1281,7 +1309,7 @@ impl PresenterProbe {
                         max_retries,
                         endpoint,
                         model,
-                        credential: existing_credential.or(Some(template.credential)),
+                        credential,
                         temperature,
                         max_output_tokens,
                         timeout_ms,
@@ -1291,7 +1319,8 @@ impl PresenterProbe {
                     .update_connection_checked(
                         PresetId(preset_id),
                         expected_revision,
-                        PresetConnectionEdit { resilience: None,
+                        PresetConnectionEdit {
+                            resilience: None,
                             name,
                             connection,
                             key: api_key.map(SecretKey::new),

@@ -1,8 +1,11 @@
 mod dsl;
 mod expression;
 mod portable_bundle;
+mod portable_upgrades;
 mod post_dsl;
+mod selection;
 pub use post_dsl::{PostDslProgram, PostDslResult};
+pub use selection::RelationshipMode;
 
 use std::{
     collections::BTreeMap,
@@ -33,6 +36,7 @@ pub enum PromptInitializationDeclaration {
         content: String,
         entities: Vec<String>,
         rag_only: bool,
+        days_before_start: Option<u16>,
     },
     Island {
         kind: String,
@@ -75,6 +79,8 @@ const MAX_SNAPSHOT_FILE_BYTES: usize = 1024 * 1024;
 /// Request-scoped, fully owned prompt sources; no disk reads during execution.
 #[derive(Debug, Clone)]
 pub struct PromptSetSnapshot {
+    character: CharacterId,
+    pub relationship_mode: RelationshipMode,
     root: PathBuf,
     base: PathBuf,
     set_name: String,
@@ -94,6 +100,25 @@ impl PromptSetSnapshot {
 
     pub fn post_dsl(&self) -> Option<PostDslProgram> {
         self.post_dsl.clone()
+    }
+
+    pub(crate) fn render_turn(
+        &self,
+        mut variables: BTreeMap<String, Value>,
+        template: &str,
+        roleplay: crate::settings::RoleplayMode,
+    ) -> Result<(RenderedPrompt, Option<PostDslProgram>), PromptError> {
+        let roleplay = roleplay.for_speaker(self.character);
+        let enabled = roleplay != crate::settings::RoleplayMode::Off;
+        variables.insert("roleplay_enabled".into(), Value::Bool(enabled));
+        variables.insert("roleplay_mode".into(), Value::from(roleplay.key()));
+        let rendered = self.render(variables, template)?;
+        let post = if self.character == CharacterId::GameMaster {
+            self.post_dsl()
+        } else {
+            Some(self.post_dsl().unwrap_or_default().with_roleplay(enabled))
+        };
+        Ok((rendered, post))
     }
 
     pub fn render(
@@ -137,6 +162,7 @@ impl PromptSetSnapshot {
 #[derive(Debug, Clone)]
 pub struct PromptCatalog {
     root: PathBuf,
+    portable: bool,
     admitted: Arc<Mutex<AdmittedPromptSets>>,
 }
 
@@ -146,6 +172,7 @@ impl PromptCatalog {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            portable: false,
             admitted: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -164,11 +191,18 @@ impl PromptCatalog {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if validate_set_name(&name).is_err() || name == "System" || name == "__pycache__"
-            {
+            if validate_set_name(&name).is_err() || name == "System" || name == "__pycache__" {
                 continue;
             }
-            if !entry.file_type()?.is_dir() || !entry.path().join("main_template.txt").is_file() {
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let policy = self.policy(character, &name)?;
+            let source = self
+                .root
+                .join(character.as_str())
+                .join(policy.source(&name));
+            if !source.join("main_template.txt").is_file() || source.is_symlink() {
                 continue;
             }
             let mut author = String::new();
@@ -249,10 +283,11 @@ impl PromptCatalog {
             return Ok(None);
         }
         let name = self.resolve_set(character, selected)?;
+        let policy = self.policy(character, &name)?;
         let root = self.root.canonicalize()?;
         let base = root
             .join(character.to_string())
-            .join(&name)
+            .join(policy.source(&name))
             .canonicalize()?;
         if !base.starts_with(root.join(character.to_string())) {
             return Err(PromptError::InvalidSelection(name));
@@ -272,6 +307,9 @@ impl PromptCatalog {
                 capture_directory(&directory, &root, &mut files, &mut total)?;
             }
         }
+        if self.portable {
+            portable_upgrades::apply(&root, &mut files)?;
+        }
         if !files.contains_key(&base.join("main_template.txt")) {
             return Err(PromptError::MissingSet(format!(
                 "{character}/{name}/main_template.txt"
@@ -284,6 +322,8 @@ impl PromptCatalog {
             .expect("prompt cache poisoned")
             .get(&key)
             .and_then(Weak::upgrade)
+            && previous.base == base
+            && previous.relationship_mode == policy.relationship_mode
             && previous.files.as_ref() == &files
         {
             return Ok(Some(previous));
@@ -309,6 +349,8 @@ impl PromptCatalog {
             None
         };
         let snapshot = Arc::new(PromptSetSnapshot {
+            character,
+            relationship_mode: policy.relationship_mode,
             root,
             base,
             set_name: name,
@@ -329,7 +371,11 @@ impl PromptCatalog {
         set_name: &str,
     ) -> Result<Option<PostDslProgram>, PromptError> {
         validate_set_name(set_name)?;
-        let dir = self.root.join(character.to_string()).join(set_name);
+        let policy = self.policy(character, set_name)?;
+        let dir = self
+            .root
+            .join(character.to_string())
+            .join(policy.source(set_name));
         let path = dir.join("PostScripts/main_rules.postscript");
         let script = match fs::read_to_string(path) {
             Ok(script) => Some(script),
@@ -374,8 +420,18 @@ impl PromptCatalog {
         context_variables: BTreeMap<String, Value>,
         template: &str,
     ) -> Result<RenderedPrompt, PromptError> {
+        if self.portable {
+            return self
+                .capture(character, selected)?
+                .ok_or_else(|| PromptError::MissingSet(character.to_string()))?
+                .render(context_variables, template);
+        }
         let set_name = self.resolve_set(character, selected)?;
-        let dir = self.root.join(character.to_string()).join(&set_name);
+        let policy = self.policy(character, &set_name)?;
+        let dir = self
+            .root
+            .join(character.to_string())
+            .join(policy.source(&set_name));
         let mut vars = self.read_defaults(&dir)?;
         vars.extend(context_variables);
         for feature in [
@@ -492,7 +548,7 @@ fn capture_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{identity::CharacterId, prompt_contract::validate_set_name};
+    use crate::identity::CharacterId;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn root() -> PathBuf {
@@ -520,6 +576,144 @@ mod tests {
         .unwrap();
         root
     }
+    #[test]
+    fn negotiated_bundled_prompts_are_independent_of_attitude() {
+        let catalog = PromptCatalog::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+        for speaker in [CharacterId::Crazy, CharacterId::Kind] {
+            for preset in ["Default", "DefaultJson", "Lite", "LiteJson"] {
+                let Some(snapshot) = catalog.capture(speaker, Some(preset)).unwrap() else {
+                    continue;
+                };
+                let render = |score: i32| {
+                    let variables = BTreeMap::from([
+                        ("relationships_enabled".into(), Value::Bool(true)),
+                        ("attitude".into(), Value::from(score)),
+                    ]);
+                    snapshot
+                        .render_turn(variables, "main_template.txt", Default::default())
+                        .unwrap()
+                        .0
+                        .system_text()
+                        .to_string()
+                };
+                assert!(render(1) == render(99), "{speaker} {preset}");
+            }
+        }
+    }
+
+    #[test]
+    fn roleplay_off_filters_before_post_rules_and_excludes_director() {
+        use crate::{generation_contract::ResponseSegment, settings::RoleplayMode};
+        let catalog = PromptCatalog::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+        for speaker in [
+            CharacterId::Kind,
+            CharacterId::Mila,
+            CharacterId::TwoD,
+            CharacterId::GameMaster,
+        ] {
+            let snapshot = catalog.capture(speaker, None).unwrap().unwrap();
+            let director = speaker == CharacterId::GameMaster;
+            let mode = if director {
+                RoleplayMode::Full
+            } else {
+                RoleplayMode::Off
+            };
+            let (prompt, post) = snapshot
+                .render_turn(BTreeMap::new(), "main_template.txt", mode)
+                .unwrap();
+            assert!(!prompt.system_text().contains("[Roleplay Actions]\n"));
+            let reply = post
+                .unwrap_or_default()
+                .apply(
+                    vec![ResponseSegment::spoken("Привет. *Кивает.*")],
+                    None,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            assert_eq!(reply.segments[0].text.contains("Кивает"), director);
+        }
+    }
+
+    #[test]
+    fn crazy_hint_examples_distinguish_player_tasks_from_mita_decisions() {
+        let catalog = PromptCatalog::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+        let snapshot = catalog
+            .capture(CharacterId::Crazy, Some("Default"))
+            .unwrap()
+            .unwrap();
+        for graph in [false, true] {
+            let variables = BTreeMap::from([
+                ("GRAPH_EXTRACTION_ENABLED".into(), Value::Bool(graph)),
+                ("RAG_ENABLED".into(), Value::Bool(true)),
+            ]);
+            let prompt = snapshot
+                .render(variables, "main_template.txt")
+                .unwrap()
+                .system_text();
+            assert!(prompt.contains(r#""hint": "optional task for the player""#));
+            assert!(prompt.contains("Never write instructions or private notes to Mita"));
+            assert!(prompt.contains(r#""hint":"Открой дверь Мите""#));
+            assert!(prompt.contains(r#"{"text":"Я подумаю."}"#));
+            assert!(!prompt.contains(r#""hint": "hint text""#));
+        }
+    }
+
+    #[test]
+    fn roleplay_switches_bundled_prompt_post_rules_and_speech_together() {
+        use crate::{generation_contract::ResponseSegment, settings::RoleplayMode::*};
+        let catalog = PromptCatalog::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+        for preset in [
+            "Default",
+            "By_mactep_kot_new_mini",
+            "DefaultJson",
+            "By_mactep_kot_new_mini_Json",
+        ] {
+            let snapshot = catalog
+                .capture(CharacterId::Crazy, Some(preset))
+                .unwrap()
+                .unwrap();
+            for mode in [Off, Subtle, Expressive, Full, Off] {
+                let (rendered, post) = snapshot
+                    .render_turn(BTreeMap::new(), "main_template.txt", mode)
+                    .unwrap();
+                let prompt = rendered.stable.join("\n");
+                let enabled = mode != Off;
+                assert_eq!(
+                    prompt.matches("[Roleplay Actions]\n").count(),
+                    usize::from(enabled),
+                    "{preset} {mode:?}"
+                );
+                assert!(!rendered.variable_updates.contains_key("roleplay_enabled"));
+                for (other, phrase) in [
+                    (Subtle, "at most one short gesture"),
+                    (Expressive, "one short action beat"),
+                    (Full, "two or three distinct action beats"),
+                ] {
+                    assert_eq!(prompt.contains(phrase), mode == other, "{preset} {mode:?}");
+                }
+                if prompt.contains("Response Format (Structured JSON)") {
+                    assert_eq!(prompt.contains("must contain ONLY spoken words"), !enabled);
+                    assert_eq!(prompt.contains("follows [Roleplay Actions]"), enabled);
+                }
+                let line = "Привет. *Кивает.*";
+                let reply = post
+                    .unwrap()
+                    .apply(
+                        vec![ResponseSegment::spoken(line)],
+                        None,
+                        &BTreeMap::from([("roleplay_enabled".into(), Value::Bool(!enabled))]),
+                    )
+                    .unwrap();
+                let shown = reply.segments[0].text.trim();
+                assert_eq!(shown, if enabled { line } else { "Привет." });
+                assert_eq!(
+                    &*mode.speech(shown.into()),
+                    if enabled { "Привет." } else { shown }
+                );
+            }
+        }
+    }
+
     #[test]
     fn admitted_snapshot_is_immutable_after_files_change_or_disappear() {
         let root = root();
@@ -568,7 +762,15 @@ mod tests {
                 &BTreeMap::new(),
             )
             .unwrap();
-        assert_eq!(old.segments.iter().map(|s| s.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "), "archived");
+        assert_eq!(
+            old.segments
+                .iter()
+                .map(|s| s.text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "archived"
+        );
         assert!(catalog.capture(CharacterId::Crazy, None).is_err());
         fs::remove_dir_all(root).unwrap();
     }
@@ -789,8 +991,23 @@ mod tests {
             "love_change".into(),
             Value::from(100),
         )]));
-        let first = defaults.apply(text.segments.clone(), text.custom_fields.clone(), &BTreeMap::new()).unwrap();
-        assert_eq!(first.segments.iter().map(|s| s.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "), "hello");
+        let first = defaults
+            .apply(
+                text.segments.clone(),
+                text.custom_fields.clone(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            first
+                .segments
+                .iter()
+                .map(|s| s.text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "hello"
+        );
         assert_eq!(first.variables["Love"], 12.0);
         let second = other
             .apply(
@@ -799,9 +1016,20 @@ mod tests {
                 &BTreeMap::new(),
             )
             .unwrap();
-        assert_eq!(second.segments.iter().map(|s| s.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "), "world");
+        assert_eq!(
+            second
+                .segments
+                .iter()
+                .map(|s| s.text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "world"
+        );
         fs::write(default_dir.join("config.json"), "{broken JSON").unwrap();
-        let captured = defaults.apply(text.segments, text.custom_fields, &BTreeMap::new()).unwrap();
+        let captured = defaults
+            .apply(text.segments, text.custom_fields, &BTreeMap::new())
+            .unwrap();
         assert_eq!(captured.variables["Love"], 12.0);
         assert!(
             catalog
@@ -834,6 +1062,7 @@ mod tests {
                 content: "Initial setting".into(),
                 entities: vec!["Mita".into(), "Player".into()],
                 rag_only: false,
+                days_before_start: None,
             }
         );
         assert!(

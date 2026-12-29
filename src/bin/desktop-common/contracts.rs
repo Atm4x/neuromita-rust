@@ -1,16 +1,25 @@
 //! Shared desktop messages and their payloads. No dependency on desktop execution owners.
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use neuromita::{
-    ai_runtime::{native_model::{NativeBackend, NativeModelSnapshot}, native_revisions::NativeRevisionOverview,
-        native_trust::NativeAuthorizedRelease, native_worker_package::{SavedWorkerExecution, WorkerPackagePlan},
-        native_worker_weights::{WorkerModelRequest, WorkerWeightsPlan}, native_workflow::NativeWorkflowSnapshot,
-        runtime_status::RuntimeSnapshot},
-    audio::{controller::SpeechSessionObservation, input_catalog::AudioInputDevice, monitor::MonitorSnapshot},
-    character::CharacterId, generation::PresetRecord, onboarding::GuideChange,
-    presentation::{ChatSelection, ConversationChange, ConversationChangePreview, ConversationSnapshot, PresetSlot},
-    remote_voice::RemoteVoicePreset, request::RequestId,
-    settings::{AsrPreferences, PresetId, PresetSelection, TtsPreferences},
+    ai_runtime::{
+        native_model::NativeBackend,
+        native_worker_package::WorkerPackagePlan,
+        native_worker_weights::{WorkerModelRequest, WorkerWeightsPlan},
+        runtime_status::RuntimeSnapshot,
+    },
+    audio::{
+        controller::SpeechSessionObservation, input_catalog::AudioInputDevice,
+        monitor::MonitorSnapshot,
+    },
+    character::CharacterId,
+    onboarding::GuideChange,
+    presentation::{
+        ChatSelection, ConversationChange, ConversationChangePreview, ConversationSnapshot,
+    },
+    remote_voice::RemoteVoicePreset,
+    request::RequestId,
+    settings::{AsrPreferences, PresetId, TtsPreferences},
 };
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use uuid::Uuid;
 
@@ -21,6 +30,28 @@ pub mod dataset;
 #[cfg(feature = "rune-ui")]
 #[path = "contracts/game.rs"]
 pub mod game;
+
+#[cfg(feature = "rune-ui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerationIssue {
+    ContextChanged,
+    Internal,
+    Restored,
+    Retrieval,
+    Http(u16),
+    Connection,
+    Configuration,
+    Response,
+}
+
+#[cfg(feature = "rune-ui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GameGeneration {
+    pub character: CharacterId,
+    pub session: Uuid,
+    pub request: RequestId,
+    pub issue: Option<GenerationIssue>,
+}
 
 pub struct AdministrationSnapshot {
     pub settings: Arc<neuromita::settings::SettingsSnapshot>,
@@ -42,8 +73,6 @@ pub(crate) enum NativeUpdateOperation {
     Prepare(Uuid),
 }
 
-pub use neuromita::presentation::ToolOption;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChatOrigin {
     pub character: CharacterId,
@@ -52,22 +81,33 @@ pub struct ChatOrigin {
 
 impl ChatOrigin {
     pub(super) fn selection(self) -> ChatSelection {
-        ChatSelection { character: self.character, revision: self.selection_revision }
+        ChatSelection {
+            character: self.character,
+            revision: self.selection_revision,
+        }
     }
 }
 
 impl From<ChatSelection> for ChatOrigin {
     fn from(value: ChatSelection) -> Self {
-        Self { character: value.character, selection_revision: value.revision }
+        Self {
+            character: value.character,
+            selection_revision: value.revision,
+        }
     }
 }
 
 pub enum PresetEditorAction {
     Create,
-    Save(PresetId, u64, neuromita::generation::PresetConnectionEdit),
+    Save(
+        PresetId,
+        u64,
+        Box<neuromita::generation::PresetConnectionEdit>,
+    ),
     Delete(neuromita::settings::PresetDeletion),
     Move(PresetId, i32),
     Activate(PresetId),
+    Vision(u64, Option<PresetId>),
 }
 
 pub struct PresetEditorOutcome {
@@ -89,7 +129,10 @@ pub enum CharacterHistoryOutcome {
 
 pub enum MemoryMaintenanceRequest {
     Capacity(usize),
-    Graph(neuromita::memory::MemoryId, neuromita::knowledge::maintenance::GraphMaintenanceMode),
+    Graph(
+        neuromita::memory::MemoryId,
+        neuromita::knowledge::maintenance::GraphMaintenanceMode,
+    ),
 }
 
 pub enum MemoryMaintenancePlan {
@@ -99,10 +142,16 @@ pub enum MemoryMaintenancePlan {
 
 pub enum CharacterMemoryAction {
     Read,
-    Edit(Box<neuromita::character::CharacterMemorySnapshot>, neuromita::memory::MemoryCommand),
+    Edit(
+        Box<neuromita::character::CharacterMemorySnapshot>,
+        neuromita::memory::MemoryCommand,
+    ),
     PreviewImport(PathBuf),
     ApplyImport(Box<neuromita::knowledge::memory_transfer::MemoryImportPreview>),
-    PreviewMaintenance(Box<neuromita::character::CharacterMemorySnapshot>, MemoryMaintenanceRequest),
+    PreviewMaintenance(
+        Box<neuromita::character::CharacterMemorySnapshot>,
+        MemoryMaintenanceRequest,
+    ),
     ApplyMaintenance(Box<MemoryMaintenancePlan>),
     Export(PathBuf),
 }
@@ -117,11 +166,21 @@ pub enum CharacterMemoryOutcome {
 #[cfg(feature = "rune-ui")]
 pub enum InspectorAction {
     Read,
-    Image(neuromita::request::TimelineFence, neuromita::presentation::character_inspector::ImageId),
+    Events(Option<neuromita::timeline::domain::inspection::EventTarget>),
+    Caption(
+        neuromita::request::TimelineFence,
+        neuromita::presentation::character_inspector::ImageId,
+        Option<String>,
+    ),
+    Image(
+        neuromita::request::TimelineFence,
+        neuromita::presentation::character_inspector::ImageId,
+    ),
     Export(PathBuf, Vec<u8>),
 }
 #[cfg(feature = "rune-ui")]
 pub enum InspectorOutcome {
+    CaptionSaved,
     Snapshot(Box<neuromita::presentation::character_inspector::InspectorSnapshot>),
     Image(Vec<u8>),
     Exported(neuromita::export_publication::ExportPublication),
@@ -132,12 +191,13 @@ pub enum SettingsMutation {
     Visibility(neuromita::settings::SettingsArea, bool),
     HidePrivate(bool),
     Structured(neuromita::settings::StructuredDisplayMode),
-    Tts(TtsPreferences),
+    Tts(u64, TtsPreferences),
     VoiceInLauncher(bool),
     VoiceInGame(bool),
     Volume(u8),
-    AsrEnabled(bool),
-    Asr(AsrPreferences, Option<String>),
+    EnableAsr(u64),
+    DisableAsr,
+    Asr(u64, AsrPreferences, Option<String>),
 }
 
 #[cfg(feature = "rune-ui")]
@@ -147,14 +207,46 @@ pub enum ChatSubmission {
 }
 
 pub enum ProfileAction {
+    FishFolder(std::path::PathBuf),
+    FishApply(
+        neuromita::preset_transfer::python_providers::FishReview,
+        bool,
+    ),
+    TelegramFolder(std::path::PathBuf),
+    TelegramPrepare(neuromita::preset_transfer::python_providers::TelegramReview),
+    CatalogFolder(std::path::PathBuf),
+    CatalogApply(Box<neuromita::generation::PythonCatalogReview>),
+    CatalogUndo(Box<neuromita::generation::PythonCatalogUndo>),
+    PythonFolder(std::path::PathBuf),
+    PythonVoiceFolder(std::path::PathBuf),
+    PythonApply(Box<neuromita::settings::PythonFolderReview>),
+    PythonUndo(Box<neuromita::settings::PythonUndo>),
     Export(std::path::PathBuf, bool),
     Preview(std::path::PathBuf),
     Apply(u64, Box<neuromita::settings::SettingsTransfer>),
 }
 
 pub enum ProfileResult {
+    FishReview(
+        neuromita::preset_transfer::python_providers::FishReview,
+        bool,
+    ),
+    FishApplied,
+    TelegramReview(neuromita::preset_transfer::python_providers::TelegramReview),
+    TelegramDraft(neuromita::preset_transfer::python_providers::TelegramCredentials),
+    TelegramPrepared,
+    CatalogReview(Box<neuromita::generation::PythonCatalogReview>),
+    CatalogApplied(Box<neuromita::generation::PythonCatalogUndo>),
+    CatalogReverted,
+    PythonReview(Box<neuromita::settings::PythonFolderReview>),
+    PythonApplied(Box<neuromita::settings::PythonUndo>),
+    PythonReverted,
     Exported,
-    Preview(u64, Box<neuromita::settings::SettingsTransfer>, Option<neuromita::presentation::ai_hub_catalog::ProfileReview>),
+    Preview(
+        u64,
+        Box<neuromita::settings::SettingsTransfer>,
+        Option<neuromita::presentation::ai_hub_catalog::ProfileReview>,
+    ),
     Applied,
 }
 
@@ -167,7 +259,96 @@ pub enum GlobalReceipt {
     Applied(Option<std::path::PathBuf>),
 }
 
+#[cfg(feature = "rune-ui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersonalTicket {
+    pub id: uuid::Uuid,
+    pub roster: neuromita::presentation::ChatRoster,
+}
+
+#[cfg(feature = "rune-ui")]
+pub enum PersonalAction {
+    Read,
+    ReadHardcore,
+    Reply(String, tokio_util::sync::CancellationToken),
+}
+
+#[cfg(feature = "rune-ui")]
+pub struct PersonalReceipt {
+    pub ticket: PersonalTicket,
+    pub admitted: bool,
+    pub failure: Option<String>,
+    pub history: Result<Box<ConversationSnapshot>, String>,
+}
+
+#[cfg(feature = "rune-ui")]
+#[derive(Clone, Copy)]
+pub struct FailedRequest {
+    pub fence: neuromita::request::TimelineFence,
+    pub request: RequestId,
+    pub http_status: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DiagnosticReply {
+    pub request: RequestId,
+    pub author: CharacterId,
+    pub live_selection: Option<neuromita::timeline::selection::TimelineSelection>,
+}
+
+impl DiagnosticReply {
+    pub fn from_history(
+        snapshot: &ConversationSnapshot,
+        request: RequestId,
+        live: bool,
+        visible: impl Fn(&neuromita::timeline::domain::ProjectedMessage) -> bool,
+    ) -> Option<Self> {
+        let reply = snapshot.messages.iter().rev().find(|m| {
+            m.role == neuromita::timeline::domain::MessageRole::Assistant
+                && m.diagnostic_request() == Some(request)
+                && visible(m)
+        })?;
+        Some(Self {
+            request,
+            author: CharacterId::parse(reply.speaker.as_deref()?)?,
+            live_selection: live.then_some(snapshot.selection),
+        })
+    }
+}
+
+pub enum NativeCommand {
+    #[cfg(not(feature = "rune-ui"))]
+    SelectRvcModel(neuromita::settings::InstalledWorkerReference),
+    #[cfg(feature = "rune-ui")]
+    SelectRvcModelAt(uuid::Uuid, neuromita::settings::InstalledWorkerReference),
+    #[cfg(not(feature = "rune-ui"))]
+    SetVoiceConversion(neuromita::settings::SpeechModelReference, bool),
+    #[cfg(not(feature = "rune-ui"))]
+    CleanupNativeRuntime,
+    #[cfg(feature = "rune-ui")]
+    CleanupNativeRuntime(uuid::Uuid),
+    #[cfg(not(feature = "rune-ui"))]
+    CancelNativePackageInstall,
+    #[cfg(feature = "rune-ui")]
+    CancelNativePackageInstall(uuid::Uuid),
+}
+
+pub enum TelegramCommand {
+    Connect {
+        api_id: String,
+        api_hash: String,
+        phone: String,
+    },
+    Code(String),
+    Password(String),
+    Disconnect,
+    RefreshVoice,
+}
+
 pub enum Command {
+    Native(NativeCommand),
+    #[cfg(feature = "rune-ui")]
+    Personal(PersonalTicket, PersonalAction),
     GlobalMaintenance(uuid::Uuid, GlobalIntent),
     Profile(uuid::Uuid, ProfileAction),
     #[cfg(feature = "rune-ui")]
@@ -175,32 +356,38 @@ pub enum Command {
     CharacterMemory(uuid::Uuid, CharacterId, CharacterMemoryAction),
     CharacterHistoryAction(u64, CharacterId, CharacterHistoryAction),
     PresetEditor(u64, PresetEditorAction),
-    CheckPreset(u64, PresetId, neuromita::generation::preset_probe::PresetProbe),
+    CheckPreset(
+        u64,
+        PresetId,
+        neuromita::generation::preset_probe::PresetProbe,
+    ),
     CancelPresetCheck(u64),
-    SaveMcp(neuromita::settings::McpSettings),
+    SetLocalControlEnabled(bool),
     #[cfg(feature = "rune-ui")]
     SettingsEdit(uuid::Uuid, SettingsMutation),
     BeatCache(uuid::Uuid, bool),
     CancelBeatIndex(uuid::Uuid),
+    #[cfg(feature = "rune-ui")]
+    RetryUnityReply(GameGeneration),
     CheckNativeUpdate(uuid::Uuid),
     DownloadNativeUpdate(uuid::Uuid),
     #[cfg(feature = "rune-ui")]
     PrepareNativeUpdate(uuid::Uuid, neuromita::updater::check::NativeDownloadResult),
     Dataset(uuid::Uuid, dataset::Action, dataset::Query),
-    ExportDataset(uuid::Uuid, neuromita::finetune::ExportFormat, PathBuf, PathBuf, neuromita::finetune::SampleFilters),
+    ExportDataset(
+        uuid::Uuid,
+        neuromita::finetune::ExportFormat,
+        PathBuf,
+        PathBuf,
+        neuromita::finetune::SampleFilters,
+    ),
     #[cfg(not(feature = "rune-ui"))]
     SelectSpeechModel(
         neuromita::ai_runtime::AiService,
         neuromita::settings::SpeechModelReference,
     ),
     #[cfg(not(feature = "rune-ui"))]
-    SelectRvcModel(neuromita::settings::InstalledWorkerReference),
-    #[cfg(feature = "rune-ui")]
-    SelectRvcModelAt(uuid::Uuid, neuromita::settings::InstalledWorkerReference),
-    #[cfg(not(feature = "rune-ui"))]
     SelectVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference),
-    #[cfg(not(feature = "rune-ui"))]
-    SetVoiceConversion(neuromita::settings::SpeechModelReference, bool),
     #[cfg(not(feature = "rune-ui"))]
     RefreshVoiceSets,
     #[cfg(not(feature = "rune-ui"))]
@@ -223,107 +410,82 @@ pub enum Command {
     #[cfg(feature = "rune-ui")]
     HubWorkerAt(uuid::Uuid, HubWorkerAction),
     RefreshReleases,
-    MemorySelect(CharacterId),
+    #[cfg(test)]
     MemoryEdit(
         uuid::Uuid,
         neuromita::character::CharacterMemorySnapshot,
         Vec<neuromita::memory::MemoryCommand>,
     ),
     MemoryRecall(uuid::Uuid, CharacterId, neuromita::memory::MemoryId, String),
-    GraphPreview(
-        uuid::Uuid,
-        CharacterId,
-        neuromita::memory::MemoryId,
-        neuromita::knowledge::maintenance::GraphMaintenanceMode,
-    ),
-    GraphApply(uuid::Uuid, CharacterId),
-    GraphAbort(uuid::Uuid),
-    Preview(ChatOrigin, ConversationChange),
     #[cfg(feature = "rune-ui")]
-    PreviewAt(uuid::Uuid, ChatOrigin, neuromita::request::TimelineFence, ConversationChange),
+    PreviewAt(
+        uuid::Uuid,
+        ChatOrigin,
+        neuromita::request::TimelineFence,
+        ConversationChange,
+    ),
     #[cfg(feature = "rune-ui")]
     DecideChangeAt(uuid::Uuid, ChatOrigin, bool),
     #[cfg(feature = "rune-ui")]
-    ReadMessageImage(ChatOrigin, neuromita::request::TimelineFence, neuromita::timeline::EventId, usize, uuid::Uuid),
-    Confirm(ChatOrigin),
-    Abort(ChatOrigin),
-    Diagnostics(ChatOrigin),
-    DiagnosticView(ChatOrigin, uuid::Uuid),
-    NewPreset,
-    UpdatePreset(PresetId, neuromita::generation::PresetConnectionEdit),
-    DeletePreset(PresetId),
-    MovePreset(PresetId, i32),
-    ActivePreset(PresetId),
-    AssignPreset(CharacterId, PresetSlot, PresetSelection),
-    AssignAllPresets(CharacterId, PresetSelection),
-    SelectPromptSet(CharacterId, String),
-    DebugSelect(CharacterId),
-    SaveCharacterProfile(CharacterId, u64, neuromita::settings::CharacterSettings),
-    RetryCharacterProfileSave(CharacterId),
+    ReadReplyText(
+        uuid::Uuid,
+        neuromita::timeline::selection::TimelineSelection,
+        neuromita::timeline::EventId,
+        RequestId,
+        bool,
+    ),
     #[cfg(feature = "rune-ui")]
-    SaveCharacterProfileAt(uuid::Uuid, CharacterId, u64, neuromita::settings::CharacterSettings),
+    ReadMessageImage(
+        ChatOrigin,
+        neuromita::request::TimelineFence,
+        neuromita::timeline::EventId,
+        usize,
+        uuid::Uuid,
+    ),
+    #[cfg(feature = "rune-ui")]
+    RemoveArchiveCopy(uuid::Uuid, neuromita::request::ArchiveCopy),
+    #[cfg(feature = "rune-ui")]
+    FailedRequestDiagnostics(ChatOrigin, uuid::Uuid, FailedRequest),
+    DiagnosticView(ChatOrigin, uuid::Uuid, Option<DiagnosticReply>),
+    MovePreset(PresetId, i32),
+    #[cfg(test)]
+    ActivePreset(PresetId),
+    #[cfg(test)]
+    AssignAllPresets(CharacterId, neuromita::settings::PresetSelection),
+    DebugSelect(CharacterId),
+    #[cfg(feature = "rune-ui")]
+    SaveCharacterProfileAt(
+        uuid::Uuid,
+        CharacterId,
+        u64,
+        neuromita::settings::CharacterSettings,
+    ),
     RefreshPromptCatalog,
-    ReadCharacterHistory(u64, CharacterId, Option<(neuromita::timeline::ContextAnchor, neuromita::timeline::selection::TimelineSelection)>, usize),
+    ReadCharacterHistory(
+        u64,
+        CharacterId,
+        Option<(
+            neuromita::timeline::ContextAnchor,
+            neuromita::timeline::selection::TimelineSelection,
+        )>,
+        usize,
+    ),
     OpenPromptFolder(CharacterId),
     VoiceInLauncher(bool),
     VoiceInGame(bool),
-    VoiceName(String),
-    SaveTts(TtsPreferences),
+    SaveTts(u64, TtsPreferences),
     StartLocalTts,
-    AsrWorkerEnabled(bool),
     RestartAsrWorker,
-    TelegramConnect {
-        api_id: String,
-        api_hash: String,
-        phone: String,
-    },
-    TelegramCode(String),
-    TelegramPassword(String),
-    TelegramDisconnect,
+    Telegram(TelegramCommand),
     #[cfg(not(feature = "rune-ui"))]
     RemoteVoice(RemoteVoiceAction),
     #[cfg(feature = "rune-ui")]
     RemoteVoiceRequest(uuid::Uuid, u64, RemoteVoiceAction),
-    SaveCharacterVoice(Option<CharacterId>, String),
-    SaveAsr(AsrPreferences, Option<String>),
+    SaveAsr(u64, AsrPreferences, Option<String>),
     RefreshSpeechInventory,
-    RefreshNativeModels,
     CheckWorkerUpdates(Option<uuid::Uuid>),
     #[cfg(not(feature = "rune-ui"))]
     BrowseWorkers(WorkerBrowserCommand),
-    #[cfg(not(feature = "rune-ui"))]
-    CleanupNativeRuntime,
-    #[cfg(feature = "rune-ui")]
-    CleanupNativeRuntime(uuid::Uuid),
-    SelectNativeRevision {
-        model_id: String,
-        manifest_sha256: String,
-        backend: String,
-    },
-    ActivateNativeModel {
-        model_id: String,
-        service: String,
-        revision: String,
-    },
-    StopNativeModel {
-        service: String,
-        model_id: String,
-        revision: String,
-    },
-    InstallNativePackage {
-        model_id: String,
-        manifest_sha256: String,
-        backend: String,
-    },
-    PreviewNativePackage {
-        model_id: String,
-        manifest_sha256: String,
-        backend: String,
-    },
-    #[cfg(not(feature = "rune-ui"))]
-    CancelNativePackageInstall,
-    #[cfg(feature = "rune-ui")]
-    CancelNativePackageInstall(uuid::Uuid),
     CancelWorkerRecipe(uuid::Uuid),
     RefreshHardware,
     SectionVisibility(neuromita::settings::SettingsArea, bool),
@@ -341,10 +503,7 @@ pub enum Command {
     RetryGuideChange {
         request_id: u64,
     },
-    SetToolOption(ToolOption, bool),
-    SetToolDepth(u8),
-    SetMemoryDedupEnabled(bool),
-    SetMemoryDedupThreshold(u16),
+    #[cfg(test)]
     Select(ChatOrigin, CharacterId),
     #[cfg(feature = "rune-ui")]
     SelectRoster(uuid::Uuid, ChatOrigin, neuromita::presentation::ChatRoster),
@@ -352,35 +511,36 @@ pub enum Command {
     CancelGroup(ChatOrigin, neuromita::presentation::GroupAttemptId),
     #[cfg(feature = "rune-ui")]
     RetryGroup(ChatOrigin, neuromita::presentation::GroupAttemptId),
-    Send(ChatOrigin, String),
-    DraftChanged(ChatOrigin, String),
     #[cfg(feature = "rune-ui")]
     EditDraft(ChatOrigin, u64, String),
     #[cfg(feature = "rune-ui")]
     ResolveSpeechReview(ChatOrigin, u64, Option<String>),
-    AttachFile(ChatOrigin, String, String),
-    Capture(ChatOrigin, capture::Action),
     #[cfg(feature = "rune-ui")]
     SubmitChat(uuid::Uuid, ChatOrigin, ChatSubmission),
     #[cfg(feature = "rune-ui")]
     CaptureAt(uuid::Uuid, ChatOrigin, capture::Action),
-    Cancel(ChatOrigin, RequestId),
+    #[cfg(feature = "rune-ui")]
+    ReplayVoice(
+        Uuid,
+        ChatOrigin,
+        neuromita::request::TimelineFence,
+        neuromita::timeline::EventId,
+        tokio_util::sync::CancellationToken,
+    ),
+    Cancel(ChatOrigin, RequestId, neuromita::request::RequestSource),
     Retry(ChatOrigin, RequestId),
     Refresh,
-    LoadOlder(
-        ChatOrigin,
-        u64,
-        neuromita::timeline::ContextAnchor,
-        neuromita::timeline::selection::TimelineSelection,
-        usize,
-    ),
-    Volume(u8),
     #[cfg(not(feature = "rune-ui"))]
     SpeechSessionEnabled(bool),
     #[cfg(not(feature = "rune-ui"))]
     ChatSpeechToggle(ChatOrigin, bool),
     #[cfg(feature = "rune-ui")]
-    ChatSpeechToggle(uuid::Uuid, ChatOrigin, neuromita::audio::controller::SpeechSessionStamp, bool),
+    ChatSpeechToggle(
+        uuid::Uuid,
+        ChatOrigin,
+        neuromita::audio::controller::SpeechSessionStamp,
+        bool,
+    ),
     #[cfg(not(feature = "rune-ui"))]
     SpeechPushToTalk(bool),
     #[cfg(feature = "rune-ui")]
@@ -391,41 +551,39 @@ pub enum Command {
 #[cfg(feature = "rune-ui")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpeechHold {
-    Begin { hold: Uuid, origin: ChatOrigin, session: neuromita::audio::controller::SpeechSessionStamp },
-    End { hold: Uuid },
+    Begin {
+        hold: Uuid,
+        origin: ChatOrigin,
+        session: neuromita::audio::controller::SpeechSessionStamp,
+    },
+    End {
+        hold: Uuid,
+    },
 }
 
 pub enum WorkerBrowserCommand {
-    Plan {
+    PrepareRecipe {
         id: String,
         digest: String,
+        model: Option<String>,
+        update: bool,
     },
-    Install {
-        id: String,
-        digest: String,
-        backend: Option<NativeBackend>,
+    DiscoverRecipeRvc {
+        selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
+        revision: String,
     },
-    PrepareRecipe { id: String, digest: String, model: Option<String>, update: bool },
-    DiscoverRecipeRvc { selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: String },
     PreviewRecipe(neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection),
     ConfirmRecipe {
         selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
         revision: String,
         license_accepted: bool,
     },
-    InstallRecipe {
-        id: String,
-        digest: String,
-    },
     SaveConfiguration {
+        revision: u64,
         request: WorkerModelRequest,
         execution: Option<(NativeBackend, Option<String>)>,
         edits: Vec<neuromita::settings::WorkerInferenceEdit>,
         conversions: Vec<neuromita::settings::WorkerVoiceConversionEdit>,
-    },
-    SaveInference {
-        request: WorkerModelRequest,
-        edit: neuromita::settings::WorkerInferenceEdit,
     },
     InstallRuntime(neuromita::ai_runtime::native_worker_package::WorkerBackendDependency),
     PreviewWeights {
@@ -433,29 +591,33 @@ pub enum WorkerBrowserCommand {
         paths: BTreeMap<String, PathBuf>,
     },
     InstallWeights(WorkerModelRequest),
-    SaveExecution {
-        request: WorkerModelRequest,
-        backend: NativeBackend,
-        gpu_luid: Option<String>,
+    StopService(
+        neuromita::ai_runtime::AiService,
+        neuromita::settings::InstalledWorkerReference,
+        uuid::Uuid,
+    ),
+    RemoveWorker {
+        id: String,
+        digest: String,
+        model: Option<String>,
     },
-    Start {
-        request: WorkerModelRequest,
-        backend: NativeBackend,
-        gpu_luid: Option<String>,
-    },
-    Stop(uuid::Uuid),
-    StopService(neuromita::ai_runtime::AiService, neuromita::settings::InstalledWorkerReference, uuid::Uuid),
-    RemoveWorker { id: String, digest: String, model: Option<String> },
 }
 
 pub enum HubWorkerAction {
     Browse(WorkerBrowserCommand),
-    SelectKnowledge(neuromita::ai_runtime::AiService, neuromita::settings::InstalledWorkerReference),
+    SelectKnowledge(
+        neuromita::ai_runtime::AiService,
+        neuromita::settings::InstalledWorkerReference,
+    ),
+    ConfigureKnowledge {
+        expected: neuromita::settings::NativeKnowledgeSelection,
+        selection: neuromita::settings::NativeKnowledgeSelection,
+    },
 }
 
 pub enum WorkerBrowserUpdate {
     UpdatesChecked,
-    Plan(Box<WorkerPackagePlan>),
+    ConfigurationSaved(String, Box<WorkerPackagePlan>),
     RecipePrepared {
         already_installed: bool,
         package: Option<Box<WorkerPackagePlan>>,
@@ -472,19 +634,11 @@ pub enum WorkerBrowserUpdate {
         bool,
     ),
     WeightsPlan(WorkerWeightsPlan, Box<WorkerModelRequest>),
-    WeightsRequested,
-    ExecutionSaved(String, SavedWorkerExecution),
     KnowledgeSelected,
+    #[cfg(not(feature = "rune-ui"))]
     VoiceConversionSaved,
-    Started(NativeModelSnapshot),
     Stopped,
     Removed(Option<String>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphPreviewReport {
-    pub count: usize,
-    pub relations: Vec<neuromita::memory::ProvenancedRelation>,
 }
 
 pub enum RemoteVoiceAction {
@@ -506,28 +660,43 @@ pub enum VoiceSetAction {
 }
 
 pub enum VoiceSetUpdate {
-    Exported,
     Refreshed,
     Plan(neuromita::ai_runtime::voice_set_distribution::VoiceSetInstallPlan),
     Requested,
 }
 
-
 pub enum Update {
+    #[cfg(feature = "rune-ui")]
+    Personal(PersonalReceipt),
     GlobalMaintenance(uuid::Uuid, Result<GlobalReceipt, String>),
     Profile(uuid::Uuid, Result<ProfileResult, String>),
     #[cfg(feature = "rune-ui")]
     CharacterInspector(uuid::Uuid, CharacterId, Result<InspectorOutcome, String>),
     BeatProgress(uuid::Uuid, neuromita::music::batch::BatchSummary),
-    BeatFinished(uuid::Uuid, Option<Result<neuromita::music::batch::BatchSummary,String>>, Result<neuromita::game_link::BeatCacheView,String>),
-    NativeUpdateChecked(uuid::Uuid, Result<neuromita::updater::check::NativeUpdateResult, String>),
-    NativeUpdateDownloaded(uuid::Uuid, Result<neuromita::updater::check::NativeDownloadResult, String>),
+    BeatFinished(
+        uuid::Uuid,
+        Option<Result<neuromita::music::batch::BatchSummary, String>>,
+        Result<neuromita::game_link::BeatCacheView, String>,
+    ),
+    NativeUpdateChecked(
+        uuid::Uuid,
+        Result<neuromita::updater::check::NativeUpdateResult, String>,
+    ),
+    NativeUpdateDownloaded(
+        uuid::Uuid,
+        Result<neuromita::updater::check::NativeDownloadResult, String>,
+    ),
     #[cfg(feature = "rune-ui")]
-    NativeUpdatePrepared(uuid::Uuid, Result<neuromita::updater::application::ApplicationPreparedUpdate, String>),
+    NativeUpdatePrepared(
+        uuid::Uuid,
+        Result<neuromita::updater::application::ApplicationPreparedUpdate, String>,
+    ),
     Dataset(uuid::Uuid, Result<Box<dataset::DatasetView>, String>),
-    DatasetExported(uuid::Uuid, Result<neuromita::finetune::ExportReport, String>),
+    DatasetExported(
+        uuid::Uuid,
+        Result<neuromita::finetune::ExportReport, String>,
+    ),
     Mcp(neuromita::mcp::McpStatus),
-    McpConfiguration(neuromita::settings::McpSettings),
     RuntimeStatus(RuntimeSnapshot),
     #[cfg(not(feature = "rune-ui"))]
     RemoteVoices(neuromita::remote_voice::RemoteVoiceConfig),
@@ -551,15 +720,20 @@ pub enum Update {
     #[cfg(feature = "rune-ui")]
     SpeechReviewResolved(ChatOrigin, u64, Result<(), String>),
     #[cfg(feature = "rune-ui")]
-    DraftEdited(ChatOrigin, u64, Result<neuromita::presentation::SpeechDraftSnapshot, String>),
+    DraftEdited(
+        ChatOrigin,
+        u64,
+        Result<neuromita::presentation::SpeechDraftSnapshot, String>,
+    ),
     #[cfg(not(feature = "rune-ui"))]
-    SpeechSelection(SpeechSelector, Result<Box<neuromita::settings::SpeechSettings>, String>),
+    SpeechSelection(
+        SpeechSelector,
+        Result<Box<neuromita::settings::SpeechSettings>, String>,
+    ),
     #[cfg(feature = "rune-ui")]
     SpeechSelectionAt(uuid::Uuid, SpeechSelector, Result<(), String>),
     Hardware(neuromita::presentation::hardware::HardwareView),
-    CharacterCatalog(Vec<neuromita::character::CharacterDefinition>),
     SpeechDevices(Vec<AudioInputDevice>),
-    NativeModels(Box<NativeWorkflowSnapshot>),
     #[cfg(not(feature = "rune-ui"))]
     WorkerBrowser(Result<WorkerBrowserUpdate, String>),
     #[cfg(feature = "rune-ui")]
@@ -568,7 +742,6 @@ pub enum Update {
     VoiceSet(Result<VoiceSetUpdate, String>),
     #[cfg(feature = "rune-ui")]
     VoiceSetAt(uuid::Uuid, Result<VoiceSetUpdate, String>),
-    NativeReleaseCatalog(Vec<NativeAuthorizedRelease>, NativeRevisionOverview),
     IndexedCatalog(Box<neuromita::ai_runtime::native_worker_package::IndexedCatalog>),
     WorkerCatalogError(String),
     #[cfg(feature = "rune-ui")]
@@ -578,7 +751,6 @@ pub enum Update {
     NativeRuntimeCleaned(Result<usize, String>),
     #[cfg(feature = "rune-ui")]
     NativeRuntimeCleaned(uuid::Uuid, Result<usize, String>),
-    NativeInstallPlan(Result<neuromita::ai_runtime::native_https::NativeInstallPlan, String>),
     NativeDownloadStatus {
         summary: String,
         percent: i32,
@@ -588,34 +760,48 @@ pub enum Update {
     },
     Releases(Arc<neuromita::presentation::ReleasesSnapshot>),
     ReleaseError(String),
-    CharacterMemory(uuid::Uuid, CharacterId, Result<CharacterMemoryOutcome, String>),
-    Memory(Box<neuromita::presentation::MemoryListPage>),
-    MemoryError(String),
+    CharacterMemory(
+        uuid::Uuid,
+        CharacterId,
+        Result<CharacterMemoryOutcome, String>,
+    ),
+    #[cfg(test)]
     MemorySaved(uuid::Uuid),
+    #[cfg(test)]
     MemoryEditError(uuid::Uuid, String),
     MemoryRecallResult(uuid::Uuid, Result<Option<String>, String>),
     GraphCapability(bool),
-    GraphPreviewResult(uuid::Uuid, Result<GraphPreviewReport, String>),
-    GraphApplyResult(uuid::Uuid, Result<(), String>),
-    Confirmation(ChatOrigin, Option<(ConversationChange, usize)>),
     #[cfg(feature = "rune-ui")]
-    ChangePreviewReceipt(uuid::Uuid, ChatOrigin, Result<(ConversationChange, usize), String>),
+    ChangePreviewReceipt(
+        uuid::Uuid,
+        ChatOrigin,
+        Result<(ConversationChange, usize), String>,
+    ),
     #[cfg(feature = "rune-ui")]
     ChangeDecisionReceipt(uuid::Uuid, ChatOrigin, Result<(), String>),
-    Diagnostics(ChatOrigin, String),
-    DiagnosticView(ChatOrigin, uuid::Uuid, Option<Arc<neuromita::request::DiagnosticView>>),
+    #[cfg(feature = "rune-ui")]
+    ArchiveCopyRemoved(uuid::Uuid, bool),
+    DiagnosticView(
+        ChatOrigin,
+        uuid::Uuid,
+        Option<Arc<neuromita::request::DiagnosticView>>,
+    ),
     Selection(ChatSelection),
-    ConversationError(ChatOrigin, String),
     Connections(std::sync::Arc<neuromita::server::ServerSnapshot>),
     #[cfg(feature = "rune-ui")]
     GameLinkSessions(Option<usize>),
+    #[cfg(feature = "rune-ui")]
+    GameGeneration(GameGeneration),
+    #[cfg(feature = "rune-ui")]
+    UnityRetry(Option<neuromita::game_link::UnityRetry>),
+    #[cfg(feature = "rune-ui")]
+    UnityRetryRejected(GameGeneration),
     Administration(Box<AdministrationSnapshot>),
     CharacterDebug {
         character: CharacterId,
         fields: Vec<neuromita::presentation::CharacterDebugField>,
         error: Option<String>,
     },
-    PresetCreated(PresetId, PresetRecord),
     AdminSaved,
     #[cfg(feature = "rune-ui")]
     SettingsReceipt(uuid::Uuid, Result<u64, String>),
@@ -639,30 +825,30 @@ pub enum Update {
         request_id: u64,
         error: String,
     },
+    TransitionTelegram(Option<neuromita::preset_transfer::python_providers::TelegramCredentials>),
     TelegramAuth {
+        runtime: neuromita::telegram_admin::TelegramRuntime,
         phase: i32,
         status: String,
     },
-    PresetSaved(PresetId),
     PresetEditor(u64, Result<Box<PresetEditorOutcome>, String>),
-    PresetChecked(u64, Result<Vec<neuromita::generation::preset_probe::ProbeModel>, String>),
+    PresetChecked(
+        u64,
+        Result<Vec<neuromita::generation::preset_probe::ProbeModel>, String>,
+    ),
     AdminError(String),
-    CharacterProfileError(CharacterId, String),
     #[cfg(feature = "rune-ui")]
     CharacterProfileReceipt(uuid::Uuid, CharacterId, Result<u64, String>),
-    CharacterHistory(u64, CharacterId, Result<Box<neuromita::presentation::ConversationHistoryPage>, String>),
+    CharacterHistory(
+        u64,
+        CharacterId,
+        Result<Box<neuromita::presentation::ConversationHistoryPage>, String>,
+    ),
     CharacterHistoryAction(u64, CharacterId, Result<CharacterHistoryOutcome, String>),
     Stopped,
     Connecting,
     Connected(String),
     Snapshot(ChatOrigin, Box<ConversationSnapshot>),
-    OlderPage(
-        ChatOrigin,
-        u64,
-        Result<neuromita::presentation::ConversationHistoryPage, String>,
-    ),
-    Sent(ChatOrigin, String),
-    FileAttached(ChatOrigin, String, String),
     VideoCapture(capture::View),
     #[cfg(feature = "rune-ui")]
     ChatReceipt(uuid::Uuid, ChatOrigin, Result<(), String>),
@@ -671,11 +857,15 @@ pub enum Update {
     #[cfg(feature = "rune-ui")]
     RosterReceipt(uuid::Uuid, ChatOrigin, Result<ChatSelection, String>),
     #[cfg(feature = "rune-ui")]
+    ReplyText(uuid::Uuid, neuromita::timeline::EventId, Option<String>),
+    #[cfg(feature = "rune-ui")]
     MessageImage(ChatOrigin, uuid::Uuid, Result<Vec<u8>, String>),
     Error(String),
     #[cfg(feature = "rune-ui")]
     GroupActionError(ChatOrigin, neuromita::presentation::GroupAttemptId, String),
     ChatError(ChatOrigin, String),
+    #[cfg(feature = "rune-ui")]
+    VoiceReplayFinished(Uuid, ChatOrigin, Result<(), String>),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -700,8 +890,12 @@ impl SpeechSelector {
 impl Update {
     pub fn speech_session(observation: SpeechSessionObservation) -> Self {
         #[cfg(feature = "rune-ui")]
-        { Self::SpeechSessionStatus(observation) }
+        {
+            Self::SpeechSessionStatus(observation)
+        }
         #[cfg(not(feature = "rune-ui"))]
-        { Self::SpeechSessionStatus(observation.snapshot) }
+        {
+            Self::SpeechSessionStatus(observation.snapshot)
+        }
     }
 }

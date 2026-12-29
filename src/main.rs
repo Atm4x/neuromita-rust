@@ -6,13 +6,15 @@ static CORE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 
 mod cli_tools;
 #[cfg(feature = "rune-ui")]
-#[path = "bin/desktop-common/mod.rs"]
-mod desktop_common;
-#[cfg(feature = "rune-ui")]
 #[path = "bin/neuromita-rune/mod.rs"]
 mod desktop;
+#[cfg(feature = "rune-ui")]
+#[path = "bin/desktop-common/mod.rs"]
+mod desktop_common;
 mod documents_cli;
 mod documents_operator;
+#[cfg(feature = "sqlite-system")]
+mod python_history_cli;
 #[cfg(feature = "sqlite-system")]
 mod recovery_inventory_cli;
 #[cfg(feature = "sqlite-system")]
@@ -95,6 +97,16 @@ fn main() -> ExitCode {
 }
 
 async fn run_cli(arguments: Vec<String>) -> ExitCode {
+    #[cfg(feature = "sqlite-system")]
+    if arguments
+        .first()
+        .is_some_and(|s| s == "import-python-history")
+    {
+        return match Box::pin(python_history_cli::run(&arguments[1..])).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(error),
+        };
+    }
     if arguments.iter().any(|argument| argument == "--headless") {
         return match Box::pin(run_headless(&arguments)).await {
             Ok(()) => ExitCode::SUCCESS,
@@ -135,12 +147,24 @@ async fn run_cli(arguments: Vec<String>) -> ExitCode {
     }
 }
 
-async fn run_headless(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+fn headless_options(
+    arguments: &[String],
+) -> Result<(Option<std::path::PathBuf>, u16), Box<dyn Error>> {
+    let mut port = None;
     let mut directory = None;
     let mut parameters = arguments.iter();
     while let Some(argument) = parameters.next() {
         match argument.as_str() {
             "--headless" => {}
+            "--game-link-port" => {
+                if port.is_some() {
+                    return Err("--game-link-port specified twice".into());
+                }
+                let value = parameters
+                    .next()
+                    .ok_or("--game-link-port requires a port")?;
+                port = Some(value.parse::<std::num::NonZeroU16>()?.get());
+            }
             "--data-dir" => {
                 directory = Some(std::path::PathBuf::from(
                     parameters.next().ok_or("--data-dir requires a path")?,
@@ -149,6 +173,40 @@ async fn run_headless(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             _ => return Err(format!("unsupported headless argument: {argument}").into()),
         }
     }
+    Ok((
+        directory,
+        port.unwrap_or(neuromita::app::standalone::GAME_LINK_PORT),
+    ))
+}
+
+#[test]
+fn headless_game_link_port() {
+    let parse =
+        |args: &[&str]| headless_options(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        parse(&["--headless"]).unwrap().1,
+        neuromita::app::standalone::GAME_LINK_PORT
+    );
+    assert_eq!(
+        parse(&[
+            "--game-link-port",
+            "54321",
+            "--headless",
+            "--data-dir",
+            "qa"
+        ])
+        .unwrap(),
+        (Some("qa".into()), 54321)
+    );
+    for invalid in ["0", "65536", "-1", "localhost:1000"] {
+        assert!(parse(&["--headless", "--game-link-port", invalid]).is_err());
+    }
+    assert!(parse(&["--headless", "--game-link-port"]).is_err());
+    assert!(parse(&["--game-link-port", "5000", "--game-link-port", "5001"]).is_err());
+}
+
+async fn run_headless(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    let (directory, port) = headless_options(arguments)?;
     let logging = neuromita::diagnostics::init().map_err(std::io::Error::other)?;
     let root = neuromita::portable::PortableDataRoot::resolve(directory.as_deref())?;
     root.ensure_writable()?;
@@ -158,20 +216,26 @@ async fn run_headless(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         root.path().to_owned(),
         voice.clone(),
     ));
-    let app = Box::pin(neuromita::app::standalone::start(
+    let app = Box::pin(neuromita::app::standalone::start_with_game_link_port(
         root.path(),
         None,
         voice,
         telegram,
         neuromita::video_capture::VideoCapture::for_desktop(root.path()),
+        port,
     ))
     .await
     .map_err(std::io::Error::other)?;
-    println!(
-        "NeuroMita {} headless; Core {}",
-        neuromita::version::VERSION,
-        app.server().address()
-    );
+    let ipc = app.server().snapshot();
+    if let Some(address) = ipc.bound_address {
+        println!(
+            "NeuroMita {} headless; Core {address}",
+            neuromita::version::VERSION
+        );
+    } else {
+        println!("NeuroMita {} headless", neuromita::version::VERSION);
+        tracing::info!(enabled = ipc.enabled, error = ?ipc.last_error, "LocalControl listener unavailable");
+    }
     tokio::signal::ctrl_c().await?;
     app.shutdown().await?;
     Ok(())
@@ -416,7 +480,8 @@ async fn run(logging: &neuromita::diagnostics::DiagnosticBootstrap) -> Result<()
         config = config.with_ai_hub_install_root(directory);
     }
     let app = ApplicationLifecycle::start(config).await?;
-    tracing::info!(address = %app.server().address(), "server listening");
+    let ipc = app.server().snapshot();
+    tracing::info!(address = ?ipc.bound_address, enabled = ipc.enabled, error = ?ipc.last_error, "LocalControl listener state");
     let result = terminal::run(&app, options, app.finetune()).await;
     let stopped = app.shutdown().await;
     result?;
@@ -435,12 +500,14 @@ fn timeline_archive_command(arguments: Vec<std::ffi::OsString>) -> Result<(), Bo
     let root = Path::new(root);
     let path = Path::new(path);
     if action == "export" && rest.len() <= 1 {
-        let session = rest.first().map(|id| {
-            uuid::Uuid::parse_str(id.to_str().unwrap_or_default()).map(SessionId)
-        }).transpose()?;
+        let session = rest
+            .first()
+            .map(|id| uuid::Uuid::parse_str(id.to_str().unwrap_or_default()).map(SessionId))
+            .transpose()?;
         let bytes = archive::export_profile_session(root, session)?;
-        if let neuromita::export_publication::ExportPublication::PublishedDurabilityUnconfirmed(warning) =
-            neuromita::export_publication::publish(path, &bytes, 96 * 1024 * 1024)?
+        if let neuromita::export_publication::ExportPublication::PublishedDurabilityUnconfirmed(
+            warning,
+        ) = neuromita::export_publication::publish(path, &bytes, 96 * 1024 * 1024)?
         {
             eprintln!("{warning}");
         }

@@ -38,6 +38,7 @@ pub async fn start_with_game_link_port(
     game_link_port: u16,
 ) -> Result<ApplicationLifecycle, String> {
     tracing::debug!(directory = %directory.display(), "desktop application initialization started");
+    let mut timing = crate::diagnostics::StartupClock::new();
     let provider: Arc<dyn GenerationProvider> =
         Arc::new(GeminiProvider::new().map_err(|e| e.to_string())?);
     let generator = ResponseGenerator::new([
@@ -46,6 +47,7 @@ pub async fn start_with_game_link_port(
             as Arc<dyn GenerationProvider>,
     ])
     .map_err(|e| e.to_string())?;
+    timing.finished("providers");
     tracing::debug!("desktop generation providers initialized");
     let limits = RuntimeLimits {
         request_queue: NonZeroUsize::new(16).unwrap(),
@@ -76,6 +78,7 @@ pub async fn start_with_game_link_port(
     }
     .map_err(|e| e.to_string())?
     .with_ai_hub_install_root(directory.to_path_buf());
+    timing.finished("profile");
     let prompts = crate::prompts::PromptCatalog::open_portable(directory).map_err(|error| {
         format!(
             "Cannot initialize {}: {error}",
@@ -83,6 +86,12 @@ pub async fn start_with_game_link_port(
         )
     })?;
     let mut config = config.with_prompt_catalog(prompts);
+    if config.finetune.is_none() {
+        config.finetune = Some(
+            crate::finetune::FineTuneSettings::desktop_default(directory)
+                .map_err(|error| error.to_string())?,
+        );
+    }
     config.download_sources_root = Some(directory.to_owned());
     config.video_capture = video_capture;
     config.game_link = Some(crate::game_link::GameLinkConfig::new(
@@ -92,6 +101,7 @@ pub async fn start_with_game_link_port(
     config.voice = telegram_voice;
     config.telegram_admin = Some(telegram_admin);
     config.remote_voice_store = Some(directory.join("remote_voice.rust.json"));
+    timing.finished("prompts");
     tracing::debug!("desktop application configuration prepared");
     ApplicationLifecycle::start(config)
         .await

@@ -1,6 +1,7 @@
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod beat_this_acceptance;
 mod handler;
+mod installation_journal;
 
 pub use handler::run_stdio;
 use http_body_util::BodyExt;
@@ -30,14 +31,16 @@ pub struct McpRuntime {
 
 impl McpRuntime {
     pub(crate) fn start(
-        core: std::net::SocketAddr,
+        mut local_control: watch::Receiver<Arc<crate::server::ServerSnapshot>>,
         diagnostic_key: uuid::Uuid,
+        install_journal: Option<Arc<crate::presentation::AiInstallOperationPresenter>>,
         mut settings: watch::Receiver<Arc<crate::settings::SettingsSnapshot>>,
         stop: CancellationToken,
     ) -> Self {
         let (send, status) = watch::channel(McpStatus::default());
         let stop = stop.child_token();
         let token = stop.clone();
+        let install_journal = install_journal.map(installation_journal::Reader::new);
         let task = tokio::spawn(async move {
             let mut current = None;
             let mut listener_task: Option<(
@@ -46,7 +49,14 @@ impl McpRuntime {
             )> = None;
             loop {
                 let configured = settings.borrow_and_update().values.mcp.clone();
-                if current.as_ref() != Some(&configured) {
+                let core = {
+                    let state = local_control.borrow_and_update();
+                    state.bound_address.filter(|_| state.running)
+                };
+                if !current
+                    .as_ref()
+                    .is_some_and(|(previous, address)| previous == &configured && *address == core)
+                {
                     if let Some((cancel, task)) = listener_task.take() {
                         cancel.cancel();
                         let _ = task.await;
@@ -55,7 +65,7 @@ impl McpRuntime {
                         endpoint: configured.endpoint.clone(),
                         ..Default::default()
                     };
-                    if configured.enabled {
+                    if let Some(core) = core.filter(|_| configured.enabled) {
                         match configured.address() {
                             Ok((address, path)) => match TcpListener::bind(address).await {
                                 Ok(listener) => {
@@ -68,6 +78,7 @@ impl McpRuntime {
                                             path,
                                             core,
                                             diagnostic_key,
+                                            install_journal.clone(),
                                             configured.clone(),
                                             worker_stop,
                                         )),
@@ -78,13 +89,16 @@ impl McpRuntime {
                             },
                             Err(error) => state.error = Some(error.to_string()),
                         }
+                    } else if configured.enabled {
+                        state.error = Some("LocalControl listener unavailable".into());
                     }
                     send.send_replace(state);
-                    current = Some(configured.clone());
+                    current = Some((configured.clone(), core));
                 }
                 tokio::select! {
                     _ = token.cancelled() => break,
                     changed = settings.changed() => if changed.is_err() { break; },
+                    changed = local_control.changed() => if changed.is_err() { break; },
                     outcome = async { match listener_task.as_mut() {
                         Some((_, task)) => task.await,
                         None => std::future::pending().await,
@@ -149,6 +163,7 @@ async fn serve(
     path: String,
     core: std::net::SocketAddr,
     diagnostic_key: uuid::Uuid,
+    install_journal: Option<installation_journal::Reader>,
     settings: crate::settings::McpSettings,
     stop: CancellationToken,
 ) -> std::io::Result<()> {
@@ -162,6 +177,7 @@ async fn serve(
                 allow_write: settings.allow_write,
                 allow_content: settings.allow_content,
                 diagnostic_key: settings.allow_content.then_some(diagnostic_key),
+                install_journal: install_journal.clone(),
                 core_debug: true,
                 timeout: Duration::from_secs(60),
             })

@@ -2,11 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::identity::{CharacterId, EventId};
 
-use super::model::TimelineError;
-use super::{
-    knowledge::knowledge_change,
-    model::{EventKind, TimelineFact},
-};
+use super::{EventKind, TimelineError, TimelineFact, knowledge_change};
 use crate::{
     character_state::{CharacterBehavior, CharacterWorkingState},
     memory::{CharacterMemories, MemoryChange},
@@ -16,16 +12,32 @@ use crate::{
 /// A repository can answer these with indexed storage reads without reconstructing
 /// a full world. No storage-specific rule is encoded in this contract.
 pub(crate) trait WorldLookup {
+    fn interaction_recipient(&self, event: EventId) -> Result<Option<CharacterId>, TimelineError>;
     fn memories(&self, character: CharacterId) -> Result<CharacterMemories, TimelineError>;
     fn kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError>;
     fn has_external(&self, external: &str) -> Result<bool, TimelineError>;
     fn knows(&self, character: CharacterId, event: EventId) -> Result<bool, TimelineError>;
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IndexedEvent {
+    kind: EventKind,
+    recipient: Option<CharacterId>,
+}
+
+impl From<&TimelineFact> for IndexedEvent {
+    fn from(fact: &TimelineFact) -> Self {
+        Self {
+            kind: fact.draft.kind,
+            recipient: fact.draft.interaction_recipient(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct WorldIndex {
     memories: HashMap<CharacterId, CharacterMemories>,
-    kinds: HashMap<EventId, EventKind>,
+    events: HashMap<EventId, IndexedEvent>,
     external_ids: HashSet<String>,
     known: HashMap<CharacterId, HashSet<EventId>>,
 }
@@ -40,7 +52,7 @@ struct KnowledgeChange {
 pub(super) struct AppendIndex<'a> {
     memories: HashMap<CharacterId, CharacterMemories>,
     base: &'a dyn WorldLookup,
-    kinds: HashMap<EventId, EventKind>,
+    events: HashMap<EventId, IndexedEvent>,
     external_ids: HashSet<String>,
     knowledge: HashMap<CharacterId, KnowledgeChange>,
 }
@@ -55,6 +67,13 @@ impl WorldIndex {
     }
 
     fn insert(&mut self, fact: &TimelineFact) -> Result<(), TimelineError> {
+        if fact.draft.kind == EventKind::CharacterContextReset
+            && fact.draft.payload.contains_key("hardcore_death_id")
+        {
+            for observer in &fact.draft.observers {
+                self.memories.remove(observer);
+            }
+        }
         if fact.draft.kind == EventKind::CharacterMemoryChanged {
             let character = effect_character(&fact.draft)?;
             let change = payload::<MemoryChange>(&fact.draft, "change")?;
@@ -64,7 +83,7 @@ impl WorldIndex {
                 .apply_committed(&change)
                 .map_err(TimelineError::Invalid)?;
         }
-        self.kinds.insert(fact.draft.id, fact.draft.kind);
+        self.events.insert(fact.draft.id, fact.into());
         if let Some(external) = &fact.draft.external_message_id {
             self.external_ids.insert(external.clone());
         }
@@ -94,11 +113,15 @@ impl WorldIndex {
 }
 
 impl WorldLookup for WorldIndex {
+    fn interaction_recipient(&self, event: EventId) -> Result<Option<CharacterId>, TimelineError> {
+        Ok(self.events.get(&event).and_then(|entry| entry.recipient))
+    }
+
     fn memories(&self, character: CharacterId) -> Result<CharacterMemories, TimelineError> {
         Ok(self.memories.get(&character).cloned().unwrap_or_default())
     }
     fn kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError> {
-        Ok(self.kinds.get(&event).copied())
+        Ok(self.events.get(&event).map(|entry| entry.kind))
     }
 
     fn has_external(&self, external: &str) -> Result<bool, TimelineError> {
@@ -125,7 +148,7 @@ impl<'a> AppendIndex<'a> {
         Self {
             memories: HashMap::new(),
             base,
-            kinds: HashMap::new(),
+            events: HashMap::new(),
             external_ids: HashSet::new(),
             knowledge: HashMap::new(),
         }
@@ -141,6 +164,7 @@ impl<'a> AppendIndex<'a> {
                 | EventKind::CharacterMemoryChanged
                 | EventKind::CharacterStateChanged
                 | EventKind::CharacterWorkingStateReplaced
+                | EventKind::CharacterRelationshipChanged
                 | EventKind::CharacterVariablesChanged
                 | EventKind::ReminderScheduled
                 | EventKind::ReminderUpdated
@@ -162,6 +186,33 @@ impl<'a> AppendIndex<'a> {
             EventKind::CharacterStateChanged => {
                 if !payload::<CharacterBehavior>(draft, "state")?.is_valid() {
                     return Err(TimelineError::Invalid("invalid character behavior"));
+                }
+            }
+            EventKind::CharacterRelationshipChanged => {
+                let change: crate::relationships::RelationshipChange =
+                    payload(draft, "relationship")?;
+                change.validate().map_err(TimelineError::Invalid)?;
+                let player_input = match self.kind(change.cause)? {
+                    Some(EventKind::PlayerMessage) => true,
+                    Some(EventKind::UnityEvent) => {
+                        let recipient = match self.events.get(&change.cause) {
+                            Some(entry) => entry.recipient,
+                            None => self.base.interaction_recipient(change.cause)?,
+                        };
+                        recipient == Some(character)
+                    }
+                    _ => false,
+                };
+                if !player_input || !self.knows(character, change.cause)? {
+                    return Err(TimelineError::Invalid("unknown relationship cause"));
+                }
+                let [link] = draft.links.as_slice() else {
+                    return Err(TimelineError::Invalid("relationship requires a reply"));
+                };
+                if link.relation != super::CausalRelation::CausedBy
+                    || self.kind(link.event_id)? != Some(EventKind::CharacterMessage)
+                {
+                    return Err(TimelineError::Invalid("invalid relationship reply"));
                 }
             }
             EventKind::CharacterWorkingStateReplaced => {
@@ -231,8 +282,8 @@ impl<'a> AppendIndex<'a> {
     }
 
     pub(super) fn kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError> {
-        if let Some(kind) = self.kinds.get(&event) {
-            Ok(Some(*kind))
+        if let Some(entry) = self.events.get(&event) {
+            Ok(Some(entry.kind))
         } else {
             self.base.kind(event)
         }
@@ -263,7 +314,7 @@ impl<'a> AppendIndex<'a> {
     }
 
     pub(super) fn record(&mut self, fact: &TimelineFact) {
-        self.kinds.insert(fact.draft.id, fact.draft.kind);
+        self.events.insert(fact.draft.id, fact.into());
         if let Some(external) = &fact.draft.external_message_id {
             self.external_ids.insert(external.clone());
         }

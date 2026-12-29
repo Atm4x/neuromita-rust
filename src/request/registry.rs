@@ -9,6 +9,161 @@ use tokio::sync::broadcast;
 use super::{record::AdmittedConfiguration, *};
 use crate::timeline::selection::TimelineAdmission;
 
+fn accepted_response(complete: bool, requested: bool, outcome: Option<&DiagnosticOutcome>) -> bool {
+    complete
+        && requested
+        && matches!(
+            outcome,
+            Some(
+                DiagnosticOutcome::Success { .. }
+                    | DiagnosticOutcome::PartialError { .. }
+                    | DiagnosticOutcome::AcceptedElsewhere { .. }
+            )
+        )
+}
+
+impl RequestTrace {
+    fn has_accepted_response(&self) -> bool {
+        accepted_response(
+            self.complete,
+            self.provider_request.is_some(),
+            self.outcome.as_ref(),
+        )
+    }
+}
+
+impl DiagnosticView {
+    fn archived_for(&self, id: RequestId) -> bool {
+        self.request.id == id.0
+            && self.schema_version == diagnostics::DIAGNOSTIC_SCHEMA_VERSION
+            && accepted_response(
+                self.complete,
+                self.provider_request.is_some(),
+                self.outcome.as_ref(),
+            )
+    }
+}
+
+fn complete_answer(complete: bool, answer: Option<&BoundedText>) -> Option<String> {
+    let answer = answer?;
+    (complete && !answer.truncated && !answer.text.trim().is_empty()).then(|| answer.text.clone())
+}
+
+impl RequestRegistry {
+    pub(crate) fn formatted_answer(
+        &self,
+        id: RequestId,
+        owner: crate::character::CharacterId,
+        compact: bool,
+    ) -> Option<String> {
+        self.answer(id, owner)
+            .map(|answer| format_answer(answer, compact))
+    }
+
+    fn answer(&self, id: RequestId, owner: crate::character::CharacterId) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Identity {
+            id: uuid::Uuid,
+            character: crate::character::CharacterId,
+        }
+        #[derive(serde::Deserialize)]
+        struct Response {
+            complete: bool,
+            answer_text: Option<BoundedText>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            schema_version: u32,
+            request: Identity,
+            complete: bool,
+            outcome: Option<DiagnosticOutcome>,
+            provider_request: Option<serde::de::IgnoredAny>,
+            provider_response: Option<Response>,
+        }
+        if let Some(trace) = self.trace(id)
+            && trace.metadata.character_id == owner
+            && trace.has_accepted_response()
+            && let Some(response) = &trace.provider_response
+            && let Some(answer) = complete_answer(response.complete, response.answer_text.as_ref())
+        {
+            return Some(answer);
+        }
+        let archive = self.inner.diagnostic_archive.as_ref()?;
+        if let Some(view) = archive.pending(id) {
+            if view.request.character != owner || !view.archived_for(id) {
+                return None;
+            }
+            let response = view.provider_response.as_ref()?;
+            return complete_answer(response.complete, response.answer_text.as_ref());
+        }
+        let bytes = archive.read(id).ok()?;
+        let entry: Entry = serde_json::from_slice(&bytes).ok()?;
+        if entry.request.id != id.0
+            || entry.request.character != owner
+            || entry.schema_version != diagnostics::DIAGNOSTIC_SCHEMA_VERSION
+            || !accepted_response(
+                entry.complete,
+                entry.provider_request.is_some(),
+                entry.outcome.as_ref(),
+            )
+        {
+            return None;
+        }
+        let response = entry.provider_response?;
+        complete_answer(response.complete, response.answer_text.as_ref())
+    }
+}
+
+fn format_answer(answer: String, compact: bool) -> String {
+    if serde_json::from_str::<serde_json::Value>(&answer).is_err() {
+        return answer;
+    }
+    // Preserve key order, duplicate keys, numeric literals and string escapes.
+    let mut formatted = String::new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut previous = None;
+    for ch in answer.chars() {
+        if quoted {
+            formatted.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        let closing = matches!(ch, '}' | ']');
+        let after_open = matches!(previous, Some('{' | '['));
+        if closing {
+            depth -= 1;
+        }
+        if compact && (depth > 1 || (closing && depth == 1)) {
+            if previous == Some(',') {
+                formatted.push(' ');
+            }
+        } else if (closing != after_open) || previous == Some(',') {
+            formatted.push('\n');
+            formatted.extend(std::iter::repeat_n(' ', depth * 2));
+        }
+        formatted.push(ch);
+        match ch {
+            '{' | '[' => depth += 1,
+            ':' => formatted.push(' '),
+            '"' => quoted = true,
+            _ => {}
+        }
+        previous = Some(ch);
+    }
+    formatted
+}
+
 pub(crate) struct RequestRegistry {
     inner: Arc<RegistryInner>,
 }
@@ -17,18 +172,57 @@ pub(crate) struct RegistryInner {
     records: Mutex<HashMap<RequestId, Arc<RequestRecord>>>,
     accepted: Mutex<Option<broadcast::Sender<RequestHandle>>>,
     diagnostics: Mutex<DiagnosticsStore>,
+    diagnostic_archive: Option<Arc<RequestArchive>>,
 }
 
 impl RegistryInner {
     pub(crate) fn complete(&self, record: &RequestRecord) {
         let mut records = self.records.lock().expect("registry mutex poisoned");
-        if let Some(trace) = record.take_trace() {
+        let mut archive_view = None;
+        if let Some(mut trace) = record.take_trace() {
+            let accepted = trace.has_accepted_response();
+            archive_view = trace.take_archive_view(accepted);
             self.diagnostics
                 .lock()
                 .expect("diagnostics mutex poisoned")
-                .complete(trace);
+                .complete(Arc::new(trace));
         }
         records.remove(&record.snapshot().metadata.id);
+        drop(records);
+        if let (Some(archive), Some(view)) = (&self.diagnostic_archive, archive_view) {
+            archive.enqueue(view);
+        }
+    }
+
+    fn archived_view(&self, id: RequestId) -> Option<DiagnosticView> {
+        let archive = self.diagnostic_archive.as_ref()?;
+        if let Some(view) = archive.pending(id) {
+            return view.archived_for(id).then(|| (*view).clone());
+        }
+        let bytes = match archive.read(id) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                tracing::warn!(request_id = %id, %error, "request context archive read failed");
+                return None;
+            }
+        };
+        match serde_json::from_slice::<DiagnosticView>(&bytes) {
+            Ok(mut view) if view.archived_for(id) => {
+                view.archive_copy = Some(archive.opened_copy(id, &bytes));
+                Some(view)
+            }
+            _ => {
+                tracing::warn!(request_id = %id, "invalid archived request context");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn archives_diagnostics(&self) -> bool {
+        self.diagnostic_archive
+            .as_ref()
+            .is_some_and(|archive| archive.enabled())
     }
 
     pub(crate) fn diagnostics_limits(&self) -> DiagnosticsLimits {
@@ -170,9 +364,18 @@ impl RequestRegistry {
         Self::new_with_diagnostics(discovery_capacity, DiagnosticsLimits::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_diagnostics(
         discovery_capacity: usize,
         limits: DiagnosticsLimits,
+    ) -> Self {
+        Self::with_archive(discovery_capacity, limits, None)
+    }
+
+    pub(crate) fn with_archive(
+        discovery_capacity: usize,
+        limits: DiagnosticsLimits,
+        diagnostic_archive: Option<Arc<RequestArchive>>,
     ) -> Self {
         let (accepted, _) = broadcast::channel(discovery_capacity);
         Self {
@@ -180,6 +383,7 @@ impl RequestRegistry {
                 records: Mutex::new(HashMap::new()),
                 accepted: Mutex::new(Some(accepted)),
                 diagnostics: Mutex::new(DiagnosticsStore::new(limits)),
+                diagnostic_archive,
             }),
         }
     }
@@ -195,7 +399,11 @@ impl RequestRegistry {
         id: RequestId,
         admission: TimelineAdmission,
     ) -> RequestHandle {
-        let AdmittedConfiguration { settings, preset, prompt } = test_configuration();
+        let AdmittedConfiguration {
+            settings,
+            preset,
+            prompt,
+        } = test_configuration();
         self.register_with_configuration(message, id, admission, settings, preset, prompt)
     }
 
@@ -270,6 +478,21 @@ impl RequestRegistry {
             DiagnosticsLookup::Expired { .. } | DiagnosticsLookup::Missing => None,
         }
     }
+    pub(crate) async fn remove_archive_copy(&self, copy: ArchiveCopy) -> std::io::Result<()> {
+        self.inner
+            .diagnostic_archive
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("archive unavailable"))?
+            .remove(copy)
+            .await
+    }
+
+    pub(crate) fn diagnostic_view(&self, id: RequestId) -> Option<DiagnosticView> {
+        self.inner
+            .archived_view(id)
+            .or_else(|| self.trace(id).map(|trace| trace.view()))
+    }
+
     pub(crate) fn observe(&self) -> RequestDiscovery {
         let records = self.inner.records.lock().expect("registry mutex poisoned");
         let accepted = self
@@ -321,7 +544,8 @@ impl RequestRegistry {
                 let admission = record.admission();
                 let reason = if admission.selection.generation < observed.selection.generation {
                     CancelReason::SelectionChanged
-                } else if admission.selection == observed.selection
+                } else if record.exact_scope.is_none()
+                    && admission.selection == observed.selection
                     && admission.context_epoch
                         < observed.epochs[&record.snapshot().metadata.character_id]
                 {
@@ -395,20 +619,47 @@ fn test_configuration() -> AdmittedConfiguration {
         persistence: crate::settings::PersistenceState::Pending,
     });
     let template = crate::generation::gemini::GeminiTemplate::google(
-        "registry-fixture", "fixture-key",
+        "registry-fixture",
+        "fixture-key",
         crate::generation::gemini::GenerationSettings::new(
-            0.0, 100, std::time::Duration::from_secs(5),
-        ).unwrap(),
-    ).unwrap();
+            0.0,
+            100,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let preset = crate::generation::GenerationPreset::new(
         crate::generation::ProviderTemplate::Gemini(template),
     );
-    AdmittedConfiguration { settings, preset, prompt: None }
+    AdmittedConfiguration {
+        settings,
+        preset,
+        prompt: None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn formats_only_the_model_answer() {
+        assert_eq!(
+            format_answer(r#"{"x":[1]}"#.into(), false),
+            "{\n  \"x\": [\n    1\n  ]\n}"
+        );
+        let source = r#"{"z":1e+07,"a":"a,b","z":[]}"#;
+        assert_eq!(
+            format_answer(source.into(), false),
+            "{\n  \"z\": 1e+07,\n  \"a\": \"a,b\",\n  \"z\": []\n}"
+        );
+        assert_eq!(format_answer("plain answer".into(), true), "plain answer");
+        assert_eq!(
+            format_answer(r#"{"x":[1e+07,"a,b",{"k":true}]}"#.into(), true),
+            "{\n  \"x\": [1e+07, \"a,b\", {\"k\": true}]\n}"
+        );
+    }
+
     use crate::{
         character::CharacterId,
         identity::EventId,
@@ -464,6 +715,305 @@ mod tests {
     }
 
     #[test]
+    fn accepted_request_diagnostics_survive_registry_restart_with_exact_identity() {
+        exercise_accepted_diagnostics(ArchiveFixture::Enabled);
+    }
+
+    #[test]
+    fn failed_archive_keeps_accepted_redacted_answer_available() {
+        exercise_accepted_diagnostics(ArchiveFixture::Failed);
+    }
+
+    #[test]
+    fn retained_answer_without_disk_capture_is_redacted_and_owner_scoped() {
+        exercise_accepted_diagnostics(ArchiveFixture::Absent);
+        exercise_accepted_diagnostics(ArchiveFixture::Disabled);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ArchiveFixture {
+        Enabled,
+        Failed,
+        Absent,
+        Disabled,
+    }
+
+    fn exercise_accepted_diagnostics(fixture: ArchiveFixture) {
+        let simulate_failure = matches!(fixture, ArchiveFixture::Failed);
+        use crate::{
+            character::{AcceptedResponse, CharacterState},
+            generation::{PreparedRequest, ProviderKind, ProviderReply, ProviderUsage},
+            timeline::ContextAnchor,
+        };
+        use std::time::{Duration, SystemTime};
+
+        let root =
+            std::env::temp_dir().join(format!("nm-request-context-{}", uuid::Uuid::new_v4()));
+        if simulate_failure {
+            std::fs::write(&root, b"not a directory").unwrap();
+        }
+        let registry = RequestRegistry::with_archive(
+            4,
+            DiagnosticsLimits::default(),
+            match fixture {
+                ArchiveFixture::Absent => None,
+                _ => RequestArchive::open(
+                    root.clone(),
+                    move || !matches!(fixture, ArchiveFixture::Disabled),
+                    || None,
+                ),
+            },
+        );
+        let request = RequestId::new();
+        let branch = crate::timeline::domain::BranchId::new();
+        let record = RequestRecord::new(
+            Box::new(ReactRequest::new(
+                CharacterId::Kind,
+                EventId::new(),
+                "fixture-secret",
+                RequestSource::Presenter,
+            )),
+            request,
+            TimelineAdmission {
+                selection: TimelineSelection {
+                    branch_id: branch,
+                    generation: 1,
+                },
+                context_epoch: 0,
+            },
+            test_configuration(),
+            Arc::downgrade(&registry.inner),
+            None,
+            None,
+        );
+        record.set_redaction_values(vec!["fixture-secret".to_owned()]);
+        record.provider_requested(PreparedRequest {
+            protocol: "google fixture-secret".into(),
+            dialect: "gemini fixture-secret".into(),
+            provider: ProviderKind::Gemini,
+            model: "fixture".into(),
+            endpoint: "https://example.test".into(),
+            temperature: None,
+            max_output_tokens: None,
+            prompt: [
+                crate::generation::PromptMessage {
+                    role: crate::generation::PromptRole::System,
+                    text: format!("{} fixture-secret", "s".repeat(20000)).into(),
+                },
+                crate::generation::PromptMessage {
+                    role: crate::generation::PromptRole::User,
+                    text: "question".into(),
+                },
+                crate::generation::PromptMessage {
+                    role: crate::generation::PromptRole::System,
+                    text: "later instruction".into(),
+                },
+            ]
+            .into(),
+            payload_json: format!("{} fixture-secret", "r".repeat(40000)).into(),
+            captured_at: SystemTime::now(),
+        });
+        record.provider_replied(ProviderReply {
+            status: Some(200),
+            raw_body: format!("{} fixture-secret", "a".repeat(40000)).into(),
+            answer_text: Some("reply fixture-secret".into()),
+            complete: true,
+            finish_reason: None,
+            usage: Some(ProviderUsage {
+                input_tokens: Some(123),
+                output_tokens: Some(9),
+                total_tokens: Some(132),
+                cached_input_tokens: Some(20),
+            }),
+            elapsed: Duration::ZERO,
+        });
+        let event = EventId::new();
+        record.finish(RequestOutcome::Success(AcceptedResponse {
+            game_invite: None,
+            player_access: None,
+            text: "reply".into(),
+            segments: Vec::new().into(),
+            effects: Vec::new().into(),
+            state_after: CharacterState {
+                accepted_replies: 1,
+                revision: 1,
+                attitude: 60.0,
+                boredom: 10.0,
+                stress: 5.0,
+            },
+            event_id: event,
+            context: ContextAnchor {
+                branch_id: branch.0,
+                through: 1,
+            },
+            audio: None,
+        }));
+        assert!(registry.answer(request, CharacterId::Crazy).is_none());
+        if matches!(fixture, ArchiveFixture::Absent | ArchiveFixture::Disabled) {
+            assert_eq!(
+                registry
+                    .formatted_answer(request, CharacterId::Kind, false)
+                    .as_deref(),
+                Some("reply [REDACTED]")
+            );
+            if matches!(fixture, ArchiveFixture::Disabled) {
+                let archive = registry.inner.diagnostic_archive.as_ref().unwrap();
+                assert!(!archive.enabled());
+            }
+            drop(registry);
+            if root.exists() {
+                assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+                std::fs::remove_dir(root).unwrap();
+            }
+            return;
+        }
+        if simulate_failure {
+            let archive = registry.inner.diagnostic_archive.as_ref().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while archive.pending(request).is_some() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                registry.answer(request, CharacterId::Kind).as_deref(),
+                Some("reply [REDACTED]")
+            );
+            assert!(registry.diagnostic_view(request).unwrap().complete);
+            assert!(
+                !serde_json::to_string(&registry.diagnostic_view(request).unwrap())
+                    .unwrap()
+                    .contains("fixture-secret")
+            );
+            assert_eq!(std::fs::read(&root).unwrap(), b"not a directory");
+            std::fs::remove_file(root).unwrap();
+            return;
+        }
+        let original = registry.diagnostic_view(request).unwrap();
+        let retained = registry.trace(request).unwrap();
+        assert!(
+            retained
+                .prompt
+                .as_ref()
+                .unwrap()
+                .system_instruction
+                .as_ref()
+                .unwrap()
+                .truncated
+        );
+        assert!(retained.provider_request.as_ref().unwrap().body.truncated);
+        assert!(
+            retained
+                .provider_response
+                .as_ref()
+                .unwrap()
+                .raw_body
+                .truncated
+        );
+        let prompt = original.prompt.as_ref().unwrap();
+        assert!(!prompt.system_instruction.as_ref().unwrap().truncated);
+        assert!(
+            prompt
+                .system_instruction
+                .as_ref()
+                .unwrap()
+                .text
+                .ends_with("[REDACTED]")
+        );
+        assert_eq!(prompt.messages[1].role, "system");
+        assert_eq!(prompt.messages[1].text.text, "later instruction");
+        assert!(!original.provider_request.as_ref().unwrap().body.truncated);
+        assert!(
+            !original
+                .provider_response
+                .as_ref()
+                .unwrap()
+                .raw_body
+                .truncated
+        );
+        let answer = original
+            .provider_response
+            .as_ref()
+            .unwrap()
+            .answer_text
+            .as_ref()
+            .unwrap();
+        assert!(answer.text.starts_with("reply "));
+        assert!(!answer.text.contains("fixture-secret"));
+        assert_eq!(original.usage.estimated.per_message.len(), 3);
+        drop(registry);
+        let reopened = RequestRegistry::with_archive(
+            4,
+            DiagnosticsLimits::default(),
+            Some(RequestArchive::open(root.clone(), || true, || None).unwrap()),
+        );
+        assert!(reopened.answer(request, CharacterId::Crazy).is_none());
+        let archived = reopened.diagnostic_view(request).unwrap();
+        assert_eq!(archived.request.id, request.0);
+        assert!(archived.archive_copy.is_some());
+        assert!(
+            serde_json::to_value(&archived)
+                .unwrap()
+                .get("archive_copy")
+                .is_none()
+        );
+        assert_eq!(
+            reopened.answer(request, CharacterId::Kind).as_deref(),
+            Some(answer.text.as_str())
+        );
+        let other = RequestId::new();
+        std::fs::copy(
+            root.join(format!("{request}.json")),
+            root.join(format!("{other}.json")),
+        )
+        .unwrap();
+        assert!(reopened.answer(other, CharacterId::Kind).is_none());
+        assert!(reopened.diagnostic_view(other).is_none());
+        let other_path = root.join(format!("{other}.json"));
+        let invalid: [fn(&mut DiagnosticView); 4] = [
+            |view| view.complete = false,
+            |view| view.outcome = Some(DiagnosticOutcome::Cancelled),
+            |view| view.provider_request = None,
+            |view| view.schema_version += 1,
+        ];
+        for invalidate in invalid {
+            let mut copy = original.clone();
+            copy.request.id = other.0;
+            invalidate(&mut copy);
+            std::fs::write(&other_path, serde_json::to_vec(&copy).unwrap()).unwrap();
+            assert!(reopened.answer(other, CharacterId::Kind).is_none());
+            assert!(reopened.diagnostic_view(other).is_none());
+        }
+        assert!(
+            RequestRegistry::new(4)
+                .answer(request, CharacterId::Kind)
+                .is_none()
+        );
+        assert!(archived.complete);
+        assert!(
+            matches!(archived.outcome, Some(DiagnosticOutcome::Success { event_id }) if event_id == event.0)
+        );
+        assert_eq!(
+            archived.usage.actual.as_ref().unwrap().input_tokens,
+            Some(123)
+        );
+        assert_eq!(
+            archived.usage.actual.as_ref().unwrap().cached_input_tokens,
+            Some(20)
+        );
+        assert_eq!(
+            serde_json::to_value(&archived).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+        assert!(
+            !std::fs::read_to_string(root.join(format!("{request}.json")))
+                .unwrap()
+                .contains("fixture-secret")
+        );
+        assert!(reopened.diagnostic_view(RequestId::new()).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn admitted_request_retains_settings_and_resolved_provider_preset() {
         use crate::{
             generation::{
@@ -514,10 +1064,7 @@ mod tests {
         let admitted = record.admitted_settings();
         assert_eq!(admitted.revision, 17);
         assert_ne!(admitted.values.voice.voice, changed.voice.voice);
-        assert_eq!(
-            record.admitted_preset().template().model(),
-            "model-before"
-        );
+        assert_eq!(record.admitted_preset().template().model(), "model-before");
     }
 
     #[test]

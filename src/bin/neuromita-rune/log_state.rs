@@ -1,37 +1,539 @@
 //! Bounded projection of the native session log; Rune owns virtual rows and styling.
-use rune_kit::{AnsiLog, AnsiPalette, Kit};
-use super::log_document::LogDocument;
 use super::theme::{self, c};
+use rune_kit::{AnsiLog, AnsiPalette, Kit};
 
-use super::{file_work::FileWork, log_reader::LogCursor, state::State, features::logs::{Logs, LogDelta, ReadPlan}};
+use super::{
+    features::logs::{LogDelta, Logs, ReadPlan},
+    file_work::FileWork,
+    log_reader::LogCursor,
+    state::State,
+};
 use std::{path::PathBuf, time::Duration};
 use uuid::Uuid;
 
-pub(super) struct LogUi {
-    model: Logs,
-    cursor: LogCursor,
-    work: Option<(Uuid, FileWork<(LogCursor, LogDelta)>)>,
-    document: LogDocument,
-}
+use super::features::logs::{Projection, is_issue};
+use super::log_document::LogDocument;
+#[path = "log_query.rs"]
+mod query;
+use neuromita::request::{RejectionCategory, RejectionCode, RejectionField};
+use neuromita::{
+    diagnostics::attempt::{Attempt, ResultKind},
+    localization::i18n,
+};
+pub(super) use query::{HttpFailure, Order, Scope};
 
-impl Default for LogUi {
+#[derive(Default)]
+struct Format {
+    technical: bool,
+    issues_only: bool,
+    zone: Option<chrono_tz::Tz>,
+    labels: Labels,
+}
+struct Labels {
+    number: String,
+    success: String,
+    busy: String,
+    timeout: String,
+    connection: String,
+    invalid: String,
+    unavailable: String,
+    other: String,
+    retry: String,
+    retry_now: String,
+    ms: String,
+    system: String,
+    provider: String,
+    generation: String,
+    desktop: String,
+    startup: String,
+    worker: String,
+    capture: String,
+    acceptance: String,
+    context_preparation: String,
+    retrieval: String,
+    invalid_request: String,
+    missing_session: String,
+    unsupported_parameter: String,
+    invalid_parameter: String,
+    context_length: String,
+    authentication: String,
+    permission: String,
+    model_not_found: String,
+    rate_limit: String,
+    quota: String,
+    service_unavailable: String,
+    content_policy: String,
+    invalid_json: String,
+    invalid_response: String,
+    unknown: String,
+    queue: String,
+    voice: String,
+    limit: String,
+    incomplete: String,
+    http_failure: String,
+}
+impl Default for Labels {
     fn default() -> Self {
-        Self { model: Default::default(), cursor: Default::default(), work: None, document: Default::default() }
+        Self::new(|text| text.source().to_owned())
+    }
+}
+impl Labels {
+    fn new(t: impl Fn(neuromita::localization::LocalizedText) -> String) -> Self {
+        Self {
+            number: t(i18n("rune.logs.number", "Попытка")),
+            success: t(i18n("rune.logs.success", "Ответ получен")),
+            busy: t(i18n(
+                "rune.logs.busy",
+                "Сервис временно недоступен (HTTP 503)",
+            )),
+            timeout: t(i18n("rune.logs.timeout", "Истекло время ожидания ответа")),
+            connection: t(i18n("rune.logs.connection", "Ошибка соединения")),
+            invalid: t(i18n("rune.logs.invalid", "Некорректный ответ")),
+            unavailable: t(i18n("rune.logs.unavailable", "Провайдер недоступен")),
+            other: t(i18n("rune.logs.other", "Ошибка генерации")),
+            retry: t(i18n("rune.logs.retry", "Повтор через")),
+            retry_now: t(i18n("rune.logs.retry_now", "Повтор сразу")),
+            ms: t(i18n("rune.logs.ms", "мс")),
+            system: t(i18n("rune.logs.system", "Система")),
+            provider: t(i18n("rune.logs.provider", "Запрос к провайдеру")),
+            generation: t(i18n("rune.logs.generation", "Генерация")),
+            desktop: t(i18n("rune.logs.desktop", "Приложение")),
+            startup: t(i18n("rune.logs.startup", "Запуск")),
+            worker: t(i18n("rune.logs.worker", "Фоновая служба")),
+            capture: t(i18n("rune.logs.capture", "Распознавание речи")),
+            acceptance: t(i18n("rune.logs.acceptance", "Обработка ответа")),
+            context_preparation: t(i18n(
+                "rune.logs.context_preparation",
+                "Подготовка контекста",
+            )),
+            retrieval: t(i18n("rune.logs.retrieval", "Поиск в памяти")),
+            invalid_request: t(i18n("rune.logs.invalid_request", "Сервис отклонил запрос")),
+            missing_session: t(i18n(
+                "rune.logs.missing_session",
+                "Сервису нужен идентификатор диалога",
+            )),
+            unsupported_parameter: t(i18n(
+                "rune.logs.unsupported_parameter",
+                "Модель не поддерживает параметр",
+            )),
+            invalid_parameter: t(i18n(
+                "rune.logs.invalid_parameter",
+                "Недопустимое значение параметра",
+            )),
+            context_length: t(i18n(
+                "rune.logs.context_length",
+                "Превышен размер контекста модели",
+            )),
+            authentication: t(i18n(
+                "rune.logs.authentication",
+                "Сервис не принял ключ API",
+            )),
+            permission: t(i18n("rune.logs.permission", "Нет доступа к ресурсу")),
+            model_not_found: t(i18n(
+                "rune.logs.model_not_found",
+                "Модель не найдена или недоступна",
+            )),
+            rate_limit: t(i18n("rune.logs.rate_limit", "Слишком много запросов")),
+            quota: t(i18n("rune.logs.quota", "Исчерпана квота сервиса")),
+            service_unavailable: t(i18n(
+                "rune.logs.service_unavailable",
+                "Сервис временно недоступен",
+            )),
+            content_policy: t(i18n(
+                "rune.logs.content_policy",
+                "Ответ заблокирован фильтром сервиса",
+            )),
+            invalid_json: t(i18n(
+                "rune.logs.invalid_json",
+                "Сервис вернул некорректный JSON",
+            )),
+            invalid_response: t(i18n(
+                "rune.logs.invalid_response",
+                "Не удалось разобрать ответ модели",
+            )),
+            unknown: t(i18n(
+                "rune.logs.unknown",
+                "Сервис не сообщил распознаваемую причину",
+            )),
+            queue: t(i18n("rune.logs.queue", "Очередь запросов")),
+            voice: t(i18n("rune.logs.voice", "Синтез речи")),
+            limit: t(i18n(
+                "rune.logs.limit",
+                "Модель остановилась на лимите токенов",
+            )),
+            incomplete: t(i18n("rune.logs.incomplete", "Ответ получен не полностью")),
+            http_failure: t(i18n("rune.logs.http_failure", "Ошибка HTTP")),
+        }
     }
 }
 
+impl Labels {
+    fn rejection(&self, category: RejectionCategory) -> &str {
+        match category {
+            RejectionCategory::InvalidRequest => &self.invalid_request,
+            RejectionCategory::MissingSession => &self.missing_session,
+            RejectionCategory::UnsupportedParameter => &self.unsupported_parameter,
+            RejectionCategory::InvalidParameter => &self.invalid_parameter,
+            RejectionCategory::ContextLength => &self.context_length,
+            RejectionCategory::Authentication => &self.authentication,
+            RejectionCategory::Permission => &self.permission,
+            RejectionCategory::ModelNotFound => &self.model_not_found,
+            RejectionCategory::RateLimit => &self.rate_limit,
+            RejectionCategory::Quota => &self.quota,
+            RejectionCategory::ServiceUnavailable => &self.service_unavailable,
+            RejectionCategory::ContentPolicy => &self.content_policy,
+            RejectionCategory::InvalidJson => &self.invalid_json,
+            RejectionCategory::InvalidResponse => &self.invalid_response,
+            RejectionCategory::Unknown => &self.unknown,
+        }
+    }
+}
+
+fn target(line: &str) -> Option<&str> {
+    line.split_once("neuromita::diagnostics::")?
+        .1
+        .split_once(": ")
+        .map(|(name, _)| name)
+}
+
+fn level_and_time(line: &str) -> (&str, Option<chrono::DateTime<chrono::FixedOffset>>) {
+    let mut words = line.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    let timestamp = chrono::DateTime::parse_from_rfc3339(first).ok();
+    let level = if timestamp.is_some() {
+        words.next().unwrap_or_default()
+    } else {
+        first
+    };
+    let level = match level {
+        "INFO" | "WARN" | "ERROR" | "DEBUG" | "TRACE" => level,
+        _ => "INFO",
+    };
+    (level, timestamp)
+}
+
+impl Format {
+    fn line(&self, line: &str) -> String {
+        let (level, timestamp) = level_and_time(line);
+        let prefix = match timestamp {
+            None => level.to_owned(),
+            Some(time) if self.technical => format!("{} {level}", time.to_rfc3339()),
+            Some(time) => match self.zone {
+                Some(zone) => format!(
+                    "{level}  {}",
+                    time.with_timezone(&zone).format("%d.%m.%Y %H:%M:%S")
+                ),
+                None => format!("{level}  {} UTC", time.to_utc().format("%d.%m.%Y %H:%M:%S")),
+            },
+        };
+        let labels = &self.labels;
+        if target(line) == Some("attempt")
+            && let Some(event) = Attempt::parse(line)
+        {
+            if self.technical {
+                return format!(
+                    "{prefix} provider={} model={} attempt={} result={:?} retry_ms={:?}",
+                    event.provider, event.model, event.number, event.result, event.retry_ms
+                );
+            }
+            let reason = match event.result {
+                ResultKind::Http(503) => labels.busy.clone(),
+                ResultKind::Http(code) => format!("HTTP {code}"),
+                ResultKind::Timeout => labels.timeout.clone(),
+                ResultKind::Connection => labels.connection.clone(),
+                ResultKind::InvalidResponse => labels.invalid.clone(),
+                ResultKind::Unavailable => labels.unavailable.clone(),
+                ResultKind::Success => labels.success.clone(),
+                ResultKind::Other => labels.other.clone(),
+            };
+            let retry = event
+                .retry_ms
+                .map(|ms| match ms {
+                    0 => format!(" · {}", labels.retry_now),
+                    _ => format!(" · {} {ms} {}", labels.retry, labels.ms),
+                })
+                .unwrap_or_default();
+            return format!(
+                "{prefix} {} · {} · {} {} · {reason}{retry}",
+                event.provider, event.model, labels.number, event.number
+            );
+        }
+        let (name, title) = match target(line) {
+            Some("provider") => ("provider", labels.provider.clone()),
+            Some("generation") => ("generation", labels.generation.clone()),
+            Some("desktop") => ("desktop", labels.desktop.clone()),
+            Some("startup") => ("startup", labels.startup.clone()),
+            Some("worker") => ("worker", labels.worker.clone()),
+            Some("capture") => ("capture", labels.capture.clone()),
+            Some("acceptance") => ("acceptance", labels.acceptance.clone()),
+            Some("context_preparation") => {
+                ("context_preparation", labels.context_preparation.clone())
+            }
+            Some("retrieval") => ("retrieval", labels.retrieval.clone()),
+
+            _ => ("system", labels.system.clone()),
+        };
+        let provider = matches!(name, "provider" | "generation");
+        let stage = line.split_whitespace().find_map(|field| {
+            if !provider {
+                return None;
+            }
+            let stage = field.strip_prefix("stage=")?;
+            let label = match stage {
+                "ProviderHttp" => &labels.http_failure,
+                "Queue" => &labels.queue,
+                "VoiceSynthesis" => &labels.voice,
+                "ProviderTimeout" => &labels.timeout,
+                "ProviderResponse" | "ProviderResponseMalformed" => &labels.invalid,
+                "ProviderConfiguration" => &labels.unavailable,
+                "ProviderTransport" => &labels.connection,
+                "ContextRetrieval" => &labels.retrieval,
+                "PromptPreparation" => &labels.context_preparation,
+                "Acceptance" => &labels.acceptance,
+                "Internal" => &labels.other,
+                _ => return None,
+            };
+            Some((stage, label))
+        });
+        let number = |field: &str| {
+            line.split_whitespace().find_map(|token| {
+                token
+                    .strip_prefix(field)?
+                    .strip_prefix('=')?
+                    .parse::<u64>()
+                    .ok()
+            })
+        };
+        let status = provider
+            .then(|| number("http_status").or_else(|| number("status")))
+            .flatten()
+            .filter(|n| !matches!(stage, Some(("ProviderTimeout", _))) && (100..600).contains(n));
+        let token = |field: &str| {
+            line.split_whitespace()
+                .find_map(|s| s.strip_prefix(field)?.strip_prefix('='))
+        };
+        let rejection = provider
+            .then(|| token("rejection_category").and_then(RejectionCategory::from_label))
+            .flatten();
+        let field = token("rejection_field").and_then(RejectionField::from_label);
+        let code = token("rejection_code").and_then(RejectionCode::from_label);
+        if self.technical {
+            let mut output = format!("{prefix} target={name}");
+            if let Some((stage, _)) = stage {
+                output.push_str(&format!(" stage={stage}"));
+            }
+            if let Some(code) = status {
+                output.push_str(&format!(" http_status={code}"));
+            }
+            if let Some(reason) = rejection {
+                output.push_str(&format!(" rejection_category={}", reason.as_str()));
+                if let Some(field) = field {
+                    output.push_str(&format!(" rejection_field={}", field.as_str()));
+                }
+                if let Some(code) = code {
+                    output.push_str(&format!(" rejection_code={}", code.as_str()));
+                }
+            }
+            if name != "system" {
+                for field in [
+                    "elapsed_ms",
+                    "delay_ms",
+                    "next_attempt",
+                    "max_attempts",
+                    "elapsed_us",
+                    "suppressed",
+                ] {
+                    if let Some(value) = number(field) {
+                        output.push_str(&format!(" {field}={value}"));
+                    }
+                }
+            }
+            output
+        } else {
+            let mut output = format!("{prefix} · {title}");
+            if let Some(reason) = rejection {
+                output.push_str(&format!(" · {}", labels.rejection(reason)));
+                if let Some(field) = field {
+                    output.push_str(&format!(" · {}", field.as_str()));
+                }
+                if let Some(code) = code.filter(|code| code.as_str() != reason.as_str()) {
+                    output.push_str(&format!(" ({})", code.as_str()));
+                }
+            } else if let Some((_, reason)) =
+                stage.filter(|(stage, _)| *stage != "ProviderHttp" || status.is_none())
+            {
+                output.push_str(&format!(" · {reason}"));
+            }
+            if let Some(code) = status.filter(|code| *code >= 300) {
+                if code == 503 && rejection.is_none() {
+                    output.push_str(&format!(" · {}", labels.busy));
+                } else {
+                    output.push_str(&format!(" · HTTP {code}"));
+                }
+            }
+            if provider {
+                match token("finish_reason").map(|v| v.trim_matches('"')) {
+                    Some("MAX_TOKENS" | "length") => {
+                        output.push_str(&format!(" · {}", labels.limit))
+                    }
+                    Some("SAFETY" | "content_filter" | "RECITATION")
+                        if rejection != Some(RejectionCategory::ContentPolicy) =>
+                    {
+                        output.push_str(&format!(" · {}", labels.content_policy))
+                    }
+                    _ if token("complete") == Some("false") => {
+                        output.push_str(&format!(" · {}", labels.incomplete))
+                    }
+                    _ => {}
+                }
+            }
+            if name != "system"
+                && let Some(ms) = number("elapsed_ms")
+                    .or_else(|| number("elapsed_us").map(|us| us.div_ceil(1000)))
+            {
+                output.push_str(&format!(" · {ms} {}", labels.ms));
+            }
+            if provider
+                && let (Some(next), Some(total)) = (number("next_attempt"), number("max_attempts"))
+            {
+                output.push_str(&format!(" · {} {next}/{total}", labels.number));
+                if let Some(delay) = number("delay_ms") {
+                    output.push_str(&format!(" · {} {delay} {}", labels.retry, labels.ms));
+                }
+            }
+            output
+        }
+    }
+    fn project(&self, document: &mut LogDocument, change: Projection<'_>) {
+        match change {
+            Projection::Reset => document.reset(),
+            Projection::Append { line, issues, .. } if self.issues_only && !is_issue(line) => {
+                document.retain_last(issues);
+            }
+            Projection::Append {
+                line,
+                retained,
+                issues,
+            } => document.apply(Projection::Append {
+                line: &self.line(line),
+                retained: if self.issues_only { issues } else { retained },
+                issues,
+            }),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LogUi {
+    model: Logs,
+    pub(super) search: rune::TextEdit,
+    query: query::Query,
+    cursor: LogCursor,
+    work: Option<(Uuid, FileWork<(LogCursor, LogDelta)>)>,
+    document: LogDocument,
+    format: Format,
+    locale: String,
+    revision: u64,
+}
+
 impl LogUi {
-    pub fn model(&self) -> &Logs { &self.model }
-    pub fn set_folder_error(&mut self, error: Option<String>) -> bool { self.model.set_folder_error(error) }
-    pub fn document(&self) -> &AnsiLog { self.document.view() }
-    pub fn is_empty(&self) -> bool { self.model.is_empty() }
-    pub fn copy_text(&self) -> String { self.model.copy_text() }
+    pub fn model(&self) -> &Logs {
+        &self.model
+    }
+    pub(super) fn last_failure(&self) -> Option<HttpFailure> {
+        if self.model.error().is_some() || self.is_empty() {
+            return None;
+        }
+        self.query.last_failure(&self.format, self.model.lines())
+    }
+    pub fn set_folder_error(&mut self, error: Option<String>) -> bool {
+        self.model.set_folder_error(error)
+    }
+    pub fn document(&self) -> &AnsiLog {
+        self.document.view()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.document().line_count() == 0
+    }
+    pub fn copy_text(&self) -> String {
+        self.query
+            .project(&self.format, self.model.lines())
+            .join("\n")
+    }
+    pub fn technical(&self) -> bool {
+        self.format.technical
+    }
+    pub fn issues_only(&self) -> bool {
+        self.format.issues_only
+    }
+    pub(super) fn scope(&self) -> Scope {
+        self.query.scope
+    }
+    pub(super) fn order(&self) -> Order {
+        self.query.order
+    }
+    pub(super) fn filtered(&self) -> bool {
+        self.query.active() || self.issues_only()
+    }
+    pub fn toggle_issues(&mut self) {
+        self.format.issues_only = !self.format.issues_only;
+        self.rebuild();
+    }
+    pub(super) fn set_query(&mut self) {
+        let needle = self.search.text.trim().to_lowercase();
+        if needle != self.query.needle {
+            self.query.needle = needle;
+            self.rebuild();
+        }
+    }
+    pub(super) fn cycle_scope(&mut self) {
+        self.query.cycle_scope();
+        self.rebuild();
+    }
+    pub(super) fn cycle_order(&mut self) {
+        self.query.cycle_order();
+        self.rebuild();
+    }
+    pub(super) fn reset_query(&mut self) {
+        self.search.clear();
+        self.format.issues_only = false;
+        self.query = query::Query::default();
+        self.rebuild();
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn toggle(&mut self) {
+        self.format.technical = !self.format.technical;
+        self.rebuild();
+    }
+    fn rebuild(&mut self) {
+        self.refresh_projection();
+        self.revision += 1;
+    }
+    fn refresh_projection(&mut self) {
+        self.document.reset();
+        for (index, line) in self
+            .query
+            .project(&self.format, self.model.lines())
+            .into_iter()
+            .enumerate()
+        {
+            self.document.apply(Projection::Append {
+                line: &line,
+                retained: index + 1,
+                issues: self.model.issues(),
+            });
+        }
+    }
 
     pub fn bind(&mut self, path: PathBuf) {
-        if !self.model.bind(path) { return; }
+        if !self.model.bind(path) {
+            return;
+        }
         self.work = None;
         self.cursor = LogCursor::default();
-        self.document.reset();
+        self.reset_query();
     }
 
     pub fn start_read(&mut self, interactive: bool, wake: Option<rune::AppHandle<State>>) -> bool {
@@ -43,7 +545,10 @@ impl LogUi {
         };
         let cursor = self.cursor.clone();
         match FileWork::spawn("neuromita-log-read", wake, move || cursor.read(&path)) {
-            Ok(work) => { self.work = Some((ticket, work)); interactive }
+            Ok(work) => {
+                self.work = Some((ticket, work));
+                interactive
+            }
             Err(error) => {
                 let loading = self.model.finish_read(ticket).unwrap_or_default();
                 self.observe(Err(error)) || loading
@@ -52,26 +557,69 @@ impl LogUi {
     }
 
     pub fn poll_read(&mut self) -> bool {
-        let Some((ticket, result)) = self.work.as_ref().and_then(|(ticket, work)| work.poll().map(|result| (*ticket, result))) else { return false; };
+        let Some((ticket, result)) = self
+            .work
+            .as_ref()
+            .and_then(|(ticket, work)| work.poll().map(|result| (*ticket, result)))
+        else {
+            return false;
+        };
         self.work = None;
-        let Some(loading) = self.model.finish_read(ticket) else { return false; };
-        let delta = result.map(|(cursor, delta)| { self.cursor = cursor; delta });
+        let Some(loading) = self.model.finish_read(ticket) else {
+            return false;
+        };
+        let delta = result.map(|(cursor, delta)| {
+            self.cursor = cursor;
+            delta
+        });
         self.observe(delta) || loading
     }
 
-    pub fn tick(&mut self, active: bool, now: f64) -> (bool, Option<Duration>) { self.model.tick(active, now) }
+    pub fn tick(&mut self, active: bool, now: f64) -> (bool, Option<Duration>) {
+        self.model.tick(active, now)
+    }
 
     #[cfg(test)]
-    pub(super) fn reading(&self) -> bool { self.model.reading() }
+    pub(super) fn reading(&self) -> bool {
+        self.model.reading()
+    }
     #[cfg(test)]
-    pub(super) fn scheduled(&self) -> bool { self.model.scheduled() }
+    pub(super) fn scheduled(&self) -> bool {
+        self.model.scheduled()
+    }
 
     pub fn observe(&mut self, result: Result<LogDelta, String>) -> bool {
+        if self.query.active() {
+            let changed = self.model.observe(result, |_| {});
+            if changed {
+                self.refresh_projection();
+            }
+            return changed;
+        }
         let document = &mut self.document;
-        self.model.observe(result, |change| document.apply(change))
+        self.model
+            .observe(result, |change| self.format.project(document, change))
     }
 }
 
+impl State {
+    pub(super) fn sync_log_language(&mut self) -> bool {
+        if self.log_ui.locale == self.locale.as_str()
+            && self.log_ui.format.zone == self.message_timezone()
+        {
+            return false;
+        }
+        let labels = Labels::new(|text| self.t(text));
+        self.log_ui.format.zone = self.message_timezone();
+        self.log_ui.format.labels = labels;
+        self.log_ui.locale = self.locale.as_str().into();
+        if self.log_ui.model.is_empty() {
+            return false;
+        }
+        self.log_ui.rebuild();
+        true
+    }
+}
 pub(super) fn palette(kit: &Kit) -> AnsiPalette {
     let mut palette = AnsiPalette::from_kit(kit);
     palette.default_fg = c(theme::TEXT);
@@ -81,4 +629,203 @@ pub(super) fn palette(kit: &Kit) -> AnsiPalette {
     palette.colors[3] = c(theme::SETTINGS_WARNING);
     palette.colors[8] = c(theme::SUBTLE);
     palette
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_parameter_is_readable_without_echoing_an_arbitrary_value() {
+        let mut f = Format {
+            zone: Some(chrono_tz::Europe::Moscow),
+            ..Default::default()
+        };
+        let r = "2026-12-29T21:59:51.164Z WARN neuromita::diagnostics::provider: src/request/diagnostics.rs:42: provider returned unsuccessful HTTP status status=400 elapsed_ms=774 rejection_category=unsupported_parameter rejection_field=response_format rejection_code=invalid_request_error body=private";
+        let line = f.line(r);
+        for part in [
+            "30.12.2026 00:59:51",
+            "HTTP 400",
+            "774 мс",
+            "не поддерживает параметр",
+            "response_format",
+            "invalid_request_error",
+        ] {
+            assert!(line.contains(part), "{line}");
+        }
+        assert!(!line.contains("private"));
+        let tampered = r
+            .replace("response_format", "secret")
+            .replace("invalid_request_error", "sk-private");
+        for tech in [false, true] {
+            f.technical = tech;
+            assert!(!f.line(&tampered).contains("secret"));
+            assert!(!f.line(&tampered).contains("private"));
+        }
+        assert!(f.line(r).contains("rejection_field=response_format"));
+    }
+
+    #[test]
+    fn filters_and_sort_use_visible_data_only() {
+        let f = Format::default();
+        let input = [
+            "INFO neuromita::diagnostics::desktop: token=private",
+            "WARN neuromita::diagnostics::provider: status=400",
+            "ERROR neuromita::diagnostics::generation: stage=ProviderResponseMalformed http_status=200 finish_reason=MAX_TOKENS",
+            "WARN neuromita::diagnostics::worker: elapsed_ms=100",
+        ];
+        let mut q = query::Query::default();
+        let select = |q: &query::Query| q.project(&f, input.iter().copied());
+        q.needle = "private".into();
+        assert!(select(&q).is_empty());
+        q.needle = "400 запрос".into();
+        assert_eq!(select(&q).len(), 1);
+        q.needle.clear();
+        q.cycle_scope();
+        assert_eq!(select(&q).len(), 2);
+        q.cycle_order();
+        assert!(select(&q)[0].contains("лимите токенов"));
+        q.cycle_scope();
+        assert!(select(&q)[0].contains("служба"));
+        q.cycle_scope();
+        q.cycle_order();
+        let lines = select(&q);
+        assert!(lines[0].starts_with("ERROR"));
+        assert!(lines[1].contains("100 мс"));
+        assert!(lines[2].contains("HTTP 400"));
+        assert!(lines[3].starts_with("INFO"));
+        q.cycle_order();
+        assert!(!q.active());
+    }
+
+    #[test]
+    fn combined_filter_tracks_eviction_language_rotation_and_copy() {
+        let mut ui = LogUi::default();
+        ui.observe(Ok(LogDelta::fixture(
+            true,
+            "INFO worker\nWARN neuromita::diagnostics::provider: status=429",
+        )));
+        ui.search = rune::TextEdit::new("ЗапРОС 429");
+        ui.set_query();
+        ui.cycle_scope();
+        ui.cycle_order();
+        ui.toggle_issues();
+        assert_eq!(ui.document().line_count(), 1);
+        assert_eq!(ui.document().plain_text().trim_end(), ui.copy_text());
+        ui.toggle();
+        assert!(ui.is_empty());
+        ui.toggle();
+        assert!(!ui.is_empty());
+        ui.observe(Ok(LogDelta::fixture(false, &"INFO later\n".repeat(500))));
+        assert!(ui.is_empty() && ui.copy_text().is_empty());
+        ui.observe(Ok(LogDelta::fixture(
+            true,
+            "WARN neuromita::diagnostics::provider: status=429\nINFO later",
+        )));
+        assert_eq!(ui.document().plain_text().trim_end(), ui.copy_text());
+        ui.reset_query();
+        assert_eq!(ui.document().line_count(), 2);
+        assert!(ui.search.text.is_empty() && !ui.issues_only());
+    }
+
+    #[test]
+    fn malformed_successful_http_reply_shows_reason_and_local_time() {
+        let mut view = Format {
+            zone: Some(chrono_tz::Europe::Moscow),
+            ..Default::default()
+        };
+        let line = "2026-12-28T19:39:51.164Z WARN neuromita::diagnostics::generation: text generation failed stage=ProviderResponseMalformed http_status=200 prompt=private";
+        let simple = view.line(line);
+        assert!(simple.contains("22:39:51"));
+        assert!(simple.contains("Некорректный ответ"));
+        assert!(!simple.contains("200") && !simple.contains("private"));
+        view.technical = true;
+        let technical = view.line(line);
+        assert!(technical.contains("stage=ProviderResponseMalformed http_status=200"));
+        assert!(!technical.contains("private"));
+        assert!(
+            !view
+                .line("WARN neuromita::diagnostics::generation: stage=private")
+                .contains("private")
+        );
+    }
+
+    #[test]
+    fn issues_only_follows_raw_evictions_rotation_and_copy() {
+        let mut ui = LogUi::default();
+        ui.toggle_issues();
+        ui.observe(Ok(LogDelta::fixture(
+            true,
+            "INFO WARN\nWARN first\n2026-12-29T02:00:00Z ERROR second",
+        )));
+        assert_eq!(ui.model().issues(), 2);
+        assert_eq!(ui.document().line_count(), 2);
+        assert_eq!(ui.document().plain_text().trim_end(), ui.copy_text());
+        ui.toggle();
+        assert_eq!(ui.document().line_count(), 2);
+        ui.observe(Ok(LogDelta::fixture(false, &"INFO clean\n".repeat(500))));
+        assert!(ui.is_empty() && ui.copy_text().is_empty());
+        assert_eq!(ui.document().line_count(), 0);
+        ui.observe(Ok(LogDelta::fixture(false, "WARN next")));
+        assert_eq!(ui.document().line_count(), 1);
+        ui.observe(Ok(LogDelta::fixture(true, "INFO restart")));
+        assert!(ui.is_empty());
+        ui.toggle_issues();
+        assert_eq!(ui.document().line_count(), 1);
+    }
+
+    #[test]
+    fn legacy_timeout_wins_over_stale_http_status() {
+        let mut view = Format::default();
+        let line = "WARN neuromita::diagnostics::generation: text generation failed stage=ProviderTimeout http_status=503";
+        assert!(view.line(line).contains("Истекло"));
+        assert!(!view.line(line).contains("503"));
+        let retry = "WARN neuromita::diagnostics::provider: provider retry scheduled http_status=503 next_attempt=2 max_attempts=3";
+        assert!(view.line(retry).contains("HTTP 503"));
+        assert!(view.line(retry).contains("2/3"));
+        view.technical = true;
+        assert!(!view.line(line).contains("503"));
+    }
+    #[test]
+    fn nested_attempt_in_provider_body_is_not_visible_searchable_or_copied() {
+        let mut ui = LogUi::default();
+        let line = r#"WARN neuromita::diagnostics::provider: status=400 body=neuromita::diagnostics::attempt: attempt_v1 {"provider":"OpenAI","model":"qa-canary","number":1,"result":"Success","retry_ms":null}"#;
+        ui.observe(Ok(LogDelta::fixture(true, line)));
+        for _ in 0..2 {
+            assert!(ui.copy_text().contains("400"));
+            assert!(!ui.copy_text().contains("qa-canary"));
+            ui.query.needle = "qa-canary".into();
+            assert!(ui.copy_text().is_empty());
+            ui.query.needle.clear();
+            ui.toggle();
+        }
+    }
+
+    #[test]
+    fn safe_copy_tracks_mode_append_and_rotation() {
+        let mut ui = LogUi::default();
+        let first = r#"2026-12-27T13:00:00Z WARN generation{request_id=private}: neuromita::diagnostics::attempt: src/file.rs:42: attempt_v1 {"provider":"OpenAI","model":"org/model-3","number":1,"result":{"Http":503},"retry_ms":450}"#;
+        let second = r#"WARN neuromita::diagnostics::attempt: attempt_v1 {"provider":"Gemini","model":"gemini-2","number":2,"result":"Timeout","retry_ms":null}"#;
+        ui.observe(Ok(LogDelta::fixture(true, first)));
+        let readable = ui.copy_text();
+        for value in ["OpenAI", "org/model-3", "Попытка 1", "HTTP 503", "450 мс"] {
+            assert!(readable.contains(value));
+        }
+        assert!(!readable.contains("private"));
+        ui.toggle();
+        assert!(ui.copy_text().contains("result=Http(503)"));
+        ui.observe(Ok(LogDelta::fixture(false, second)));
+        assert!(ui.copy_text().contains("attempt=2 result=Timeout"));
+        ui.toggle();
+        let copy = ui.copy_text();
+        let (one, two) = copy.split_once('\n').unwrap();
+        assert_eq!(one, readable);
+        assert!(two.contains("Gemini") && two.contains("Истекло") && !two.contains("503"));
+        ui.observe(Ok(LogDelta::fixture(true,"DEBUG Authorization: Bearer private body=private prompt=private\nWARN neuromita::diagnostics::provider: status=503 url=https://private\n")));
+        for _ in 0..2 {
+            assert!(!ui.copy_text().contains("private"));
+            assert!(!ui.copy_text().contains("Gemini"));
+            ui.toggle();
+        }
+    }
 }

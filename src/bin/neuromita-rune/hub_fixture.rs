@@ -1,5 +1,8 @@
 //! Isolated UI test data. Never used by a live profile or installation command.
-use super::{hub_state::Hub, model_catalog::{Backend, Card, Key, Model, ModelCatalog, Package, Receipt}};
+use super::{
+    hub_state::Hub,
+    model_catalog::{Backend, Card, Key, Model, ModelCatalog, Package, Receipt},
+};
 use neuromita::{
     ai_runtime::{
         AiService, native_model::NativeBackend, native_worker_package::IndexedModelReadiness,
@@ -156,7 +159,12 @@ pub fn fixture() -> Hub {
                     } else {
                         vec![]
                     },
-                    execution: ready.then_some((backend, matches!(backend, NativeBackend::Cuda | NativeBackend::Wgpu).then(|| "fixture-gpu".into()), true)),
+                    execution: ready.then_some((
+                        backend,
+                        matches!(backend, NativeBackend::Cuda | NativeBackend::Wgpu)
+                            .then(|| "fixture-gpu".into()),
+                        true,
+                    )),
                     inference: WorkerInferenceOptions::default(),
                     artifacts: vec![],
                     automatic_download: true,
@@ -165,7 +173,10 @@ pub fn fixture() -> Hub {
             .collect();
         let gpu = matches!(backend, NativeBackend::Cuda | NativeBackend::Wgpu);
         let backends = if gpu {
-            let adapters = vec![("fixture-gpu".into(), "NVIDIA GeForce RTX 4060".into()), ("fixture-gpu2".into(), "NVIDIA GeForce RTX 3060".into())];
+            let adapters = vec![
+                ("fixture-gpu".into(), "NVIDIA GeForce RTX 4060".into()),
+                ("fixture-gpu2".into(), "NVIDIA GeForce RTX 3060".into()),
+            ];
             [NativeBackend::Cuda, NativeBackend::Wgpu, NativeBackend::Trt].into_iter().map(|id| Backend {
                 id, gpu: true, available: true, adapters: adapters.clone(),
                 missing: (id == NativeBackend::Trt).then_some(neuromita::ai_runtime::native_worker_package::WorkerBackendDependency::TensorRtRtx),
@@ -195,9 +206,12 @@ pub fn fixture() -> Hub {
             selected: id == "f5-tts",
             dependency: None,
             issue: None,
-            version: Some(version.into()), bytes: Some(24 * 1024 * 1024), update_available: false,
+            version: Some(version.into()),
+            bytes: Some(24 * 1024 * 1024),
+            update_available: false,
         });
         packages.push(Package {
+            settings_revision: Some(1),
             key,
             title: title.into(),
             version: version.into(),
@@ -240,7 +254,9 @@ pub fn fixture() -> Hub {
             selected: false,
             dependency: Some(dependency),
             issue: None,
-            version: None, bytes: None, update_available: false,
+            version: None,
+            bytes: None,
+            update_available: false,
         });
     }
     Hub::with_fixture_catalog(ModelCatalog::fixture(cards, packages))

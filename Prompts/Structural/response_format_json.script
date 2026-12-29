@@ -81,7 +81,7 @@ SET LOCAL p_schema_fields = """  "segments": [
 """ + p_intents_schema_field + """
       "face_params": ["param"],""" + p_schema_game_fields + """
       "target": "exact active character identifier",
-      "hint": "hint text",
+      "hint": "optional task for the player",
       "allow_sleep": true/false
     }
   ],
@@ -89,8 +89,8 @@ SET LOCAL p_schema_fields = """  "segments": [
   "boredom_change": <number, usually -2..2; 0 is normal>,
   "stress_change": <number, usually -2..2; 0 is normal>,
   "memory_add": ["priority|content", ...],
-  "memory_update": ["number|priority|content", ...],
-  "memory_delete": ["number" or "start-end", ...],
+  "memory_update": ["id|priority|content", ...],
+  "memory_delete": ["id", ...],
   "memory_merge": ["id1,id2,...:merged text", ...],
   "reminder_add": ["YYYY-MM-DDTHH:MM:SS|text", ...],
   "reminder_delete": ["id", ...],
@@ -112,7 +112,7 @@ SET LOCAL p_graph_schema_fields = """  "segments": [
 """ + p_intents_schema_field + """
       "face_params": ["param"],""" + p_schema_game_fields + """
       "target": "exact active character identifier",
-      "hint": "hint text",
+      "hint": "optional task for the player",
       "allow_sleep": true/false
     }
   ],
@@ -120,8 +120,8 @@ SET LOCAL p_graph_schema_fields = """  "segments": [
   "boredom_change": <number, usually -2..2; 0 is normal>,
   "stress_change": <number, usually -2..2; 0 is normal>,
   "memory_add": ["priority|content" or "priority|content|entity1,entity2", ...],
-  "memory_update": ["number|priority|content", ...],
-  "memory_delete": ["number" or "start-end", ...],
+  "memory_update": ["id|priority|content", ...],
+  "memory_delete": ["id", ...],
   "memory_merge": ["id1,id2,...:merged text", ...],
   "reminder_add": ["YYYY-MM-DDTHH:MM:SS|text", ...],
   "reminder_delete": ["id", ...],
@@ -130,10 +130,16 @@ SET LOCAL p_graph_schema_fields = """  "segments": [
   "relations": ["subject|predicate|object", ...],
 [{CUSTOM_PARAMS_SCHEMA}]}"""
 
+IF roleplay_enabled == True THEN
+    SET LOCAL p_text_policy = '- "text" follows [Roleplay Actions]. NEVER put XML tags in text.'
+ELSE
+    SET LOCAL p_text_policy = '- "text" must contain ONLY spoken words. NEVER put XML tags in text.'
+ENDIF
+
 SET LOCAL p_rules = """
 
 Field descriptions:
-- "text" must contain ONLY spoken words. NEVER put XML tags in text.
+""" + p_text_policy + """
 - "animations": play animation once, "idle_animations": set as idle/loop.
 - "commands": CHARACTER ACTIONS ONLY (Walk, Run, Stop, Dance, etc.). NEVER put tool names here.
 """ + p_intents_rules + """
@@ -149,8 +155,8 @@ Rules:
 - Running summaries (memory islands): "island:<type>|content" in memory_add UPDATES the single island of that type instead of adding a duplicate. Types: relationship, opinion, preferences, commitments_conflicts, language. Use islands for the big picture; use ordinary memories for specific facts.
 - `language` stores the Player's primary conversation language. If absent, infer it from the first clear natural-language Player message and create the language island. Keep it stable; change it only on an explicit request to switch. A second language, isolated words, quotes, code, names, slang, emojis, wrong keyboard layout, or system/game events do not change it. Reply in the stored language.
 - memory_add format: "priority|content" where priority is one of: low, normal, high, critical
-- memory_update format: "number|priority|content" where priority is one of: low, normal, high, critical
-- memory_delete format: single number "5", comma-separated "5,6,7", or range "5-9"
+- memory_update format: "id|priority|content" where priority is one of: low, normal, high, critical
+- memory_delete format: copy one exact memory ID per entry, without ranges
 - memory_merge format: "id1,id2,...:merged text" — merges into first ID (rest deleted); content optional (auto-combined if omitted)
 - reminder_add/reminder_delete: TOP-LEVEL fields ONLY. Omit entirely if no reminder operations needed (do NOT output empty arrays).
 - reminder_add format: "YYYY-MM-DDTHH:MM:SS|text", e.g. "2026-04-05T18:00:00|Remind player about dinner"
@@ -169,7 +175,7 @@ Rules:
 SET LOCAL p_graph_rules = """
 
 Field descriptions:
-- "text" must contain ONLY spoken words. NEVER put XML tags in text.
+""" + p_text_policy + """
 - "animations": play animation once, "idle_animations": set as idle/loop.
 - "commands": CHARACTER ACTIONS ONLY (Walk, Run, Stop, Dance, etc.). NEVER put tool names here.
 """ + p_intents_rules + """
@@ -185,8 +191,8 @@ Rules:
 - Running summaries (memory islands): "island:<type>|content" in memory_add UPDATES the single island of that type instead of adding a duplicate. Types: relationship, opinion, preferences, commitments_conflicts, language. Use islands for the big picture; use ordinary memories for specific facts.
 - `language` stores the Player's primary conversation language. If absent, infer it from the first clear natural-language Player message and create the language island. Keep it stable; change it only on an explicit request to switch. A second language, isolated words, quotes, code, names, slang, emojis, wrong keyboard layout, or system/game events do not change it. Reply in the stored language.
 - memory_add format: "priority|content" or "priority|content|entity1,entity2"  priority = low | normal | high | critical
-- memory_update format: "number|priority|content" where priority is one of: low, normal, high, critical
-- memory_delete format: single number "5", comma-separated "5,6,7", or range "5-9"
+- memory_update format: "id|priority|content" where priority is one of: low, normal, high, critical
+- memory_delete format: copy one exact memory ID per entry, without ranges
 - memory_merge format: "id1,id2,...:merged text" — merges into first ID (rest deleted); content optional (auto-combined if omitted)
 - reminder_add/reminder_delete: TOP-LEVEL fields ONLY. Omit entirely if no reminder operations needed (do NOT output empty arrays).
 - reminder_add format: "YYYY-MM-DDTHH:MM:SS|text"
@@ -253,6 +259,10 @@ Example response:
 }"""
 
 SET LOCAL p_footer = """
+
+"hint" is a short HUD objective addressed only to the player (up to 45 characters), independent of "target". Use an imperative in the player's language for an action the player can take now. Never write instructions or private notes to Mita here. Omit "hint" when there is no player task or only Mita needs to decide.
+Example if the player can open the door: {"text":"Впустишь меня?","hint":"Открой дверь Мите"}
+Example if Mita needs to decide: {"text":"Я подумаю."}
 
 tool_call: Use this TOP-LEVEL field when you need to call an external tool (internet search, calculator, etc.).
 - NEVER put tool names in the "commands" array. commands is ONLY for character game actions.

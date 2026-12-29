@@ -1,3 +1,6 @@
+IF relationships_enabled == True THEN
+    RETURN "Use relationship history and explicit permissions. Ignore Attitude thresholds and omit attitude_change."
+ENDIF
 SET LOCAL relation_text = """Relationship Levels and Their Impact on Behavior:
 """
 

@@ -3,9 +3,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use super::{
-    native_worker_package::{WorkerBackendDependency, WorkerPackage, WorkerPackagePlan},
-};
+use super::native_worker_package::{WorkerBackendDependency, WorkerPackage, WorkerPackagePlan};
 use crate::settings::WorkerExecutionPreference;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -16,6 +14,32 @@ pub struct WorkerRecipeSelection {
     pub include_rvc: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replace_archive: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RvcOffer {
+    Recommended,
+    Optional,
+}
+
+impl RvcOffer {
+    pub fn for_package(package: &str) -> Option<Self> {
+        use super::native_worker_package::WorkerPurpose;
+        match WorkerPurpose::from_declaration(package, None) {
+            Some(WorkerPurpose::Tts) if package == "silero-tts" => Some(Self::Recommended),
+            Some(WorkerPurpose::Tts) => Some(Self::Optional),
+            _ => None,
+        }
+    }
+}
+
+impl WorkerRecipeSelection {
+    pub fn rvc_offer(&self) -> Option<RvcOffer> {
+        if self.replace_archive.is_some() {
+            return None;
+        }
+        RvcOffer::for_package(&self.package_id)
+    }
 }
 
 #[derive(Debug)]
@@ -79,15 +103,17 @@ impl WorkerRecipePlan {
             && self.download_bytes() == 0
             && self.runtimes.iter().all(|runtime| runtime.installed)
             && self.entries.iter().all(|entry| {
-                entry.installed && entry.models.iter().all(|installed| {
-                    installed.installed && package.models.iter().any(|model| {
-                        if model.model_id != installed.id {
-                            return false;
-                        }
-                        let readiness = package.readiness(model);
-                        readiness.selectable && readiness.execution_configured
+                entry.installed
+                    && entry.models.iter().all(|installed| {
+                        installed.installed
+                            && package.models.iter().any(|model| {
+                                if model.model_id != installed.id {
+                                    return false;
+                                }
+                                let readiness = package.readiness(model);
+                                readiness.selectable && readiness.execution_configured
+                            })
                     })
-                })
             })
     }
 
@@ -101,21 +127,25 @@ impl WorkerRecipePlan {
     }
 
     pub fn download_bytes(&self) -> u64 {
-        self.pending_rvc.as_ref().map_or(0, |package| package.archive.size_bytes) + self.entries
-            .iter()
-            .map(|entry| {
-                (if entry.installed || entry.archive_cached {
-                    0
-                } else {
-                    entry.package.archive.size_bytes
-                }) + entry
-                    .models
-                    .iter()
-                    .filter(|model| !model.installed)
-                    .map(|model| model.bytes)
-                    .sum::<u64>()
-            })
-            .sum::<u64>()
+        self.pending_rvc
+            .as_ref()
+            .map_or(0, |package| package.archive.size_bytes)
+            + self
+                .entries
+                .iter()
+                .map(|entry| {
+                    (if entry.installed || entry.archive_cached {
+                        0
+                    } else {
+                        entry.package.archive.size_bytes
+                    }) + entry
+                        .models
+                        .iter()
+                        .filter(|model| !model.installed)
+                        .map(|model| model.bytes)
+                        .sum::<u64>()
+                })
+                .sum::<u64>()
             + self
                 .runtimes
                 .iter()
@@ -128,5 +158,35 @@ impl WorkerRecipePlan {
         self.runtimes.iter().any(|runtime| {
             !runtime.installed && runtime.dependency == WorkerBackendDependency::TensorRtRtx
         })
+    }
+}
+
+#[cfg(test)]
+mod rvc_tests {
+    use super::*;
+
+    #[test]
+    fn recipe_rvc_offer_follows_worker_purpose_and_never_extends_updates() {
+        for (id, expected) in [
+            ("silero-tts", Some(RvcOffer::Recommended)),
+            ("f5-tts", Some(RvcOffer::Optional)),
+            ("fish-speech-1.5", Some(RvcOffer::Optional)),
+            ("omnivoice", Some(RvcOffer::Optional)),
+            ("whisper", None),
+            ("semantic", None),
+            ("rvc-v2", None),
+            ("unknown", None),
+        ] {
+            let mut selection = WorkerRecipeSelection {
+                package_id: id.into(),
+                archive_sha256: String::new(),
+                model_ids: Vec::new(),
+                include_rvc: false,
+                replace_archive: None,
+            };
+            assert_eq!(selection.rvc_offer(), expected, "{id}");
+            selection.replace_archive = Some("old".into());
+            assert_eq!(selection.rvc_offer(), None, "{id}");
+        }
     }
 }

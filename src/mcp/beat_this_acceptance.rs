@@ -10,6 +10,9 @@ use crate::{
     settings::McpSettings,
 };
 
+mod e1_operations;
+mod offline_speech;
+
 struct McpClient {
     request: reqwest::RequestBuilder,
     next_id: u64,
@@ -72,6 +75,12 @@ impl McpClient {
     }
 
     async fn call(&mut self, name: &str, arguments: Value) -> Value {
+        let result = self.call_result(name, arguments).await;
+        assert_ne!(result["isError"], true, "{name}: {result}");
+        result["structuredContent"].clone()
+    }
+
+    async fn call_result(&mut self, name: &str, arguments: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
         let response = self
@@ -94,8 +103,7 @@ impl McpClient {
         let response = Self::json(response).await;
         assert_eq!(response["id"], id);
         assert!(response.get("error").is_none(), "{name}: {response}");
-        assert_ne!(response["result"]["isError"], true, "{name}: {response}");
-        response["result"]["structuredContent"].clone()
+        response["result"].clone()
     }
 }
 
@@ -1037,8 +1045,14 @@ async fn indexed_worker_weights_install_and_start_through_mcp() {
             .await;
             wait_for_service_model(&app, model, Duration::from_secs(90)).await;
             if service == "tts" {
-                let audio = native.probe_routed_tts("Hello, world!", "en_0").await.unwrap();
-                assert!(audio.bytes.len() > 44, "Standalone Silero must produce audio without VoiceSet/RVC");
+                let audio = native
+                    .probe_routed_tts("Hello, world!", "en_0")
+                    .await
+                    .unwrap();
+                assert!(
+                    audio.bytes.len() > 44,
+                    "Standalone Silero must produce audio without VoiceSet/RVC"
+                );
             } else {
                 let transcript = native
                     .probe_routed_asr(include_bytes!("../../assets/eval/en-01.wav"))
@@ -1073,13 +1087,17 @@ async fn indexed_knowledge_workers_match_core_recall_after_restart_through_mcp()
     let archive = &plan["package"]["sha256"];
     let embedding = "sentence-transformers/all-MiniLM-L6-v2";
     let reranker = "cross-encoder/ms-marco-MiniLM-L6-v2";
-    mcp.call(
-        "presenter_worker_package_install",
-        json!({
-            "package_id":"semantic","archive_sha256":archive,"backend":"cpu"
-        }),
-    )
-    .await;
+    let package = mcp
+        .call(
+            "presenter_worker_package_install",
+            json!({
+                "package_id":"semantic","archive_sha256":archive,"backend":"cpu"
+            }),
+        )
+        .await;
+    let package_operation = &package["result"]["result"]["operation_id"];
+    let status = wait_for_native_install(&mut mcp, &package, Duration::from_secs(10)).await;
+    assert_eq!(status["reused"], package["result"]["result"]["reused"]);
     for model in [embedding, reranker] {
         let selection = json!({"package_id":"semantic","archive_sha256":archive,"model_id":model,"backend":"cpu"});
         let mut install = selection.clone();
@@ -1121,6 +1139,15 @@ async fn indexed_knowledge_workers_match_core_recall_after_restart_through_mcp()
     app.shutdown().await.unwrap();
     drop(mcp);
     let (app, mut mcp) = open_worker_acceptance(&root, true).await;
+    let journal = mcp
+        .call(
+            "presenter_installation_journal",
+            json!({"operation_id":package_operation}),
+        )
+        .await;
+    let operation = &journal["snapshot"]["operation"];
+    assert_eq!(&operation["operation_id"], package_operation);
+    assert_eq!(operation["execution"], "recorded_complete");
     let settings = mcp
         .call(
             "presenter_settings_read",

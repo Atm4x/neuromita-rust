@@ -1,27 +1,8 @@
 use crate::identity::{CharacterId, EventId};
 
-use super::domain::{BranchId, TimelineError, TimelineRepository};
+use super::domain::{ActorKey, BranchId, TimelineError, TimelineRepository};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimelineSelection {
-    pub branch_id: BranchId,
-    pub generation: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimelineAdmission {
-    pub selection: TimelineSelection,
-    pub context_epoch: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimelineTurn {
-    pub selection: TimelineSelection,
-    pub context_head: u64,
-    pub character: CharacterId,
-    pub context_epoch: u64,
-    pub trigger: Option<EventId>,
-}
+pub use neuromita_timeline::{TimelineAdmission, TimelineSelection, TimelineTurn};
 
 /// Durable compare-and-set selection independent of the chosen storage engine.
 /// Selecting even the same branch must advance the generation.
@@ -114,6 +95,7 @@ impl SessionWorkspace {
             selection,
             context_head,
             character,
+            owner: Self::turn_actor(store, selection.branch_id, character)?,
             context_epoch: store.context_epoch_at(
                 selection.branch_id,
                 character,
@@ -123,12 +105,36 @@ impl SessionWorkspace {
         })
     }
 
+    fn turn_actor(
+        store: &dyn TimelineRepository,
+        branch: BranchId,
+        character: CharacterId,
+    ) -> Result<ActorKey, TimelineError> {
+        let session = store.branch(branch)?.session_id;
+        if let Some((owner, _, _)) = store.instance_binding() {
+            return (owner.session() == session && owner.template() == character)
+                .then_some(owner.key())
+                .ok_or(TimelineError::Conflict);
+        }
+        store
+            .owners(session)?
+            .into_iter()
+            .find(|owner| owner.is_primary() && owner.template() == character)
+            .map(|owner| owner.key())
+            .ok_or_else(|| {
+                TimelineError::Storage("session has no primary actor for the turn".into())
+            })
+    }
+
     pub fn assert_current(
         &self,
         store: &dyn TimelineRepository,
         turn: TimelineTurn,
     ) -> Result<(), TimelineError> {
         if self.selected != Some(turn.selection)
+            || Self::turn_actor(store, turn.selection.branch_id, turn.character)? != turn.owner
+            || (store.instance_binding().is_some()
+                && store.branch(turn.selection.branch_id)?.head_sequence != turn.context_head)
             || Self::context_epoch(store, turn.selection.branch_id, turn.character)?
                 != turn.context_epoch
         {

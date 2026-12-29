@@ -1,0 +1,9 @@
+[package]
+name = "neuromita-radix"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[features]
+test-support = []

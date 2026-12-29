@@ -7,18 +7,22 @@ use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
 pub(crate) const MAX_CAPTURE_FRAMES: usize = 4;
+pub(crate) const MAX_GAME_CAMERA_FRAMES: usize = 8;
+pub(crate) const MAX_TV_FRAMES: usize = 8;
 pub(crate) const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CAPTURE_PIXELS: u64 = 4096 * 2048;
 const MAX_FILE_PIXELS: u64 = 8192 * 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum VisualSource {
     File,
     Screen,
     Webcam,
+    Easel,
     MitaCamera,
+    TvObserver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -33,11 +37,14 @@ pub(crate) enum Perspective {
 pub(crate) enum Trigger {
     ExplicitSend,
     OnDemand,
+    PlayerTurn,
+    AutomaticReaction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Representation {
+    Text,
     Frame,
     Sequence,
 }
@@ -60,10 +67,10 @@ impl VisualProvenance {
         Self {
             source,
             perspective,
-            representation: if count == 1 {
-                Representation::Frame
-            } else {
-                Representation::Sequence
+            representation: match count {
+                0 => Representation::Text,
+                1 => Representation::Frame,
+                _ => Representation::Sequence,
             },
             trigger,
         }
@@ -79,14 +86,14 @@ pub(crate) enum VisualValidationError {
 impl VisualSource {
     fn byte_limit(self) -> usize {
         match self {
-            Self::File => MAX_FILE_BYTES,
+            Self::File | Self::Easel => MAX_FILE_BYTES,
             _ => MAX_CAPTURE_BYTES,
         }
     }
 
     fn decoded_limits(self) -> (u32, u64) {
         match self {
-            Self::File => (8192, MAX_FILE_PIXELS),
+            Self::File | Self::Easel => (8192, MAX_FILE_PIXELS),
             _ => (4096, MAX_CAPTURE_PIXELS),
         }
     }
@@ -102,10 +109,13 @@ pub(crate) fn validate_batch(
     max_asset_bytes: u64,
     frames: &[ImageInput<'_>],
 ) -> Result<(), VisualValidationError> {
-    if frames.is_empty()
-        || frames.len() > MAX_CAPTURE_FRAMES
-        || (source == VisualSource::File && frames.len() != 1)
-    {
+    let max_frames = match source {
+        VisualSource::File | VisualSource::Easel => 1,
+        VisualSource::TvObserver => MAX_TV_FRAMES,
+        VisualSource::MitaCamera => MAX_GAME_CAMERA_FRAMES,
+        _ => MAX_CAPTURE_FRAMES,
+    };
+    if frames.is_empty() || frames.len() > max_frames {
         return Err(VisualValidationError::Invalid("invalid frame count".into()));
     }
     for frame in frames {
@@ -123,10 +133,26 @@ fn validate(source: VisualSource, frame: &ImageInput<'_>) -> Result<(), VisualVa
         "image/png" => ImageFormat::Png,
         "image/gif" => ImageFormat::Gif,
         "image/webp" => ImageFormat::WebP,
-        _ => return Err(VisualValidationError::Invalid("unsupported media type".into())),
+        _ => {
+            return Err(VisualValidationError::Invalid(
+                "unsupported media type".into(),
+            ));
+        }
     };
-    if source != VisualSource::File && format != ImageFormat::Jpeg {
-        return Err(VisualValidationError::Invalid("capture must be JPEG".into()));
+    match (source, format) {
+        (VisualSource::File, _)
+        | (_, ImageFormat::Jpeg)
+        | (VisualSource::Easel, ImageFormat::Png) => {}
+        (VisualSource::Easel, _) => {
+            return Err(VisualValidationError::Invalid(
+                "easel drawing must be JPEG or PNG".into(),
+            ));
+        }
+        _ => {
+            return Err(VisualValidationError::Invalid(
+                "capture must be JPEG".into(),
+            ));
+        }
     }
     if image::guess_format(frame.bytes).ok() != Some(format) {
         return Err(VisualValidationError::Invalid(

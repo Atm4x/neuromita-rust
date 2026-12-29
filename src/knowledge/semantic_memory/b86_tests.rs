@@ -57,6 +57,8 @@ fn sample() -> MemoryRecord {
         state: MemoryState::Active,
         entities: vec![],
         protected: false,
+        lore_date: None,
+        origin: None,
         expires_at_unix_ms: None,
     }
 }
@@ -67,13 +69,7 @@ fn turn(
     head: u64,
     epoch: u64,
 ) -> TimelineTurn {
-    TimelineTurn {
-        selection,
-        context_head: head,
-        character,
-        context_epoch: epoch,
-        trigger: None,
-    }
+    TimelineTurn::fixture(selection, character, head, epoch, None)
 }
 
 async fn retrieve(
@@ -151,7 +147,10 @@ async fn b86_authoritative_idle_refresh_cancels_inflight_and_preserves_other_cha
     };
     let old = turn(CharacterId::Crazy, selection, 1, 0);
     let unaffected = turn(CharacterId::Kind, selection, 1, 0);
+    assert!(!retriever.tracks_character(CharacterId::Crazy));
     retrieve(&retriever, unaffected).await.unwrap();
+    assert!(retriever.tracks_character(CharacterId::Kind));
+    assert!(!retriever.tracks_character(CharacterId::Crazy));
     provider.pause_first.store(true, Ordering::SeqCst);
     let pending = {
         let retriever = retriever.clone();
@@ -162,6 +161,7 @@ async fn b86_authoritative_idle_refresh_cancels_inflight_and_preserves_other_cha
         .unwrap()
         .unwrap();
     let current = turn(CharacterId::Crazy, selection, 2, 2);
+    assert!(retriever.tracks_character(CharacterId::Crazy));
     assert!(retriever.needs_authoritative_refresh(CharacterId::Crazy, current));
     retriever
         .refresh_authoritative(CharacterId::Crazy, current, &[])

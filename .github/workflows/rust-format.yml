@@ -1,0 +1,25 @@
+name: Rust formatting
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rustfmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+          components: rustfmt
+      - name: Check first-party Rust sources
+        run: cargo +1.100.0 fmt -p neuromita -p neuromita-game-rules -p neuromita-memory -p neuromita-contracts -p neuromita-radix -p neuromita-time -p neuromita-generation -p neuromita-identity -p neuromita-knowledge -p neuromita-portable -p neuromita-timeline -- --check
+      - name: Check production Core dependency graph
+        run: cargo +1.100.0 test --locked --offline --manifest-path tools/core-architecture-audit/Cargo.toml --test production_core

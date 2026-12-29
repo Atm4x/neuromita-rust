@@ -119,3 +119,76 @@ pub fn append_semantic_batch(
         guard,
     )
 }
+
+const UNITY_RUNTIME_PREFIX: &str = "unity:runtime:";
+
+pub(super) fn is_unity_runtime(draft: &EventDraft) -> bool {
+    draft.kind == EventKind::UnityEvent
+        && draft
+            .external_message_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(UNITY_RUNTIME_PREFIX))
+}
+
+pub(crate) enum UnityObservation {
+    Journal(SemanticEvent),
+    Reaction(SemanticEvent),
+}
+
+impl super::SessionTimeline {
+    pub(crate) fn ingest_unity_runtime(
+        &mut self,
+        turn: super::selection::TimelineTurn,
+        request: crate::identity::RequestId,
+        kind: &str,
+        events: Vec<UnityObservation>,
+    ) -> Result<(), TimelineError> {
+        self.assert_turn(turn)?;
+        self.assert_sandbox_write()?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        let key = format!("{UNITY_RUNTIME_PREFIX}{}", request.0);
+        let mut drafts = Vec::with_capacity(events.len());
+        for (index, observation) in events.into_iter().enumerate() {
+            let event = match observation {
+                UnityObservation::Reaction(event)
+                    if kind == "react"
+                        && event.kind == EventKind::UnityEvent
+                        && event.actor.is_none()
+                        && event.observers.contains(&turn.character) =>
+                {
+                    drafts.push(event.into_draft()?);
+                    continue;
+                }
+                UnityObservation::Reaction(_) => return Err(TimelineError::Conflict),
+                UnityObservation::Journal(event) => event,
+            };
+            if event.kind != EventKind::UnityEvent || event.actor.is_some() {
+                return Err(TimelineError::Conflict);
+            }
+            // One identity per occurrence, including consecutive equal observations.
+            let source = format!("{key}:{index}");
+            let digest = ring::digest::digest(&ring::digest::SHA256, source.as_bytes());
+            let mut bytes = [0; 16];
+            bytes.copy_from_slice(&digest.as_ref()[..16]);
+            let mut draft = event.into_draft()?;
+            draft.id = EventId(uuid::Uuid::from_bytes(bytes));
+            draft.external_message_id = Some(source);
+            drafts.push(draft);
+        }
+        self.store.append_guarded(
+            self.branch,
+            self.anchor().through,
+            &key,
+            json!({"kind":kind,"character":turn.character,"epoch":turn.context_epoch}),
+            drafts,
+            AppendGuard {
+                selection_generation: turn.selection.generation,
+                context: Some((turn.character, turn.context_epoch, turn.trigger)),
+                accepted_reply_revision: None,
+            },
+        )?;
+        Ok(())
+    }
+}

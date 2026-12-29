@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ai_contract::{NativeBackend, TensorRtRuntime, PciAddress},
-    retrieval_contract::{RerankPolicy, FusionMode},
+    ai_contract::{NativeBackend, PciAddress, TensorRtRuntime},
+    retrieval_contract::{FusionMode, RerankPolicy},
 };
 
 use super::SettingsError;
@@ -48,7 +48,8 @@ pub struct InstalledWorkerReference {
 
 impl InstalledWorkerReference {
     pub(super) fn validate(&self) -> bool {
-        crate::ai_contract::model_identity::valid_worker_id(&self.package_id) && valid_model_id(&self.model_id)
+        crate::ai_contract::model_identity::valid_worker_id(&self.package_id)
+            && valid_model_id(&self.model_id)
     }
 }
 
@@ -109,7 +110,9 @@ fn valid_model_id(id: &str) -> bool {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct NativeWorkerSettings(BTreeMap<String, BTreeMap<String, WorkerExecutionPreference>>);
+pub struct NativeWorkerSettings(
+    pub(super) BTreeMap<String, BTreeMap<String, WorkerExecutionPreference>>,
+);
 
 impl NativeWorkerSettings {
     pub fn for_package(

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeuroMita · Как тебя видит Мита</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#191327;color:#fff4fb;font:16px 'Segoe UI',sans-serif}main{max-width:1180px;margin:auto;padding:30px}
+header,section,nav,.line,.tags{display:flex;align-items:center;gap:12px}header{justify-content:space-between;margin-bottom:26px}h1{font-size:27px;margin:0}small{color:#d7b6dc;font-weight:600;letter-spacing:1px}button,input{font:inherit;color:inherit;background:#382642;border:1px solid #6b476d;padding:9px 16px;border-radius:20px}button{cursor:pointer}button:hover,button[aria-pressed=true]{background:#c13a79;border-color:#fe90c2}input{width:205px}
+section{display:grid;grid-template-columns:1fr 1fr;gap:18px}article{border:1px solid #503659;border-radius:22px;overflow:hidden;background:#291c36}
+footer{padding:14px 22px 18px;font-size:15px;color:#dabfdc}strong{display:block;color:white;margin-bottom:4px;font-size:18px}
+.view{height:202px;display:flex;align-items:center;position:relative;isolation:isolate;padding:0 22px;background:linear-gradient(112deg,#9a5d81aa,#58446555),repeating-linear-gradient(90deg,#c59e99 0 36px,#dfb8af 36px 68px)}
+.view:before{content:'';position:absolute;inset:0;z-index:-1;background:radial-gradient(ellipse at 92% -15%,#ffe8c7,transparent 58%),linear-gradient(0deg,#633a5066,transparent 65%)}
+.view:after{content:'✦';position:absolute;right:30px;top:15px;font-size:32px;color:#fffbdaa0}
+.night .view{background:linear-gradient(120deg,#383354,#6e506d)}.night .view:before{opacity:.17}
+.face{position:relative;flex:0 0 116px;height:116px;border:3px solid #fff4f8;border-radius:50%;background:#c22865 url('../assets/avatars/crazy.png') center bottom/cover no-repeat;z-index:2;box-shadow:0 0 0 3px #a71a55,0 6px 12px #411d5055}
+.face:after{position:absolute;content:'♥♥♥';bottom:-12px;right:-11px;color:#ff4d8c;font:30px Georgia;letter-spacing:-3px;-webkit-text-stroke:1px #8e184e;transform:rotate(-15deg)}
+.info{margin-left:21px;width:min(65%,276px);min-width:0}.role{display:block;color:white;font-size:21px;line-height:1.15;font-weight:800;overflow-wrap:anywhere;text-wrap:balance}.tags{margin-top:9px;gap:6px;flex-wrap:wrap}
+i{font-style:normal;font-size:14px;font-weight:650;line-height:1.4;background:#39243dee;border:1px solid #ffffff44;padding:3px 11px;border-radius:20px}
+.a .role{border:2px solid #ffb7d7;border-radius:26px;padding:7px 14px;background:linear-gradient(120deg,#74133c,#431337);box-shadow:0 3px #832553;text-align:center}.a .role:before{content:'♥ ';color:#ff95bd}
+.a .tags{justify-content:center}.b .info{margin-left:-17px;padding:11px 20px 14px 34px;border-radius:0 24px 24px 0;background:#2e1936e8;border:2px solid #ffbfda}.b .role{color:#ffdeed}.b small{display:block;color:#ff9cca;margin-bottom:4px}
+.c .info{background:#ffedf1;transform:rotate(-2deg);padding:13px 15px;border-radius:6px 20px 20px 20px;box-shadow:0 4px #b3346a}.c .role{color:#722345}.c .role:before{content:'«'}.c .role:after{content:'»'}.c i{background:#fbd0e1;color:#722345}
+.d .role{text-shadow:0 2px 3px #150728,0 0 6px #160828;font-size:23px}.d .line{font-size:12px;font-weight:800;color:#fff;text-shadow:1px 1px 2px #32132c;margin:7px 0 2px;gap:5px}.bar{height:11px;border-radius:9px;background:#311935;outline:2px solid #fff5fa;overflow:hidden}.bar:before{display:block;content:'';background:#e076ff;width:37%;height:100%;border-radius:8px}.bar:last-child:before{width:12%;background:#ffcd55}
+@media(max-width:980px){section{grid-template-columns:1fr}header,nav{flex-wrap:wrap}}@media(max-width:470px){main{padding:12px}.face{flex-basis:82px;height:82px}.info{margin-left:12px}.role{font-size:17px}.view{padding:0 12px}}
+</style>
+<main><header><div><small>NEUROMITA　 /　 PERSONAL</small><h1>Как тебя видит Мита</h1></div>
+<nav><input id="name" aria-label="Подпись игрока" maxlength="40" value="Мой личный проект"><button id="empty">Сбросить</button><button id="night" aria-pressed="false">Ночь</button></nav></header>
+<section></section></main>
+<script>
+const field=document.querySelector('#name'), grid=document.querySelector('section');
+const variants=[
+ ['a','01　Кулон','Имя на первом месте. Только заметные состояния.'],
+ ['b','02　Визитка','Имя Миты остаётся рядом с её оценкой игрока.'],
+ ['c','03　Записка','Её собственные слова и настроение в одной плашке.'],
+ ['d','04　Переходный','Статус заменяет отношение. Две шкалы остаются.']];
+for(const [id,title,sub] of variants){
+ let card=document.createElement('article');
+ card.innerHTML='<div class="view '+id+'"><div class="face"></div><div class="info">'+(id==='b'?'<small>БЕЗУМНАЯ МИТА</small>':'')+'<span class="role"></span>'+(id==='d'?'<div class="line">☁　СКУКА</div><div class="bar"></div><div class="line">ϟ　СТРЕСС</div><div class="bar"></div>':'<div class="tags"><i>✦　Заинтригована</i></div>')+'</div></div><footer><strong>'+title+'</strong>'+sub+'</footer>';
+ grid.append(card);
+}
+function render(){document.querySelectorAll('.role').forEach(e=>e.textContent=field.value.trim()||'Незнакомец')}
+field.oninput=render;render();
+document.querySelector('#empty').onclick=()=>{field.value='';render()};
+document.querySelector('#night').onclick=e=>e.target.setAttribute('aria-pressed',document.body.classList.toggle('night'));
+</script></html>

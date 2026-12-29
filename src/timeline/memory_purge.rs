@@ -71,6 +71,7 @@ impl SessionTimeline {
         character: CharacterId,
         ids: &[MemoryId],
     ) -> Result<MemoryPurgePreview, TimelineError> {
+        self.assert_sandbox_write()?;
         self.assert_selection(selection)?;
         if ids.is_empty() || ids.len() > MAX_PURGE_RECORDS {
             return Err(TimelineError::Invalid("purge needs 1..128 memory ids"));
@@ -81,7 +82,8 @@ impl SessionTimeline {
         }
         let head = self.anchor();
         let world = self.store.world(self.branch)?;
-        let memories = crate::timeline::character_projection::character_memories_at(&world, character)?;
+        let memories =
+            crate::timeline::character_projection::character_memories_at(&world, character)?;
         let mut records = Vec::with_capacity(ids.len());
         for id in selected {
             let record = memories
@@ -108,13 +110,16 @@ impl SessionTimeline {
         &self,
         preview: &MemoryPurgePreview,
     ) -> Result<(), TimelineError> {
+        self.assert_sandbox_write()?;
         self.assert_selection(preview.selection)?;
         if self.anchor() != preview.anchor {
             return Err(TimelineError::ConcurrentWrite);
         }
         let world = self.store.world(self.branch)?;
-        let memories =
-            crate::timeline::character_projection::character_memories_at(&world, preview.character)?;
+        let memories = crate::timeline::character_projection::character_memories_at(
+            &world,
+            preview.character,
+        )?;
         for record in &preview.records {
             if memories.get(record.id) != Some(record)
                 || record.state != MemoryState::Deleted
@@ -147,7 +152,7 @@ impl SessionTimeline {
             .iter()
             .map(|record| record.id.0.to_string())
             .collect::<Vec<_>>();
-        self.store.append_guarded(
+        self.store.append_sandbox(
             self.branch,
             preview.anchor.through,
             &format!(
@@ -176,6 +181,7 @@ impl SessionTimeline {
         backup: &MemoryPurgeBackup,
     ) -> Result<usize, TimelineError> {
         let selection = self.selection();
+        self.assert_sandbox_write()?;
         self.assert_selection(selection)?;
         if backup.format != "neuromita-memory-purge-backup"
             || backup.version != 1
@@ -191,12 +197,16 @@ impl SessionTimeline {
             branch_id: backup.branch_id,
             through: backup.through,
         })?;
-        let past =
-            crate::timeline::character_projection::character_memories_at(&historical, backup.character)?;
+        let past = crate::timeline::character_projection::character_memories_at(
+            &historical,
+            backup.character,
+        )?;
         let head = self.anchor().through;
         let current = self.store.world(self.branch)?;
-        let mut next =
-            crate::timeline::character_projection::character_memories_at(&current, backup.character)?;
+        let mut next = crate::timeline::character_projection::character_memories_at(
+            &current,
+            backup.character,
+        )?;
         let mut drafts = Vec::with_capacity(backup.records.len());
         for record in &backup.records {
             if !unique.insert(record.id)
@@ -220,7 +230,7 @@ impl SessionTimeline {
             drafts.push(draft);
         }
         next.ensure_unique().map_err(TimelineError::Invalid)?;
-        self.store.append_guarded(
+        self.store.append_sandbox(
             self.branch,
             head,
             &format!("memory-restore:{}:{}:{}", backup.character, head, unique.iter().map(|id| id.0.to_string()).collect::<Vec<_>>().join(",")),

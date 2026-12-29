@@ -41,7 +41,10 @@ pub struct ServiceRuntimeStatus {
 }
 
 impl ServiceRuntimeStatus {
-    pub(crate) fn from_native(worker: &super::native_model::NativeModelSnapshot, revision: Option<String>) -> Self {
+    pub(crate) fn from_native(
+        worker: &super::native_model::NativeModelSnapshot,
+        revision: Option<String>,
+    ) -> Self {
         use super::native_model::NativePhase;
         Self {
             phase: match worker.phase {
@@ -55,7 +58,10 @@ impl ServiceRuntimeStatus {
                 plugin_id: worker.model_id.clone(),
                 asset_revision: revision,
             }),
-            last_error: worker.last_failure.as_ref().map(|failure| format!("native worker: {failure:?}")),
+            last_error: worker
+                .last_failure
+                .as_ref()
+                .map(|failure| format!("native worker: {failure:?}")),
             ..Default::default()
         }
     }
@@ -86,20 +92,76 @@ impl RuntimeSnapshot {
     }
 }
 
+impl crate::audio::controller::AsrReadiness for tokio::sync::watch::Receiver<RuntimeSnapshot> {
+    fn is_ready(&self, model_id: &str, revision: &str) -> bool {
+        self.borrow()
+            .services
+            .get(&AiService::Asr)
+            .is_some_and(|status| {
+                status.phase == RuntimePhase::ModelReady
+                    && status.active_model.as_ref().is_some_and(|active| {
+                        active.plugin_id == model_id
+                            && active.asset_revision.as_deref() == Some(revision)
+                    })
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai_runtime::native_model::{NativeBackend, NativeFailure, NativeModelSnapshot, NativePhase};
+    use crate::ai_runtime::native_model::{
+        NativeBackend, NativeFailure, NativeModelSnapshot, NativePhase,
+    };
+
+    #[test]
+    fn capture_admission_requires_live_asr_identity_and_revision() {
+        use crate::audio::controller::AsrReadiness;
+        let (updates, observed) = tokio::sync::watch::channel(RuntimeSnapshot::default());
+        assert!(!observed.is_ready("model", "v1"));
+        let set = |phase| {
+            updates.send_modify(|current| {
+                current.services.insert(
+                    AiService::Asr,
+                    ServiceRuntimeStatus {
+                        phase,
+                        active_model: Some(LoadedModel {
+                            plugin_id: "model".into(),
+                            asset_revision: Some("v1".into()),
+                        }),
+                        ..Default::default()
+                    },
+                );
+            });
+        };
+        set(RuntimePhase::Starting);
+        assert!(!observed.is_ready("model", "v1"));
+        set(RuntimePhase::ModelReady);
+        assert!(observed.is_ready("model", "v1"));
+        assert!(!observed.is_ready("other", "v1"));
+        assert!(!observed.is_ready("model", "v2"));
+        set(RuntimePhase::Failed);
+        assert!(!observed.is_ready("model", "v1"));
+    }
 
     #[test]
     fn native_projection_never_reports_failed_or_starting_model_as_ready() {
-        let mut worker = NativeModelSnapshot { model_id: "fixture".into(), backend: NativeBackend::Cpu, session_id: Uuid::new_v4(), phase: NativePhase::Loaded, last_failure: None };
+        let mut worker = NativeModelSnapshot {
+            model_id: "fixture".into(),
+            backend: NativeBackend::Cpu,
+            session_id: Uuid::new_v4(),
+            phase: NativePhase::Loaded,
+            last_failure: None,
+        };
         let starting = ServiceRuntimeStatus::from_native(&worker, Some("revision".into()));
         assert_eq!(starting.phase, RuntimePhase::WorkerRunning);
         assert!(starting.active_model.is_none());
         worker.phase = NativePhase::Ready;
         let ready = ServiceRuntimeStatus::from_native(&worker, Some("revision".into()));
-        assert_eq!(ready.active_model.unwrap().asset_revision.as_deref(), Some("revision"));
+        assert_eq!(
+            ready.active_model.unwrap().asset_revision.as_deref(),
+            Some("revision")
+        );
         worker.phase = NativePhase::Failed;
         worker.last_failure = Some(NativeFailure::Timeout);
         let failed = ServiceRuntimeStatus::from_native(&worker, None);

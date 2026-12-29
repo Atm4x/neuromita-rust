@@ -15,6 +15,7 @@ pub(crate) struct RequestRecord {
     pub(crate) cancellation: CancellationToken,
     registry: Weak<RegistryInner>,
     admission: TimelineAdmission,
+    pub(crate) exact_scope: Option<crate::game_context::HardcoreTurnScope>,
     configuration: AdmittedConfiguration,
     cancel_ingress: Option<Arc<dyn super::RegenerateCancellation>>,
     regenerate_protocol: Option<RegenerateProtocol>,
@@ -26,6 +27,12 @@ pub(crate) struct AdmittedConfiguration {
     pub prompt: Option<Arc<crate::prompts::PromptSetSnapshot>>,
 }
 
+pub(crate) struct ToolOpener {
+    pub depth: usize,
+    pub text: String,
+    pub speech: Option<crate::voice::VoiceFuture<'static>>,
+}
+
 struct Execution {
     snapshot: Arc<RequestSnapshot>,
     dataset: DatasetCapture,
@@ -34,7 +41,10 @@ struct Execution {
     message: Option<Box<dyn GenerationCommand>>,
     trace: Option<RequestTrace>,
     draft_text: Option<Arc<str>>,
+    voice_active: bool,
     pending_terminal: Option<PendingTerminal>,
+    // Watch snapshots can coalesce multiple tools before GameLink wakes.
+    tool_openers: Option<Vec<ToolOpener>>,
 }
 
 #[derive(Clone)]
@@ -144,6 +154,7 @@ impl RequestRecord {
             streamed_json: None,
             streamed_text: None,
             tool_activity: None,
+            retrieval_stage: None,
             dataset: DatasetCapture::default(),
             cancel_reason: None,
             durable_resolution: None,
@@ -154,12 +165,31 @@ impl RequestRecord {
             .map_or_else(DiagnosticsLimits::default, |registry| {
                 registry.diagnostics_limits()
             });
-        let trace = RequestTrace::new(
+        let mut trace = RequestTrace::new(
             snapshot.metadata.clone(),
             message.guidance(),
             diagnostics_limits,
         );
+        trace.admission = Some(admission);
+        if registry
+            .upgrade()
+            .is_some_and(|registry| registry.archives_diagnostics())
+        {
+            trace.enable_archive_capture();
+        }
+        let tool_openers = message
+            .game_context()
+            .filter(|game| {
+                game.interim_tool_speech
+                    && game.hardcore_scope.is_none()
+                    && game.executor == crate::game_context::GameExecutor::Unity
+            })
+            .map(|_| Vec::new());
+        let exact_scope = message
+            .game_context()
+            .and_then(|game| game.hardcore_scope.clone());
         Arc::new(Self {
+            exact_scope,
             inner: Mutex::new(Execution {
                 snapshot,
                 dataset: DatasetCapture::default(),
@@ -168,7 +198,9 @@ impl RequestRecord {
                 message: Some(message),
                 trace: Some(trace),
                 draft_text: None,
+                voice_active: false,
                 pending_terminal: None,
+                tool_openers,
             }),
             updates,
             cancellation: CancellationToken::new(),
@@ -197,6 +229,7 @@ impl RequestRecord {
             streamed_json: None,
             streamed_text: None,
             tool_activity: None,
+            retrieval_stage: None,
             dataset: inner.dataset.clone(),
             cancel_reason: inner.cancel_reason,
             durable_resolution: inner.snapshot.durable_resolution,
@@ -301,6 +334,17 @@ impl RequestRecord {
     }
 
     pub(crate) fn cancel_with_reason(&self, reason: CancelReason) -> CancelResult {
+        {
+            let mut inner = self.inner.lock().expect("request mutex poisoned");
+            if inner.voice_active && !inner.snapshot.is_resolved() {
+                if inner.cancel_reason.is_none() {
+                    inner.cancel_reason = Some(reason);
+                    self.cancellation.cancel();
+                    self.publish_metadata(&mut inner);
+                }
+                return CancelResult::Requested;
+            }
+        }
         if let Some(ingress) = &self.cancel_ingress {
             {
                 let inner = self.inner.lock().expect("request mutex poisoned");
@@ -351,6 +395,9 @@ impl RequestRecord {
             self.retire();
             CancelResult::Cancelled
         } else {
+            if inner.snapshot.cancel_reason.is_none() {
+                self.publish_metadata(&mut inner);
+            }
             CancelResult::Requested
         }
     }
@@ -424,6 +471,7 @@ impl RequestRecord {
             streamed_json: None,
             streamed_text: None,
             tool_activity: None,
+            retrieval_stage: None,
             cancel_reason: inner.cancel_reason,
             dataset: inner.dataset.clone(),
             durable_resolution: Some(DurableRequestResolution::AcceptedElsewhere(event)),
@@ -623,6 +671,57 @@ impl RequestRecord {
             trace.prepared(&context);
         }
     }
+    pub(crate) fn retrieval_stage(
+        &self,
+        stage: Option<crate::knowledge::history_selection::RetrievalStage>,
+    ) {
+        let mut inner = self.inner.lock().expect("request mutex poisoned");
+        if self.cancellation.is_cancelled()
+            || inner.snapshot.retrieval_stage == stage
+            || !matches!(
+                inner.snapshot.state,
+                RequestState::Processing(ProcessingStage::GeneratingText)
+            )
+        {
+            return;
+        }
+        let mut snapshot = (*inner.snapshot).clone();
+        snapshot.revision += 1;
+        snapshot.retrieval_stage = stage;
+        inner.snapshot = Arc::new(snapshot);
+        self.updates.send_replace(Arc::clone(&inner.snapshot));
+    }
+
+    pub(crate) fn memory_budget(&self, budget: crate::knowledge::memory_context::MemoryBudget) {
+        if let Some(trace) = &mut self.inner.lock().expect("request mutex poisoned").trace
+            && let Some(context) = &mut trace.context_summary
+        {
+            context.memory_budget = Some(budget);
+            trace.context = Some(context.clone());
+        }
+    }
+
+    pub(crate) fn history_route(&self, route: crate::knowledge::history_selection::HistoryRoute) {
+        if let Some(trace) = &mut self.inner.lock().expect("request mutex poisoned").trace
+            && let Some(context) = &mut trace.context_summary
+        {
+            context.history_route = Some(route);
+            trace.context = Some(context.clone());
+        }
+    }
+
+    pub(crate) fn history_selection(
+        &self,
+        selection: crate::knowledge::history_selection::HistorySelection,
+    ) {
+        if let Some(trace) = &mut self.inner.lock().expect("request mutex poisoned").trace
+            && let Some(context) = &mut trace.context_summary
+        {
+            context.history_selection = Some(selection);
+            trace.context = Some(context.clone());
+        }
+    }
+
     pub(crate) fn dataset_capture(
         &self,
         sample_id: Option<crate::finetune::SampleId>,
@@ -631,6 +730,10 @@ impl RequestRecord {
         let mut inner = self.inner.lock().expect("request mutex poisoned");
         inner.dataset.sample_id = sample_id;
         inner.dataset.warning = warning;
+        self.publish_metadata(&mut inner);
+    }
+
+    fn publish_metadata(&self, inner: &mut Execution) {
         let snapshot = Arc::new(RequestSnapshot {
             metadata: inner.snapshot.metadata.clone(),
             revision: inner.snapshot.revision + 1,
@@ -638,6 +741,7 @@ impl RequestRecord {
             streamed_json: inner.snapshot.streamed_json.clone(),
             streamed_text: inner.snapshot.streamed_text.clone(),
             tool_activity: inner.snapshot.tool_activity.clone(),
+            retrieval_stage: inner.snapshot.retrieval_stage,
             cancel_reason: inner.cancel_reason,
             dataset: inner.dataset.clone(),
             durable_resolution: inner.snapshot.durable_resolution,
@@ -668,6 +772,7 @@ impl RequestRecord {
     }
     pub(crate) fn failure(&self, message: String) -> InternalFailure {
         InternalFailure {
+            kind: InternalFailureKind::Other,
             message: Arc::from(message),
             partial_text: self
                 .inner
@@ -677,13 +782,12 @@ impl RequestRecord {
                 .clone(),
         }
     }
-    pub(crate) fn take_trace(&self) -> Option<Arc<RequestTrace>> {
+    pub(crate) fn take_trace(&self) -> Option<RequestTrace> {
         self.inner
             .lock()
             .expect("request mutex poisoned")
             .trace
             .take()
-            .map(Arc::new)
     }
     pub(crate) fn trace(&self) -> Option<Arc<RequestTrace>> {
         self.inner
@@ -693,34 +797,31 @@ impl RequestRecord {
             .clone()
             .map(Arc::new)
     }
-    pub(crate) fn generating_voice(&self) -> bool {
+    pub(crate) fn generating_voice(&self, event_id: EventId) {
         let mut inner = self.inner.lock().expect("request mutex poisoned");
-        if inner.phase != EffectPhase::Working
-            || self.cancellation.is_cancelled()
-            || !matches!(
-                inner.snapshot.state,
-                RequestState::Processing(ProcessingStage::TextReady { .. })
-            )
-        {
-            return false;
-        }
-        let Some(text) = inner.draft_text.clone() else {
-            return false;
-        };
+        assert_eq!(inner.phase, EffectPhase::Applied);
+        let text = inner
+            .draft_text
+            .clone()
+            .expect("accepted response has text");
+        inner.voice_active = true;
         if let Some(trace) = &mut inner.trace {
             trace.voice_started();
         }
         self.publish(
             &mut inner,
-            RequestState::Processing(ProcessingStage::GeneratingVoice { text }),
+            RequestState::Processing(ProcessingStage::GeneratingVoice { text, event_id }),
         );
-        true
     }
 
-    pub(crate) fn voice_finished(&self) {
-        if let Some(trace) = &mut self.inner.lock().expect("request mutex poisoned").trace {
+    /// Seal audio delivery under the same lock as late cancellation.
+    pub(crate) fn voice_finished(&self) -> bool {
+        let mut inner = self.inner.lock().expect("request mutex poisoned");
+        inner.voice_active = false;
+        if let Some(trace) = &mut inner.trace {
             trace.voice_finished();
         }
+        self.cancellation.is_cancelled()
     }
 
     pub(crate) fn provider_requested(&self, request: crate::generation::PreparedRequest) {
@@ -760,6 +861,46 @@ impl RequestRecord {
         snapshot.streamed_json = Some(Arc::from(combined));
         inner.snapshot = Arc::new(snapshot);
         self.updates.send_replace(Arc::clone(&inner.snapshot));
+    }
+
+    pub(crate) fn queue_tool_opener(
+        &self,
+        depth: usize,
+        text: &str,
+        speech: impl FnOnce() -> Option<crate::voice::VoiceFuture<'static>>,
+    ) -> bool {
+        let mut inner = self.inner.lock().expect("request mutex poisoned");
+        if self.cancellation.is_cancelled()
+            || !matches!(
+                inner.snapshot.state,
+                RequestState::Processing(ProcessingStage::GeneratingText)
+            )
+        {
+            return false;
+        }
+        let Some(queue) = &mut inner.tool_openers else {
+            return false;
+        };
+        // Tool depth is validated by the generator. tool_started wakes observers.
+        queue.push(ToolOpener {
+            depth,
+            text: text.to_owned(),
+            speech: speech(),
+        });
+        true
+    }
+
+    pub(crate) fn take_tool_openers(&self) -> Vec<ToolOpener> {
+        let mut inner = self.inner.lock().expect("request mutex poisoned");
+        if inner.cancel_reason.is_some() || matches!(inner.snapshot.state, RequestState::Cancelled)
+        {
+            inner.tool_openers = None;
+        }
+        inner
+            .tool_openers
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     pub(crate) fn tool_started(
@@ -925,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_remains_cancellable_until_acceptance() {
+    fn ready_text_remains_cancellable_until_acceptance() {
         let registry = RequestRegistry::new(4);
         let handle = registry.register(
             Box::new(request()),
@@ -948,7 +1089,6 @@ mod tests {
             handle.snapshot().state,
             RequestState::Processing(ProcessingStage::TextReady { .. })
         ));
-        assert!(record.generating_voice());
         assert_eq!(
             handle.snapshot().provisional_text(),
             Some("provisional text")
@@ -968,6 +1108,54 @@ mod tests {
     }
 
     #[test]
+    fn voice_cancel_requested_publishes_reason_once_before_worker_finishes() {
+        let registry = RequestRegistry::new(4);
+        let handle = registry.register(
+            Box::new(request()),
+            RequestId::new(),
+            TimelineAdmission {
+                selection: selection(),
+                context_epoch: 0,
+            },
+        );
+        let record = &handle.record;
+        assert!(record.try_start().is_some());
+        assert!(record.text_ready(Arc::from("reply")));
+        assert!(record.begin_accepting());
+        assert!(record.mark_applied());
+        record.generating_voice(EventId::new());
+        let before = handle.snapshot();
+        let mut updates = record.updates.subscribe();
+
+        assert_eq!(handle.cancel(), CancelResult::Requested);
+        assert!(updates.has_changed().unwrap());
+        let requested = Arc::clone(&updates.borrow_and_update());
+        assert!(Arc::ptr_eq(&requested, &handle.snapshot()));
+        assert_eq!(requested.revision, before.revision + 1);
+        assert_eq!(requested.cancel_reason, Some(CancelReason::User));
+        assert!(matches!(
+            requested.state,
+            RequestState::Processing(ProcessingStage::GeneratingVoice { .. })
+        ));
+        assert_eq!(requested.provisional_text(), None);
+        assert_eq!(requested.accepted_reply(), before.accepted_reply());
+        assert_eq!(requested.accepted_reply().unwrap().1, "reply");
+        assert!(!record.begin_accepting());
+        assert_eq!(registry.active_count(), 1);
+
+        assert_eq!(
+            handle.cancel_with_reason(CancelReason::Shutdown),
+            CancelResult::Requested
+        );
+        assert!(!updates.has_changed().unwrap());
+        record.finish_cancelled();
+        assert!(!updates.has_changed().unwrap());
+        assert!(record.voice_finished());
+        assert_eq!(handle.cancel(), CancelResult::TooLate);
+        assert_eq!(record.inner.lock().unwrap().phase, EffectPhase::Applied);
+    }
+
+    #[test]
     fn accepting_reuses_provisional_text_and_closes_cancellation_boundary() {
         let registry = RequestRegistry::new(4);
         let handle = registry.register(
@@ -982,23 +1170,24 @@ mod tests {
         assert!(!record.begin_accepting());
         assert!(record.try_start().is_some());
         assert!(!record.begin_accepting());
-        assert!(record.text_ready(Arc::from("accepted after voice")));
-        assert!(record.generating_voice());
-        let voice_revision = handle.snapshot().revision;
+        assert!(record.text_ready(Arc::from("accepted before voice")));
+        let text_revision = handle.snapshot().revision;
         assert!(record.begin_accepting());
         let snapshot = handle.snapshot();
-        assert_eq!(snapshot.revision, voice_revision + 1);
+        assert_eq!(snapshot.revision, text_revision + 1);
         assert!(matches!(
             snapshot.state,
             RequestState::Processing(ProcessingStage::Accepting { .. })
         ));
-        assert_eq!(snapshot.provisional_text(), Some("accepted after voice"));
+        assert_eq!(snapshot.provisional_text(), Some("accepted before voice"));
         assert!(!snapshot.can_cancel());
         assert_eq!(handle.cancel(), CancelResult::TooLate);
+        assert!(Arc::ptr_eq(&snapshot, &handle.snapshot()));
+        assert!(snapshot.cancel_reason.is_none());
         assert!(!record.cancellation.is_cancelled());
         let status = crate::server::status(&snapshot);
         assert_eq!(status["stage"], "accepting");
-        assert_eq!(status["text"], "accepted after voice");
+        assert_eq!(status["text"], "accepted before voice");
         assert_eq!(status["provisional"], true);
         assert_eq!(status["can_cancel"], false);
         record.finish(RequestOutcome::InternalError(
@@ -1017,6 +1206,37 @@ mod tests {
         assert!(trace.transitions.iter().any(|transition| {
             transition.phase == EffectPhase::Accepting && transition.revision == snapshot.revision
         }));
+    }
+
+    #[test]
+    fn retrieval_progress_cannot_survive_cancellation_or_reactivate_a_request() {
+        use crate::knowledge::history_selection::RetrievalStage;
+        let registry = RequestRegistry::new(4);
+        let handle = registry.register(
+            Box::new(request()),
+            RequestId::new(),
+            TimelineAdmission {
+                selection: selection(),
+                context_epoch: 0,
+            },
+        );
+        let record = Arc::clone(&handle.record);
+        let waiting = Some(RetrievalStage::WaitingForModels);
+        record.retrieval_stage(waiting);
+        assert!(handle.snapshot().retrieval_stage.is_none());
+        assert!(record.try_start().is_some());
+        record.retrieval_stage(waiting);
+        assert_eq!(handle.snapshot().retrieval_stage, waiting);
+        let revision = handle.snapshot().revision;
+        record.retrieval_stage(waiting);
+        assert_eq!(handle.snapshot().revision, revision);
+        record.retrieval_stage(None);
+        assert!(handle.snapshot().retrieval_stage.is_none());
+        record.retrieval_stage(Some(RetrievalStage::Reranking));
+        assert_eq!(handle.cancel(), CancelResult::Requested);
+        record.finish_cancelled();
+        record.retrieval_stage(waiting);
+        assert!(handle.snapshot().retrieval_stage.is_none());
     }
 
     #[test]

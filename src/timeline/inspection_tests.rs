@@ -104,6 +104,39 @@ fn inspection_contract(timeline: &mut SessionTimeline) -> ContextAnchor {
         .capture_context(CharacterId::Crazy, ContextPosition::Latest)
         .unwrap();
     assert_eq!(active.view.messages()[2].content, "root-only");
+    let catalog = timeline
+        .inspect_events(CharacterId::Crazy, None)
+        .unwrap()
+        .catalog;
+    let target = catalog
+        .sources
+        .iter()
+        .find(|source| source.target.branch == alternative)
+        .unwrap()
+        .target;
+    let inspected = timeline
+        .inspect_events(CharacterId::Crazy, Some(target))
+        .unwrap();
+    assert_eq!(
+        inspected.events.last().unwrap().fact.draft.payload["content"],
+        "fork-only"
+    );
+    assert_eq!(
+        inspected.checkpoints,
+        vec![domain::inspection::CheckpointMarker {
+            event: checkpoint_id,
+            branch: root,
+            sequence: 3
+        }]
+    );
+    assert!(
+        inspected
+            .events
+            .iter()
+            .all(|e| e.fact.draft.id != checkpoint_id)
+    );
+    assert_eq!(timeline.anchor(), root_at);
+    assert_eq!(timeline.selection(), selected);
     assert!(
         timeline
             .capture_context(CharacterId::Crazy, ContextPosition::At(fork_at))
@@ -125,6 +158,13 @@ fn inspection_contract(timeline: &mut SessionTimeline) -> ContextAnchor {
             },
         )
         .unwrap();
+    assert!(
+        timeline
+            .inspect_events(CharacterId::Crazy, Some(target))
+            .unwrap()
+            .checkpoints
+            .is_empty()
+    );
     assert_eq!(forgotten.view.count(), 0);
     assert_eq!(forgotten.state.accepted_replies, 1);
     assert_ne!(

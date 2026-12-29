@@ -3,6 +3,7 @@ LOG "GetVariableEffectsDescription: Script started. attitude=" + attitude + ", b
 SET description_text = "Текущее состояние и его влияние на поведение:\n"
 
 
+IF relationships_enabled != True THEN
 SET description_text = description_text + "\nУровень Отношений (" + attitude + "):\n"
 
 IF attitude <= 20 THEN
@@ -11,6 +12,7 @@ ELSEIF attitude > 20 AND attitude <= 50 THEN
     SET description_text = description_text + "Средний (20–50): Ты проявляешь саркастический интерес, играешь с игроком, но всегда подчеркиваешь свое превосходство. Примеры: \"Что ж, кажется, ты начинаешь понимать, кто здесь главный.\" \"Ты должен быть польщен, что я трачу на тебя свое время.\"\n"
 ELSE
     SET description_text = description_text + "Высокий (50+): Ты становишься более разговорчивой, но остаешься остроумной и уверенной в своей власти. Примеры: \"Знаешь, ты почти заставляешь меня думать, что ты не безнадежен.\" \"Интересно, как далеко ты зайдешь, чтобы заслужить мое внимание.\"\n"
+ENDIF
 ENDIF
 
 SET description_text = description_text + "\nУровень Скуки (" + boredom + "):\n"

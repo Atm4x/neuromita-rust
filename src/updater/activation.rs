@@ -17,7 +17,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::{StagedArtifact, UpdateAsset};
-use crate::portable::PortableDataRoot;
+use crate::portable::{PortableDataRoot, file_publication::move_new, redirected};
 
 const WORKSPACE: &str = ".neuromita-update";
 const CANDIDATE: &str = "candidate";
@@ -106,12 +106,12 @@ impl SingleFileActivator {
             return Err(ActivationError::UnsafeTarget);
         }
         match fs::symlink_metadata(&target) {
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+            Ok(metadata) if metadata.is_file() && !redirected(&metadata) => {}
             Ok(_) => return Err(ActivationError::UnsafeTarget),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let workspace = root.join(WORKSPACE);
                 let workspace_metadata = fs::symlink_metadata(&workspace)?;
-                if !workspace_metadata.is_dir() || workspace_metadata.file_type().is_symlink() {
+                if !workspace_metadata.is_dir() || redirected(&workspace_metadata) {
                     return Err(ActivationError::UnsafeTarget);
                 }
                 regular_file(&workspace.join(JOURNAL))?;
@@ -174,6 +174,15 @@ impl SingleFileActivator {
         asset: &UpdateAsset,
         artifact: &StagedArtifact,
     ) -> Result<(), ActivationError> {
+        self.prepare_with_probe(asset, artifact, crate::portable::space::require_for_file)
+    }
+
+    fn prepare_with_probe(
+        &self,
+        asset: &UpdateAsset,
+        artifact: &StagedArtifact,
+        preflight: impl FnOnce(&Path, [u64; 2]) -> io::Result<()>,
+    ) -> Result<(), ActivationError> {
         if asset.size() != artifact.size() || asset.sha256() != artifact.sha256() {
             return Err(ActivationError::UnsafeTarget);
         }
@@ -210,19 +219,9 @@ impl SingleFileActivator {
             }
             Err(error) => return Err(error.into()),
         }
+        let mut created_candidate = false;
+        let mut created_journal = false;
         let attempt = (|| -> Result<(), ActivationError> {
-            let candidate = workspace.join(CANDIDATE);
-            let mut input = File::open(artifact.path())?;
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)?;
-            io::copy(&mut input, &mut output)?;
-            output.sync_all()?;
-            fs::set_permissions(&candidate, fs::metadata(&target)?.permissions())?;
-            output.sync_all()?;
-            drop(output);
-            verify(&candidate, artifact.size(), artifact.sha256(), "candidate")?;
             let journal = ActivationJournal {
                 target_name: self.target_name.clone(),
                 previous_size: old_size,
@@ -231,18 +230,38 @@ impl SingleFileActivator {
                 next_sha256: artifact.sha256().to_owned(),
                 health_nonce: None,
             };
+            let journal_bytes = serde_json::to_vec(&journal)?;
+            let candidate = workspace.join(CANDIDATE);
+            preflight(&candidate, [artifact.size(), journal_bytes.len() as u64])?;
+            let input = File::open(artifact.path())?;
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)?;
+            created_candidate = true;
+            super::copy_exact(input, &mut output, artifact.size())?;
+            output.sync_all()?;
+            fs::set_permissions(&candidate, fs::metadata(&target)?.permissions())?;
+            output.sync_all()?;
+            drop(output);
+            verify(&candidate, artifact.size(), artifact.sha256(), "candidate")?;
             let mut file = OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .open(workspace.join(JOURNAL))?;
-            file.write_all(&serde_json::to_vec(&journal)?)?;
+            created_journal = true;
+            file.write_all(&journal_bytes)?;
             file.sync_all()?;
             sync_directory(&workspace)?;
             Ok(())
         })();
         if attempt.is_err() {
-            let _ = fs::remove_file(workspace.join(JOURNAL));
-            let _ = fs::remove_file(workspace.join(CANDIDATE));
+            if created_journal {
+                let _ = fs::remove_file(workspace.join(JOURNAL));
+            }
+            if created_candidate {
+                let _ = fs::remove_file(workspace.join(CANDIDATE));
+            }
             let _ = fs::remove_dir(&workspace);
         }
         attempt
@@ -331,12 +350,14 @@ impl SingleFileActivator {
         }
         journal.health_nonce = Some(nonce);
         let pending = self.workspace().join(JOURNAL_PENDING);
+        let bytes = serde_json::to_vec(&journal)?;
+        crate::portable::space::require_for_file(&pending, [bytes.len() as u64])?;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&pending)?;
         let write = (|| -> Result<(), ActivationError> {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&pending)?;
-            file.write_all(&serde_json::to_vec(&journal)?)?;
+            file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
             fs::rename(&pending, self.workspace().join(JOURNAL))?;
@@ -376,6 +397,7 @@ impl SingleFileActivator {
         let _lock = lock_installation(&self.install_root)?;
         if self.load_journal()?.health_nonce != Some(nonce)
             || self.recover_unlocked()? != RecoveryOutcome::AwaitingHealth
+            || entry_present(&self.workspace().join(ROLLBACK_MARKER))?
         {
             return Err(ActivationError::Conflict(
                 "missing verified health transaction",
@@ -424,7 +446,6 @@ impl SingleFileActivator {
                 BACKUP,
                 CANDIDATE,
                 READY,
-                JOURNAL_PENDING,
                 ROLLBACK_MARKER,
                 JOURNAL,
                 "handoff.json",
@@ -455,16 +476,18 @@ impl SingleFileActivator {
                 "unrecognized installed executable",
             ));
         }
-        if old && backup.exists() {
+        let has_backup = entry_present(&backup)?;
+        if old && has_backup {
             return Err(ActivationError::Conflict(
                 "old executable and backup coexist in an unknown state",
             ));
         }
         let rollback_marker = workspace.join(ROLLBACK_MARKER);
-        if rollback_marker.exists() && fs::read(&rollback_marker)? != b"rollback" {
+        let rolling_back = entry_present(&rollback_marker)?;
+        if rolling_back && fs::read(&rollback_marker)? != b"rollback" {
             return Err(ActivationError::Conflict("invalid rollback marker"));
         }
-        if backup.exists() {
+        if has_backup {
             verify(
                 &backup,
                 journal.previous_size,
@@ -476,20 +499,20 @@ impl SingleFileActivator {
                 "missing previous executable backup",
             ));
         }
-        if candidate.exists() {
+        if entry_present(&candidate)? {
             verify(
                 &candidate,
                 journal.next_size,
                 &journal.next_sha256,
                 "candidate",
             )?;
-        } else if old && !workspace.join(ROLLBACK_MARKER).exists() {
+            if new && !old {
+                return Err(ActivationError::Conflict("unexpected residual candidate"));
+            }
+        } else if old && !rolling_back {
             return Err(ActivationError::Conflict(
                 "missing prepared update candidate",
             ));
-        }
-        if new && !backup.exists() {
-            return Err(ActivationError::Conflict("new executable without backup"));
         }
         fs::remove_file(&handoff_path)?;
         sync_directory(&workspace)?;
@@ -497,7 +520,7 @@ impl SingleFileActivator {
     }
 
     fn recover_interrupted_health_unlocked(&self) -> Result<RecoveryOutcome, ActivationError> {
-        if !self.workspace().exists() {
+        if !entry_present(&self.workspace())? {
             return Ok(RecoveryOutcome::NoTransaction);
         }
         let nonce = self
@@ -538,7 +561,7 @@ impl SingleFileActivator {
             ));
         }
         let candidate = self.workspace().join(CANDIDATE);
-        if candidate.exists() {
+        if entry_present(&candidate)? {
             return Err(ActivationError::Conflict(
                 "candidate occupied during rollback",
             ));
@@ -546,15 +569,10 @@ impl SingleFileActivator {
         let marker_path = self.workspace().join(ROLLBACK_MARKER);
         match fs::symlink_metadata(&marker_path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let mut marker = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&marker_path)?;
-                marker.write_all(b"rollback")?;
-                marker.sync_all()?;
+                crate::portable::file_publication::atomic_create(&marker_path, b"rollback")?;
                 sync_directory(&self.workspace())?;
             }
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            Ok(metadata) if metadata.is_file() && !redirected(&metadata) => {
                 if fs::read(&marker_path)? != b"rollback" {
                     return Err(ActivationError::Conflict("invalid rollback marker"));
                 }
@@ -563,6 +581,7 @@ impl SingleFileActivator {
             Err(error) => return Err(error.into()),
         }
         rename_after_file_unlock(&self.target(), &candidate)?;
+        sync_directory(&self.workspace())?;
         sync_directory(&self.install_root)?;
         if let Err(error) = rename_after_file_unlock(&self.workspace().join(BACKUP), &self.target())
         {
@@ -570,6 +589,7 @@ impl SingleFileActivator {
             return Err(error.into());
         }
         sync_directory(&self.install_root)?;
+        sync_directory(&self.workspace())?;
         if self.recover_unlocked()? != RecoveryOutcome::PreviousRestored {
             return Err(ActivationError::Conflict(
                 "previous executable was not restored",
@@ -587,6 +607,11 @@ impl SingleFileActivator {
         let _lock = lock_installation(&self.install_root)?;
         match self.recover_unlocked()? {
             RecoveryOutcome::Prepared => self.apply_unlocked(),
+            RecoveryOutcome::AwaitingHealth
+                if entry_present(&self.workspace().join(ROLLBACK_MARKER))? =>
+            {
+                Err(ActivationError::Conflict("rollback already requested"))
+            }
             outcome => Ok(outcome),
         }
     }
@@ -603,7 +628,10 @@ impl SingleFileActivator {
             ));
         }
         self.require_previous(&journal)?;
-        if self.workspace().join(BACKUP).exists() {
+        if entry_present(&self.workspace().join(BACKUP))?
+            || entry_present(&self.workspace().join(ROLLBACK_MARKER))?
+            || entry_present(&self.workspace().join(JOURNAL_PENDING))?
+        {
             return Err(ActivationError::ExistingTransaction);
         }
         verify(
@@ -612,13 +640,15 @@ impl SingleFileActivator {
             &journal.next_sha256,
             "candidate",
         )?;
-        fs::rename(self.target(), self.workspace().join(BACKUP))?;
+        move_new(&self.target(), &self.workspace().join(BACKUP))?;
+        sync_directory(&self.workspace())?;
         sync_directory(&self.install_root)?;
-        if let Err(error) = fs::rename(self.workspace().join(CANDIDATE), self.target()) {
+        if let Err(error) = move_new(&self.workspace().join(CANDIDATE), &self.target()) {
             let _ = self.recover_unlocked();
             return Err(error.into());
         }
         sync_directory(&self.install_root)?;
+        sync_directory(&self.workspace())?;
         match self.recover_unlocked()? {
             RecoveryOutcome::NewVersionVerified => Ok(RecoveryOutcome::NewVersionVerified),
             RecoveryOutcome::AwaitingHealth => Ok(RecoveryOutcome::AwaitingHealth),
@@ -637,7 +667,7 @@ impl SingleFileActivator {
                 return Ok(RecoveryOutcome::NoTransaction);
             }
             Err(error) => return Err(error.into()),
-            Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+            Ok(metadata) if !metadata.is_dir() || redirected(&metadata) => {
                 return Err(ActivationError::UnsafeTarget);
             }
             Ok(_) => {}
@@ -646,7 +676,25 @@ impl SingleFileActivator {
         let target = self.target();
         let backup = self.workspace().join(BACKUP);
         let candidate = self.workspace().join(CANDIDATE);
-        let live = if target.exists() {
+        let has_backup = entry_present(&backup)?;
+        let has_candidate = entry_present(&candidate)?;
+        if has_candidate {
+            verify(
+                &candidate,
+                journal.next_size,
+                &journal.next_sha256,
+                "candidate",
+            )?;
+        }
+        let marker = self.workspace().join(ROLLBACK_MARKER);
+        let rolling_back = entry_present(&marker)?;
+        if rolling_back {
+            regular_file(&marker)?;
+            if journal.health_nonce.is_none() || fs::read(&marker)? != b"rollback" {
+                return Err(ActivationError::Conflict("invalid rollback marker"));
+            }
+        }
+        let live = if entry_present(&target)? {
             Some(hash_file(&target)?)
         } else {
             None
@@ -657,8 +705,8 @@ impl SingleFileActivator {
         let new = |observed: &(u64, String)| {
             observed.0 == journal.next_size && observed.1 == journal.next_sha256
         };
-        if live.as_ref().is_some_and(new) {
-            if backup.exists() {
+        if live.as_ref().is_some_and(new) && !has_candidate {
+            if has_backup {
                 verify(
                     &backup,
                     journal.previous_size,
@@ -676,29 +724,21 @@ impl SingleFileActivator {
             self.cleanup()?;
             return Ok(RecoveryOutcome::NewVersionVerified);
         }
-        if live.as_ref().is_some_and(old) && !backup.exists() {
-            if candidate.exists() {
-                verify(
-                    &candidate,
-                    journal.next_size,
-                    &journal.next_sha256,
-                    "candidate",
-                )?;
-                if !self.workspace().join(ROLLBACK_MARKER).exists() {
-                    return Ok(RecoveryOutcome::Prepared);
-                }
+        if live.as_ref().is_some_and(old) && !has_backup {
+            if has_candidate && !rolling_back {
+                return Ok(RecoveryOutcome::Prepared);
             }
             self.cleanup()?;
             return Ok(RecoveryOutcome::PreviousRestored);
         }
-        if live.is_none() && backup.exists() {
+        if live.is_none() && has_backup {
             verify(
                 &backup,
                 journal.previous_size,
                 &journal.previous_sha256,
                 "backup",
             )?;
-            fs::rename(backup, target)?;
+            move_new(&backup, &target)?;
             sync_directory(&self.install_root)?;
             self.cleanup()?;
             return Ok(RecoveryOutcome::PreviousRestored);
@@ -720,7 +760,7 @@ impl SingleFileActivator {
     fn load_journal(&self) -> Result<ActivationJournal, ActivationError> {
         let workspace = self.workspace();
         match fs::symlink_metadata(&workspace) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(metadata) if metadata.is_dir() && !redirected(&metadata) => {}
             Ok(_) => return Err(ActivationError::UnsafeTarget),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(ActivationError::NotPrepared);
@@ -751,21 +791,14 @@ impl SingleFileActivator {
         for entry in fs::read_dir(&workspace)? {
             let entry = entry?;
             let name = entry.file_name();
-            if ![
-                BACKUP,
-                CANDIDATE,
-                READY,
-                JOURNAL_PENDING,
-                ROLLBACK_MARKER,
-                JOURNAL,
-            ]
-            .iter()
-            .any(|allowed| name == *allowed)
+            if ![BACKUP, CANDIDATE, READY, ROLLBACK_MARKER, JOURNAL]
+                .iter()
+                .any(|allowed| name == *allowed)
             {
                 return Err(ActivationError::Conflict("unexpected workspace entry"));
             }
             let metadata = fs::symlink_metadata(entry.path())?;
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
+            if !metadata.is_file() || redirected(&metadata) {
                 return Err(ActivationError::Conflict("unexpected workspace entry"));
             }
             if name == JOURNAL {
@@ -775,10 +808,10 @@ impl SingleFileActivator {
         if !has_journal {
             return Err(ActivationError::NotPrepared);
         }
-        for name in [BACKUP, CANDIDATE, READY, JOURNAL_PENDING, ROLLBACK_MARKER] {
+        for name in [BACKUP, CANDIDATE, READY, ROLLBACK_MARKER] {
             let path = workspace.join(name);
             match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                Ok(metadata) if metadata.is_file() && !redirected(&metadata) => {
                     fs::remove_file(path)?;
                 }
                 Ok(_) => return Err(ActivationError::Conflict("unexpected workspace entry")),
@@ -801,10 +834,18 @@ impl SingleFileActivator {
     }
 }
 
+fn entry_present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn rename_after_file_unlock(source: &Path, target: &Path) -> io::Result<()> {
     let start = Instant::now();
     loop {
-        match fs::rename(source, target) {
+        match move_new(source, target) {
             Ok(()) => return Ok(()),
             Err(error)
                 if matches!(
@@ -822,7 +863,7 @@ fn rename_after_file_unlock(source: &Path, target: &Path) -> io::Result<()> {
 fn lock_installation(root: &Path) -> Result<File, ActivationError> {
     let path = root.join(LOCK);
     let file = match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+        Ok(metadata) if metadata.is_file() && !redirected(&metadata) => {
             OpenOptions::new().read(true).write(true).open(&path)?
         }
         Ok(_) => return Err(ActivationError::UnsafeTarget),
@@ -845,7 +886,7 @@ fn lock_installation(root: &Path) -> Result<File, ActivationError> {
 pub(crate) fn prepared_target_name(install_root: &Path) -> Result<String, ActivationError> {
     let workspace = fs::canonicalize(install_root)?.join(WORKSPACE);
     let metadata = fs::symlink_metadata(&workspace)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    if !metadata.is_dir() || redirected(&metadata) {
         return Err(ActivationError::UnsafeTarget);
     }
     let journal_path = workspace.join(JOURNAL);
@@ -874,7 +915,7 @@ fn valid_digest(value: &str) -> bool {
 
 fn regular_file(path: &Path) -> Result<(), ActivationError> {
     let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
+    if !meta.is_file() || redirected(&meta) {
         return Err(ActivationError::UnsafeTarget);
     }
     Ok(())
@@ -1325,6 +1366,123 @@ mod tests {
             RecoveryOutcome::NoTransaction
         );
         assert!(!f.workspace().exists());
+    }
+
+    #[test]
+    fn e2_install_space_includes_journal_and_retry_preserves_original_data() {
+        let f = Fixture::new();
+        let probe = |path: &Path, sizes: [u64; 2]| {
+            assert_eq!(path, f.activation.workspace().join(CANDIDATE));
+            assert_eq!(sizes[0], f.asset.size());
+            assert!(sizes[1] > 0);
+            let required = crate::portable::space::total(sizes)?;
+            crate::portable::space::check(required, required - 1)
+        };
+        let result = f
+            .activation
+            .prepare_with_probe(&f.asset, &f.artifact, probe);
+        assert!(matches!(
+            result,
+            Err(ActivationError::Io(error)) if error.kind() == io::ErrorKind::StorageFull
+        ));
+        assert!(!f.workspace().exists());
+        assert_eq!(fs::read(f.target()).unwrap(), b"old version");
+        assert_eq!(fs::read(f.artifact.path()).unwrap(), b"new version");
+        f.activation.prepare(&f.asset, &f.artifact).unwrap();
+        let nonce = Uuid::new_v4();
+        f.activation.arm_health_check(nonce).unwrap();
+        f.activation.apply().unwrap();
+        f.activation.rollback_health_check(nonce).unwrap();
+        assert_eq!(fs::read(f.target()).unwrap(), b"old version");
+        assert_eq!(
+            fs::read(f.data.path().join("settings.json")).unwrap(),
+            b"private settings"
+        );
+    }
+
+    #[test]
+    fn e2_recovery_keeps_a_modified_candidate_and_verified_backup() {
+        let f = Fixture::new();
+        f.activation.prepare(&f.asset, &f.artifact).unwrap();
+        let backup = f.workspace().join(BACKUP);
+        let candidate = f.workspace().join(CANDIDATE);
+        fs::rename(f.target(), &backup).unwrap();
+        fs::write(&candidate, b"other bytes").unwrap();
+        let fresh = SingleFileActivator::new(&f.install, &f.data, "neuromita.exe").unwrap();
+        assert!(matches!(
+            fresh.recover(),
+            Err(ActivationError::InvalidDigest("candidate"))
+        ));
+        assert_eq!(fs::read(&candidate).unwrap(), b"other bytes");
+        assert_eq!(fs::read(&backup).unwrap(), b"old version");
+        assert!(f.workspace().join(JOURNAL).is_file());
+        fs::write(candidate, b"new version").unwrap();
+        assert_eq!(fresh.recover().unwrap(), RecoveryOutcome::PreviousRestored);
+        assert_eq!(fs::read(f.target()).unwrap(), b"old version");
+    }
+
+    #[test]
+    fn e2_occupied_transaction_names_are_never_replaced_or_unlinked() {
+        let f = Fixture::new();
+        let candidate = f.workspace().join(CANDIDATE);
+        let occupy = |path: &Path, _: [u64; 2]| fs::write(path, b"unrelated");
+        let result = f
+            .activation
+            .prepare_with_probe(&f.asset, &f.artifact, occupy);
+        assert!(result.is_err());
+        assert_eq!(fs::read(&candidate).unwrap(), b"unrelated");
+        assert!(move_new(&f.target(), &candidate).is_err());
+        assert_eq!(fs::read(&candidate).unwrap(), b"unrelated");
+        assert_eq!(fs::read(f.target()).unwrap(), b"old version");
+        fs::remove_file(candidate).unwrap();
+        fs::remove_dir(f.workspace()).unwrap();
+        f.activation.prepare(&f.asset, &f.artifact).unwrap();
+        let pending = f.workspace().join(JOURNAL_PENDING);
+        fs::write(&pending, b"unrelated").unwrap();
+        assert!(f.activation.arm_health_check(Uuid::new_v4()).is_err());
+        assert!(f.activation.discard_prepared().is_err());
+        assert_eq!(fs::read(pending).unwrap(), b"unrelated");
+        assert!(f.workspace().join(CANDIDATE).is_file());
+    }
+
+    #[test]
+    fn e2_corrupt_rollback_intent_never_discards_candidate() {
+        let f = Fixture::new();
+        f.activation.prepare(&f.asset, &f.artifact).unwrap();
+        f.activation.arm_health_check(Uuid::new_v4()).unwrap();
+        let marker = f.workspace().join(ROLLBACK_MARKER);
+        fs::write(&marker, b"partial").unwrap();
+        assert!(f.activation.recover_interrupted_health_check().is_err());
+        assert_eq!(fs::read(marker).unwrap(), b"partial");
+        let candidate = f.workspace().join(CANDIDATE);
+        assert_eq!(fs::read(candidate).unwrap(), b"new version");
+        assert_eq!(fs::read(f.target()).unwrap(), b"old version");
+    }
+
+    #[test]
+    fn e2_persisted_rollback_wins_over_a_late_health_receipt() {
+        let f = Fixture::new();
+        f.activation.prepare(&f.asset, &f.artifact).unwrap();
+        let nonce = Uuid::new_v4();
+        f.activation.arm_health_check(nonce).unwrap();
+        f.activation.apply().unwrap();
+        fs::write(f.workspace().join(ROLLBACK_MARKER), b"rollback").unwrap();
+        assert!(f.activation.complete_health_check(nonce).is_err());
+        assert!(f.activation.apply_or_resume().is_err());
+        assert_eq!(
+            f.activation.recover_interrupted_health_check().unwrap(),
+            RecoveryOutcome::PreviousRestored
+        );
+        assert_eq!(fs::read(f.target()).unwrap(), b"old version");
+    }
+
+    #[test]
+    fn e2_changed_source_size_does_not_exceed_copy_budget() {
+        for bytes in [b"abc".as_slice(), b"abcdef".as_slice()] {
+            let mut output = Vec::new();
+            assert!(super::super::copy_exact(bytes, &mut output, 4).is_err());
+            assert!(output.len() <= 4);
+        }
     }
 
     #[test]

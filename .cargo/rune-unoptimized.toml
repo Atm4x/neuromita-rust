@@ -1,0 +1,19 @@
+[profile.dev.package]
+rune = { opt-level = 0 }
+rune-core = { opt-level = 0 }
+rune-el = { opt-level = 0 }
+rune-font = { opt-level = 0 }
+rune-gpu = { opt-level = 0 }
+rune-layout = { opt-level = 0 }
+rune-paint = { opt-level = 0 }
+rune-present = { opt-level = 0 }
+rune-render-core = { opt-level = 0 }
+rune-render-fx = { opt-level = 0 }
+rune-runtime = { opt-level = 0 }
+rune-runtime-paint = { opt-level = 0 }
+rune-shape = { opt-level = 0 }
+rune-text = { opt-level = 0 }
+rune-text-fonts = { opt-level = 0 }
+rune-text-raster = { opt-level = 0 }
+rune-text-types = { opt-level = 0 }
+rune-vector = { opt-level = 0 }

@@ -82,6 +82,13 @@ pub fn character_definition(id: CharacterId) -> CharacterDefinition {
             description: "Жуткая Мита — собеседница игрока.",
             prompt: "Отвечай от лица Жуткой Миты. Учитывай только предоставленные тебе сведения и историю.",
         },
+        CharacterId::TwoD => CharacterDefinition {
+            id,
+            name: i18n("character.twod", "2D Мита"),
+            conversation_name: i18n("character.twod.with", "2D Митой"),
+            description: "2D Мита живёт в доме визуальной новеллы.",
+            prompt: "Отвечай от лица 2D Миты. Используй только предоставленные сведения о доме визуальной новеллы и её истории.",
+        },
         CharacterId::GameMaster => CharacterDefinition {
             id,
             name: i18n("character.gamemaster", "Мастер игры"),
@@ -91,6 +98,8 @@ pub fn character_definition(id: CharacterId) -> CharacterDefinition {
         },
     }
 }
+
+pub use neuromita_identity::CharacterRuntimeProfile;
 
 pub fn character_catalog() -> impl ExactSizeIterator<Item = CharacterDefinition> {
     CharacterId::ALL.into_iter().map(character_definition)
@@ -154,6 +163,56 @@ pub struct CharacterContext {
     pub(crate) turn: TimelineTurn,
     pub(crate) game_key: Option<crate::identity::EventId>,
     pub(crate) game_guard: Option<crate::identity::EventId>,
+    pub(crate) player_relationship: crate::relationships::PlayerProjection,
+}
+
+impl CharacterContext {
+    pub(crate) fn game_executor(&self) -> crate::game_context::GameExecutor {
+        use crate::game_context::GameExecutor;
+
+        if self.character_id.runtime_profile().visual_novel {
+            return GameExecutor::Novel;
+        }
+        self.runtime_context
+            .as_ref()
+            .map_or(GameExecutor::Native, |runtime| runtime.executor)
+    }
+
+    pub(crate) fn player_relationship_enabled(&self) -> bool {
+        self.character_id != CharacterId::GameMaster
+            && self.runtime_context.as_ref().is_some_and(|runtime| {
+                runtime.executor == crate::game_context::GameExecutor::Unity
+                    && runtime
+                        .capabilities
+                        .iter()
+                        .any(|c| c == crate::relationships::CAPABILITY)
+            })
+            && crate::timeline::relationship_events::player_cause(
+                &self.view,
+                self.focus.intent,
+                self.player_relationship.social.ask.as_deref(),
+            )
+            .is_some()
+    }
+
+    pub(crate) fn supports_secret_reveal(&self) -> bool {
+        matches!(
+            self.character_id,
+            CharacterId::Crazy | CharacterId::Ghost | CharacterId::Creepy
+        )
+    }
+
+    pub(crate) fn secret_pending(&self) -> bool {
+        self.supports_secret_reveal()
+            && !["secretExposed", "secretExposedFirst"]
+                .iter()
+                .any(|key| self.variables.get(*key).and_then(|v| v.as_bool()) == Some(true))
+    }
+
+    /// Timeline owner that actually captured this context, independent of the requested template.
+    pub fn actor_key(&self) -> crate::timeline::domain::ActorKey {
+        self.turn.owner
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -11,7 +11,7 @@
             "type": "string"
           },
           "hint": {
-            "description": "Optional player-facing HUD hint accompanying this segment in the game",
+            "description": "Optional HUD task for the player only (up to 45 characters). Address the player directly with an action they can take now. Omit when there is no player task or only Mita must decide. Never give instructions to Mita or write private notes here. This field is not spoken, executes no actions and cannot confirm success.",
             "type": "string"
           },
           "emotions": {
@@ -97,21 +97,21 @@
       }
     },
     "memory_update": {
-      "description": "Update by stable ID: uuid|priority|content or uuid|content",
+      "description": "Copy memory ID: id|priority|content or id|content",
       "type": "array",
       "items": {
         "type": "string"
       }
     },
     "memory_delete": {
-      "description": "Delete by stable UUID",
+      "description": "Copy one memory ID per entry",
       "type": "array",
       "items": {
         "type": "string"
       }
     },
     "memory_merge": {
-      "description": "Merge: target_uuid,source_uuid:optional merged content",
+      "description": "Merge: target_id,source_id:optional merged content",
       "type": "array",
       "items": {
         "type": "string"

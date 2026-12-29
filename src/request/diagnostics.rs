@@ -1,17 +1,18 @@
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     fmt,
     sync::{Arc, Weak},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    EffectPhase, ProcessingStage, RequestId, RequestMetadata, RequestOutcome, RequestSource,
-    RequestState, RequestTransition, TurnIntent,
+    EffectPhase, ProcessingStage, ProviderRejection, RequestId, RequestMetadata, RequestOutcome,
+    RequestSource, RequestState, RequestTransition, TurnIntent,
 };
 use crate::{
     character::CharacterContext,
@@ -57,7 +58,7 @@ impl DiagnosticsLimits {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundedText {
     pub text: String,
     pub bytes: usize,
@@ -66,13 +67,22 @@ pub struct BoundedText {
 
 impl BoundedText {
     fn capture(redactor: &mut DiagnosticRedactor, value: &str, limit: usize) -> Self {
-        let value = redactor.redact(value);
+        let value = redactor.redacted(value);
         let bytes = value.len();
         let text = truncate_utf8(&value, limit).to_owned();
         Self {
             truncated: text.len() < value.len(),
             text,
             bytes,
+        }
+    }
+
+    fn bounded(&self, limit: usize) -> Self {
+        let text = truncate_utf8(&self.text, limit).to_owned();
+        Self {
+            truncated: text.len() < self.bytes,
+            text,
+            bytes: self.bytes,
         }
     }
 
@@ -92,7 +102,7 @@ fn truncate_utf8(value: &str, limit: usize) -> &str {
     &value[..end]
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RedactionSummary {
     pub credential_occurrences: usize,
     pub auth_url_occurrences: usize,
@@ -138,16 +148,73 @@ impl DiagnosticRedactor {
     }
 
     fn redact(&mut self, value: &str) -> String {
-        let mut text = value.to_owned();
+        self.redacted(value).into_owned()
+    }
+
+    // Only re-escape matching string tokens. Parsing the whole body as Value
+    // would reorder keys, discard duplicates and miss JSON embedded in logs.
+    fn expose_json_matches<'a>(&self, value: &'a str) -> Cow<'a, str> {
+        if !value.contains(r"\u") && !value.contains(r"\/") {
+            return Cow::Borrowed(value);
+        }
+        let mut out = String::new();
+        let mut last = 0;
+        let mut start = None;
+        let mut escaped = false;
+        for (i, byte) in value.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if matches!(byte, b'\r' | b'\n') {
+                start = None;
+            } else if byte == b'"' {
+                let Some(begin) = start.take() else {
+                    start = Some(i);
+                    continue;
+                };
+                let token = &value[begin..=i];
+                if !token.contains(r"\u") && !token.contains(r"\/") {
+                    continue;
+                }
+                let Ok(decoded) = serde_json::from_str::<String>(token) else {
+                    continue;
+                };
+                let sensitive = self.secrets.iter().any(|s| decoded.contains(s.as_str()))
+                    || (value[i + 1..].trim_start().starts_with([':', '='])
+                        && PARAMETER_NAMES
+                            .iter()
+                            .any(|name| decoded.eq_ignore_ascii_case(name)))
+                    || (decoded.contains([':', '='])
+                        && (0..decoded.len()).any(|pos| {
+                            parameter_at(decoded.as_bytes(), pos, &PARAMETER_NAMES).is_some()
+                        }))
+                    || (decoded.contains(['?', '#', '@']) && find_scheme(&decoded).is_some());
+                if sensitive {
+                    out.push_str(&value[last..=begin]);
+                    out.push_str(&escaped_json_variant(&decoded));
+                    last = i;
+                }
+            }
+        }
+        if last == 0 {
+            return Cow::Borrowed(value);
+        }
+        out.push_str(&value[last..]);
+        Cow::Owned(out)
+    }
+
+    fn redacted<'a>(&mut self, value: &'a str) -> Cow<'a, str> {
+        let mut text = self.expose_json_matches(value);
         for secret in &self.secrets {
             let count = text.matches(secret.as_str()).count();
             if count > 0 {
                 self.redactions.credential_occurrences += count;
-                text = text.replace(secret.as_str(), "[REDACTED]");
+                text = Cow::Owned(text.replace(secret.as_str(), "[REDACTED]"));
             }
         }
-        let text = redact_parameters(&mut self.redactions, &text);
-        redact_urls(&mut self.redactions, &text)
+        let text = redact_parameters(&mut self.redactions, text);
+        redact_urls(&mut self.redactions, text)
     }
 }
 
@@ -174,66 +241,66 @@ fn escaped_json_variant(value: &str) -> String {
         .to_owned()
 }
 
-fn redact_parameters(summary: &mut RedactionSummary, value: &str) -> String {
-    const NAMES: [&str; 9] = [
-        "authorization",
-        "access_token",
-        "refresh_token",
-        "api_key",
-        "api-key",
-        "password",
-        "secret",
-        "token",
-        "key",
-    ];
-    let lower = value.to_ascii_lowercase();
+const PARAMETER_NAMES: [&str; 10] = [
+    "x-api-key",
+    "authorization",
+    "access_token",
+    "refresh_token",
+    "api_key",
+    "api-key",
+    "password",
+    "secret",
+    "token",
+    "key",
+];
+
+fn redact_parameters<'a>(summary: &mut RedactionSummary, value: Cow<'a, str>) -> Cow<'a, str> {
     let bytes = value.as_bytes();
-    let lower_bytes = lower.as_bytes();
-    let mut output = String::with_capacity(value.len());
+    let mut output = String::new();
     let mut last = 0;
     let mut cursor = 0;
     while cursor < bytes.len() {
-        if let Some((name_end, value_start, value_end)) =
-            parameter_at(&lower, lower_bytes, bytes, cursor, &NAMES)
-        {
+        if let Some((value_start, value_end)) = parameter_at(bytes, cursor, &PARAMETER_NAMES) {
             output.push_str(&value[last..value_start]);
             output.push_str("[REDACTED]");
             summary.credential_occurrences += 1;
             last = value_end;
-            cursor = value_end.max(name_end);
+            cursor = value_end;
             continue;
         }
-        cursor += next_char_len(value, cursor);
+        cursor += 1;
+    }
+    if last == 0 {
+        return value;
     }
     output.push_str(&value[last..]);
-    output
+    Cow::Owned(output)
 }
 
-fn parameter_at(
-    lower: &str,
-    lower_bytes: &[u8],
-    bytes: &[u8],
-    cursor: usize,
-    names: &[&str],
-) -> Option<(usize, usize, usize)> {
+fn parameter_at(bytes: &[u8], cursor: usize, names: &[&str]) -> Option<(usize, usize)> {
     let before_ok = cursor == 0
-        || lower_bytes[cursor - 1].is_ascii_whitespace()
+        || bytes[cursor - 1].is_ascii_whitespace()
         || matches!(
-            lower_bytes[cursor - 1],
+            bytes[cursor - 1],
             b'"' | b'\'' | b'{' | b'(' | b'[' | b'&' | b'?' | b',' | b';'
         );
     if !before_ok {
         return None;
     }
-    let name = names
-        .iter()
-        .find(|name| lower[cursor..].starts_with(**name))?;
+    let name = names.iter().find(|name| {
+        bytes[cursor..]
+            .get(..name.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(name.as_bytes()))
+    })?;
     let mut separator = cursor + name.len();
     while separator < bytes.len() && bytes[separator].is_ascii_whitespace() {
         separator += 1;
     }
     if separator < bytes.len() && matches!(bytes[separator], b'"' | b'\'') {
         separator += 1;
+        while separator < bytes.len() && bytes[separator].is_ascii_whitespace() {
+            separator += 1;
+        }
     }
     if separator >= bytes.len() || !matches!(bytes[separator], b'=' | b':') {
         return None;
@@ -259,7 +326,7 @@ fn parameter_at(
                 }
             }
         }
-        None if *name == "authorization" => {
+        None if *name == "authorization" || (*name == "x-api-key" && bytes[separator] == b':') => {
             while value_end < bytes.len() && !matches!(bytes[value_end], b'\n' | b'\r' | b'"') {
                 value_end += 1;
             }
@@ -276,17 +343,13 @@ fn parameter_at(
             }
         }
     }
-    (value_end > value_start).then_some((cursor + name.len(), value_start, value_end))
+    (value_end > value_start).then_some((value_start, value_end))
 }
 
-fn next_char_len(value: &str, cursor: usize) -> usize {
-    value[cursor..].chars().next().map_or(1, char::len_utf8)
-}
-
-fn redact_urls(summary: &mut RedactionSummary, value: &str) -> String {
-    let mut output = String::with_capacity(value.len());
-    let mut rest = value;
-    while let Some(position) = find_scheme(rest) {
+fn redact_urls<'a>(summary: &mut RedactionSummary, value: Cow<'a, str>) -> Cow<'a, str> {
+    let mut output = String::new();
+    let mut rest = value.as_ref();
+    while let Some((position, scheme_len)) = find_scheme(rest) {
         output.push_str(&rest[..position]);
         let token_source = &rest[position..];
         let end = token_source
@@ -294,30 +357,36 @@ fn redact_urls(summary: &mut RedactionSummary, value: &str) -> String {
                 character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>' | ',')
             })
             .unwrap_or(token_source.len());
-        let (token, redacted) = sanitize_url(&token_source[..end]);
+        let (token, redacted) = sanitize_url(&token_source[..end], scheme_len);
         if redacted {
             summary.auth_url_occurrences += 1;
         }
         output.push_str(&token);
         rest = &token_source[end..];
     }
+    if output.is_empty() {
+        return value;
+    }
     output.push_str(rest);
-    output
+    Cow::Owned(output)
 }
 
-fn find_scheme(value: &str) -> Option<usize> {
-    let lower = value.to_ascii_lowercase();
-    ["https://", "http://"]
-        .into_iter()
-        .filter_map(|scheme| lower.find(scheme))
-        .min()
+fn find_scheme(value: &str) -> Option<(usize, usize)> {
+    let bytes = value.as_bytes();
+    value.match_indices(['h', 'H']).find_map(|(index, _)| {
+        let rest = &bytes[index..];
+        ["http://", "https://", r"http:\/\/", r"https:\/\/"]
+            .iter()
+            .find(|scheme| {
+                rest.get(..scheme.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(scheme.as_bytes()))
+            })
+            .map(|scheme| (index, scheme.len()))
+    })
 }
 
-fn sanitize_url(token: &str) -> (String, bool) {
-    let Some(scheme_end) = token.find("://") else {
-        return (token.to_owned(), false);
-    };
-    let (scheme, rest) = token.split_at(scheme_end + 3);
+fn sanitize_url(token: &str, scheme_len: usize) -> (String, bool) {
+    let (scheme, rest) = token.split_at(scheme_len);
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(authority_end);
     let mut redacted = false;
@@ -327,19 +396,16 @@ fn sanitize_url(token: &str) -> (String, bool) {
     } else {
         authority.to_owned()
     };
-    let tail = if let Some((path, _)) = tail.split_once('?') {
+    let tail = if let Some(index) = tail.find(['?', '#']) {
         redacted = true;
-        format!("{path}?[REDACTED]")
-    } else if let Some((path, _)) = tail.split_once('#') {
-        redacted = true;
-        format!("{path}#[REDACTED]")
+        format!("{}[REDACTED]", &tail[..=index])
     } else {
         tail.to_owned()
     };
     (format!("{scheme}{authority}{tail}"), redacted)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosisMetadata {
     pub id: Uuid,
     pub character: CharacterId,
@@ -358,20 +424,20 @@ impl From<&RequestMetadata> for DiagnosisMetadata {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceMark {
     pub name: String,
     pub offset_ms: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TraceTiming {
     pub started_at_unix_ms: u64,
     pub elapsed_ms: u64,
     pub marks: Vec<TraceMark>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiagnosticState {
     Pending,
@@ -414,18 +480,19 @@ fn outcome_name(outcome: &RequestOutcome) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticTransition {
     pub revision: u64,
     pub phase: EffectPhase,
     pub state: DiagnosticState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureStage {
     Queue,
     PromptPreparation,
+    ContextRetrieval,
     ProviderConfiguration,
     ProviderTransport,
     ProviderTimeout,
@@ -446,6 +513,7 @@ impl FailureStage {
             GenerationError::Transport(_) => Self::ProviderTransport,
             GenerationError::DeadlineExceeded => Self::ProviderTimeout,
             GenerationError::Http(_) => Self::ProviderHttp,
+            GenerationError::Retrieval(_) => Self::ContextRetrieval,
             GenerationError::Response(_) if malformed => Self::ProviderResponseMalformed,
             GenerationError::Response(_) => Self::ProviderResponse,
             GenerationError::EmptySpoken => Self::ProviderResponse,
@@ -453,7 +521,7 @@ impl FailureStage {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenEstimatePart {
     pub index: usize,
     pub role: String,
@@ -461,7 +529,7 @@ pub struct TokenEstimatePart {
     pub estimated_tokens: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenEstimate {
     pub method: String,
     pub input_chars: usize,
@@ -477,18 +545,25 @@ impl TokenEstimate {
         (chars as u64).div_ceil(4)
     }
 
-    fn set_input(&mut self, parts: impl IntoIterator<Item = (String, usize)>) {
+    fn set_input(
+        &mut self,
+        parts: impl IntoIterator<Item = (String, usize)>,
+        leading: usize,
+        first_retained: usize,
+    ) {
         self.method = ESTIMATE_METHOD.into();
         self.per_message.clear();
         self.input_chars = 0;
         for (index, (role, chars)) in parts.into_iter().enumerate() {
             self.input_chars += chars;
-            self.per_message.push(TokenEstimatePart {
-                index,
-                role,
-                chars,
-                estimated_tokens: Self::tokens(chars),
-            });
+            if index < leading || index >= first_retained {
+                self.per_message.push(TokenEstimatePart {
+                    index,
+                    role,
+                    chars,
+                    estimated_tokens: Self::tokens(chars),
+                });
+            }
         }
         self.input_tokens = Self::tokens(self.input_chars);
         self.recalculate();
@@ -506,11 +581,12 @@ impl TokenEstimate {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActualUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
 }
 
 impl From<&ProviderUsage> for ActualUsage {
@@ -519,41 +595,58 @@ impl From<&ProviderUsage> for ActualUsage {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             total_tokens: usage.total_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
         }
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageTrace {
     pub estimated: TokenEstimate,
     pub actual: Option<ActualUsage>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptMessageTrace {
     pub index: usize,
     pub role: String,
     pub text: BoundedText,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PromptTrace {
     pub system_instruction: Option<BoundedText>,
     pub messages: Vec<PromptMessageTrace>,
     pub messages_truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardcoreIdentity {
+    pub actor_instance_id: BoundedText,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextSummary {
     pub branch_id: Uuid,
     pub through: u64,
     pub history_events: usize,
     pub memories: usize,
     pub memory_islands: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_selection: Option<crate::knowledge::history_selection::HistorySelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_route: Option<crate::knowledge::history_selection::HistoryRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_budget: Option<crate::knowledge::memory_context::MemoryBudget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::timeline::domain::ActorKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardcore: Option<HardcoreIdentity>,
     pub accepted_replies: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderRequestTrace {
     pub provider: String,
     pub protocol: String,
@@ -565,16 +658,20 @@ pub struct ProviderRequestTrace {
     pub body: BoundedText,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderResponseTrace {
     pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<ProviderRejection>,
     pub raw_body: BoundedText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_text: Option<BoundedText>,
     pub complete: bool,
     pub finish_reason: Option<BoundedText>,
     pub elapsed_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiagnosticOutcome {
     Success {
@@ -603,8 +700,28 @@ impl DiagnosticOutcome {
     }
 }
 
+#[derive(Clone, Default)]
+struct ArchiveArtifacts {
+    prompt: Option<Arc<PromptTrace>>,
+    provider_request: Option<Arc<ProviderRequestTrace>>,
+    provider_response: Option<Arc<ProviderResponseTrace>>,
+    estimates: Option<Arc<Vec<TokenEstimatePart>>>,
+}
+
+impl fmt::Debug for ArchiveArtifacts {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchiveArtifacts")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RequestTrace {
+    // Live authorization only. These fields are not part of the archived DiagnosticView.
+    pub(crate) admission: Option<crate::timeline::selection::TimelineAdmission>,
+    final_http_failure: Option<u16>,
+    http_failures: u8,
     pub metadata: RequestMetadata,
     pub guidance: Arc<str>,
     pub preset_description: String,
@@ -628,6 +745,7 @@ pub struct RequestTrace {
     provider_started: Option<Instant>,
     limits: DiagnosticsLimits,
     redactor: DiagnosticRedactor,
+    archive: Option<ArchiveArtifacts>,
 }
 
 impl RequestTrace {
@@ -642,6 +760,9 @@ impl RequestTrace {
         let input = BoundedText::capture(&mut redactor, guidance, limits.max_text_bytes);
         let guidance = Arc::from(input.text.clone());
         Self {
+            admission: None,
+            final_http_failure: None,
+            http_failures: 0,
             metadata,
             guidance,
             preset_description: String::new(),
@@ -676,19 +797,55 @@ impl RequestTrace {
             provider_started: None,
             limits,
             redactor,
+            archive: None,
         }
+    }
+
+    pub(crate) fn enable_archive_capture(&mut self) {
+        self.archive = Some(ArchiveArtifacts::default());
+    }
+
+    /// Take the full redacted provider artifacts before the bounded trace enters
+    /// the in-memory retention store.
+    pub(crate) fn take_archive_view(&mut self, accepted: bool) -> Option<DiagnosticView> {
+        let archive = self.archive.take()?;
+        if !accepted {
+            return None;
+        }
+        let mut view = self.view();
+        if let Some(prompt) = archive.prompt {
+            view.prompt = Some(Arc::unwrap_or_clone(prompt));
+        }
+        if let Some(request) = archive.provider_request {
+            view.provider_request = Some(Arc::unwrap_or_clone(request));
+        }
+        if let Some(response) = archive.provider_response {
+            view.provider_response = Some(Arc::unwrap_or_clone(response));
+        }
+        if let Some(estimates) = archive.estimates {
+            view.usage.estimated.per_message = Arc::unwrap_or_clone(estimates);
+        }
+        Some(view)
     }
 
     pub(crate) fn configure_redaction(&mut self, secrets: impl IntoIterator<Item = String>) {
         self.redactor.configure(secrets);
         let guidance = self.redactor.redact(&self.guidance);
-        self.guidance = Arc::from(guidance);
-        self.preset_description = self.redactor.redact(&self.preset_description);
-        self.input = BoundedText::capture(
+        self.guidance = Arc::from(truncate_utf8(&guidance, self.limits.max_text_bytes));
+        let preset = std::mem::take(&mut self.preset_description);
+        self.set_preset_description(preset);
+        let mut input = BoundedText::capture(
             &mut self.redactor,
             &self.input.text,
             self.limits.max_text_bytes,
         );
+        if self.input.truncated {
+            input.truncated = true;
+            input.bytes = input
+                .bytes
+                .saturating_add(self.input.bytes.saturating_sub(self.input.text.len()));
+        }
+        self.input = input;
         self.redaction = self.redactor.redactions.clone();
     }
 
@@ -721,6 +878,22 @@ impl RequestTrace {
             history_events: context.view.context_entry_count(),
             memories: context.memories.len(),
             memory_islands: context.memory_islands.len(),
+            history_selection: None,
+            history_route: None,
+            memory_budget: None,
+            owner: Some(context.actor_key()),
+            hardcore: context
+                .runtime_context
+                .as_ref()
+                .and_then(|runtime| runtime.hardcore_scope.as_ref())
+                .map(|scope| HardcoreIdentity {
+                    actor_instance_id: BoundedText::capture(
+                        &mut self.redactor,
+                        &scope.actor_instance_id,
+                        self.limits.max_text_bytes,
+                    ),
+                    epoch: scope.epoch,
+                }),
             accepted_replies: context.state.accepted_replies,
         });
         let current = context.current_input.as_ref();
@@ -740,80 +913,210 @@ impl RequestTrace {
     pub(crate) fn provider_requested(&mut self, request: PreparedRequest) {
         self.mark("provider_request");
         self.provider_started = Some(Instant::now());
-        let limit = self.limits.max_text_bytes;
-        let body_limit = self.limits.max_body_bytes;
-        let system_instruction = request
-            .prompt
-            .iter()
-            .find(|message| matches!(message.role, PromptRole::System))
-            .map(|message| BoundedText::capture(&mut self.redactor, &message.text, limit));
-        let mut prompt = PromptTrace {
-            system_instruction,
-            messages: Vec::new(),
-            messages_truncated: false,
+        let archive = self.archive.is_some();
+        let limit = if archive {
+            super::archive::PROMPT_BYTES
+        } else {
+            self.limits.max_text_bytes
         };
-        let mut parts = Vec::new();
-        for message in request
+        let body_limit = if archive {
+            super::archive::BODY_BYTES
+        } else {
+            self.limits.max_body_bytes
+        };
+        let messages_limit = if archive {
+            super::archive::MESSAGE_COUNT
+        } else {
+            self.limits.max_messages
+        };
+        // Preserve the first leading system instruction separately for the existing viewer.
+        // Any later system instructions remain in the ordered message list.
+        let leading_system = request
             .prompt
-            .iter()
-            .filter(|message| !matches!(message.role, PromptRole::System))
-        {
-            if prompt.messages.len() >= self.limits.max_messages {
-                prompt.messages_truncated = true;
+            .first()
+            .is_some_and(|message| message.role == PromptRole::System);
+        let leading = usize::from(leading_system);
+        let ordered = &request.prompt[leading..];
+        let mut remaining = super::archive::PROMPT_BYTES;
+        let mut prompt = PromptTrace::default();
+        // Keep the current task and its context when the history exceeds either limit.
+        for (index, message) in ordered.iter().enumerate().rev().take(messages_limit) {
+            if archive && remaining == 0 {
                 break;
             }
-            let role = match message.role {
-                PromptRole::User => "user",
-                PromptRole::Assistant => "assistant",
-                PromptRole::System => continue,
-            };
-            let text = BoundedText::capture(&mut self.redactor, &message.text, limit);
-            parts.push((role.to_owned(), text.text.chars().count()));
+            let text = BoundedText::capture(
+                &mut self.redactor,
+                &message.text,
+                if archive { remaining } else { limit },
+            );
+            remaining = remaining.saturating_sub(text.bytes);
             prompt.messages.push(PromptMessageTrace {
-                index: prompt.messages.len(),
-                role: role.into(),
+                index,
+                role: prompt_role_name(message.role).into(),
                 text,
             });
         }
-        if let Some(system) = &prompt.system_instruction {
-            parts.insert(0, ("system".into(), system.text.chars().count()));
+        prompt.messages.reverse();
+        prompt.messages_truncated = prompt.messages.len() < ordered.len();
+        if leading_system {
+            prompt.system_instruction = Some(BoundedText::capture(
+                &mut self.redactor,
+                &request.prompt[0].text,
+                if archive { remaining } else { limit },
+            ));
         }
-        self.usage.estimated.set_input(parts);
-        self.prompt = Some(prompt);
-        self.provider_request = Some(ProviderRequestTrace {
+        self.usage.estimated.set_input(
+            request.prompt.iter().map(|message| {
+                (
+                    prompt_role_name(message.role).to_owned(),
+                    message.text.chars().count(),
+                )
+            }),
+            leading,
+            request.prompt.len() - prompt.messages.len(),
+        );
+        let provider_request = ProviderRequestTrace {
             provider: provider_name(request.provider),
-            protocol: request.protocol.to_string(),
-            dialect: request.dialect.to_string(),
-            model: BoundedText::capture(&mut self.redactor, &request.model, limit),
-            endpoint: BoundedText::capture(&mut self.redactor, &request.endpoint, limit),
+            protocol: BoundedText::capture(
+                &mut self.redactor,
+                &request.protocol,
+                self.limits.max_text_bytes,
+            )
+            .text,
+            dialect: BoundedText::capture(
+                &mut self.redactor,
+                &request.dialect,
+                self.limits.max_text_bytes,
+            )
+            .text,
+            model: BoundedText::capture(
+                &mut self.redactor,
+                &request.model,
+                self.limits.max_text_bytes,
+            ),
+            endpoint: BoundedText::capture(
+                &mut self.redactor,
+                &request.endpoint,
+                self.limits.max_text_bytes,
+            ),
             temperature: request.temperature,
             max_output_tokens: request.max_output_tokens,
             body: BoundedText::capture(&mut self.redactor, &request.payload_json, body_limit),
-        });
+        };
+        if let Some(archive) = &mut self.archive {
+            self.prompt = Some(PromptTrace {
+                system_instruction: prompt
+                    .system_instruction
+                    .as_ref()
+                    .map(|text| text.bounded(self.limits.max_text_bytes)),
+                messages: prompt
+                    .messages
+                    .iter()
+                    .skip(
+                        prompt
+                            .messages
+                            .len()
+                            .saturating_sub(self.limits.max_messages),
+                    )
+                    .map(|message| PromptMessageTrace {
+                        index: message.index,
+                        role: message.role.clone(),
+                        text: message.text.bounded(self.limits.max_text_bytes),
+                    })
+                    .collect(),
+                messages_truncated: prompt.messages_truncated
+                    || prompt.messages.len() > self.limits.max_messages,
+            });
+            self.provider_request = Some(ProviderRequestTrace {
+                provider: provider_request.provider.clone(),
+                protocol: provider_request.protocol.clone(),
+                dialect: provider_request.dialect.clone(),
+                model: provider_request.model.clone(),
+                endpoint: provider_request.endpoint.clone(),
+                temperature: provider_request.temperature,
+                max_output_tokens: provider_request.max_output_tokens,
+                body: provider_request.body.bounded(self.limits.max_body_bytes),
+            });
+            archive.prompt = Some(Arc::new(prompt));
+            archive.provider_request = Some(Arc::new(provider_request));
+            archive.estimates = Some(Arc::new(self.usage.estimated.per_message.clone()));
+            let first = request
+                .prompt
+                .len()
+                .saturating_sub(self.limits.max_messages);
+            self.usage
+                .estimated
+                .per_message
+                .retain(|part| part.index < leading || part.index >= first);
+        } else {
+            self.prompt = Some(prompt);
+            self.provider_request = Some(provider_request);
+        }
         self.redaction = self.redactor.redactions.clone();
     }
 
     pub(crate) fn provider_replied(&mut self, reply: ProviderReply) {
+        // A log row has no attempt ordinal. Never substitute a later HTTP error for it.
+        if matches!(reply.status, Some(400..=599)) {
+            self.http_failures = self.http_failures.saturating_add(1);
+        }
+        let rejection = ProviderRejection::from_response(reply.status, &reply.raw_body);
         self.mark("provider_response");
         let limit = self.limits.max_text_bytes;
-        self.provider_response = Some(ProviderResponseTrace {
+        let response = ProviderResponseTrace {
             status: reply.status,
+            rejection,
             raw_body: BoundedText::capture(
                 &mut self.redactor,
                 &reply.raw_body,
-                self.limits.max_body_bytes,
+                if self.archive.is_some() {
+                    super::archive::BODY_BYTES
+                } else {
+                    self.limits.max_body_bytes
+                },
             ),
+            answer_text: reply.answer_text.as_ref().map(|answer| {
+                BoundedText::capture(
+                    &mut self.redactor,
+                    answer,
+                    if self.archive.is_some() {
+                        super::archive::BODY_BYTES
+                    } else {
+                        limit
+                    },
+                )
+            }),
             complete: reply.complete,
             finish_reason: reply
                 .finish_reason
                 .as_ref()
                 .map(|reason| BoundedText::capture(&mut self.redactor, reason, limit)),
             elapsed_ms: reply.elapsed.as_millis() as u64,
+        };
+        self.provider_response = Some(if let Some(archive) = &mut self.archive {
+            let bounded = ProviderResponseTrace {
+                status: response.status,
+                rejection,
+                raw_body: response.raw_body.bounded(self.limits.max_body_bytes),
+                answer_text: response
+                    .answer_text
+                    .as_ref()
+                    .map(|answer| answer.bounded(limit)),
+                complete: response.complete,
+                finish_reason: response.finish_reason.clone(),
+                elapsed_ms: response.elapsed_ms,
+            };
+            archive.provider_response = Some(Arc::new(response));
+            bounded
+        } else {
+            response
         });
         self.usage.actual = reply.usage.as_ref().map(ActualUsage::from);
         self.redaction = self.redactor.redactions.clone();
         if let Some(response) = &self.provider_response
-            && let Some(status) = response.status.filter(|status| !(200..300).contains(status))
+            && let Some(status) = response
+                .status
+                .filter(|status| !(200..300).contains(status))
         {
             tracing::warn!(
                 target: "neuromita::diagnostics::provider",
@@ -821,15 +1124,10 @@ impl RequestTrace {
                 status,
                 elapsed_ms = response.elapsed_ms,
                 complete = response.complete,
+                rejection_category = rejection.map(|r| tracing::field::display(r.category.as_str())),
+                rejection_field = rejection.and_then(|r| r.field).map(|field| tracing::field::display(field.as_str())),
+                rejection_code = rejection.and_then(|r| r.code).map(|code| tracing::field::display(code.as_str())),
                 "provider returned unsuccessful HTTP status"
-            );
-            tracing::debug!(
-                target: "neuromita::diagnostics::provider",
-                request_id = %self.metadata.id,
-                status,
-                body = ?response.raw_body.text,
-                truncated = response.raw_body.truncated,
-                "redacted provider error response"
             );
         }
     }
@@ -865,6 +1163,10 @@ impl RequestTrace {
     }
 
     pub(crate) fn outcome(&mut self, outcome: &RequestOutcome) {
+        self.final_http_failure = match outcome {
+            RequestOutcome::TextGenerationFailed(GenerationError::Http(code)) => Some(*code),
+            _ => None,
+        };
         let malformed = self.provider_response.is_some()
             && matches!(
                 outcome,
@@ -874,19 +1176,45 @@ impl RequestTrace {
             let reply = self.provider_response.as_ref();
             let status = match error {
                 GenerationError::Http(code) => Some(*code),
-                _ => reply.and_then(|r| r.status),
-            };
-            let finish_reason = reply.and_then(|r| r.finish_reason.as_ref()).map(|r| {
-                match r.text.as_str() {
-                    reason @ ("stop" | "STOP" | "length" | "MAX_TOKENS" | "SAFETY"
-                    | "content_filter" | "RECITATION" | "completed" | "tool_calls") => reason,
-                    _ => "other",
+                GenerationError::Response(_) | GenerationError::EmptySpoken => {
+                    reply.and_then(|r| r.status)
                 }
-            });
+                _ => None,
+            };
+            let rejection = reply
+                .filter(|r| status.is_some() && r.status == status)
+                .and_then(|r| r.rejection)
+                .or_else(|| ProviderRejection::for_failure(status, error));
+            let finish_reason =
+                reply
+                    .and_then(|r| r.finish_reason.as_ref())
+                    .map(|r| match r.text.as_str() {
+                        reason @ ("stop" | "STOP" | "length" | "MAX_TOKENS" | "SAFETY"
+                        | "content_filter" | "RECITATION" | "completed"
+                        | "tool_calls") => reason,
+                        _ => "other",
+                    });
             tracing::warn!(target: "neuromita::diagnostics::generation",
                 request_id = %self.metadata.id.0, stage = ?FailureStage::from_generation(error, malformed),
                 http_status = status, finish_reason, complete = reply.map(|r| r.complete),
+                rejection_category = rejection.map(|r| tracing::field::display(r.category.as_str())),
+                rejection_field = rejection.and_then(|r| r.field).map(|field| tracing::field::display(field.as_str())),
+                rejection_code = rejection.and_then(|r| r.code).map(|code| tracing::field::display(code.as_str())),
                 "text generation failed");
+            if let Some(reason) = rejection
+                && let Some(response) = self.provider_response.as_mut()
+                && response.status == status
+                && response.rejection.is_none()
+            {
+                response.rejection = Some(reason);
+                if let Some(copy) = self
+                    .archive
+                    .as_mut()
+                    .and_then(|a| a.provider_response.as_mut())
+                {
+                    Arc::make_mut(copy).rejection = Some(reason);
+                }
+            }
         }
         self.outcome = Some(match outcome {
             RequestOutcome::Success(response) => DiagnosticOutcome::Success {
@@ -954,6 +1282,7 @@ impl RequestTrace {
     }
 
     pub(crate) fn finished(&mut self) {
+        self.redactor.secrets.clear();
         self.mark("finished");
         self.timing.elapsed_ms = self.started.elapsed().as_millis() as u64;
         self.complete = true;
@@ -974,6 +1303,36 @@ impl RequestTrace {
         if self.transitions.len() > limit {
             self.transitions.remove(1.min(self.transitions.len() - 1));
         }
+    }
+
+    pub(crate) fn belongs_to_turn(&self, turn: crate::timeline::selection::TimelineTurn) -> bool {
+        self.metadata.character_id == turn.character
+            && self.admission.is_some_and(|admission| {
+                admission.selection == turn.selection
+                    && admission.context_epoch == turn.context_epoch
+            })
+            && self.context_summary.as_ref().is_some_and(|context| {
+                context.owner == Some(turn.owner)
+                    && context.branch_id == turn.selection.branch_id.0
+                    && (turn.context_epoch..=turn.context_head).contains(&context.through)
+            })
+    }
+
+    pub(crate) fn matches_http_failure(&self, id: RequestId, status: u16) -> bool {
+        !id.0.is_nil()
+            && self.metadata.id == id
+            && self.complete
+            && (400..=599).contains(&status)
+            && self.http_failures == 1
+            && self.final_http_failure == Some(status)
+            && matches!(
+                &self.outcome,
+                Some(DiagnosticOutcome::Failed {
+                    stage: FailureStage::ProviderHttp,
+                    ..
+                })
+            )
+            && self.provider_response.as_ref().and_then(|r| r.status) == Some(status)
     }
 
     pub fn error_summary(&self) -> Option<DiagnosticErrorSummary> {
@@ -1024,8 +1383,45 @@ impl RequestTrace {
         }
     }
 
+    pub(crate) fn journal_failure_view(
+        &self,
+        id: RequestId,
+        status: u16,
+        fence: super::TimelineFence,
+    ) -> Option<DiagnosticView> {
+        if !self.matches_http_failure(id, status) {
+            return None;
+        }
+        let source = match self.metadata.source {
+            RequestSource::Presenter => RequestSource::Presenter,
+            RequestSource::Game(session) if !session.is_nil() => RequestSource::Game(Uuid::nil()),
+            _ => return None,
+        };
+        let intent = match self.metadata.intent {
+            TurnIntent::Reply(_) => TurnIntent::Reply(EventId(Uuid::nil())),
+            TurnIntent::React(_) => TurnIntent::React(EventId(Uuid::nil())),
+            TurnIntent::Initiate => TurnIntent::Initiate,
+        };
+        let response = self.provider_response.as_ref()?;
+        Some(
+            JournalFailure {
+                fence,
+                id,
+                character: self.metadata.character_id,
+                source,
+                intent,
+                status,
+                response_complete: response.complete,
+                rejection: response.rejection,
+            }
+            .project(),
+        )
+    }
+
     pub fn view(&self) -> DiagnosticView {
         DiagnosticView {
+            journal_failure: None,
+            archive_copy: None,
             schema_version: self.schema_version,
             request: DiagnosisMetadata::from(&self.metadata),
             input: self.input.clone(),
@@ -1138,8 +1534,12 @@ impl RequestTrace {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticView {
+    #[serde(skip)]
+    journal_failure: Option<Box<JournalFailure>>,
+    #[serde(skip)]
+    pub archive_copy: Option<super::ArchiveCopy>,
     pub schema_version: u32,
     pub request: DiagnosisMetadata,
     pub input: BoundedText,
@@ -1158,6 +1558,130 @@ pub struct DiagnosticView {
     pub missing: Vec<String>,
 }
 
+// This in-process receipt cannot be restored from an archive or clipboard JSON.
+#[derive(Debug, Clone, Copy)]
+struct JournalFailure {
+    fence: super::TimelineFence,
+    id: RequestId,
+    character: CharacterId,
+    source: RequestSource,
+    intent: TurnIntent,
+    status: u16,
+    response_complete: bool,
+    rejection: Option<ProviderRejection>,
+}
+
+impl JournalFailure {
+    fn project(self) -> DiagnosticView {
+        let empty = BoundedText {
+            text: String::new(),
+            bytes: 0,
+            truncated: false,
+        };
+        let mut text = format!("HTTP {}", self.status);
+        if let Some(reason) = self.rejection {
+            text.push_str(" category=");
+            text.push_str(reason.category.as_str());
+            if let Some(field) = reason.field {
+                text.push_str(" field=");
+                text.push_str(field.as_str());
+            }
+            if let Some(code) = reason.code {
+                text.push_str(" code=");
+                text.push_str(code.as_str());
+            }
+        }
+        DiagnosticView {
+            journal_failure: Some(Box::new(self)),
+            archive_copy: None,
+            schema_version: DIAGNOSTIC_SCHEMA_VERSION,
+            request: DiagnosisMetadata {
+                id: self.id.0,
+                character: self.character,
+                source: self.source,
+                intent: self.intent,
+            },
+            input: empty.clone(),
+            preset_description: String::new(),
+            context: None,
+            prompt: None,
+            provider_request: None,
+            provider_response: Some(ProviderResponseTrace {
+                status: Some(self.status),
+                rejection: self.rejection,
+                raw_body: empty,
+                answer_text: None,
+                complete: self.response_complete,
+                finish_reason: None,
+                elapsed_ms: 0,
+            }),
+            provider_error: None,
+            usage: UsageTrace::default(),
+            outcome: Some(DiagnosticOutcome::Failed {
+                stage: FailureStage::ProviderHttp,
+                message: BoundedText {
+                    bytes: text.len(),
+                    text,
+                    truncated: false,
+                },
+                malformed: false,
+                partial_text: None,
+            }),
+            transitions: Vec::new(),
+            timing: TraceTiming::default(),
+            redaction: RedactionSummary::default(),
+            complete: true,
+            missing: Vec::new(),
+        }
+    }
+}
+
+impl DiagnosticView {
+    /// Rebuild from closed labels only, even if a public field changed while queued.
+    pub fn checked_journal_failure(
+        &self,
+        character: CharacterId,
+        id: RequestId,
+        status: u16,
+        fence: super::TimelineFence,
+    ) -> Option<Self> {
+        let allowed = *self.journal_failure.as_deref()?;
+        let response = self.provider_response.as_ref()?;
+        if allowed.fence != fence
+            || allowed.character != character
+            || allowed.id != id
+            || allowed.status != status
+            || self.request.id != id.0
+            || self.request.character != character
+            || self.request.source != allowed.source
+            || self.request.intent != allowed.intent
+            || response.status != Some(status)
+            || response.complete != allowed.response_complete
+            || response.rejection != allowed.rejection
+            || !self.complete
+            || self.archive_copy.is_some()
+            || !matches!(
+                &self.outcome,
+                Some(DiagnosticOutcome::Failed {
+                    stage: FailureStage::ProviderHttp,
+                    ..
+                })
+            )
+        {
+            return None;
+        }
+        Some(allowed.project())
+    }
+}
+
+fn prompt_role_name(role: PromptRole) -> &'static str {
+    match role {
+        PromptRole::System => "system",
+        PromptRole::User => "user",
+        PromptRole::Assistant => "assistant",
+    }
+}
+
 fn provider_name(kind: ProviderKind) -> String {
     match kind {
         ProviderKind::Gemini => "gemini".into(),
@@ -1170,7 +1694,10 @@ fn ingress_text(context: &CharacterContext) -> Option<&str> {
         TurnIntent::Reply(id) | TurnIntent::React(id) => id,
         TurnIntent::Initiate => return None,
     };
-    context.view.message_by_event(event_id).map(|event| event.content.as_str())
+    context
+        .view
+        .message_by_event(event_id)
+        .map(|event| event.content.as_str())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1521,6 +2048,145 @@ mod tests {
     }
 
     #[test]
+    fn provider_rejection_preserves_private_redacted_details_and_safe_labels() {
+        let mut trace = RequestTrace::new(
+            metadata(CharacterId::Crazy),
+            "",
+            DiagnosticsLimits {
+                max_body_bytes: 8,
+                ..Default::default()
+            },
+        );
+        trace.configure_redaction(["sk-fixture".to_owned()]);
+        trace.enable_archive_capture();
+        trace.provider_replied(ProviderReply {
+            status: Some(400),
+            raw_body: r#"{"error":{"message":"Parameter out of range sk-fixture","param":"temperature","code":"unsupported_value","value":12345}}"#.into(),
+            answer_text: None,
+            finish_reason: None,
+            complete: true, usage: None, elapsed: Default::default(),
+        });
+        let live = trace.provider_response.as_ref().unwrap();
+        let detailed = trace
+            .archive
+            .as_ref()
+            .unwrap()
+            .provider_response
+            .as_deref()
+            .unwrap();
+        assert!(live.raw_body.truncated);
+        assert!(detailed.raw_body.text.contains("Parameter out of range"));
+        for response in [live, detailed] {
+            let rejection = response.rejection.unwrap();
+            assert_eq!(rejection.field.unwrap().as_str(), "temperature");
+            assert_eq!(rejection.code.unwrap().as_str(), "unsupported_value");
+            assert_eq!(rejection.category.as_str(), "invalid_parameter");
+            assert!(!response.raw_body.text.contains("sk-fixture"));
+            let labels = serde_json::to_string(&rejection).unwrap();
+            assert!(!labels.contains("12345") && !labels.contains("sk-fixture"));
+        }
+        let mut old = serde_json::to_value(live).unwrap();
+        old.as_object_mut().unwrap().remove("rejection");
+        assert!(
+            serde_json::from_value::<ProviderResponseTrace>(old)
+                .unwrap()
+                .rejection
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn json_diagnostics_hide_credentials_before_pretty_print_and_truncation() {
+        let mut redactor = DiagnosticRedactor::default();
+        redactor.configure(["FIXTUREONLY".to_owned()]);
+        for (body, expected, is_url) in [
+            (
+                r#"{"error":{"message":"FIXTUREONLY"}}"#,
+                r#"{"error":{"message":"[REDACTED]"}}"#,
+                false,
+            ),
+            (
+                r#"{"Authorization":"Bearer DUMMYMARK"}"#,
+                r#"{"Authorization":"[REDACTED]"}"#,
+                false,
+            ),
+            (
+                r#"{"error":{"message":"FIXTURE\u004fNLY"}}"#,
+                r#"{"error":{"message":"[REDACTED]"}}"#,
+                false,
+            ),
+            (
+                r#"{"X-API-Key":"DUMMYMARK"}"#,
+                r#"{"X-API-Key":"[REDACTED]"}"#,
+                false,
+            ),
+            (
+                r#"{"error":"https://example.invalid/?p=DUMMYMARK"}"#,
+                r#"{"error":"https://example.invalid/?[REDACTED]"}"#,
+                true,
+            ),
+            (
+                r#"{"error":"https:\/\/example.invalid/?p=DUMMYMARK"}"#,
+                r#"{"error":"https://example.invalid/?[REDACTED]"}"#,
+                true,
+            ),
+        ] {
+            let before = redactor.redactions.clone();
+            let captured = BoundedText::capture(&mut redactor, body, usize::MAX);
+            assert_eq!(captured.as_str(), expected);
+            assert_eq!(captured.bytes, expected.len());
+            assert!(!captured.truncated);
+            let parsed: serde_json::Value = serde_json::from_str(captured.as_str()).unwrap();
+            let pretty = serde_json::to_string_pretty(&parsed).unwrap();
+            assert!(!pretty.contains("FIXTUREONLY") && !pretty.contains("DUMMYMARK"));
+            assert_eq!(
+                redactor.redactions.auth_url_occurrences - before.auth_url_occurrences,
+                usize::from(is_url)
+            );
+            assert_eq!(
+                redactor.redactions.credential_occurrences - before.credential_occurrences,
+                usize::from(!is_url)
+            );
+        }
+        let bounded = BoundedText::capture(&mut redactor, r#""FIXTURE\u004fNLY""#, 5);
+        assert!(bounded.truncated);
+        assert_eq!(bounded.text, "\"[RED");
+        assert_eq!(bounded.bytes, r#""[REDACTED]""#.len());
+    }
+
+    #[test]
+    fn escaped_credentials_preserve_unrelated_log_tokens_and_duplicate_keys() {
+        let mut redactor = DiagnosticRedactor::default();
+        redactor.configure(["A🚀/B".to_owned()]);
+        let safe = r#"prefix { "msg": "\u0410\/b", "msg": "\\u0041", "keynote": "keep" }"#;
+        assert!(matches!(redactor.redacted(safe), Cow::Borrowed(_)));
+        let input = format!(
+            r#"{safe} {{"msg":"A\uD83D\uDE80\/B","msg":"keep","x-API-\u004bey" : "two words"}}"#
+        );
+        assert_eq!(
+            redactor.redact(&input),
+            format!(r#"{safe} {{"msg":"[REDACTED]","msg":"keep","x-API-Key" : "[REDACTED]"}}"#)
+        );
+        assert_eq!(redactor.redactions.credential_occurrences, 2);
+        assert_eq!(
+            redactor.redact("X-aPi-KeY: two words\r\nNext: ok"),
+            "X-aPi-KeY: [REDACTED]\r\nNext: ok"
+        );
+        assert_eq!(
+            redactor.redact("X-API-Key=DUMMYMARK&keep=ok"),
+            "X-API-Key=[REDACTED]&keep=ok"
+        );
+        assert_eq!(
+            redactor.redact(r#"{"url":"https:\u002f\/example.invalid/path\u003fp=DUMMYMARK"}"#),
+            r#"{"url":"https://example.invalid/path?[REDACTED]"}"#
+        );
+        assert_eq!(
+            redactor.redact(r"GET https:\/\/user:pass@example.invalid/path#DUMMYMARK"),
+            r"GET https:\/\/[REDACTED]@example.invalid/path#[REDACTED]"
+        );
+    }
+
+    #[test]
     fn credentials_encoded_in_urls_and_parameters_are_redacted() {
         let mut redactor = DiagnosticRedactor::default();
         redactor.configure(["s3cr+et&key".to_owned()]);
@@ -1558,6 +2224,71 @@ mod tests {
         assert!(!redacted.contains("first"));
         assert!(!redacted.contains("last"));
         assert_eq!(redactor.redactions.credential_occurrences, 2);
+    }
+
+    #[test]
+    fn spaced_json_keys_and_url_fragments_with_queries_are_redacted() {
+        let mut redactor = DiagnosticRedactor::default();
+        let text = concat!(
+            "{\"PassWord\" \t: \"скрыто\", \"ACCESS_TOKEN\"\n: \"opaque\"} ",
+            "HtTpS://name:pass@example.test/page#private?query=hidden"
+        );
+        let result = redactor.redact(text);
+        for secret in ["скрыто", "opaque", "name:pass", "private", "hidden"] {
+            assert!(!result.contains(secret));
+        }
+        assert_eq!(redactor.redactions.credential_occurrences, 2);
+        assert_eq!(redactor.redactions.auth_url_occurrences, 1);
+        assert!(result.ends_with("example.test/page#[REDACTED]"));
+    }
+
+    #[test]
+    fn large_inline_attachment_is_borrowed_until_bounded_capture() {
+        let mut redactor = DiagnosticRedactor::default();
+        redactor.configure(["fixture-credential".to_owned()]);
+        let body = format!(
+            r#"{{"image_url":"data:image/png;base64,{}"}}"#,
+            "AQID".repeat(600_000)
+        );
+        assert!(matches!(redactor.redacted(&body), Cow::Borrowed(_)));
+        let captured =
+            BoundedText::capture(&mut redactor, &body, super::super::archive::BODY_BYTES);
+        assert!(captured.truncated);
+        assert_eq!(captured.bytes, body.len());
+        assert_eq!(captured.text.len(), super::super::archive::BODY_BYTES);
+    }
+
+    #[test]
+    fn late_redaction_preserves_ingress_limits_and_drops_secrets_at_finish() {
+        let mut trace = RequestTrace::new(
+            metadata(CharacterId::Crazy),
+            "abc abc abc abc",
+            DiagnosticsLimits {
+                max_text_bytes: 8,
+                ..Default::default()
+            },
+        );
+        trace.set_preset_description("abc abc abc".into());
+        trace.configure_redaction(["abc".to_owned()]);
+        assert!(trace.input.truncated);
+        assert!(trace.input.bytes > trace.input.text.len());
+        assert!(trace.guidance.len() <= 8 && trace.preset_description.len() <= 8);
+        assert!(!trace.redactor.secrets.is_empty());
+        trace.finished();
+        assert!(trace.redactor.secrets.is_empty());
+        assert!(trace.redaction.credential_occurrences > 0);
+
+        let mut truncated = RequestTrace::new(
+            metadata(CharacterId::Crazy),
+            "longer than eight",
+            DiagnosticsLimits {
+                max_text_bytes: 8,
+                ..Default::default()
+            },
+        );
+        truncated.configure_redaction(["unrelated".to_owned()]);
+        assert!(truncated.input.truncated);
+        assert_eq!(truncated.input.bytes, "longer than eight".len());
     }
 
     #[test]
@@ -1612,6 +2343,43 @@ mod tests {
     }
 
     #[test]
+    fn estimated_context_sums_the_full_prompt_even_when_trace_messages_are_bounded() {
+        let limits = DiagnosticsLimits {
+            max_messages: 1,
+            max_text_bytes: 8,
+            ..DiagnosticsLimits::default()
+        };
+        let mut trace = RequestTrace::new(metadata(CharacterId::Kind), "input", limits);
+        let prompt = [PromptRole::System, PromptRole::User, PromptRole::Assistant].map(|role| {
+            crate::generation::PromptMessage {
+                role,
+                text: Arc::from("a".repeat(100)),
+            }
+        });
+        trace.provider_requested(PreparedRequest {
+            protocol: "google".into(),
+            dialect: "gemini".into(),
+            provider: ProviderKind::Gemini,
+            model: "fixture".into(),
+            endpoint: "https://example.test".into(),
+            temperature: None,
+            max_output_tokens: None,
+            prompt: Vec::from(prompt).into(),
+            payload_json: "{}".into(),
+            captured_at: SystemTime::now(),
+        });
+        assert_eq!(trace.usage.estimated.input_chars, 300);
+        assert_eq!(trace.usage.estimated.input_tokens, 75);
+        assert_eq!(trace.usage.estimated.per_message.len(), 2);
+        let snapshot = trace.prompt.as_ref().unwrap();
+        assert!(snapshot.messages_truncated);
+        assert_eq!(snapshot.messages[0].index, 1);
+        assert_eq!(snapshot.messages[0].role, "assistant");
+        assert_eq!(trace.usage.estimated.per_message[0].index, 0);
+        assert_eq!(trace.usage.estimated.per_message[1].index, 2);
+    }
+
+    #[test]
     fn trace_debug_never_contains_configured_credentials() {
         let mut trace = RequestTrace::new(
             metadata(CharacterId::Crazy),
@@ -1642,6 +2410,7 @@ mod tests {
         let audio_bytes: Arc<[u8]> = vec![91u8; 16].into();
         let response = AcceptedResponse {
             game_invite: None,
+            player_access: None,
             text: Arc::from("credential-value response"),
             segments: Vec::new().into(),
             effects: Vec::new().into(),
@@ -1697,6 +2466,273 @@ mod tests {
                 .any(|entry| entry.starts_with("provider_request"))
         );
         assert!(view.missing.iter().any(|entry| entry.contains("cancelled")));
+    }
+
+    #[test]
+    fn drill_requires_live_admission_and_same_instance_even_for_same_character() {
+        use crate::identity::{ActorId, BranchId, SessionId};
+        use crate::timeline::{
+            domain::ActorKey,
+            selection::{TimelineAdmission, TimelineSelection, TimelineTurn},
+        };
+        let mut trace = RequestTrace::new(
+            metadata(CharacterId::Crazy),
+            "",
+            DiagnosticsLimits::default(),
+        );
+        let mut turn = TimelineTurn {
+            character: CharacterId::Crazy,
+            owner: ActorKey::new(SessionId::new(), ActorId::new()),
+            selection: TimelineSelection {
+                branch_id: BranchId::new(),
+                generation: 1,
+            },
+            context_epoch: 2,
+            context_head: 5,
+            trigger: None,
+        };
+        trace.admission = Some(TimelineAdmission {
+            selection: turn.selection,
+            context_epoch: 2,
+        });
+        assert!(!trace.belongs_to_turn(turn));
+        trace.context_summary = Some(ContextSummary {
+            branch_id: turn.selection.branch_id.0,
+            through: 4,
+            history_events: 0,
+            memories: 0,
+            memory_islands: 0,
+            history_selection: None,
+            history_route: None,
+            memory_budget: None,
+            owner: Some(turn.owner),
+            hardcore: None,
+            accepted_replies: 0,
+        });
+        assert!(trace.belongs_to_turn(turn));
+        let original = turn;
+        turn.owner.actor = ActorId::new();
+        assert!(!trace.belongs_to_turn(turn));
+        turn = original;
+        turn.owner.session = SessionId::new();
+        assert!(!trace.belongs_to_turn(turn));
+        turn = original;
+        turn.selection.generation += 1;
+        assert!(!trace.belongs_to_turn(turn));
+        turn = original;
+        turn.selection.branch_id = BranchId::new();
+        assert!(!trace.belongs_to_turn(turn));
+        assert!(!trace.belongs_to_turn(TimelineTurn {
+            context_head: 3,
+            ..original
+        }));
+        assert!(!trace.belongs_to_turn(TimelineTurn {
+            context_epoch: 3,
+            ..original
+        }));
+        trace.admission = None;
+        assert!(!trace.belongs_to_turn(original));
+    }
+
+    #[test]
+    fn journal_failure_excludes_untrusted_fields_and_never_accepts_a_full_view() {
+        use crate::timeline::{
+            ContextAnchor, TimelineFence, domain::BranchId, selection::TimelineSelection,
+        };
+        let branch = BranchId::new();
+        let fence = TimelineFence {
+            selection: TimelineSelection {
+                branch_id: branch,
+                generation: 3,
+            },
+            at: ContextAnchor {
+                branch_id: branch.0,
+                through: 7,
+            },
+        };
+        let session = Uuid::new_v4();
+        let event = EventId(Uuid::new_v4());
+        let mut meta = metadata(CharacterId::Crazy);
+        meta.source = RequestSource::Game(session);
+        meta.intent = TurnIntent::Reply(event);
+        let id = meta.id;
+        let mut trace = RequestTrace::new(meta, "PRIVATE_INGRESS", DiagnosticsLimits::default());
+        let private = BoundedText {
+            text: "PRIVATE_TEXT".into(),
+            bytes: 12,
+            truncated: false,
+        };
+        trace.preset_description = "PRIVATE_PRESET".into();
+        trace.prompt = Some(PromptTrace {
+            system_instruction: Some(private.clone()),
+            ..Default::default()
+        });
+        trace.provider_request = Some(ProviderRequestTrace {
+            provider: "PRIVATE_PROVIDER".into(),
+            protocol: "PRIVATE_PROTOCOL".into(),
+            dialect: "PRIVATE_DIALECT".into(),
+            model: private.clone(),
+            endpoint: private.clone(),
+            temperature: None,
+            max_output_tokens: None,
+            body: private.clone(),
+        });
+        trace.context_summary = Some(ContextSummary {
+            branch_id: branch.0,
+            through: 7,
+            history_events: 8,
+            memories: 5,
+            memory_islands: 1,
+            history_selection: None,
+            history_route: None,
+            memory_budget: None,
+            owner: None,
+            hardcore: Some(HardcoreIdentity {
+                actor_instance_id: private.clone(),
+                epoch: 2,
+            }),
+            accepted_replies: 3,
+        });
+        trace.provider_error = Some(private.clone());
+        trace.generated_text = Some("PRIVATE_PARTIAL".into());
+        trace.enable_archive_capture();
+        trace.provider_replied(ProviderReply {
+            status: Some(400),
+            raw_body: r#"{"error":{"message":"PRIVATE_BODY","param":"temperature","code":"unsupported_value"}}"#.into(),
+            answer_text: Some("PRIVATE_ANSWER".into()), complete: false,
+            finish_reason: Some("PRIVATE_FINISH".into()), usage: None,
+            elapsed: std::time::Duration::from_secs(2),
+        });
+        trace.outcome(&RequestOutcome::TextGenerationFailed(
+            GenerationError::Http(400),
+        ));
+        assert!(trace.journal_failure_view(id, 400, fence).is_none());
+        trace.finished();
+        assert!(
+            trace
+                .journal_failure_view(RequestId::new(), 400, fence)
+                .is_none()
+        );
+        assert!(trace.journal_failure_view(id, 403, fence).is_none());
+        let check =
+            |v: &DiagnosticView| v.checked_journal_failure(CharacterId::Crazy, id, 400, fence);
+        assert!(check(&trace.view()).is_none());
+        let mut view = trace.journal_failure_view(id, 400, fence).unwrap();
+        let json = serde_json::to_string(&view).unwrap();
+        for forbidden in [
+            "PRIVATE_",
+            &session.to_string(),
+            &event.0.to_string(),
+            &branch.0.to_string(),
+        ] {
+            assert!(!json.contains(forbidden));
+        }
+        assert!(json.contains("temperature") && json.contains("unsupported_value"));
+        assert!(view.prompt.is_none() && view.context.is_none() && view.provider_request.is_none());
+        assert!(view.archive_copy.is_none() && view.provider_error.is_none());
+        let response = view.provider_response.as_ref().unwrap();
+        assert!(
+            response.raw_body.text.is_empty()
+                && response.answer_text.is_none()
+                && response.finish_reason.is_none()
+        );
+        assert_eq!(response.status, Some(400));
+        assert!(!response.complete);
+        assert!(check(&serde_json::from_str::<DiagnosticView>(&json).unwrap()).is_none());
+        assert!(
+            view.checked_journal_failure(CharacterId::Kind, id, 400, fence)
+                .is_none()
+        );
+        assert!(
+            view.checked_journal_failure(CharacterId::Crazy, RequestId::new(), 400, fence)
+                .is_none()
+        );
+        assert!(
+            view.checked_journal_failure(CharacterId::Crazy, id, 403, fence)
+                .is_none()
+        );
+        let mut other = fence;
+        other.selection.generation += 1;
+        assert!(
+            view.checked_journal_failure(CharacterId::Crazy, id, 400, other)
+                .is_none()
+        );
+        view.provider_response.as_mut().unwrap().raw_body = private;
+        view.prompt = trace.prompt.clone();
+        let checked = check(&view).unwrap();
+        assert_eq!(serde_json::to_string(&checked).unwrap(), json);
+        view.request.id = Uuid::new_v4();
+        assert!(check(&view).is_none());
+        view.request.id = id.0;
+        view.provider_response.as_mut().unwrap().status = Some(401);
+        assert!(check(&view).is_none());
+        view.provider_response.as_mut().unwrap().status = Some(400);
+        let mut relabeled = view.clone();
+        relabeled.provider_response.as_mut().unwrap().rejection = None;
+        assert!(check(&relabeled).is_none());
+        let mut other_source = view.clone();
+        other_source.request.source = RequestSource::Presenter;
+        assert!(check(&other_source).is_none());
+        view.outcome = Some(DiagnosticOutcome::Cancelled);
+        assert!(check(&view).is_none());
+    }
+
+    #[test]
+    fn drill_requires_exact_terminal_http_failure_and_matching_body() {
+        let mut trace = RequestTrace::new(
+            metadata(CharacterId::Crazy),
+            "",
+            DiagnosticsLimits::default(),
+        );
+        let id = trace.metadata.id;
+        trace.configure_redaction(["fixture-key".to_owned()]);
+        trace.enable_archive_capture();
+        trace.provider_replied(ProviderReply {
+            status: Some(400),
+            raw_body: "bad input fixture-key".into(),
+            answer_text: None,
+            complete: false,
+            finish_reason: None,
+            usage: None,
+            elapsed: std::time::Duration::ZERO,
+        });
+        let mut recovered = trace.clone();
+        let mut mismatched = trace.clone();
+        trace.outcome(&RequestOutcome::TextGenerationFailed(
+            GenerationError::Http(400),
+        ));
+        assert!(!trace.matches_http_failure(id, 400));
+        trace.finished();
+        assert!(trace.take_archive_view(false).is_none());
+        assert!(trace.view().archive_copy.is_none());
+        assert!(trace.matches_http_failure(id, 400));
+        assert!(!trace.matches_http_failure(RequestId::new(), 400));
+        assert!(!trace.matches_http_failure(id, 403));
+        let body = trace.view().provider_response.unwrap().raw_body;
+        assert!(body.text.contains("bad input"));
+        assert!(!body.text.contains("fixture-key"));
+        recovered.cancelled();
+        recovered.finished();
+        assert!(!recovered.matches_http_failure(id, 400));
+        mismatched.outcome(&RequestOutcome::TextGenerationFailed(
+            GenerationError::Http(503),
+        ));
+        mismatched.finished();
+        assert!(!mismatched.matches_http_failure(id, 400));
+        assert!(!mismatched.matches_http_failure(id, 503));
+        let mut repeated = trace.clone();
+        repeated.provider_replied(ProviderReply {
+            status: Some(400),
+            raw_body: "different attempt".into(),
+            answer_text: None,
+            complete: true,
+            finish_reason: None,
+            usage: None,
+            elapsed: std::time::Duration::ZERO,
+        });
+        assert!(!repeated.matches_http_failure(id, 400));
+        trace.provider_response = None;
+        assert!(!trace.matches_http_failure(id, 400));
     }
 
     #[test]

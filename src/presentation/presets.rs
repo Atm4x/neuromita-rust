@@ -79,29 +79,61 @@ pub struct PresetsView {
 }
 
 pub struct PresetImpact {
+    pub last: bool,
     pub global: bool,
     pub direct: [Vec<crate::identity::CharacterId>; 3],
     pub inherited: [Vec<crate::identity::CharacterId>; 3],
     pub fallback_sources: Vec<String>,
 }
 
+impl PresetImpact {
+    pub fn requires_consent(&self) -> bool {
+        self.last || !self.fallback_sources.is_empty() || self.has_assignments()
+    }
+
+    pub fn has_assignments(&self) -> bool {
+        self.global
+            || self
+                .direct
+                .iter()
+                .chain(&self.inherited)
+                .any(|ids| !ids.is_empty())
+    }
+}
+
 impl PresetsView {
     pub fn deletion_impact(&self, id: PresetId) -> PresetImpact {
         use crate::generation_contract::PresetSelection;
         let mut impact = PresetImpact {
+            last: self.records.len() == 1 && self.records[0].id == id,
             global: self.assignments.active == Some(id),
             direct: Default::default(),
             inherited: Default::default(),
-            fallback_sources: self.records.iter()
+            fallback_sources: self
+                .records
+                .iter()
                 .filter(|record| record.fallbacks.iter().any(|route| route.preset_id == id))
-                .map(|record| record.name.clone()).collect(),
+                .map(|record| record.name.clone())
+                .collect(),
         };
         for character in crate::identity::CharacterId::ALL {
-            let slots = self.assignments.characters.get(&character).copied().unwrap_or_default();
-            for (index, slot) in [slots.reply, slots.react, slots.initiate].into_iter().enumerate() {
+            let slots = self
+                .assignments
+                .characters
+                .get(&character)
+                .copied()
+                .unwrap_or_default();
+            for (index, slot) in [slots.reply, slots.react, slots.initiate]
+                .into_iter()
+                .enumerate()
+            {
                 match slot {
-                    PresetSelection::Specific(target) if target == id => impact.direct[index].push(character),
-                    PresetSelection::Active if impact.global => impact.inherited[index].push(character),
+                    PresetSelection::Specific(target) if target == id => {
+                        impact.direct[index].push(character)
+                    }
+                    PresetSelection::Active if impact.global => {
+                        impact.inherited[index].push(character)
+                    }
                     _ => {}
                 }
             }
@@ -111,9 +143,14 @@ impl PresetsView {
 
     pub fn deletion(&self, id: PresetId) -> Option<crate::settings::PresetDeletion> {
         self.records.iter().find(|record| record.id == id)?;
-        let configured = self.records.iter().filter(|record| record.configured).map(|record| record.id);
+        let configured = self
+            .records
+            .iter()
+            .filter(|record| record.configured)
+            .map(|record| record.id);
         Some(crate::settings::PresetDeletion {
-            id, replacement: PresetCatalog::replacement_for(id, configured),
+            id,
+            replacement: PresetCatalog::replacement_for(id, configured),
             catalog_revision: self.revision,
         })
     }
@@ -134,7 +171,92 @@ pub struct PresetsPresenter {
     catalog: Arc<PresetCatalog>,
 }
 
+pub struct ConnectionDefaults {
+    pub protocol: crate::generation::PresetProtocol,
+    pub endpoint: String,
+    pub temperature: f32,
+    pub max_output_tokens: u32,
+    pub timeout_ms: u64,
+}
+
 impl PresetsPresenter {
+    pub const MANUAL_ID: &'static str = "manual";
+    pub const MANUAL_PROVIDER: ProviderOption = ProviderOption {
+        id: Self::MANUAL_ID,
+        name: "OpenAI Compatible",
+        icon: "",
+        schema_label: "Chat Completions",
+        documentation: "",
+        models_url: "",
+        credentials_url: "",
+        pricing: "",
+        badge_kind: "",
+        supported: true,
+        default_model: "",
+    };
+
+    pub fn draft_id(record: &PresetView) -> &'static str {
+        if record.configured {
+            record.template_id
+        } else {
+            Self::MANUAL_ID
+        }
+    }
+
+    pub const COMPATIBLE_ID: &'static str = "compatible";
+
+    pub fn parameter_source(id: &str) -> &str {
+        if id == Self::MANUAL_ID {
+            Self::COMPATIBLE_ID
+        } else {
+            id
+        }
+    }
+
+    pub fn connection_defaults(id: &str) -> Result<ConnectionDefaults, PresetCatalogError> {
+        let defaults = Self::template(Self::parameter_source(id))?;
+        let manual = id == Self::MANUAL_ID;
+        Ok(ConnectionDefaults {
+            protocol: if manual {
+                PresetRecord::MANUAL_PROTOCOL
+            } else {
+                defaults.protocol
+            },
+            endpoint: if manual {
+                String::new()
+            } else {
+                defaults.endpoint
+            },
+            temperature: defaults.temperature,
+            max_output_tokens: defaults.max_output_tokens,
+            timeout_ms: defaults.timeout_ms,
+        })
+    }
+
+    pub fn manual_timeout_ms() -> u64 {
+        Self::connection_defaults(Self::MANUAL_ID)
+            .expect("manual connection")
+            .timeout_ms
+    }
+
+    pub fn preview_python_presets(
+        &self,
+        root: std::path::PathBuf,
+    ) -> Result<crate::generation::PythonCatalogReview, PresetCatalogError> {
+        self.catalog.python_review(root)
+    }
+    pub fn apply_python_presets(
+        &self,
+        review: crate::generation::PythonCatalogReview,
+    ) -> Result<crate::generation::PythonCatalogUndo, PresetCatalogError> {
+        self.catalog.python_apply(review)
+    }
+    pub fn undo_python_presets(
+        &self,
+        undo: crate::generation::PythonCatalogUndo,
+    ) -> Result<(), PresetCatalogError> {
+        self.catalog.python_undo(undo)
+    }
     pub fn template(id: &str) -> Result<crate::generation::PresetTemplate, PresetCatalogError> {
         crate::generation::PresetTemplate::named(id)
     }
@@ -161,7 +283,9 @@ impl PresetsPresenter {
 
     pub fn snapshot(&self) -> PresetsView {
         let (revision, assignments, records) = self.catalog.editor_snapshot();
-        let records = records.into_iter().map(|editor| {
+        let records = records
+            .into_iter()
+            .map(|editor| {
                 let id = editor.id;
                 let record = &editor.record;
                 let (
@@ -187,6 +311,7 @@ impl PresetsPresenter {
                     PresetDefinition::OpenAi(definition) => (
                         true,
                         match definition.protocol.template_id() {
+                            _ if record.manual => Self::MANUAL_ID,
                             "compatible" => "openai",
                             id => id,
                         },
@@ -229,11 +354,23 @@ impl PresetsPresenter {
                         PresetDefinition::Unconfigured => None,
                     },
                     api_key: key.as_ref().ok().cloned().flatten(),
-                    reserve_keys: record.resilience.reserve_keys.iter().cloned().zip(editor.reserve_keys).map(|(reference, key)| ReserveKeyView { reference, key }).collect(),
+                    reserve_keys: record
+                        .resilience
+                        .reserve_keys
+                        .iter()
+                        .cloned()
+                        .zip(editor.reserve_keys)
+                        .map(|(reference, key)| ReserveKeyView { reference, key })
+                        .collect(),
                     distribute_keys: record.resilience.distribute,
                     fallbacks: record.resilience.fallbacks.clone(),
                     routing: match &record.definition {
-                        PresetDefinition::OpenAi(config) if config.protocol == crate::generation::openai::OpenAiProtocol::OpenRouter => Some(config.options.routing.clone().unwrap_or_default()),
+                        PresetDefinition::OpenAi(config)
+                            if config.protocol
+                                == crate::generation::openai::OpenAiProtocol::OpenRouter =>
+                        {
+                            Some(config.options.routing.clone().unwrap_or_default())
+                        }
                         _ => None,
                     },
                     credential_error: key.err().map(|error| error.to_string()),
@@ -250,6 +387,7 @@ impl PresetsPresenter {
                     },
                     template_id: match &record.definition {
                         PresetDefinition::Gemini(_) => "gemini",
+                        PresetDefinition::OpenAi(_) if record.manual => Self::MANUAL_ID,
                         PresetDefinition::OpenAi(config) => config.protocol.template_id(),
                         PresetDefinition::Unconfigured => "",
                     },
@@ -298,26 +436,55 @@ impl PresetsPresenter {
         let mut values = BTreeMap::new();
         match definition {
             PresetDefinition::OpenAi(config) => {
-                if let Some(value) = config.options.reasoning_enabled { values.insert("reasoning_enabled", value.to_string()); }
-                for (id, value) in [("top_p", config.options.top_p), ("presence_penalty", config.options.presence_penalty), ("frequency_penalty", config.options.frequency_penalty)] {
-                    if let Some(value) = value { values.insert(id, value.to_string()); }
+                if let Some(value) = config.options.reasoning_enabled {
+                    values.insert("reasoning_enabled", value.to_string());
+                }
+                for (id, value) in [
+                    ("top_p", config.options.top_p),
+                    ("presence_penalty", config.options.presence_penalty),
+                    ("frequency_penalty", config.options.frequency_penalty),
+                ] {
+                    if let Some(value) = value {
+                        values.insert(id, value.to_string());
+                    }
                 }
             }
             PresetDefinition::Gemini(config) => {
-                if let Some(value) = config.options.top_p { values.insert("top_p", value.to_string()); }
-                if let Some(value) = config.options.top_k { values.insert("top_k", value.to_string()); }
+                if let Some(value) = config.options.top_p {
+                    values.insert("top_p", value.to_string());
+                }
+                if let Some(value) = config.options.top_k {
+                    values.insert("top_k", value.to_string());
+                }
                 let include = match &config.options.thinking {
-                    Some(GeminiThinking::Level { level, include_thoughts }) => {
-                        values.insert("thinking_level", match level { ThinkingLevel::Minimal => "minimal", ThinkingLevel::Low => "low", ThinkingLevel::Medium => "medium", ThinkingLevel::High => "high" }.into());
+                    Some(GeminiThinking::Level {
+                        level,
+                        include_thoughts,
+                    }) => {
+                        values.insert(
+                            "thinking_level",
+                            match level {
+                                ThinkingLevel::Minimal => "minimal",
+                                ThinkingLevel::Low => "low",
+                                ThinkingLevel::Medium => "medium",
+                                ThinkingLevel::High => "high",
+                            }
+                            .into(),
+                        );
                         *include_thoughts
                     }
-                    Some(GeminiThinking::Budget { tokens, include_thoughts }) => {
+                    Some(GeminiThinking::Budget {
+                        tokens,
+                        include_thoughts,
+                    }) => {
                         values.insert("thinking_budget", tokens.to_string());
                         *include_thoughts
                     }
                     None => None,
                 };
-                if let Some(value) = include { values.insert("include_thoughts", value.to_string()); }
+                if let Some(value) = include {
+                    values.insert("include_thoughts", value.to_string());
+                }
             }
             PresetDefinition::Unconfigured => {}
         }
@@ -331,28 +498,54 @@ impl PresetsPresenter {
     }
 
     pub fn pipeline_editable(provider_id: &str) -> bool {
-        matches!(provider_id, "compatible" | "lmstudio" | "ollama")
+        matches!(
+            provider_id,
+            Self::MANUAL_ID | "compatible" | "lmstudio" | "ollama"
+        )
     }
 
     pub fn endpoint_editable(provider_id: &str) -> bool {
-        matches!(provider_id, "" | "compatible" | "openai" | "lmstudio" | "ollama")
+        matches!(
+            provider_id,
+            "" | Self::MANUAL_ID | "compatible" | "openai" | "lmstudio" | "ollama"
+        )
     }
 
     pub fn local_endpoint_parts(provider_id: &str, endpoint: &str) -> Option<(bool, String)> {
         let path = Self::local_request_path(provider_id)?;
         let url = reqwest::Url::parse(endpoint).ok()?;
-        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() { return None; }
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
         let address = endpoint.split_once("://")?.1.trim_end_matches('/');
-        Some((url.scheme() == "https", address.strip_suffix(path).unwrap_or(address).into()))
+        Some((
+            url.scheme() == "https",
+            address.strip_suffix(path).unwrap_or(address).into(),
+        ))
     }
 
     pub fn local_endpoint(provider_id: &str, secure: bool, address: &str) -> Option<String> {
         let path = Self::local_request_path(provider_id)?;
         let address = address.trim();
-        if address.is_empty() || address.contains("://") { return None; }
-        let input = format!("http{}://{}", if secure { "s" } else { "" }, address.trim_end_matches('/'));
+        if address.is_empty() || address.contains("://") {
+            return None;
+        }
+        let input = format!(
+            "http{}://{}",
+            if secure { "s" } else { "" },
+            address.trim_end_matches('/')
+        );
         let (_, address) = Self::local_endpoint_parts(provider_id, &input)?;
-        Some(format!("http{}://{address}{path}", if secure { "s" } else { "" }))
+        Some(format!(
+            "http{}://{address}{path}",
+            if secure { "s" } else { "" }
+        ))
     }
 
     pub fn display_request_url(provider_id: &str, endpoint: &str, model: &str) -> Option<String> {
@@ -362,7 +555,7 @@ impl PresetsPresenter {
     /// Returns the display-only request URL template for a provider.
     /// The persisted endpoint remains the transport's base address, never the expanded URL.
     pub fn request_url_template(provider_id: &str, endpoint: &str) -> Option<String> {
-        if endpoint.is_empty() || Self::template(provider_id).is_err() {
+        if endpoint.is_empty() || Self::connection_defaults(provider_id).is_err() {
             return None;
         }
         if provider_id != "gemini" {
@@ -547,17 +740,42 @@ impl PresetsPresenter {
                 },
             )
             .collect();
-        const ORDER: &[&str] = &["compatible", "mistral", "openrouter", "gemini", "aiio", "proxyapi", "groq", "together", "chutes", "kodikrouter", "lmstudio", "ollama", "openai", "codex"];
-        providers.sort_by_key(|provider| ORDER.iter().position(|id| *id == provider.id).unwrap_or(ORDER.len()));
+        const ORDER: &[&str] = &[
+            "compatible",
+            "mistral",
+            "openrouter",
+            "gemini",
+            "aiio",
+            "proxyapi",
+            "groq",
+            "together",
+            "chutes",
+            "kodikrouter",
+            "lmstudio",
+            "ollama",
+            "openai",
+            "codex",
+        ];
+        providers.sort_by_key(|provider| {
+            ORDER
+                .iter()
+                .position(|id| *id == provider.id)
+                .unwrap_or(ORDER.len())
+        });
         providers
     }
 
     pub fn advanced_parameter_supported(provider_id: &str, id: &str) -> bool {
         use crate::generation::{PresetProtocol, openai::OpenAiProtocol};
-        match Self::template(provider_id).map(|template| template.protocol) {
-            Ok(PresetProtocol::Gemini) => matches!(id, "top_p" | "top_k" | "thinking_level" | "thinking_budget" | "include_thoughts"),
+        match Self::connection_defaults(provider_id).map(|template| template.protocol) {
+            Ok(PresetProtocol::Gemini) => matches!(
+                id,
+                "top_p" | "top_k" | "thinking_level" | "thinking_budget" | "include_thoughts"
+            ),
             Ok(PresetProtocol::OpenAi(OpenAiProtocol::Responses)) => id == "top_p",
-            Ok(PresetProtocol::OpenAi(_)) => matches!(id, "top_p" | "presence_penalty" | "frequency_penalty"),
+            Ok(PresetProtocol::OpenAi(_)) => {
+                matches!(id, "top_p" | "presence_penalty" | "frequency_penalty")
+            }
             Err(_) => false,
         }
     }
@@ -572,7 +790,11 @@ impl PresetsPresenter {
     }
 
     pub fn parameter_default(provider_id: &str, option: &PresetParameterOption) -> &'static str {
-        if option.id == "top_k" && matches!(provider_id, "openrouter" | "together") { "0" } else { option.default_value }
+        if option.id == "top_k" && matches!(provider_id, "openrouter" | "together") {
+            "0"
+        } else {
+            option.default_value
+        }
     }
 
     pub fn parameters() -> Vec<PresetParameterOption> {
@@ -750,7 +972,9 @@ impl PresetsPresenter {
             .map(|number| format!("Пользовательский API {number}"))
             .find(|name| !names.contains(name))
             .ok_or(PresetCatalogError::IdExhausted)?;
-        let record = PresetRecord { resilience: Default::default(),
+        let record = PresetRecord {
+            manual: false,
+            resilience: Default::default(),
             name,
             definition: PresetDefinition::Unconfigured,
         };
@@ -758,12 +982,21 @@ impl PresetsPresenter {
         Ok((id, record))
     }
 
-    pub async fn check_connection(&self, id: PresetId, mut probe: crate::generation::preset_probe::PresetProbe) -> Result<Vec<crate::generation::preset_probe::ProbeModel>, String> {
-        self.require(id).map_err(|e| e.to_string())?;
-        if probe.key.is_none() {
-            probe.key = self.catalog.editor_key(id).map_err(|e| e.to_string())?;
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(30), crate::generation::preset_probe::check(probe)).await.map_err(|_| "Connection check timed out".to_owned())?
+    pub async fn check_connection(
+        &self,
+        id: PresetId,
+        mut probe: crate::generation::preset_probe::PresetProbe,
+    ) -> Result<Vec<crate::generation::preset_probe::ProbeModel>, String> {
+        probe.key = self
+            .catalog
+            .probe_key(id, &probe.endpoint, probe.key)
+            .map_err(|e| e.to_string())?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::generation::preset_probe::check(probe),
+        )
+        .await
+        .map_err(|_| "Connection check timed out".to_owned())?
     }
 
     pub fn require_configured(&self, id: PresetId) -> Result<(), PresetCatalogError> {
@@ -844,6 +1077,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manual_identity_survives_storage_and_only_explicit_selection_changes_it() {
+        use crate::generation::{PresetConnectionEdit, PresetGenerationEdit, parameter_schema};
+        let presenter = PresetsPresenter::new(Arc::new(PresetCatalog::new(Default::default())));
+        let (id, empty) = presenter.create_unconfigured().unwrap();
+        let legacy = serde_json::to_value(&empty).unwrap();
+        assert!(legacy.get("manual").is_none());
+        assert!(
+            !serde_json::from_value::<PresetRecord>(legacy)
+                .unwrap()
+                .manual
+        );
+        let mut bad = empty;
+        bad.manual = true;
+        assert!(presenter.create(bad).is_err());
+        let make = |manual, endpoint: &str| PresetConnectionEdit {
+            name: "Custom".into(),
+            key: None,
+            resilience: None,
+            connection: Some(PresetGenerationEdit {
+                manual,
+                protocol: PresetRecord::MANUAL_PROTOCOL,
+                endpoint: endpoint.into(),
+                model: "example".into(),
+                credential: None,
+                parameters: parameter_schema::for_model("compatible", "example"),
+                advanced: None,
+                routing: None,
+                transforms: None,
+                send_temperature: true,
+                send_max_output_tokens: true,
+                temperature: 0.7,
+                max_output_tokens: 3000,
+                stream: false,
+                timeout_ms: 42000,
+                max_retries: 1,
+            }),
+        };
+        let url = "https://example.invalid/v1/chat/completions";
+        presenter.update_connection(id, make(true, url)).unwrap();
+        let stored = presenter
+            .catalog
+            .list()
+            .into_iter()
+            .find(|r| r.0 == id)
+            .unwrap()
+            .1;
+        let json = serde_json::to_value(stored).unwrap();
+        assert_eq!(json["manual"], true);
+        let reopened = PresetsPresenter::new(Arc::new(PresetCatalog::new(Default::default())));
+        let saved = reopened
+            .create(serde_json::from_value(json).unwrap())
+            .unwrap();
+        let snapshot = reopened.snapshot();
+        let row = snapshot.records.iter().find(|r| r.id == saved).unwrap();
+        assert_eq!(row.template_id, PresetsPresenter::MANUAL_ID);
+        assert!(row.configured && row.parameters.is_some());
+        assert_eq!(row.endpoint, url);
+        assert_eq!(row.model, "example");
+        assert_eq!(row.timeout_ms, 42000);
+        assert!(
+            reopened
+                .update_connection(saved, make(true, "bad"))
+                .is_err()
+        );
+        let mut bad = make(true, url);
+        bad.connection.as_mut().unwrap().protocol = crate::generation::PresetProtocol::Gemini;
+        assert!(reopened.update_connection(saved, bad).is_err());
+        assert_eq!(reopened.snapshot().revision, snapshot.revision);
+        reopened.update_connection(saved, make(false, url)).unwrap();
+        let snapshot = reopened.snapshot();
+        let named = snapshot.records.iter().find(|r| r.id == saved).unwrap();
+        assert_eq!(named.template_id, "compatible");
+        assert_eq!(named.endpoint, url);
+    }
+
+    #[test]
     fn presenter_update_connection_revision_fence_is_atomic() {
         let presenter = PresetsPresenter::new(Arc::new(PresetCatalog::new(Default::default())));
         let (id, _) = presenter.create_unconfigured().unwrap();
@@ -852,7 +1161,8 @@ mod tests {
             .update_connection_checked(
                 id,
                 revision,
-                crate::generation::PresetConnectionEdit { resilience: None,
+                crate::generation::PresetConnectionEdit {
+                    resilience: None,
                     key: None,
                     name: "First".into(),
                     connection: None,
@@ -868,7 +1178,8 @@ mod tests {
         let rejected = presenter.update_connection_checked(
             id,
             revision,
-            crate::generation::PresetConnectionEdit { resilience: None,
+            crate::generation::PresetConnectionEdit {
+                resilience: None,
                 key: None,
                 name: "Stale".into(),
                 connection: None,
@@ -891,7 +1202,9 @@ mod tests {
     #[test]
     fn presenter_snapshot_preserves_catalog_values() {
         let presenter = PresetsPresenter::new(Arc::new(PresetCatalog::new(Default::default())));
-        let mut draft = PresetRecord { resilience: Default::default(),
+        let mut draft = PresetRecord {
+            manual: false,
+            resilience: Default::default(),
             name: "test-preset".into(),
             definition: PresetDefinition::Gemini(crate::generation::GeminiPresetDefinition {
                 options: Default::default(),
@@ -1005,23 +1318,51 @@ mod tests {
 
     #[test]
     fn endpoint_editor_keeps_model_and_local_address_separate() {
-        assert_eq!(PresetsPresenter::display_request_url("gemini", "https://example.com/v1beta/", "new-model").as_deref(), Some("https://example.com/v1beta/models/new-model:generateContent"));
+        assert_eq!(
+            PresetsPresenter::display_request_url(
+                "gemini",
+                "https://example.com/v1beta/",
+                "new-model"
+            )
+            .as_deref(),
+            Some("https://example.com/v1beta/models/new-model:generateContent")
+        );
         for (provider, port) in [("ollama", 11434), ("lmstudio", 1234)] {
             let endpoint = format!("https://localhost:{port}/proxy/v1/chat/completions");
-            let (secure, address) = PresetsPresenter::local_endpoint_parts(provider, &endpoint).unwrap();
+            let (secure, address) =
+                PresetsPresenter::local_endpoint_parts(provider, &endpoint).unwrap();
             assert!(secure);
             assert_eq!(address, format!("localhost:{port}/proxy"));
-            assert_eq!(PresetsPresenter::local_endpoint(provider, secure, &address), Some(endpoint.clone()));
-            assert_eq!(PresetsPresenter::local_endpoint(provider, secure, &format!("{address}/v1/chat/completions")), Some(endpoint));
+            assert_eq!(
+                PresetsPresenter::local_endpoint(provider, secure, &address),
+                Some(endpoint.clone())
+            );
+            assert_eq!(
+                PresetsPresenter::local_endpoint(
+                    provider,
+                    secure,
+                    &format!("{address}/v1/chat/completions")
+                ),
+                Some(endpoint)
+            );
             assert!(PresetsPresenter::local_endpoint(provider, false, "host?key=secret").is_none());
         }
     }
 
     #[test]
     fn provider_templates_keep_explicit_identity() {
-        for provider in ["proxyapi", "groq", "together", "chutes", "kodikrouter", "ollama"] {
+        for provider in [
+            "proxyapi",
+            "groq",
+            "together",
+            "chutes",
+            "kodikrouter",
+            "ollama",
+        ] {
             let template = PresetsPresenter::template(provider).unwrap();
-            let crate::generation::PresetProtocol::OpenAi(protocol) = template.protocol else { panic!("expected OpenAI-compatible transport") };
+            let crate::generation::PresetProtocol::OpenAi(protocol) = template.protocol else {
+                panic!("expected OpenAI-compatible transport")
+            };
             assert_eq!(protocol.template_id(), provider);
             assert_eq!(protocol.id(), "openai_compatible_default");
         }

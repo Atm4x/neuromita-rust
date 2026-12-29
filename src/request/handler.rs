@@ -6,7 +6,7 @@ use tracing::Instrument;
 
 use super::*;
 use crate::{
-    character::{AcceptanceContext, CharacterError, CharacterHandle},
+    character::{AcceptanceContext, CharacterError, CharacterRegistry},
     finetune::{
         CaptureScope, CaptureStatus, FineTuneCaptureObserver, FineTuneCollector, SampleOutcome,
     },
@@ -17,12 +17,14 @@ use crate::{
     },
     interaction::TurnIntent,
     knowledge::{
+        continuity::MailboxTopic,
         document_generation::select_for_generation as select_document_generation,
-        generation_fusion::{GenerationRetrieval, select_lexical_generation},
+        generation_fusion::{
+            GenerationRetrieval, select_lexical_generation, select_private_generation,
+        },
         history_generation::render_archived_history_evidence,
         history_retrieval::{
-            HistorySearchConfig, SemanticHistorySearchConfig, search_archived_history,
-            search_archived_history_fts,
+            SemanticHistorySearchConfig, search_archived_history, search_archived_history_fts,
         },
         history_window::HistoryWindow,
         retrieval_fusion::{FusionMode, RetrievalMethod},
@@ -38,7 +40,7 @@ pub(crate) trait ProviderDispatchFence: Send + Sync {
         &self,
         turn: crate::timeline::selection::TimelineTurn,
         latest: bool,
-    ) -> Result<(), String>;
+    ) -> Result<(), crate::timeline::domain::TimelineError>;
     fn before_provider(
         &self,
         request: RequestId,
@@ -49,10 +51,11 @@ pub(crate) trait ProviderDispatchFence: Send + Sync {
 
 #[derive(Clone)]
 pub(crate) struct MessageHandler {
-    pub(crate) character: CharacterHandle,
+    pub(crate) characters: CharacterRegistry,
     pub(crate) registry: Arc<RequestRegistry>,
     pub(crate) generator: Arc<ResponseGenerator>,
     pub(crate) knowledge: Arc<KnowledgeRuntime>,
+    pub(crate) isolated_history: bool,
     pub(crate) voice: Arc<dyn VoiceProvider>,
     pub(crate) admission: Weak<ChatApiState>,
     pub(crate) prompt_preparation: super::prompt_preparation::PromptPreparation,
@@ -70,28 +73,60 @@ impl MessageHandler {
         mut queue: mpsc::Receiver<RequestId>,
         stop: CancellationToken,
     ) {
+        // A template has one mailbox. A pending turn for one exact actor must
+        // not block a sibling, but turns for the same life stay in FIFO order.
+        let mut jobs = tokio::task::JoinSet::new();
+        let mut active = std::collections::HashMap::new();
+        let mut pending = std::collections::VecDeque::<(RequestId, Arc<RequestRecord>)>::new();
+        let limit = queue.max_capacity();
+        let topic = Arc::new(std::sync::Mutex::new(MailboxTopic::default()));
         loop {
-            let id = tokio::select! {
-                biased;
-                _ = stop.cancelled() => break,
-                item = queue.recv() => match item { Some(id) => id, None => break },
-            };
-            let Some(record) = self.registry.get(id) else {
+            if stop.is_cancelled() {
+                break;
+            }
+            let ready = pending
+                .iter()
+                .position(|(_, record)| active.values().all(|scope| scope != &record.exact_scope));
+            let Some(index) = ready else {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    result = jobs.join_next_with_id(), if !jobs.is_empty() => {
+                        let task_id = match result.expect("nonempty generation set") {
+                            Ok((task_id, ())) => task_id,
+                            Err(error) => {
+                                tracing::error!(panicked = error.is_panic(), "request task terminated");
+                                error.id()
+                            }
+                        };
+                        active.remove(&task_id);
+                    }
+                    item = queue.recv(), if active.len() + pending.len() <= limit
+                        && !active.values().any(Option::is_none) => {
+                        let Some(id) = item else { break };
+                        if let Some(record) = self.registry.get(id) {
+                            pending.push_back((id, record));
+                        }
+                    }
+                }
                 continue;
             };
+            let (id, record) = pending.remove(index).expect("pending generation");
+            let scope = record.exact_scope.clone();
             let Some(message) = record.try_start() else {
                 continue;
             };
             let handler = self.clone();
+            let topic = topic.clone();
             let stopping = stop.clone();
             let span = tracing::info_span!("generation", request_id = %id,
                 character = %record.snapshot().metadata.character_id);
-            let task = tokio::spawn(
+            let task = jobs.spawn(
                 async move {
                     let _guard = WorkGuard(Arc::clone(&record));
                     tracing::info!("request started");
                     handler
-                        .process(Arc::clone(&record), message, stopping)
+                        .process(Arc::clone(&record), message, topic, stopping)
                         .await;
                     let snapshot = record.snapshot();
                     let outcome = match &snapshot.state {
@@ -112,11 +147,21 @@ impl MessageHandler {
                 }
                 .instrument(span),
             );
-            if let Err(error) = task.await {
-                tracing::error!(request_id = %id, panicked = error.is_panic(), "request task terminated");
-            }
+            active.insert(task.id(), scope);
         }
         queue.close();
+        for (_, record) in pending {
+            record.cancel_with_reason(CancelReason::QueueDrain);
+            record.finish_cancelled();
+        }
+        while let Some(result) = jobs.join_next().await {
+            if let Err(error) = result {
+                tracing::error!(
+                    panicked = error.is_panic(),
+                    "generation failed during shutdown"
+                );
+            }
+        }
         while let Some(id) = queue.recv().await {
             if let Some(record) = self.registry.get(id) {
                 record.cancel_with_reason(CancelReason::QueueDrain);
@@ -129,18 +174,34 @@ impl MessageHandler {
         &self,
         record: Arc<RequestRecord>,
         message: Box<dyn GenerationCommand>,
+        mailbox: Arc<std::sync::Mutex<MailboxTopic>>,
         stop: CancellationToken,
     ) {
         let id = record.snapshot().metadata.id;
-        let settings = record.admitted_settings();
-        let voice_settings = settings.values.voice.clone();
-        let voice_enabled = match message.source() {
-            RequestSource::Presenter | RequestSource::Scheduler | RequestSource::GameFollowUp => {
-                voice_settings.in_launcher
-            }
-            RequestSource::Client(_) => voice_settings.in_launcher,
-            RequestSource::Game(_) => voice_settings.in_game,
+        let exact = record.exact_scope.as_ref();
+        let Some(character) = self.characters.for_request(message.character_id(), exact) else {
+            record.finish(RequestOutcome::InternalError(
+                record.failure("active character owner unavailable".into()),
+            ));
+            return;
         };
+        let owner = character.owner();
+        let settings = record.admitted_settings();
+        let roleplay = settings
+            .values
+            .dialogue
+            .roleplay_mode
+            .for_speaker(message.character_id());
+        let actor = message.character_id();
+        let profile = actor.runtime_profile();
+        let destination = if matches!(message.source(), RequestSource::Game(_)) {
+            VoiceDestination::Game
+        } else {
+            VoiceDestination::Launcher
+        };
+        let qualitative_relationships = message
+            .game_context()
+            .is_some_and(|game| game.qualitative_relationships);
         let prepared = tokio::select! {
             biased;
             _ = record.cancellation.cancelled() => { record.finish_cancelled(); return; }
@@ -150,12 +211,14 @@ impl MessageHandler {
                 return;
             }
             result = self.prompt_preparation.prepare(
-                &self.character,
+                &character,
                 id,
                 Arc::from(message.guidance()),
                 message.intent(),
                 message.at(),
                 record.admission(),
+                roleplay,
+                qualitative_relationships,
                 record.admitted_prompt(),
             ) => result,
         };
@@ -180,21 +243,36 @@ impl MessageHandler {
                 return;
             }
         };
-        context.runtime_context = message.game_context().cloned().map(Arc::new);
-        let voice_options = voice_enabled.then_some(VoiceOptions {
-            voice: voice_settings.voice,
-            character: Some(record.snapshot().metadata.character_id),
-            volume: voice_settings.volume,
+        context.runtime_context = message.game_context().cloned().map(|mut runtime| {
+            if !settings.values.dialogue.game_master_enabled {
+                runtime.scene_directives = None;
+            }
+            Arc::new(runtime)
         });
-        let acceptance = AcceptanceContext {
+        if let Some(runtime) = context.runtime_context.as_ref() {
+            context.player_relationship.time_ms = runtime.relationship_time_ms;
+            context.player_relationship.life = runtime.hardcore_scope.clone();
+            context.player_relationship.social = runtime.relationship_social.clone();
+            context.player_relationship.fit_participants();
+        }
+        let voice_options = destination.options(&settings, actor);
+        let turn = context.turn;
+        let mut acceptance = AcceptanceContext {
+            retrieved_facts: Vec::new(),
             anchor: context.anchor,
             intent: context.focus.intent,
             state_revision: context.state.revision,
             turn: context.turn,
             game: context.game_key,
             game_guard: context.game_guard,
-            require_exact_timeline_prefix: settings.values.history_generation.mode
-                != HistoryGenerationMode::Off,
+            memory_capacity: settings.values.memory.eviction_policy(),
+            qualitative_relationships,
+            player_relationship: context
+                .player_relationship_enabled()
+                .then(|| context.player_relationship.clone()),
+            require_current_history: settings.values.history_generation.mode
+                != HistoryGenerationMode::Off
+                || settings.values.history_generation.limit_without_retrieval,
         };
         record.prepared(context.clone());
         let preset = record.admitted_preset();
@@ -203,7 +281,7 @@ impl MessageHandler {
         let mut observer = self
             .finetune
             .as_ref()
-            .filter(|collector| collector.enabled())
+            .filter(|collector| exact.is_none() && collector.enabled())
             .map(|collector| {
                 collector.observer(CaptureScope {
                     request_id: id,
@@ -217,181 +295,358 @@ impl MessageHandler {
             .document_generation
             .sources
             .get(&message.character_id())
+            .filter(|_| !self.isolated_history && exact.is_none() && profile.knowledge_enabled)
             .cloned()
             .map(|source| (message.character_id(), source));
+        let turn_epoch = acceptance.turn.context_epoch;
+        let context_invalidated = || async {
+            if let Some(scope) = exact {
+                self.characters.wait_for_actor_change(owner, scope).await;
+            } else {
+                context_epoch_changed(self.context_updates.clone(), turn_epoch).await;
+            }
+        };
+        let mut topic = None;
         let generated = tokio::select! {
             biased;
-            _ = record.cancellation.cancelled() => GenerationRun::Cancelled,
-            _ = stop.cancelled() => {
-                record.cancel_with_reason(CancelReason::Shutdown);
-                GenerationRun::Cancelled
-            }
+            _ = record.cancellation.cancelled() => Err(GenerationStop::Cancelled(None)),
+            _ = stop.cancelled() => Err(GenerationStop::Cancelled(Some(CancelReason::Shutdown))),
             _ = selection_changed(self.selection_updates.clone(), acceptance.turn.selection) => {
-                record.cancel_with_reason(CancelReason::SelectionChanged);
-                GenerationRun::Cancelled
+                Err(GenerationStop::Cancelled(Some(CancelReason::SelectionChanged)))
             }
-            _ = context_epoch_changed(self.context_updates.clone(), acceptance.turn.context_epoch) => {
-                record.cancel_with_reason(CancelReason::ContextChanged);
-                GenerationRun::Cancelled
-            }
+            _ = context_invalidated() => Err(GenerationStop::Cancelled(Some(CancelReason::ContextChanged))),
             response = async {
-                let knowledge = self.knowledge.read().await.map_err(|error| GenerationError::Response(format!("knowledge runtime unavailable: {error}")))?;
-                let query = LlmConversation::memory_query(&context);
-                let history_policy = settings.values.history_generation;
-                let checks_knowledge = !knowledge.is_lexical() || history_policy.mode != HistoryGenerationMode::Off;
-                let latest = matches!(message.at(), crate::timeline::ContextPosition::Latest);
-                if checks_knowledge {
-                    self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationError::Response)?;
-                }
-                let joint_semantic = !knowledge.is_lexical()
-                    && matches!(history_policy.mode, HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion);
-                let joint_lexical = knowledge.is_lexical()
-                    && matches!(history_policy.mode, HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts);
-                let mut selected = if joint_lexical || joint_semantic {
-                    None
-                } else {
-                    knowledge
-                        .select_with_relations_at(context.character_id, &context.memories, &context.memory_islands, &context.memory_relations, &query, context.turn)
-                        .await
-                        .map_err(|error| GenerationError::Response(
-                            format!("knowledge retrieval failed: {error}")
-                        ))?
+                let focus = match context.focus.intent {
+                    TurnIntent::Reply(id) | TurnIntent::React(id) => Some(id),
+                    TurnIntent::Initiate => None,
                 };
-                let mut history_window = None;
-                if history_policy.mode != HistoryGenerationMode::Off {
-                    let focus = match context.focus.intent {
-                        TurnIntent::Reply(id) | TurnIntent::React(id) => Some(id),
-                        TurnIntent::Initiate => None,
-                    };
-                    let window = HistoryWindow::capture(
-                        &context.view, focus, usize::from(history_policy.active_messages),
-                    );
-                    let history_query = query.chars().take(512).collect::<String>();
-                    let bounds = HistorySearchConfig {
-                        limit: usize::from(history_policy.max_results),
-                        max_content_chars: usize::from(history_policy.max_content_chars),
-                    };
-                    let retrieval = GenerationRetrieval {
-                        character: context.character_id,
-                        memories: &context.memories,
-                        islands: &context.memory_islands,
-                        relations: &context.memory_relations,
-                        view: &context.view,
-                        window: &window,
-                        query: &history_query,
-                        bounds,
-                    };
-                    if joint_semantic {
-                        selected = knowledge.select_joint_semantic_generation(
-                            retrieval,
-                            history_policy.mode == HistoryGenerationMode::Fusion,
-                            context.turn,
-                        ).await.map_err(|error| GenerationError::Response(
-                            format!("combined semantic generation evidence rejected: {error}")
-                        ))?;
-                    } else {
-                        let config = HistorySearchConfig {
-                            limit: if joint_lexical { 32 } else { bounds.limit },
-                            ..bounds
+                use crate::knowledge::history_selection::{HistoryRoute, HistorySelection, RetrievalMonitor, RetrievalStage, Selection};
+                let history_policy = settings.values.history_generation;
+                let relations = if history_policy.use_relations { context.memory_relations.as_slice() } else { &[] };
+                let mut game_selection = None;
+                if !profile.knowledge_enabled {
+                    record.history_route(HistoryRoute::KnowledgeDisabled);
+                } else if history_policy.mode == HistoryGenerationMode::Off {
+                    record.history_route(HistoryRoute::HistoryDisabled);
+                }
+                let mut reservation = crate::knowledge::memory_context::MemoryReservation::default();
+                let (history_window, selected) = if !profile.knowledge_enabled {
+                    let window = profile.history_message_limit.map(|limit| HistoryWindow::capture(&context.view, focus, limit));
+                    (window, None)
+                } else if exact.is_some() || self.isolated_history {
+                    if context.actor_key() != owner.key()
+                        || context.view.branch != context.turn.selection.branch_id
+                        || context.view.through != context.turn.context_head
+                        || exact.is_some_and(|scope| {
+                            owner.session() != scope.session_id || context.character_id != scope.character_id
+                                || context.turn.selection.branch_id != scope.branch_id
+                        })
+                    {
+                        return Err(GenerationError::Retrieval("Private history scope changed".into()).into());
+                    }
+                    if history_policy.mode != HistoryGenerationMode::Off {
+                        let validate = || async {
+                            let latest = character.memories().await.map_err(|_| {
+                                GenerationError::Retrieval("Private history snapshot unavailable".into())
+                            })?;
+                            if latest.anchor() != context.anchor || latest.selection != context.turn.selection
+                                || latest.context_epoch != context.turn.context_epoch
+                                || exact.is_some_and(|scope| !self.characters.exact_owner_current(owner, scope))
+                            {
+                                return Err(GenerationError::Retrieval("Private history lease expired".into()));
+                            }
+                            Ok(())
                         };
-                        let history_result = match history_policy.mode {
-                            HistoryGenerationMode::Off => unreachable!(),
-                            HistoryGenerationMode::Keyword => {
-                                search_archived_history(context.character_id, &context.view, &window, &history_query, config)
+                        validate().await?;
+                        let window = HistoryWindow::for_retrieval(&context.view, focus, history_policy);
+                        if history_policy.continuity.enabled
+                            && let TurnIntent::Reply(target) = context.focus.intent
+                        {
+                            topic = Some(mailbox.lock().expect("topic mailbox").prepare(
+                                context.turn, history_policy, &context.view, target,
+                            ));
+                        }
+                        let question = topic.as_ref().and_then(|topic| topic.previous_question());
+                        let tail = history_policy.query_tail.unwrap_or(crate::settings::HistoryQueryTail {
+                            messages: 0, ..Default::default()
+                        });
+                        let (query, _, budget) = LlmConversation::history_query(&context, &window, focus, Some(tail), question);
+                        record.history_route(HistoryRoute::Private);
+                        let mut trace = HistorySelection::new(history_policy, window.archived_count());
+                        trace.query_budget = Some(Box::new(budget));
+                        let mut total_us = None;
+                        let retrieval = GenerationRetrieval::new(&context, &window, &query, history_policy);
+                        let result = crate::knowledge::history_selection::timed(&mut total_us,
+                            select_private_generation(&mut trace, |stage| record.retrieval_stage(Some(stage)),
+                                &self.knowledge, retrieval, topic.as_mut())).await;
+                        trace.timing.total_us = total_us;
+                        record.retrieval_stage(None);
+                        validate().await?;
+                        if result.is_err() {
+                            trace.outcome = Selection::Failed;
+                            trace.candidates.clear();
+                        }
+                        record.history_selection(trace);
+                        let selected = result.map_err(|_| GenerationError::Retrieval("private history retrieval failed".into()))?;
+                        reservation = selected.reservation;
+                        ((selected.uses_archive || !history_policy.search_history).then_some(window), selected.text)
+                    } else {
+                        let query = LlmConversation::memory_query(&context);
+                        let facts = crate::knowledge::KnowledgeRetrieval::lexical()
+                            .select_with_relations_at(context.character_id, &context.memories,
+                                &context.memory_islands, relations, &query, context.turn)
+                            .await.map_err(|_| GenerationError::Retrieval("private memory retrieval failed".into()))?;
+                        reservation = facts.reservation;
+                        (None, facts.text)
+                    }
+                } else {
+                    let started = std::time::Instant::now();
+                    let progress = |stage| record.retrieval_stage(Some(stage));
+                    let mut timing = Default::default();
+                    let lexical_only = history_policy.mode == HistoryGenerationMode::KeywordFts
+                        || (!history_policy.search_memory && matches!(history_policy.mode, HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts));
+                    let lease = if lexical_only {None} else {Some(match self.knowledge.try_read() {
+                        Some(ready) => ready,
+                        None => {
+                            let loaded = RetrievalMonitor { timing: &mut timing, progress: &progress }
+                                .measure(RetrievalStage::WaitingForModels, self.knowledge.read()).await;
+                            record.retrieval_stage(None);
+                            loaded.map_err(|error| GenerationError::Retrieval(format!("knowledge runtime unavailable: {error}")))?
+                        }
+                    })};
+                    let lexical = crate::knowledge::KnowledgeRetrieval::lexical();
+                    let knowledge = lease.as_deref().unwrap_or(&lexical);
+                    let history_window = (history_policy.mode != HistoryGenerationMode::Off).then(|| {
+                        HistoryWindow::for_retrieval(&context.view, focus, history_policy)
+                    });
+                    let checks_knowledge = !knowledge.is_lexical() || history_policy.mode != HistoryGenerationMode::Off;
+                    let latest = matches!(message.at(), crate::timeline::ContextPosition::Latest);
+                    if checks_knowledge {
+                        self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationStop::knowledge)?;
+                    }
+                    let joint_semantic = !knowledge.is_lexical()
+                        && history_policy.mode.vector();
+                    let joint_lexical = knowledge.is_lexical()
+                        && matches!(history_policy.mode, HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts | HistoryGenerationMode::KeywordFts);
+                    if latest && history_policy.continuity.enabled && (joint_lexical || joint_semantic)
+                        && let TurnIntent::Reply(target) = context.focus.intent
+                    {
+                        topic = Some(mailbox.lock().expect("topic mailbox").prepare(
+                            context.turn, history_policy, &context.view, target,
+                        ));
+                    }
+                    let question = topic.as_ref().and_then(|topic| topic.previous_question());
+                    let tail = history_policy.query_tail.or_else(|| question.map(|_| Default::default()));
+                    let (query, compact_history, query_budget) = match history_window.as_ref() {
+                        Some(window) => {
+                            let (query, compact, budget) = LlmConversation::history_query(&context, window, focus, tail, question);
+                            (query, compact, Some(Box::new(budget)))
+                        }
+                        None => (LlmConversation::memory_query(&context), None, None),
+                    };
+                    let searchable = if history_policy.mode == HistoryGenerationMode::Off || history_policy.search_memory {
+                        context.memories.as_slice()
+                    } else { &[] };
+                    let mut selected = if joint_lexical || joint_semantic {
+                        None
+                    } else {
+                        let facts = knowledge
+                            .select_with_relations_at(context.character_id, searchable, &context.memory_islands, relations, &query, context.turn)
+                            .await
+                            .map_err(|error| GenerationError::Retrieval(
+                                format!("knowledge retrieval failed: {error}")
+                            ))?;
+                        reservation = facts.reservation;
+                        facts.text
+                    };
+                    if let Some(window) = history_window.as_ref() {
+                        let history_query = compact_history.as_ref().unwrap_or(&query);
+                        let retrieval = GenerationRetrieval::new(&context, window, history_query, history_policy);
+                        let bounds = retrieval.bounds;
+                        let joint_search = joint_semantic || joint_lexical;
+                        record.history_route(if joint_search { HistoryRoute::Joint } else { HistoryRoute::Separate });
+                        let mut trace = HistorySelection::new(history_policy, window.archived_count());
+                        trace.timing = timing;
+                        trace.query_budget = query_budget;
+                        if trace.archived == 0 { trace.outcome = Selection::EmptyArchive; }
+                        if history_query.is_empty() {
+                            if trace.archived != 0 {
+                                trace.outcome = Selection::EmptyQuery;
                             }
-                            HistoryGenerationMode::Fts => {
-                                search_archived_history_fts(context.character_id, &context.view, &window, &history_query, config)
+                            if joint_search {
+                                selected = crate::knowledge::memory_context::render_memory_islands(retrieval.islands);
                             }
-                            HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => {
-                                knowledge.search_archived_history_semantic_at(
-                                    context.character_id, &context.view, &window, &history_query,
-                                    SemanticHistorySearchConfig {
-                                        bounds: config,
-                                        mode: if history_policy.mode == HistoryGenerationMode::Vector {
-                                            FusionMode::VectorOnly
-                                        } else {
-                                            FusionMode::Union
-                                        },
-                                        minimum_cosine: None,
-                                    },
-                                    context.turn,
-                                ).await
-                            }
-                        }.map_err(|error| GenerationError::Response(format!(
-                            "selected history retrieval failed: {error}"
-                        )))?;
-                        if joint_lexical {
-                            let method = if history_policy.mode == HistoryGenerationMode::Fts {
-                                RetrievalMethod::Fts
-                            } else {
-                                RetrievalMethod::Keyword
-                            };
-                            selected = select_lexical_generation(
+                        } else if joint_semantic {
+                            let joint = knowledge.select_joint_semantic_generation(
                                 retrieval,
-                                &history_result,
-                                method,
-                            ).map_err(|error| GenerationError::Response(format!(
-                                "combined generation evidence rejected: {error}"
+                                topic.as_mut(),
+                                context.turn,
+                                &mut trace,
+                                &progress,
+                            ).await;
+                            record.retrieval_stage(None);
+                            let joint = joint.map_err(|error| GenerationError::Retrieval(
+                                format!("combined semantic generation evidence rejected: {error}")
+                            ))?;
+                            reservation = joint.reservation;
+                            selected = joint.text;
+                        } else {
+                            let config = if joint_lexical { bounds.lexical_candidates() } else { bounds };
+                            let history_result = match history_policy.mode {
+                                HistoryGenerationMode::Off => unreachable!(),
+                                HistoryGenerationMode::Keyword | HistoryGenerationMode::KeywordFts => {
+                                    search_archived_history(context.character_id, &context.view, window, history_query, config)
+                                }
+                                HistoryGenerationMode::Fts => {
+                                    search_archived_history_fts(context.character_id, &context.view, window, history_query, config)
+                                }
+                                HistoryGenerationMode::VectorFts | HistoryGenerationMode::VectorKeywordFts => return Err(GenerationError::Retrieval("Combined vector search requires an embedding model".into()).into()),
+                                HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => {
+                                    knowledge.search_archived_history_semantic_at(
+                                        context.character_id, &context.view, window, history_query,
+                                        SemanticHistorySearchConfig {
+                                            bounds: config,
+                                            mode: if history_policy.mode == HistoryGenerationMode::Vector {
+                                                FusionMode::VectorOnly
+                                            } else {
+                                                FusionMode::Union
+                                            },
+                                            minimum_cosine: None,
+                                        },
+                                        context.turn,
+                                    ).await
+                                }
+                            }.map_err(|error| GenerationError::Retrieval(format!(
+                                "selected history retrieval failed: {error}"
                             )))?;
-                        } else if let Some(evidence) = render_archived_history_evidence(
-                            context.character_id, &context.view, &window, &history_result,
-                            usize::from(history_policy.max_results),
-                            usize::from(history_policy.max_content_chars),
-                        ).map_err(|error| GenerationError::Response(format!(
-                            "history evidence rejected: {error}"
-                        )))? {
+                            if joint_lexical {
+                                let method = if history_policy.mode == HistoryGenerationMode::Fts {
+                                    RetrievalMethod::Fts
+                                } else {
+                                    RetrievalMethod::Keyword
+                                };
+                                let joint = select_lexical_generation(
+                                    retrieval,
+                                    &history_result,
+                                    method,
+                                    topic.as_mut(),
+                                    &mut trace,
+                                ).map_err(|error| GenerationError::Retrieval(format!(
+                                    "combined generation evidence rejected: {error}"
+                                )))?;
+                                reservation = joint.reservation;
+                                selected = joint.text;
+                            } else {
+                                let evidence = render_archived_history_evidence(
+                                context.character_id, &context.view, window, &history_result,
+                                usize::from(history_policy.max_results),
+                                usize::from(history_policy.max_content_chars),
+                                ).map_err(|error| GenerationError::Retrieval(format!(
+                                    "history evidence rejected: {error}"
+                                )))?;
+                                trace.separate_history(&history_result);
+                                if let Some(evidence) = evidence {
+                                    match &mut selected {
+                                        Some(text) => { text.push('\n'); text.push_str(&evidence); }
+                                        None => selected = Some(evidence),
+                                    }
+                                }
+                            }
+                        }
+                        trace.timing.total_us = Some(started.elapsed().as_micros().try_into().unwrap_or(u64::MAX));
+                        game_selection = Some(trace);
+                    }
+                    drop(lease);
+                    if let Some(source) = settings.values.document_generation.sources.get(&context.character_id) {
+                        let source = source.clone();
+                        let character = context.character_id;
+                        let document_query = query.chars().take(512).collect::<String>();
+                        let max_results = usize::from(settings.values.document_generation.max_results);
+                        let max_content_chars = usize::from(settings.values.document_generation.max_content_chars);
+                        let documents = tokio::task::spawn_blocking(move || {
+                            select_document_generation(character, &source.root, &source.index, &document_query, max_results, max_content_chars)
+                        }).await.map_err(|error| GenerationError::Retrieval(format!(
+                            "document retrieval task failed: {error}"
+                        )))?.map_err(|error| GenerationError::Retrieval(format!(
+                            "selected document retrieval failed: {error}"
+                        )))?;
+                        if let Some(documents) = documents {
                             match &mut selected {
-                                Some(text) => { text.push('\n'); text.push_str(&evidence); }
-                                None => selected = Some(evidence),
+                                Some(text) => { text.push('\n'); text.push_str(&documents); }
+                                None => selected = Some(documents),
                             }
                         }
                     }
-                    history_window = Some(window);
-                }
-                if history_policy.mode != HistoryGenerationMode::Off {
-                    let latest = self.character.memories().await.map_err(|error| {
-                        GenerationError::Response(format!("history selection check failed: {error}"))
+                    if checks_knowledge {
+                        self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationStop::knowledge)?;
+                    }
+                    (history_window, selected)
+                };
+                let history_window = history_window.or_else(|| {
+                    (profile.knowledge_enabled && history_policy.mode == HistoryGenerationMode::Off
+                        && history_policy.limit_without_retrieval)
+                        .then(|| HistoryWindow::capture(&context.view, focus, history_policy.active_messages.into()))
+                });
+                if exact.is_none() && profile.knowledge_enabled && history_window.is_some() {
+                    let latest = character.memories().await.map_err(|error| {
+                        GenerationError::Retrieval(format!("history selection check failed: {error}"))
                     })?;
                     if latest.anchor() != context.anchor {
-                        return Err(GenerationError::Response("history Timeline prefix changed during retrieval".into()));
+                        return Err(GenerationStop::Cancelled(Some(CancelReason::ContextChanged)));
                     }
                 }
-                drop(knowledge);
-                if let Some(source) = settings.values.document_generation.sources.get(&context.character_id) {
-                    let source = source.clone();
-                    let character = context.character_id;
-                    let document_query = query.chars().take(512).collect::<String>();
-                    let max_results = usize::from(settings.values.document_generation.max_results);
-                    let max_content_chars = usize::from(settings.values.document_generation.max_content_chars);
-                    let documents = tokio::task::spawn_blocking(move || {
-                        select_document_generation(character, &source.root, &source.index, &document_query, max_results, max_content_chars)
-                    }).await.map_err(|error| GenerationError::Response(format!(
-                        "document retrieval task failed: {error}"
-                    )))?.map_err(|error| GenerationError::Response(format!(
-                        "selected document retrieval failed: {error}"
-                    )))?;
-                    if let Some(documents) = documents {
-                        match &mut selected {
-                            Some(text) => { text.push('\n'); text.push_str(&documents); }
-                            None => selected = Some(documents),
-                        }
-                    }
+                if let Some(trace) = game_selection {
+                    record.history_selection(trace);
                 }
-                if checks_knowledge {
-                    self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationError::Response)?;
+                let mut tools = settings.values.tools.clone();
+                if !profile.tools_enabled {
+                    tools.enabled = false;
+                    tools.max_depth = 0;
+                }
+                // Consent may have changed while this turn was queued or retrieving context.
+                let current_capture = self.admission.upgrade().and_then(|state| state.current_capture());
+                context.view.restrict_images(|message| {
+                    super::image_access::allowed(&settings.values.capture, current_capture.as_ref(), message)
+                });
+                if profile.knowledge_enabled && history_policy.mode != HistoryGenerationMode::Off {
+                    acceptance.retrieved_facts = reservation.retrieved_facts(&context.memories);
+                }
+                let active_memory = if profile.knowledge_enabled {
+                    reservation.fill(&context.memories, settings.values.memory.into())
+                } else {
+                    Default::default()
+                };
+                if let Some(budget) = active_memory.overflow {
+                    record.memory_budget(budget);
                 }
                 let request = GenerationRequest::new(context, preset, selected)
+                    .with_active_memory(active_memory.text)
+                    .with_retries(settings.values.dialogue.retries)
+                    .with_timing(settings.values.dialogue.timing)
+                    .with_image_history(
+                        exact.is_none() && settings.values.dialogue.image_inline_description,
+                        settings.values.dialogue.history_image_keep_recent,
+                    )
+                    .with_image_quality(settings.values.dialogue.image_quality)
+                    .with_image_description_detail(settings.values.dialogue.image_description_detail)
                     .with_history_window(history_window)
+                    .with_inline_graph(profile.knowledge_enabled && history_policy.inline_graph && history_policy.mode != HistoryGenerationMode::Off)
                     .with_model_memory_policy(settings.values.memory.model_add_policy())
                     .with_prompt(prompt)
                     .with_post_dsl(post_dsl)
                     .with_prompt_variables(variable_updates)
-                    .with_tools(settings.values.tools.clone())
+                    .with_tools(tools)
                     .with_assets(self.assets.clone());
+                if exact.is_some_and(|scope| !self.characters.exact_owner_current(owner, scope)) {
+                    return Err(GenerationError::Response("Hardcore actor lease expired".into()).into());
+                }
                 self.dispatch_fence
                     .before_provider(id, record.admission(), record.regenerate_protocol())
                     .map_err(GenerationError::Response)?;
                 let mut combined = RecordObserver {
+                    voice: &self.voice,
+                    options: voice_options.as_ref(),
+                    roleplay,
                     record: &record,
                     capture: observer.as_mut(),
                 };
@@ -413,15 +668,15 @@ impl MessageHandler {
                     )))?;
                 }
                 Ok(response)
-            } => GenerationRun::Response(response),
+            } => response,
         };
         let capture = self.persist_observation(observer.as_ref());
         if capture.sample_id.is_some() || capture.warning.is_some() {
             record.dataset_capture(capture.sample_id, capture.warning.clone());
         }
         let proposed = match generated {
-            GenerationRun::Response(Ok(proposed)) => proposed,
-            GenerationRun::Response(Err(error)) => {
+            Ok(proposed) => proposed,
+            Err(GenerationStop::Failed(error)) => {
                 self.finish_dataset_outcome(
                     &record,
                     &capture,
@@ -431,7 +686,10 @@ impl MessageHandler {
                 record.finish(RequestOutcome::TextGenerationFailed(error));
                 return;
             }
-            GenerationRun::Cancelled => {
+            Err(GenerationStop::Cancelled(reason)) => {
+                if let Some(reason) = reason {
+                    record.cancel_with_reason(reason);
+                }
                 self.finish_dataset_outcome(
                     &record,
                     &capture,
@@ -453,102 +711,10 @@ impl MessageHandler {
             record.finish_cancelled();
             return;
         }
-        let voice_attempted = voice_options.is_some();
-        let voice_result = match voice_options {
-            None => {
-                tracing::debug!("voice synthesis skipped: disabled for request source");
-                Ok(None)
-            }
-            Some(options) => {
-                if !record.generating_voice() {
-                    self.finish_dataset_outcome(
-                        &record,
-                        &capture,
-                        None,
-                        SampleOutcome::CancelledBeforeAccept,
-                    );
-                    record.finish_cancelled();
-                    return;
-                }
-                tracing::info!("voice synthesis started");
-                let voice = Arc::clone(&self.voice);
-                let mut voice_task =
-                    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                        voice.synthesize(text, options).await
-                    }));
-                let result = tokio::select! {
-                    biased;
-                    _ = record.cancellation.cancelled() => {
-                        voice_task.abort();
-                        let _ = voice_task.await;
-                        self.finish_dataset_outcome(
-                            &record,
-                            &capture,
-                            None,
-                            SampleOutcome::CancelledBeforeAccept,
-                        );
-                        record.finish_cancelled();
-                        return;
-                    }
-                    _ = stop.cancelled() => {
-                        voice_task.abort();
-                        let _ = voice_task.await;
-                        self.finish_dataset_outcome(
-                            &record,
-                            &capture,
-                            None,
-                            SampleOutcome::CancelledBeforeAccept,
-                        );
-                        record.cancel_with_reason(CancelReason::Shutdown);
-                        record.finish_cancelled();
-                        return;
-                    }
-                    _ = selection_changed(self.selection_updates.clone(), acceptance.turn.selection) => {
-                        voice_task.abort();
-                        let _ = voice_task.await;
-                        self.finish_dataset_outcome(
-                            &record,
-                            &capture,
-                            None,
-                            SampleOutcome::CancelledBeforeAccept,
-                        );
-                        record.cancel_with_reason(CancelReason::SelectionChanged);
-                        record.finish_cancelled();
-                        return;
-                    }
-                    _ = context_epoch_changed(self.context_updates.clone(), acceptance.turn.context_epoch) => {
-                        voice_task.abort();
-                        let _ = voice_task.await;
-                        self.finish_dataset_outcome(
-                            &record,
-                            &capture,
-                            None,
-                            SampleOutcome::CancelledBeforeAccept,
-                        );
-                        record.cancel_with_reason(CancelReason::ContextChanged);
-                        record.finish_cancelled();
-                        return;
-                    }
-                    result = &mut voice_task => result,
-                };
-                match result {
-                    Ok(Ok(audio)) => {
-                        tracing::info!(bytes = audio.bytes.len(), "voice synthesis completed");
-                        Ok(Some(audio))
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!("voice synthesis failed; see request diagnostics");
-                        Err(error)
-                    }
-                    Err(error) => Err(VoiceError::Generation(format!(
-                        "voice worker stopped: {error}"
-                    ))),
-                }
-            }
-        };
-        if voice_attempted {
-            record.voice_finished();
-        }
+        let speech = voice_options.and_then(|options| {
+            let spoken = roleplay.speech(text);
+            (!spoken.trim().is_empty()).then_some((options, spoken))
+        });
         if !record.begin_accepting() {
             self.finish_dataset_outcome(
                 &record,
@@ -559,27 +725,17 @@ impl MessageHandler {
             record.finish_cancelled();
             return;
         }
-        let (audio, voice_error) = match voice_result {
-            Ok(audio) => (audio, None),
-            Err(error) => (None, Some(error)),
-        };
-        let accepted = match self
-            .character
-            .accept(id, acceptance, proposed, audio, message.audience().clone())
+        let turn_selection = acceptance.turn.selection;
+        let mut accepted = match character
+            .accept(id, acceptance, proposed, message.audience().clone())
             .await
         {
             Ok(response) => {
                 let event_id = response.event_id;
-                self.finish_dataset_outcome(
-                    &record,
-                    &capture,
-                    Some(event_id),
-                    if voice_error.is_some() {
-                        SampleOutcome::AcceptedVoiceFailed
-                    } else {
-                        SampleOutcome::Accepted
-                    },
-                );
+                mailbox
+                    .lock()
+                    .expect("topic mailbox")
+                    .accept(turn, event_id, topic);
                 response
             }
             Err(error) => {
@@ -589,9 +745,11 @@ impl MessageHandler {
                     None,
                     SampleOutcome::AcceptanceFailed,
                 );
-                record.finish(RequestOutcome::InternalError(
-                    record.failure(error.to_string()),
-                ));
+                let mut failure = record.failure(error.to_string());
+                if matches!(error, CharacterError::StaleState) {
+                    failure.kind = InternalFailureKind::ContextChanged;
+                }
+                record.finish(RequestOutcome::InternalError(failure));
                 return;
             }
         };
@@ -601,11 +759,97 @@ impl MessageHandler {
         if let Some(invite) = accepted.game_invite.clone()
             && let Some(admission) = self.admission.upgrade()
             && let Some(Err(error)) = admission.submit_game_invite(
-                &self.games, message.character_id(), invite, RequestSource::GameFollowUp,
+                &self.games,
+                message.character_id(),
+                invite,
+                RequestSource::GameFollowUp,
             )
         {
             tracing::warn!(%error, "game follow-up reaction was not admitted");
         }
+        let same_target = |current: &crate::settings::SettingsSnapshot| {
+            destination.current(actor, &settings, current)
+        };
+        let speech = speech.and_then(|(options, text)| {
+            let updates = self.admission.upgrade()?.observe_delivery_settings()?;
+            let active = same_target(&updates.borrow());
+            active.then_some((options, text, updates))
+        });
+        let voice_attempted = speech.is_some();
+        let voice_result = match speech {
+            None => {
+                tracing::debug!("voice synthesis skipped");
+                Ok(None)
+            }
+            Some((options, text, mut updates)) => {
+                record.generating_voice(accepted.event_id);
+                tracing::info!("voice synthesis started");
+                let voice = Arc::clone(&self.voice);
+                let mut voice_task =
+                    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                        voice.synthesize(text, options).await
+                    }));
+                let result = tokio::select! {
+                    biased;
+                    _ = record.cancellation.cancelled() => None,
+                    _ = stop.cancelled() => {
+                        record.cancel_with_reason(CancelReason::Shutdown);
+                        None
+                    }
+                    _ = selection_changed(self.selection_updates.clone(), turn_selection) => {
+                        record.cancel_with_reason(CancelReason::SelectionChanged);
+                        None
+                    }
+                    _ = context_invalidated() => {
+                        record.cancel_with_reason(CancelReason::ContextChanged);
+                        None
+                    }
+                    _ = updates.wait_for(|current| !same_target(current)) => None,
+                    result = &mut voice_task => Some(result),
+                };
+                match result {
+                    None => {
+                        voice_task.abort();
+                        let _ = voice_task.await;
+                        Ok(None)
+                    }
+                    Some(_) if !same_target(&updates.borrow()) => Ok(None),
+                    Some(result) => match result {
+                        Ok(Ok(audio)) => {
+                            tracing::info!(bytes = audio.bytes.len(), "voice synthesis completed");
+                            Ok(Some(audio))
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!("voice synthesis failed; see request diagnostics");
+                            Err(error)
+                        }
+                        Err(error) => Err(VoiceError::Generation(format!(
+                            "voice worker stopped: {error}"
+                        ))),
+                    },
+                }
+            }
+        };
+        let voice_result = if voice_attempted && record.voice_finished() {
+            Ok(None)
+        } else {
+            voice_result
+        };
+        let (audio, voice_error) = match voice_result {
+            Ok(audio) => (audio, None),
+            Err(error) => (None, Some(error)),
+        };
+        self.finish_dataset_outcome(
+            &record,
+            &capture,
+            Some(accepted.event_id),
+            if voice_error.is_some() {
+                SampleOutcome::AcceptedVoiceFailed
+            } else {
+                SampleOutcome::Accepted
+            },
+        );
+        accepted.audio = audio;
         let outcome = match voice_error {
             Some(error) => RequestOutcome::VoiceGenerationFailed {
                 response: accepted,
@@ -656,9 +900,26 @@ impl MessageHandler {
     }
 }
 
-enum GenerationRun {
-    Response(Result<crate::generation::ProposedResponse, GenerationError>),
-    Cancelled,
+enum GenerationStop {
+    Failed(GenerationError),
+    Cancelled(Option<CancelReason>),
+}
+
+impl From<GenerationError> for GenerationStop {
+    fn from(error: GenerationError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl GenerationStop {
+    fn knowledge(error: crate::timeline::domain::TimelineError) -> Self {
+        match error {
+            crate::timeline::domain::TimelineError::ConcurrentWrite => {
+                Self::Cancelled(Some(CancelReason::ContextChanged))
+            }
+            other => Self::Failed(GenerationError::Retrieval(other.to_string())),
+        }
+    }
 }
 
 async fn context_epoch_changed(mut updates: watch::Receiver<u64>, captured: u64) {
@@ -689,11 +950,22 @@ async fn selection_changed(
 struct WorkGuard(Arc<RequestRecord>);
 
 struct RecordObserver<'a> {
+    voice: &'a Arc<dyn VoiceProvider>,
+    options: Option<&'a VoiceOptions>,
+    roleplay: crate::settings::RoleplayMode,
     record: &'a RequestRecord,
     capture: Option<&'a mut FineTuneCaptureObserver>,
 }
 
 impl GenerationObserver for RecordObserver<'_> {
+    fn retry_scheduled(&mut self, status: Option<u16>, next: usize, total: u8, delay_ms: u64) {
+        tracing::warn!(
+            target: "neuromita::diagnostics::provider",
+            request_id = %self.record.snapshot().metadata.id, http_status = status, next_attempt = next,
+            max_attempts = total, delay_ms, "provider retry scheduled"
+        );
+    }
+
     fn request_prepared(&mut self, request: PreparedRequest) {
         if let Some(capture) = &mut self.capture {
             capture.request_prepared(request.clone());
@@ -707,6 +979,20 @@ impl GenerationObserver for RecordObserver<'_> {
 
     fn stream_reset(&mut self) {
         self.record.stream_reset();
+    }
+
+    fn tool_opener(&mut self, depth: usize, text: &str) -> bool {
+        self.record.queue_tool_opener(depth, text, || {
+            let options = self.options?.clone();
+            let spoken = self.roleplay.speech(Arc::from(text));
+            if spoken.trim().is_empty() {
+                return None;
+            }
+            let voice = self.voice.clone();
+            Some(Box::pin(
+                async move { voice.synthesize(spoken, options).await },
+            ))
+        })
     }
 
     fn tool_started(
@@ -744,5 +1030,39 @@ impl Drop for WorkGuard {
                 self.0.failure("request worker stopped unexpectedly".into()),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod knowledge_fence_tests {
+    use super::*;
+    use crate::identity::{CharacterId, EventId};
+    use crate::timeline::{SessionTimeline, domain::TimelineError};
+
+    #[test]
+    fn latest_head_advance_cancels_before_dispatch_without_relaxing_the_fence() {
+        let mut timeline = SessionTimeline::new();
+        let turn = timeline
+            .capture_turn(CharacterId::Kind, None, timeline.anchor())
+            .unwrap();
+        timeline.assert_knowledge_turn(turn, true).unwrap();
+        timeline
+            .observe(CharacterId::Crazy, EventId::new(), "private".into())
+            .unwrap();
+        timeline.assert_knowledge_turn(turn, false).unwrap();
+        let error = timeline.assert_knowledge_turn(turn, true).unwrap_err();
+        assert!(matches!(
+            GenerationStop::knowledge(error),
+            GenerationStop::Cancelled(Some(CancelReason::ContextChanged))
+        ));
+    }
+
+    #[test]
+    fn storage_error_with_identical_text_is_still_a_retrieval_failure() {
+        let message = TimelineError::ConcurrentWrite.to_string();
+        assert!(matches!(
+            GenerationStop::knowledge(TimelineError::Storage(message)),
+            GenerationStop::Failed(GenerationError::Retrieval(_))
+        ));
     }
 }

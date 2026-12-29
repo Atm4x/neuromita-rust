@@ -9,7 +9,7 @@ use super::scoped_fts::{ScopedFtsError, rank as rank_scoped_fts};
 use crate::{
     identity::CharacterId,
     timeline::{
-        domain::{MessageRole, ProjectedMessage},
+        domain::{EventKind, MessageRole, ProjectedMessage, ProjectedWorldEvent},
         view::MitaView,
     },
 };
@@ -29,6 +29,15 @@ use super::{
 pub struct HistorySearchConfig {
     pub limit: usize,
     pub max_content_chars: usize,
+}
+
+impl HistorySearchConfig {
+    pub(crate) fn lexical_candidates(self) -> Self {
+        Self {
+            limit: self.limit.max(32),
+            ..self
+        }
+    }
 }
 
 impl Default for HistorySearchConfig {
@@ -96,7 +105,9 @@ pub(crate) fn validate(
     if view.character() != character {
         return Err(HistorySearchError::WrongCharacter);
     }
-    if !(1..=32).contains(&config.limit) || !(1..=4000).contains(&config.max_content_chars) {
+    if !crate::settings::HistoryGenerationSettings::valid_limit(config.limit)
+        || !(1..=4000).contains(&config.max_content_chars)
+    {
         return Err(HistorySearchError::Configuration("invalid result budget"));
     }
     if query.trim().is_empty() || query.chars().count() > 2048 {
@@ -110,10 +121,59 @@ pub(crate) fn validate(
     Ok(())
 }
 
-fn candidates(view: &MitaView, max_content_chars: usize) -> Vec<ProjectedMessage> {
+pub(crate) fn activity_text(event: &ProjectedWorldEvent) -> Option<String> {
+    if !super::history_window::is_activity(event) {
+        return None;
+    }
+    let data = &event.payload["unity_activity"];
+    let mut parts = vec![data.get("kind")?.as_str()?.to_owned()];
+    if let (Some(day), Some(min)) = (data["game_day"].as_u64(), data["minute"].as_u64()) {
+        parts.push(format!("day {day} {:02}:{:02}", min / 60, min % 60));
+    }
+    for key in ["location", "series", "route"] {
+        if let Some(value) = data[key].as_str() {
+            parts.push(value.to_owned());
+        }
+    }
+    let text = event.payload["text"].as_str()?;
+    Some(crate::game_context::unity_prompt::neutralize(&format!(
+        "[{}] {text}",
+        parts.join(", ")
+    )))
+}
+
+// A search projection only. Activities remain world events in the canonical Timeline.
+fn activity_document(event: ProjectedWorldEvent) -> Option<ProjectedMessage> {
+    let content = activity_text(&event)?;
+    Some(ProjectedMessage {
+        event_id: event.event_id,
+        kind: event.kind,
+        message_id: format!("unity:{}", event.event_id.0),
+        sequence: event.sequence,
+        learned_at: event.learned_at,
+        occurred_at_unix_ms: event.occurred_at_unix_ms,
+        role: MessageRole::System,
+        content,
+        fields: Default::default(),
+        request_id: None,
+        diagnostic_request_id: None,
+        external_message_id: None,
+        speaker: None,
+    })
+}
+
+pub(crate) fn candidates(view: &MitaView, max_content_chars: usize) -> Vec<ProjectedMessage> {
     view.messages()
         .into_iter()
-        .filter(|message| matches!(message.role, MessageRole::User | MessageRole::Assistant))
+        .filter(|message| {
+            matches!(message.role, MessageRole::User | MessageRole::Assistant)
+                && message.unity_action_receipt().is_none()
+        })
+        .chain(
+            view.world_events()
+                .into_iter()
+                .filter_map(activity_document),
+        )
         .filter_map(|mut message| {
             message.content = message.content.chars().take(max_content_chars).collect();
             (!message.content.trim().is_empty()).then_some(message)
@@ -154,6 +214,7 @@ pub(crate) fn hit(
         match message.role {
             MessageRole::User => "user",
             MessageRole::Assistant => "assistant",
+            MessageRole::System if message.kind == EventKind::UnityEvent => "unity_activity",
             MessageRole::System => unreachable!(),
         }
         .into(),

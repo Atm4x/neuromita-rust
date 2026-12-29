@@ -3,6 +3,7 @@ SET LOCAL behavior_context = "### CURRENT PSYCHOLOGICAL STATE:\n"
 
 // --- 1. ATTITUDE LOGIC (Отношение) ---
 // Определяем блок поведения в зависимости от уровня отношений
+IF relationships_enabled != True THEN
 IF attitude <= 29 THEN
     SET behavior_context = behavior_context + LOAD AttDistrust FROM "Structural/VariablesEffects.txt"
 ELSEIF attitude <= 59 THEN
@@ -15,6 +16,8 @@ ELSE
 ENDIF
 
 // --- 2. BOREDOM LOGIC (Скука) ---
+ENDIF
+
 IF boredom <= 29 THEN
     SET behavior_context = behavior_context + LOAD BorActive FROM "Structural/VariablesEffects.txt"
 ELSEIF boredom <= 59 THEN
@@ -41,7 +44,7 @@ IF Love == None THEN
 ENDIF
 
 // Логика близости активируется только при высоком отношении
-IF attitude >= 90 THEN
+IF relationships_enabled != True AND attitude >= 90 THEN
     SET behavior_context = behavior_context + "\n[Intimacy Module Active]\n"
     IF Love >= 5 THEN
          SET behavior_context = behavior_context + "Love Level: High. Proactive affection allowed.\n"

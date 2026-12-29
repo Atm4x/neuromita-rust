@@ -1,5 +1,5 @@
 LOG "PersonalitySelector: Script started. attitude=" + attitude + ", secretExposed=" + secretExposed + ", PlayingFirst=" + PlayingFirst + ", secretExposedFirst=" + secretExposedFirst
-IF (attitude <= 10 OR secretExposed == True) THEN
+IF ((relationships_enabled != True AND attitude <= 10) OR secretExposed == True) THEN
     IF secretExposedFirst == False THEN
         LOG "PersonalitySelector: Condition for CRAZY mode met for the FIRST TIME. Revealing secret."
         SET secretExposed = True      
@@ -14,7 +14,7 @@ IF (attitude <= 10 OR secretExposed == True) THEN
 	
     RETURN LOAD "Main/mainCrazy.txt"
 ENDIF
-IF attitude < 40 AND secretExposed == False AND PlayingFirst == False THEN
+IF relationships_enabled != True AND attitude < 40 AND secretExposed == False AND PlayingFirst == False THEN
     LOG "PersonalitySelector: Condition for PLAYING mode met. (Attitude < 40, not secretExposed, not PlayingFirst)."
     SET PlayingFirst = True 
     SET available_action_level = 1 

@@ -9,18 +9,17 @@ use std::{path::Path, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
+    sync::{Mutex, OwnedMutexGuard},
 };
 
 struct Process {
-    // Keeping the Child owned ensures kill_on_drop terminates the sidecar.
-    _child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_request_id: u64,
 }
 pub struct TelethonSession {
-    process: Arc<Mutex<Process>>,
+    process: Arc<Mutex<Option<Process>>>,
+    child: Arc<Mutex<Child>>,
 }
 
 fn error_code(text: &str) -> TelegramError {
@@ -32,19 +31,21 @@ fn error_code(text: &str) -> TelegramError {
         "not_connected" => TelegramError::Disconnected,
         "media_too_large" => TelegramError::MediaTooLarge,
         "missing_media" => TelegramError::InvalidMedia,
-        "telethon_not_installed" => TelegramError::Unavailable,
+        "telethon_not_installed" => TelegramError::TelethonUnavailable,
         _ => TelegramError::Network,
     }
 }
 
 /// Treat an inconclusive sidecar auth reply as unauthorized, never as success.
 fn code_sign_in_result(result: &Value) -> Result<bool, TelegramError> {
-    if result["password_required"] == true {
-        Ok(true)
-    } else if result["authorized"] == true {
-        Ok(false)
-    } else {
-        Err(TelegramError::Unauthorized)
+    let flag = |name: &str| match result.get(name) {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or(TelegramError::Unauthorized),
+    };
+    match (flag("password_required")?, flag("authorized")?) {
+        (true, false) => Ok(true),
+        (false, true) => Ok(false),
+        _ => Err(TelegramError::Unauthorized),
     }
 }
 
@@ -108,16 +109,16 @@ impl TelethonSession {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| TelegramError::Unavailable)?;
+            .map_err(|_| TelegramError::PythonUnavailable)?;
         let stdin = child.stdin.take().ok_or(TelegramError::Unavailable)?;
         let stdout = child.stdout.take().ok_or(TelegramError::Unavailable)?;
         Ok(Arc::new(Self {
-            process: Arc::new(Mutex::new(Process {
-                _child: child,
+            process: Arc::new(Mutex::new(Some(Process {
                 stdin,
                 stdout: BufReader::new(stdout),
                 next_request_id: 0,
-            })),
+            }))),
+            child: Arc::new(Mutex::new(child)),
         }))
     }
 
@@ -125,17 +126,19 @@ impl TelethonSession {
         // An RPC must finish draining its sidecar frame even when the caller's
         // generation task is dropped. Otherwise the next RPC could see the
         // tail of a partially consumed response. The owned worker is bounded.
-        let process = Arc::clone(&self.process);
-        tokio::spawn(async move { Self::call_held(process, request).await })
+        let process = Arc::clone(&self.process).lock_owned().await;
+        let child = Arc::clone(&self.child);
+        tokio::spawn(Self::call_held(process, child, request))
             .await
             .map_err(|_| TelegramError::Disconnected)?
     }
 
     async fn call_held(
-        process: Arc<Mutex<Process>>,
+        mut channel: OwnedMutexGuard<Option<Process>>,
+        child: Arc<Mutex<Child>>,
         mut request: Value,
     ) -> Result<Value, TelegramError> {
-        let mut process = process.lock().await;
+        let process = channel.as_mut().ok_or(TelegramError::Disconnected)?;
         // An abandoned RPC can still return after the caller has been cancelled.
         // Correlate every sidecar response to its request, never borrow a stale one.
         process.next_request_id = process
@@ -148,7 +151,7 @@ impl TelethonSession {
             .ok_or(TelegramError::Unavailable)?
             .insert("request_id".into(), json!(request_id));
         let encoded = serde_json::to_vec(&request).map_err(|_| TelegramError::Unavailable)?;
-        if encoded.len() > 16 * 1024 {
+        if encoded.len() >= 16 * 1024 {
             return Err(TelegramError::Unavailable);
         }
 
@@ -169,44 +172,40 @@ impl TelethonSession {
                 .await
                 .map_err(|_| TelegramError::Disconnected)?;
             loop {
-                let line = match read_bounded_line(&mut process.stdout, 48 * 1024 * 1024).await {
-                    Ok(Some(line)) => line,
-                    Ok(None) => return Err(TelegramError::Disconnected),
-                    Err(TelegramError::MediaTooLarge) => {
-                        let _ = process._child.start_kill();
-                        return Err(TelegramError::MediaTooLarge);
-                    }
-                    Err(error) => return Err(error),
-                };
+                let line = read_bounded_line(&mut process.stdout, 48 * 1024 * 1024)
+                    .await?
+                    .ok_or(TelegramError::Disconnected)?;
                 let response: Value =
                     serde_json::from_slice(&line).map_err(|_| TelegramError::Network)?;
                 if response["request_id"].as_u64().is_none()
                     && response["error"] == "telethon_not_installed"
                 {
-                    return Err(TelegramError::Unavailable);
+                    return Err(TelegramError::TelethonUnavailable);
                 }
                 match check_response_id(&response, request_id)? {
                     ResponseId::Stale => continue,
-                    ResponseId::Matched => {}
+                    ResponseId::Matched => return Ok(response),
                 }
-                if response["ok"] != true {
-                    return Err(error_code(
-                        response["error"].as_str().unwrap_or("telegram_failure"),
-                    ));
-                }
-                return Ok(response["result"].clone());
             }
         })
-        .await;
-        match result {
-            Ok(value) => value,
-            Err(_) => {
-                // If a read timed out mid-frame, the newline stream cannot be
-                // safely reused. Terminate this session rather than mix replies.
-                let _ = process._child.start_kill();
-                Err(TelegramError::Timeout)
+        .await
+        .unwrap_or(Err(TelegramError::Timeout));
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                // A failed exchange can leave pre-sent replies in the reader.
+                // Retire both pipes under the RPC lock even if killing fails.
+                drop(channel.take());
+                let _ = child.lock().await.start_kill();
+                return Err(error);
             }
+        };
+        if response["ok"] != true {
+            return Err(error_code(
+                response["error"].as_str().unwrap_or("telegram_failure"),
+            ));
         }
+        Ok(response["result"].clone())
     }
 
     /// A persistent Telethon SQLite session is a credential, not ordinary settings.
@@ -232,8 +231,12 @@ impl TelethonSession {
     }
 
     pub async fn request_code(&self) -> Result<(), TelegramError> {
-        self.call(json!({"op":"request_code"})).await?;
-        Ok(())
+        let result = self.call(json!({"op":"request_code"})).await?;
+        if result["requested"] == true {
+            Ok(())
+        } else {
+            Err(TelegramError::Network)
+        }
     }
 
     /// Returns true only when Telegram requests an additional 2FA password.
@@ -247,7 +250,7 @@ impl TelethonSession {
         let result = self
             .call(json!({"op":"password","password":password}))
             .await?;
-        if result["authorized"] != true {
+        if code_sign_in_result(&result)? {
             return Err(TelegramError::Unauthorized);
         }
         Ok(())
@@ -257,13 +260,30 @@ impl TelethonSession {
         self.call(json!({"op":"disconnect"})).await?;
         Ok(())
     }
+
+    pub(crate) async fn close(&self) -> Result<(), TelegramError> {
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.disconnect()).await;
+        // A cancelled RPC can still own the pipes. Reap the process before
+        // allowing another sidecar to open the same persistent session.
+        let mut child = self.child.lock().await;
+        if child
+            .try_wait()
+            .map_err(|_| TelegramError::Disconnected)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        child.kill().await.map_err(|_| TelegramError::Disconnected)
+    }
 }
 
 impl TelegramTransport for TelethonSession {
     fn ready(&self) -> TelegramFuture<'_, ()> {
         Box::pin(async move {
             let result = self.call(json!({"op":"status"})).await?;
-            if result["authorized"] == true && result["connected"] == true {
+            if result["connected"] != true {
+                Err(TelegramError::Disconnected)
+            } else if result["authorized"] == true {
                 Ok(())
             } else {
                 Err(TelegramError::Unauthorized)
@@ -311,7 +331,10 @@ impl TelegramTransport for TelethonSession {
                         peer: actual_peer.into(),
                         outgoing,
                         kind,
-                        reply_to_id: row["reply_to_id"].as_i64(),
+                        reply_to_id: match &row["reply_to_id"] {
+                            Value::Null => None,
+                            value => Some(value.as_i64().ok_or(TelegramError::Network)?),
+                        },
                     })
                 })
                 .collect()
@@ -365,6 +388,21 @@ mod tests {
             code_sign_in_result(&json!({})),
             Err(TelegramError::Unauthorized)
         );
+        for flag in [json!(true), json!("false"), Value::Null] {
+            assert_eq!(
+                code_sign_in_result(&json!({"authorized": true, "password_required": flag})),
+                Err(TelegramError::Unauthorized)
+            );
+        }
+    }
+
+    #[test]
+    fn missing_telethon_is_distinct_from_failed_interpreter_start() {
+        assert_eq!(
+            error_code("telethon_not_installed"),
+            TelegramError::TelethonUnavailable
+        );
+        assert_eq!(error_code("unauthorized"), TelegramError::Unauthorized);
     }
 
     #[test]
@@ -417,6 +455,38 @@ for line in sys.stdin:
         assert_eq!(second, Ok(()));
         drop(session);
         let _ = std::fs::remove_file(script);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test]
+    async fn future_reply_invalidates_buffered_frames_before_next_rpc() {
+        let script = std::env::temp_dir().join(format!(
+            "neuromita-future-reply-{}.py",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &script,
+            r#"import json, sys
+req = json.loads(sys.stdin.readline())
+frame = json.dumps({"request_id": req["request_id"] + 1, "ok": True,
+                    "result": {"authorized": True}}) + "\n"
+sys.stdout.write(frame * 2)
+sys.stdout.flush()
+for line in sys.stdin:
+    req = json.loads(line)
+    print(json.dumps({"request_id": req["request_id"], "ok": False,
+                      "error": "invalid_password"}), flush=True)
+"#,
+        )
+        .unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let session = TelethonSession::spawn(Path::new(python), &script).unwrap();
+        let first = session.ready().await;
+        let second = session.sign_in_password("fixture").await;
+        session.close().await.unwrap();
+        std::fs::remove_file(script).unwrap();
+        assert_eq!(first, Err(TelegramError::Network));
+        assert_eq!(second, Err(TelegramError::Disconnected));
     }
 
     #[tokio::test]

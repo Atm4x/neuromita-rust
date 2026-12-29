@@ -1,19 +1,22 @@
 //! Offline, recoverable activation of a reviewed Python preset snapshot.
-use std::{
-    fs,
-    io::{self, Write},
-    path::Path,
-};
+use std::{fs, io, path::Path};
 
-use crate::portable::create_private_directory as create_private_dir;
+use crate::portable::{
+    create_private_directory as create_private_dir,
+    file_publication::write_new_private as write_private, space,
+};
 
 use thiserror::Error;
 
-use super::python_presets::{parse_credentials, parse_unique_json};
-use crate::portable::sha256_hex;
+use super::python_presets::parse_credentials;
 use super::{PythonPresetStage, PythonSchemaDirectoryReview};
-use crate::settings::{PresetId, PythonSettingsMigration, PythonSettingsPreview, PythonUnmappedPolicy, SettingsTransfer, StoredSettings};
 use crate::generation::StoredPresets;
+use crate::import_json::parse_unique_json;
+use crate::portable::sha256_hex;
+use crate::settings::{
+    PresetId, PythonSettingsMigration, PythonSettingsPreview, PythonUnmappedPolicy,
+    SettingsTransfer, StoredSettings,
+};
 
 const JOURNAL: &str = ".preset-activation-journal";
 const STORAGE_LOCK: &str = ".preset-storage.lock";
@@ -362,8 +365,9 @@ impl PresetActivation {
         check_dir(review)?;
         check_dir(active)?;
         let _lock = lock_storage(active)?;
-        let _settings_lock = crate::portable::file_publication::writer_lock(&active.join("settings.json"))
-            .map_err(|_| PresetActivationError::StorageBusy)?;
+        let _settings_lock =
+            crate::portable::file_publication::writer_lock(&active.join("settings.json"))
+                .map_err(|_| PresetActivationError::StorageBusy)?;
         Self::ensure_ready(active)?;
         if fs::canonicalize(review)? == fs::canonicalize(active)? {
             return Err(PresetActivationError::UnsafePath);
@@ -513,13 +517,43 @@ impl PresetActivation {
         // The last source scan is inside both cooperating Rust locks and
         // immediately before the first journal write.
         verify_staged_schemas(review, schemas)?;
+        Self::publish_files(active, &old, &new, space::require, |index| {
+            if fail_after_install == Some(index) {
+                return Err(PresetActivationError::SnapshotConflict);
+            }
+            Ok(())
+        })
+    }
+
+    fn publish_files(
+        active: &Path,
+        old: &[Option<Vec<u8>>],
+        new: &[Vec<u8>],
+        preflight: impl FnOnce(&Path, u64) -> io::Result<()>,
+        mut after_install: impl FnMut(usize) -> Result<(), PresetActivationError>,
+    ) -> Result<(), PresetActivationError> {
+        let with_settings = new.len() == FULL_NAMES.len();
+        let names = target_names(with_settings);
+        if old.len() != names.len() || new.len() != names.len() {
+            return Err(PresetActivationError::SnapshotConflict);
+        }
+        // Keep immutable evidence plus ready-to-rename copies in both directions.
+        // Replaced targets stay on this volume until the journal is retired.
+        let payload = space::total(
+            new.iter()
+                .chain(old.iter().flatten())
+                .map(|bytes| bytes.len() as u64),
+        )?;
+        preflight(active, space::total([payload, payload])?)?;
         let journal = active.join(JOURNAL);
         create_private_dir(&journal)?;
         let prepared = (|| -> Result<(), PresetActivationError> {
             for (i, bytes) in new.iter().enumerate() {
                 write_private(&journal.join(format!("new-{i}")), bytes)?;
+                write_private(&journal.join(format!("install-{i}")), bytes)?;
                 if let Some(old_bytes) = &old[i] {
                     write_private(&journal.join(format!("old-{i}")), old_bytes)?;
+                    write_private(&journal.join(format!("restore-{i}")), old_bytes)?;
                     write_private(&journal.join(format!("present-{i}")), b"")?;
                 }
             }
@@ -545,22 +579,27 @@ impl PresetActivation {
             // Refuse stale snapshots before the first mutation. This is not a
             // replacement for ensuring the application has been shut down.
             for (i, previous) in old.iter().enumerate() {
-                if read_file(
-                    &active.join(target_names(with_settings)[i]),
-                    target_limit(i),
-                )? != *previous
-                {
+                if read_file(&active.join(names[i]), target_limit(i))? != *previous {
                     return Err(PresetActivationError::SnapshotConflict);
                 }
             }
-            for (i, bytes) in new.iter().enumerate() {
-                install_bytes(&journal, active, target_names(with_settings)[i], bytes)?;
+            for (i, name) in names.iter().enumerate() {
+                install_staged(
+                    &journal,
+                    active,
+                    name,
+                    old[i].as_deref(),
+                    &journal.join(format!("install-{i}")),
+                )?;
                 crash_test_checkpoint(match i {
                     0 => "installed-0",
                     1 => "installed-1",
                     _ => "installed-2",
                 });
-                if fail_after_install == Some(i) {
+                after_install(i)?;
+            }
+            for (i, name) in names.iter().enumerate() {
+                if read_file(&active.join(name), target_limit(i))?.as_ref() != Some(&new[i]) {
                     return Err(PresetActivationError::SnapshotConflict);
                 }
             }
@@ -601,6 +640,13 @@ impl PresetActivation {
     }
 
     fn recover_locked(active: &Path) -> Result<PresetRecovery, PresetActivationError> {
+        Self::recover_with_space(active, space::require)
+    }
+
+    fn recover_with_space(
+        active: &Path,
+        preflight: impl FnOnce(&Path, u64) -> io::Result<()>,
+    ) -> Result<PresetRecovery, PresetActivationError> {
         let journal = active.join(JOURNAL);
         match fs::symlink_metadata(&journal) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -613,6 +659,13 @@ impl PresetActivation {
         let names = target_names(with_settings);
         let committed = read_file(&journal.join("committed"), 0)?.is_some();
         let prepared = read_file(&journal.join("prepared"), 0)?.is_some();
+        if prepared && !with_settings {
+            for name in ["new-2", "old-2", "present-2", "restore-2", "install-2"] {
+                if read_file(&journal.join(name), SETTINGS_LIMIT)?.is_some() {
+                    return Err(PresetActivationError::RecoveryRequired);
+                }
+            }
+        }
         if committed {
             if !prepared {
                 return Err(PresetActivationError::RecoveryRequired);
@@ -627,31 +680,65 @@ impl PresetActivation {
                 }
             }
         } else if prepared {
-            let mut old = Vec::with_capacity(names.len());
+            let mut restore = Vec::with_capacity(names.len());
+            let mut missing = Vec::new();
             for (i, name) in names.iter().enumerate() {
                 let limit = target_limit(i);
                 let snapshot = read_file(&journal.join(format!("old-{i}")), limit)?;
                 let present = read_file(&journal.join(format!("present-{i}")), 0)?.is_some();
-                if snapshot.is_some() != present {
+                let staged = journal.join(format!("restore-{i}"));
+                if snapshot.is_some() != present
+                    || (!present && read_file(&staged, limit)?.is_some())
+                {
                     return Err(PresetActivationError::RecoveryRequired);
                 }
                 let next = read_file(&journal.join(format!("new-{i}")), limit)?
                     .ok_or(PresetActivationError::RecoveryRequired)?;
                 let current = read_file(&active.join(name), limit)?;
+                if current == snapshot {
+                    continue;
+                }
                 if let Some(current) = current.as_deref()
-                    && Some(current) != snapshot.as_deref()
                     && current != next
                 {
                     // An external writer changed the file after the crash.
                     // Refuse recovery rather than overwriting unrelated data.
                     return Err(PresetActivationError::SnapshotConflict);
                 }
-                old.push(snapshot);
+                if let Some(bytes) = snapshot {
+                    match read_file(&staged, limit)? {
+                        Some(copy) if copy != bytes => {
+                            return Err(PresetActivationError::RecoveryRequired);
+                        }
+                        Some(_) => {}
+                        None => missing.push((staged.clone(), bytes)),
+                    }
+                    restore.push((i, *name, current, Some(staged)));
+                } else {
+                    restore.push((i, *name, current, None));
+                }
             }
-            for (i, (name, previous)) in names.iter().zip(&old).enumerate() {
-                match previous {
-                    Some(bytes) => install_bytes(&journal, active, name, bytes)?,
-                    None => remove_target(&journal, active, name)?,
+            // Older journals have only the evidence copies. Stage all missing
+            // payloads before moving even the first active file.
+            if !missing.is_empty() {
+                preflight(
+                    &journal,
+                    space::total(missing.iter().map(|(_, bytes)| bytes.len() as u64))?,
+                )?;
+                for (staged, bytes) in missing {
+                    let temp =
+                        journal.join(format!("restore-temp-{}", uuid::Uuid::new_v4().simple()));
+                    write_private(&temp, &bytes)?;
+                    super::directory::rename_new(&temp, &staged)?;
+                }
+                sync_dir(&journal)?;
+            }
+            for (i, name, current, previous) in restore {
+                match previous.as_deref() {
+                    Some(staged) => {
+                        install_staged(&journal, active, name, current.as_deref(), staged)?
+                    }
+                    None => remove_target(&journal, active, name, current.as_deref())?,
                 }
                 if i == 0 {
                     crash_test_checkpoint("recovered-0");
@@ -671,15 +758,24 @@ impl PresetActivation {
     }
 }
 
-fn select_imported_preset(bytes: &[u8], id: PresetId, prompt_sets: std::collections::BTreeMap<crate::identity::CharacterId,Option<String>>) -> Result<Vec<u8>, PresetActivationError> {
-    let mut catalog: StoredPresets = serde_json::from_slice(bytes)
-        .map_err(|_| PresetActivationError::SnapshotConflict)?;
+fn select_imported_preset(
+    bytes: &[u8],
+    id: PresetId,
+    prompt_sets: std::collections::BTreeMap<crate::identity::CharacterId, Option<String>>,
+) -> Result<Vec<u8>, PresetActivationError> {
+    let mut catalog: StoredPresets =
+        serde_json::from_slice(bytes).map_err(|_| PresetActivationError::SnapshotConflict)?;
     catalog.assignments.active = Some(id);
     for (character, name) in prompt_sets {
-        if let Some(name) = name { catalog.assignments.prompt_sets.insert(character, name); }
-        else { catalog.assignments.prompt_sets.remove(&character); }
+        if let Some(name) = name {
+            catalog.assignments.prompt_sets.insert(character, name);
+        } else {
+            catalog.assignments.prompt_sets.remove(&character);
+        }
     }
-    catalog.validate_for_activation().map_err(|_| PresetActivationError::SnapshotConflict)?;
+    catalog
+        .validate_for_activation()
+        .map_err(|_| PresetActivationError::SnapshotConflict)?;
     serde_json::to_vec_pretty(&catalog).map_err(|_| PresetActivationError::SnapshotConflict)
 }
 
@@ -780,33 +876,24 @@ fn read_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, PresetActivat
     Ok(Some(bytes))
 }
 
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(data)?;
-    file.sync_all()
-}
-
-fn install_bytes(
+fn install_staged(
     journal: &Path,
     active: &Path,
     name: &str,
-    bytes: &[u8],
+    expected: Option<&[u8]>,
+    staged: &Path,
 ) -> Result<(), PresetActivationError> {
-    let temp = journal.join(format!("install-{}", uuid::Uuid::new_v4().simple()));
-    write_private(&temp, bytes)?;
-    remove_target(journal, active, name)?;
-    fs::rename(&temp, active.join(name))?;
+    remove_target(journal, active, name, expected)?;
+    super::directory::rename_new(staged, &active.join(name))?;
     Ok(())
 }
 
-fn remove_target(journal: &Path, active: &Path, name: &str) -> Result<(), PresetActivationError> {
+fn remove_target(
+    journal: &Path,
+    active: &Path,
+    name: &str,
+    expected: Option<&[u8]>,
+) -> Result<(), PresetActivationError> {
     let target = active.join(name);
     let limit = match name {
         "presets.json" => MAX_BYTES[0],
@@ -814,11 +901,16 @@ fn remove_target(journal: &Path, active: &Path, name: &str) -> Result<(), Preset
         "settings.json" => SETTINGS_LIMIT,
         _ => return Err(PresetActivationError::UnsafePath),
     };
-    if read_file(&target, limit)?.is_some() {
+    if read_file(&target, limit)?.as_deref() != expected {
+        return Err(PresetActivationError::SnapshotConflict);
+    }
+    if expected.is_some() {
         fs::rename(
             target,
             journal.join(format!("discard-{}", uuid::Uuid::new_v4().simple())),
         )?;
+        #[cfg(test)]
+        crash_test_checkpoint(&format!("removed-{name}"));
     }
     Ok(())
 }
@@ -867,22 +959,7 @@ fn crash_test_checkpoint(_: &str) {}
 mod tests {
     use super::*;
 
-    struct Root(std::path::PathBuf);
-    impl Root {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("preset-tx-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for Root {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::preset_transfer::fixtures::{Root, fixture_input};
 
     #[test]
     fn runtime_lease_excludes_second_core_and_offline_operators() {
@@ -1040,7 +1117,9 @@ mod tests {
             write_private(&journal.join(format!("new-{i}")), next[i]).unwrap();
         }
         write_private(&journal.join("prepared"), b"").unwrap();
-        install_bytes(&journal, root.path(), NAMES[0], next[0]).unwrap();
+        let staged = journal.join("install-0");
+        write_private(&staged, next[0]).unwrap();
+        install_staged(&journal, root.path(), NAMES[0], Some(old[0]), &staged).unwrap();
         assert_eq!(fs::read(root.path().join(NAMES[0])).unwrap(), next[0]);
         assert!(matches!(
             PresetActivation::ensure_ready(root.path()),
@@ -1154,25 +1233,6 @@ mod tests {
         assert!(journal.exists());
     }
 
-    fn fixture_input(id: u32) -> (Vec<u8>, Vec<u8>) {
-        let templates = serde_json::json!({"templates":{"3":{
-            "name":"Google", "protocol_id":"google_gemini_default",
-            "url":"", "default_model":"gemini-2.5-flash"
-        }}});
-        let presets = serde_json::json!({"presets":{id.to_string():{
-            "id":id, "name":format!("Preset {id}"), "base":3,
-            "protocol_id":"", "protocol_overrides":{}, "url":"",
-            "default_model":"gemini-2.5-flash", "key":format!("private-{id}"),
-            "model_settings":{"values":{
-                "temperature":1.0,"max_tokens":3000,"thinking_level":"minimal"
-            },"enabled":["max_tokens","thinking_level"]}
-        }}});
-        (
-            serde_json::to_vec(&presets).unwrap(),
-            serde_json::to_vec(&templates).unwrap(),
-        )
-    }
-
     #[cfg(any(unix, windows))]
     fn crash_fixture(
         root: &Root,
@@ -1241,10 +1301,18 @@ mod tests {
             .into_stored();
         updated.revision += 1;
 
-        let new_settings = SettingsTransfer::new(updated).unwrap().encode_store().unwrap();
+        let new_settings = SettingsTransfer::new(updated)
+            .unwrap()
+            .encode_store()
+            .unwrap();
         let old = [old_pair[0].clone(), old_pair[1].clone(), old_settings];
         let next = [
-            select_imported_preset(plan.file(NAMES[0]).unwrap(), PresetId(18), Default::default()).unwrap(),
+            select_imported_preset(
+                plan.file(NAMES[0]).unwrap(),
+                PresetId(18),
+                Default::default(),
+            )
+            .unwrap(),
             plan.file(NAMES[1]).unwrap().to_vec(),
             new_settings,
         ];
@@ -1253,11 +1321,166 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[test]
+    fn activation_preflight_counts_evidence_and_both_directions_before_journaling() {
+        let root = Root::new();
+        let (_, active, old, next) = three_file_crash_fixture(&root);
+        let required = old
+            .iter()
+            .chain(&next)
+            .map(|v| v.len() as u64 * 2)
+            .sum::<u64>();
+        let previous = old.clone().map(Some);
+        let result = PresetActivation::publish_files(
+            &active,
+            &previous,
+            &next,
+            |dir, bytes| {
+                assert_eq!(dir, active);
+                assert_eq!(bytes, required);
+                assert!(!active.join(JOURNAL).exists());
+                space::check(bytes, required - 1)
+            },
+            |_| panic!("unexpected installation"),
+        );
+        assert!(
+            matches!(result, Err(PresetActivationError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+        );
+        assert!(!active.join(JOURNAL).exists());
+        for (name, original) in FULL_NAMES.iter().zip(old) {
+            assert_eq!(fs::read(active.join(name)).unwrap(), original);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn disk_full_after_each_install_restores_three_files_and_allows_retry() {
+        let root = Root::new();
+        let (review, active, old, next) = three_file_crash_fixture(&root);
+        let previous = old.clone().map(Some);
+        for interrupted in 0..FULL_NAMES.len() {
+            let result = PresetActivation::publish_files(
+                &active,
+                &previous,
+                &next,
+                space::require,
+                |index| {
+                    if index == interrupted {
+                        for (i, bytes) in old.iter().enumerate() {
+                            assert_eq!(
+                                fs::read(active.join(JOURNAL).join(format!("restore-{i}")))
+                                    .unwrap(),
+                                *bytes
+                            );
+                        }
+                        return Err(io::Error::from(io::ErrorKind::StorageFull).into());
+                    }
+                    Ok(())
+                },
+            );
+            assert!(
+                matches!(result, Err(PresetActivationError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+            );
+            for (name, bytes) in FULL_NAMES.iter().zip(&old) {
+                assert_eq!(fs::read(active.join(name)).unwrap(), *bytes);
+            }
+            assert!(!active.join(JOURNAL).exists());
+        }
+        PresetActivation::apply_with_preferences(&review, &active).unwrap();
+        for (name, bytes) in FULL_NAMES.iter().zip(next) {
+            assert_eq!(fs::read(active.join(name)).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn prepared_recovery_uses_ready_copies_without_allocating_payloads() {
+        let root = Root::new();
+        let journal = root.path().join(JOURNAL);
+        create_private_dir(&journal).unwrap();
+        for (i, name) in NAMES.iter().enumerate() {
+            write_private(&root.path().join(name), b"new").unwrap();
+            write_private(&journal.join(format!("old-{i}")), b"old").unwrap();
+            write_private(&journal.join(format!("restore-{i}")), b"old").unwrap();
+            write_private(&journal.join(format!("present-{i}")), b"").unwrap();
+            write_private(&journal.join(format!("new-{i}")), b"new").unwrap();
+        }
+        write_private(&journal.join("prepared"), b"").unwrap();
+        let recovered = PresetActivation::recover_with_space(root.path(), |_, _| {
+            panic!("rollback should only move existing files")
+        })
+        .unwrap();
+        assert_eq!(recovered, PresetRecovery::RolledBack);
+        for name in NAMES {
+            assert_eq!(fs::read(root.path().join(name)).unwrap(), b"old");
+        }
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn recovery_preflights_all_missing_copies_before_touching_either_target() {
+        let root = Root::new();
+        let journal = root.path().join(JOURNAL);
+        create_private_dir(&journal).unwrap();
+        for (i, name) in NAMES.iter().enumerate() {
+            write_private(&root.path().join(name), b"new").unwrap();
+            write_private(&journal.join(format!("old-{i}")), b"previous").unwrap();
+            write_private(&journal.join(format!("present-{i}")), b"").unwrap();
+            write_private(&journal.join(format!("new-{i}")), b"new").unwrap();
+        }
+        write_private(&journal.join("prepared"), b"").unwrap();
+        let recovery = PresetActivation::recover_with_space(root.path(), |dir, bytes| {
+            assert_eq!(dir, journal);
+            assert_eq!(bytes, 16);
+            space::check(bytes, 15)
+        });
+        assert!(
+            matches!(recovery, Err(PresetActivationError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+        );
+        for (i, name) in NAMES.iter().enumerate() {
+            assert_eq!(fs::read(root.path().join(name)).unwrap(), b"new");
+            assert!(!journal.join(format!("restore-{i}")).exists());
+        }
+        assert_eq!(
+            PresetActivation::recover(root.path()).unwrap(),
+            PresetRecovery::RolledBack
+        );
+        for name in NAMES {
+            assert_eq!(fs::read(root.path().join(name)).unwrap(), b"previous");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn incomplete_publication_cannot_be_marked_committed() {
+        let root = Root::new();
+        let (_, active, old, next) = crash_fixture(&root);
+        let previous = old.clone().map(Some);
+        let result =
+            PresetActivation::publish_files(&active, &previous, &next, space::require, |index| {
+                if index == 1 {
+                    fs::remove_file(active.join(NAMES[0]))?;
+                }
+                Ok(())
+            });
+        assert!(matches!(
+            result,
+            Err(PresetActivationError::SnapshotConflict)
+        ));
+        for (name, bytes) in NAMES.iter().zip(old) {
+            assert_eq!(fs::read(active.join(name)).unwrap(), bytes);
+        }
+        assert!(!active.join(JOURNAL).exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
     fn real_three_file_crashes_recover_every_boundary() {
         for marker in [
             "prepared",
+            "removed-presets.json",
             "installed-0",
+            "removed-preset-credentials.json",
             "installed-1",
+            "removed-settings.json",
             "installed-2",
             "committed",
         ] {
@@ -1288,6 +1511,41 @@ mod tests {
                 PresetRecovery::NoJournal
             );
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn interrupted_rollback_only_restores_the_missing_file_on_retry() {
+        let root = Root::new();
+        let (review, active, old, _) = three_file_crash_fixture(&root);
+        abort_process_at("installed-1", &review, &active, true);
+        abort_process_at("removed-preset-credentials.json", &review, &active, true);
+        assert!(!active.join(FULL_NAMES[1]).exists());
+
+        // The first file was already restored. The third was never installed.
+        for i in [0, 2] {
+            assert_eq!(fs::read(active.join(FULL_NAMES[i])).unwrap(), old[i]);
+        }
+        #[cfg(windows)]
+        let _readers = [0, 2].map(|i| {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::File::options()
+                .read(true)
+                .share_mode(1)
+                .open(active.join(FULL_NAMES[i]))
+                .unwrap()
+        });
+        assert_eq!(
+            PresetActivation::recover(&active).unwrap(),
+            PresetRecovery::RolledBack
+        );
+        for (name, bytes) in FULL_NAMES.iter().zip(old.iter()) {
+            assert_eq!(fs::read(active.join(name)).unwrap(), *bytes);
+        }
+        assert_eq!(
+            PresetActivation::recover(&active).unwrap(),
+            PresetRecovery::NoJournal
+        );
     }
 
     #[test]
@@ -1351,7 +1609,7 @@ mod tests {
             return;
         };
         let active = std::path::PathBuf::from(std::env::var_os("NEUROMITA_TEST_ACTIVE").unwrap());
-        if marker == "recovered-0" {
+        if active.join(JOURNAL).is_dir() {
             PresetActivation::recover(&active).unwrap();
         } else {
             let review =

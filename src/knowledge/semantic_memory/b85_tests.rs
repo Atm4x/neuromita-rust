@@ -43,6 +43,8 @@ fn memory(id: u128, text: &str) -> MemoryRecord {
         state: MemoryState::Active,
         entities: vec![],
         protected: false,
+        lore_date: None,
+        origin: None,
         expires_at_unix_ms: None,
     }
 }
@@ -53,13 +55,7 @@ fn stamp(
     head: u64,
     epoch: u64,
 ) -> TimelineTurn {
-    TimelineTurn {
-        selection,
-        context_head: head,
-        character,
-        context_epoch: epoch,
-        trigger: None,
-    }
+    TimelineTurn::fixture(selection, character, head, epoch, None)
 }
 
 fn provider(block: bool) -> (Arc<ControlledEmbeddings>, mpsc::UnboundedReceiver<()>) {

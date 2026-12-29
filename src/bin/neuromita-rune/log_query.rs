@@ -1,0 +1,202 @@
+//! Selection and ordering are shared by the visible journal and the clipboard.
+use super::{Format, is_issue};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HttpFailure {
+    pub request: uuid::Uuid,
+    pub status: u16,
+}
+
+impl HttpFailure {
+    fn parse(line: &str) -> Option<Self> {
+        let (prefix, rest) = line.split_once("neuromita::diagnostics::generation: ")?;
+        let mut words = prefix.split_whitespace();
+        chrono::DateTime::parse_from_rfc3339(words.next()?).ok()?;
+        if words.next() != Some("WARN") || words.next().is_some() {
+            return None;
+        }
+        let (_, fields) = rest.split_once("text generation failed ")?;
+        let field = |key: &str| {
+            let mut values = fields
+                .split_whitespace()
+                .filter_map(|word| word.strip_prefix(key));
+            let value = values.next()?;
+            values.next().is_none().then_some(value)
+        };
+        if field("stage=")? != "ProviderHttp" {
+            return None;
+        }
+        let id = field("request_id=")?;
+        let request = uuid::Uuid::try_parse(id).ok()?;
+        let code = field("http_status=")?;
+        let status = code.parse::<u16>().ok()?;
+        (!request.is_nil()
+            && request.hyphenated().to_string() == id
+            && code.len() == 3
+            && (400..=599).contains(&status))
+        .then_some(Self { request, status })
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    #[default]
+    All,
+    Requests,
+    Services,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Order {
+    #[default]
+    Chronological,
+    Newest,
+    IssuesFirst,
+}
+
+#[derive(Default)]
+pub(super) struct Query {
+    pub(super) scope: Scope,
+    pub(super) order: Order,
+    pub(super) needle: String,
+}
+
+impl Query {
+    pub(super) fn active(&self) -> bool {
+        !self.needle.is_empty() || self.scope != Scope::All || self.order != Order::Chronological
+    }
+
+    pub(super) fn cycle_scope(&mut self) {
+        self.scope = match self.scope {
+            Scope::All => Scope::Requests,
+            Scope::Requests => Scope::Services,
+            Scope::Services => Scope::All,
+        };
+    }
+
+    pub(super) fn cycle_order(&mut self) {
+        self.order = match self.order {
+            Order::Chronological => Order::Newest,
+            Order::Newest => Order::IssuesFirst,
+            Order::IssuesFirst => Order::Chronological,
+        };
+    }
+
+    fn visible(&self, format: &Format, line: &str) -> Option<String> {
+        if format.issues_only && !is_issue(line) {
+            return None;
+        }
+        if self.scope != Scope::All {
+            let request = matches!(
+                super::target(line),
+                Some(
+                    "attempt"
+                        | "provider"
+                        | "generation"
+                        | "acceptance"
+                        | "context_preparation"
+                        | "retrieval"
+                )
+            );
+            if request != (self.scope == Scope::Requests) {
+                return None;
+            }
+        }
+        let display = format.line(line);
+        // Search only the allowlisted text visible on screen.
+        if !self.needle.is_empty() {
+            let folded = display.to_lowercase();
+            if !self
+                .needle
+                .split_whitespace()
+                .all(|term| folded.contains(term))
+            {
+                return None;
+            }
+        }
+        Some(display)
+    }
+
+    pub(super) fn last_failure<'a>(
+        &self,
+        format: &Format,
+        lines: impl Iterator<Item = &'a str>,
+    ) -> Option<HttpFailure> {
+        lines
+            .filter_map(|line| {
+                let failure = HttpFailure::parse(line)?;
+                self.visible(format, line)?;
+                Some(failure)
+            })
+            .last()
+    }
+
+    pub(super) fn project<'a>(
+        &self,
+        format: &Format,
+        lines: impl Iterator<Item = &'a str>,
+    ) -> Vec<String> {
+        let mut visible: Vec<_> = lines
+            .filter_map(|line| self.visible(format, line))
+            .collect();
+        match self.order {
+            Order::Chronological => {}
+            Order::Newest => visible.reverse(),
+            Order::IssuesFirst => {
+                visible.reverse();
+                visible.sort_by_key(|row| match super::level_and_time(row).0 {
+                    "ERROR" => 0,
+                    "WARN" => 1,
+                    _ => 2,
+                });
+            }
+        }
+        visible
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspector_uses_a_single_visible_terminal_http_failure() {
+        let line = "2026-12-29T18:17:12.123Z WARN neuromita::diagnostics::generation: src/request/diagnostics.rs:100: text generation failed request_id=224ac41f-1e1b-42da-bb7f-7d820c55e51a stage=ProviderHttp http_status=400 complete=true";
+        let first = HttpFailure::parse(line).unwrap();
+        let other = line.replace("224ac41f", "525ac41f").replace("400", "403");
+        let second = HttpFailure::parse(&other).unwrap();
+        let format = Format::default();
+        let mut query = Query::default();
+        for order in [Order::Chronological, Order::Newest, Order::IssuesFirst] {
+            query.order = order;
+            assert_eq!(
+                query.last_failure(&format, [line, other.as_str()].into_iter()),
+                Some(second)
+            );
+        }
+        query.needle = "400".into();
+        assert_eq!(
+            query.last_failure(&format, [line, other.as_str()].into_iter()),
+            Some(first)
+        );
+        query.needle = "224ac41f".into();
+        assert!(query.last_failure(&format, [line].into_iter()).is_none());
+        query.needle.clear();
+        query.scope = Scope::Services;
+        assert!(query.last_failure(&format, [line].into_iter()).is_none());
+        for bad in [
+            line.replace("400", "200"),
+            line.replace("ProviderHttp", "ProviderTimeout"),
+            line.replace("::generation:", "::provider:"),
+            line.replace("WARN", "INFO"),
+            line.replace("224ac41f", "not-an-id"),
+            format!("{line} http_status=503"),
+            format!("{line} stage=ProviderHttp"),
+            format!("{line} request_id=another"),
+            format!("junk {line}"),
+            line.replace("text generation failed", "retry"),
+        ] {
+            assert!(HttpFailure::parse(&bad).is_none());
+        }
+    }
+}

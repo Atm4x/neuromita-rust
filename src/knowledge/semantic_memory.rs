@@ -480,6 +480,15 @@ impl SemanticMemoryRetriever {
         Ok(Self::clear_locked_cache(&mut cache))
     }
 
+    pub(crate) fn tracks_character(&self, character: CharacterId) -> bool {
+        let cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cache.snapshots.contains_key(&character)
+            || cache.entries.keys().any(|key| key.character == character)
+    }
+
     pub(crate) fn needs_authoritative_refresh(
         &self,
         character: CharacterId,
@@ -711,6 +720,16 @@ impl SemanticMemoryRetriever {
             .map(|(space, scores, cost, _)| (space, scores, cost))
     }
 
+    pub(super) fn reranker(&self) -> Option<(&dyn RerankProvider, RerankPolicy)> {
+        self.reranker
+            .as_ref()
+            .map(|(model, policy)| (model.as_ref(), *policy))
+    }
+
+    pub(super) fn embedding_provider(&self) -> &(dyn EmbeddingProvider + 'static) {
+        self.provider.as_ref()
+    }
+
     /// Score one caller-admitted Memory+History corpus using one query embedding.
     /// Source identity remains typed in the existing derived embedding cache.
     pub(crate) async fn score_joint_generation(
@@ -720,6 +739,7 @@ impl SemanticMemoryRetriever {
         messages: &[ProjectedMessage],
         query: &str,
         turn: TimelineTurn,
+        monitor: &mut super::history_selection::RetrievalMonitor<'_>,
     ) -> Result<(EmbeddingSpace, Vec<f64>, Vec<f64>, RetrievalCost), EmbeddingError> {
         let sources = memories
             .iter()
@@ -732,7 +752,7 @@ impl SemanticMemoryRetriever {
             }))
             .collect::<Vec<_>>();
         let (space, similarities, cost, barrier) = self
-            .score_canonical_documents(character, &sources, query, Some(turn))
+            .score_monitored_documents(character, &sources, query, Some(turn), monitor)
             .await?;
         self.check_barrier(character, barrier)?;
         let (memory, history) = similarities.split_at(memories.len());
@@ -749,6 +769,24 @@ impl SemanticMemoryRetriever {
         query: &str,
         turn: Option<TimelineTurn>,
     ) -> Result<(EmbeddingSpace, Vec<f64>, RetrievalCost, RetrievalBarrier), EmbeddingError> {
+        let mut timing = Default::default();
+        let mut monitor = super::history_selection::RetrievalMonitor {
+            timing: &mut timing,
+            progress: &|_| {},
+        };
+        self.score_monitored_documents(character, sources, query, turn, &mut monitor)
+            .await
+    }
+
+    async fn score_monitored_documents(
+        &self,
+        character: CharacterId,
+        sources: &[(CachedSourceId, &str)],
+        query: &str,
+        turn: Option<TimelineTurn>,
+        monitor: &mut super::history_selection::RetrievalMonitor<'_>,
+    ) -> Result<(EmbeddingSpace, Vec<f64>, RetrievalCost, RetrievalBarrier), EmbeddingError> {
+        use super::history_selection::RetrievalStage;
         let space = self.provider.space().clone();
         let mut cost = RetrievalCost {
             embedding_requests: 0,
@@ -828,8 +866,11 @@ impl SemanticMemoryRetriever {
         }
         let query_vector = {
             let _dispatch = self.admit_dispatch(turn, &evidence).await?;
-            self.provider
-                .embed(EmbeddingPurpose::Query, query.clone())
+            monitor
+                .measure(
+                    RetrievalStage::EmbeddingQuery,
+                    self.provider.embed(EmbeddingPurpose::Query, query.clone()),
+                )
                 .await?
         };
         self.authorize_dispatch(turn, &evidence).await?;
@@ -837,9 +878,7 @@ impl SemanticMemoryRetriever {
         cost.embedding_requests += 1;
         cost.embedded_texts += 1;
         query_vector.ensure_space(&space)?;
-        if query_vector.values.len() != space.dimensions
-            || query_vector.values.iter().any(|value| !value.is_finite())
-        {
+        if !query_vector.has_valid_values(space.dimensions) {
             return Err(EmbeddingError::Response("invalid query embedding".into()));
         }
         if !missing.is_empty() {
@@ -859,7 +898,12 @@ impl SemanticMemoryRetriever {
                 texts.iter().map(|text| text.chars().count()).sum::<usize>();
             let fresh = {
                 let _dispatch = self.admit_dispatch(turn, &evidence).await?;
-                self.provider.embed_documents(texts).await?
+                monitor
+                    .measure(
+                        RetrievalStage::EmbeddingDocuments,
+                        self.provider.embed_documents(texts),
+                    )
+                    .await?
             };
             self.authorize_dispatch(turn, &evidence).await?;
             cost.embedding_requests += self.provider.document_request_count(missing.len());
@@ -872,10 +916,10 @@ impl SemanticMemoryRetriever {
             for vector in &fresh {
                 vector.ensure_space(&space)?;
             }
-            if fresh.iter().any(|vector| {
-                vector.values.len() != space.dimensions
-                    || vector.values.iter().any(|value| !value.is_finite())
-            }) {
+            if fresh
+                .iter()
+                .any(|vector| !vector.has_valid_values(space.dimensions))
+            {
                 return Err(EmbeddingError::Response(
                     "invalid document embedding".into(),
                 ));
@@ -1104,16 +1148,16 @@ mod b84_tests {
     async fn history_only_scoring_never_replaces_canonical_memory_membership() {
         use crate::timeline::{domain::BranchId, selection::TimelineSelection};
         let character = CharacterId::Crazy;
-        let turn = TimelineTurn {
-            selection: TimelineSelection {
+        let turn = TimelineTurn::fixture(
+            TimelineSelection {
                 branch_id: BranchId(uuid::Uuid::new_v4()),
                 generation: 1,
             },
             character,
-            context_head: 4,
-            context_epoch: 0,
-            trigger: None,
-        };
+            4,
+            0,
+            None,
+        );
         let provider = Arc::new(CountedEmbeddingProvider {
             space: EmbeddingSpace::new("test", "projection", "v1", 2).unwrap(),
             calls: AtomicUsize::new(0),
@@ -1158,16 +1202,16 @@ mod b84_tests {
     fn memory_reconciliation_preserves_inflight_joint_context_and_history_cache() {
         use crate::timeline::{domain::BranchId, selection::TimelineSelection};
         let character = CharacterId::Crazy;
-        let turn = TimelineTurn {
-            selection: TimelineSelection {
+        let turn = TimelineTurn::fixture(
+            TimelineSelection {
                 branch_id: BranchId(uuid::Uuid::new_v4()),
                 generation: 1,
             },
             character,
-            context_head: 4,
-            context_epoch: 0,
-            trigger: None,
-        };
+            4,
+            0,
+            None,
+        );
         let mut pinned = turn;
         pinned.trigger = Some(EventId(uuid::Uuid::new_v4()));
         let space = EmbeddingSpace::new("test", "context", "v1", 2).unwrap();
@@ -1272,16 +1316,16 @@ mod b84_tests {
                 })
             }))
             .unwrap();
-        let turn = TimelineTurn {
-            selection: TimelineSelection {
+        let turn = TimelineTurn::fixture(
+            TimelineSelection {
                 branch_id: BranchId(uuid::Uuid::new_v4()),
                 generation: 0,
             },
-            character: CharacterId::Crazy,
-            context_head: 0,
-            context_epoch: 0,
-            trigger: None,
-        };
+            CharacterId::Crazy,
+            0,
+            0,
+            None,
+        );
         let sources = [(
             CachedSourceId::Memory(MemoryId(uuid::Uuid::new_v4())),
             "private document",
@@ -1309,6 +1353,8 @@ mod b84_tests {
             kind: MemoryKind::Fact,
             state: MemoryState::Active,
             protected: false,
+            lore_date: None,
+            origin: None,
             expires_at_unix_ms: None,
         };
         let previous = retriever

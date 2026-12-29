@@ -10,6 +10,21 @@ use crate::{
     memory::{MAX_MEMORY_EDIT_CHANGES, MemoryChange},
 };
 
+pub(super) fn memory_draft(
+    character: CharacterId,
+    change: &MemoryChange,
+) -> Result<EventDraft, TimelineError> {
+    let mut event = EventDraft::new(EventKind::CharacterMemoryChanged);
+    event.actor = Some(character.to_string());
+    event.observers.insert(character);
+    event.payload.insert(
+        "change".into(),
+        serde_json::to_value(change)
+            .map_err(|_| TimelineError::Invalid("memory change serialization failed"))?,
+    );
+    Ok(event)
+}
+
 impl SessionTimeline {
     /// Return the pinned raw world and its storage revision. Character projections
     /// are constructed by their owners, never by the Timeline persistence layer.
@@ -32,7 +47,13 @@ impl SessionTimeline {
         expected_anchor: ContextAnchor,
         expected_context_epoch: u64,
         changes: &[MemoryChange],
+        scope: Option<&crate::identity::HardcoreTurnScope>,
     ) -> Result<(), TimelineError> {
+        if let Some(scope) = scope {
+            self.assert_game_scope(character, Some(scope))?;
+        } else {
+            self.assert_sandbox_write()?;
+        }
         self.assert_selection(expected_selection)?;
         if self.anchor() != expected_anchor
             || self.admission(character, expected_selection)?.context_epoch
@@ -53,32 +74,36 @@ impl SessionTimeline {
         }
         let mut drafts = Vec::with_capacity(changes.len());
         for change in changes {
-            let mut event = EventDraft::new(EventKind::CharacterMemoryChanged);
-            event.actor = Some(character.to_string());
-            event.observers.insert(character);
-            event.payload.insert(
-                "change".into(),
-                serde_json::to_value(change)
-                    .map_err(|_| TimelineError::Invalid("memory change serialization failed"))?,
-            );
-            drafts.push(event);
+            drafts.push(memory_draft(character, change)?);
         }
-        self.store.append_guarded(
-            self.branch,
-            expected_anchor.through,
-            &format!(
-                "character-memory-edit:{}:{}",
-                character,
-                uuid::Uuid::new_v4()
-            ),
-            json!({"character": character.to_string(), "expected_head": expected_anchor.through}),
-            drafts,
-            AppendGuard {
-                selection_generation: expected_selection.generation,
-                context: Some((character, expected_context_epoch, None)),
-                accepted_reply_revision: None,
-            },
-        )?;
+        let guard = AppendGuard {
+            selection_generation: expected_selection.generation,
+            context: Some((character, expected_context_epoch, None)),
+            accepted_reply_revision: None,
+        };
+        let command =
+            json!({"character": character.to_string(), "expected_head": expected_anchor.through});
+        if scope.is_some() {
+            let key = format!("prompt-seed:{character}:{}", uuid::Uuid::new_v4());
+            self.store.append_guarded(
+                self.branch,
+                expected_anchor.through,
+                &key,
+                command,
+                drafts,
+                guard,
+            )?;
+        } else {
+            let key = format!("character-memory-edit:{character}:{}", uuid::Uuid::new_v4());
+            self.store.append_sandbox(
+                self.branch,
+                expected_anchor.through,
+                &key,
+                command,
+                drafts,
+                guard,
+            )?;
+        }
         self.notify_memory_changed(character);
         Ok(())
     }
