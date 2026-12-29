@@ -6190,7 +6190,9 @@ fn ux277_manual_uses_real_field_bindings_and_dispatches_only_to_fixture() {
     assert!(!s.api_ui.dirty());
     let url = "https://example.invalid/v1/chat/completions";
     for (field, value) in [(Field::Endpoint, url), (Field::Model, "synthetic-model")] {
-        s.api_field_edit(nav, draft, field).unwrap().replace_text(value);
+        s.api_field_edit(nav, draft, field)
+            .unwrap()
+            .replace_text(value);
     }
     assert!(s.api_workspace_read().can_check());
     assert!(s.api_workspace_read().can_save());
@@ -6242,7 +6244,11 @@ fn ux277_http_inspection_rejects_replaced_row_and_fails_closed_without_chat() {
     assert_eq!(s.mount().page(), Some(Page::Logs));
     assert!(!s.sandbox_ui.diagnostics.open);
     let binding = s.logs_read().unwrap().binding;
-    s.logs_intent(binding, LogsIntent::InspectHttp(current), &mut rune::Tx::default());
+    s.logs_intent(
+        binding,
+        LogsIntent::InspectHttp(current),
+        &mut rune::Tx::default(),
+    );
     assert_eq!(s.mount().page(), Some(Page::Sandbox));
     let dialog = &s.sandbox_ui.diagnostics;
     assert!(dialog.open && dialog.ready() && dialog.view().is_none());

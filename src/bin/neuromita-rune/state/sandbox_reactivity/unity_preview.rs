@@ -444,12 +444,14 @@ fn ux277_stop_cannot_cross_attempt_replacement_in_the_same_game_session() {
     };
     let first = attempt(41);
     let old = first.metadata.id;
-    s.observe_conversation(origin, snapshot(1, 0, vec![first], vec![])).unwrap();
+    s.observe_conversation(origin, snapshot(1, 0, vec![first], vec![]))
+        .unwrap();
     assert_eq!(s.live_game_progress().unwrap().id, old);
     let old_scope = s.chat_surface_stamp();
     let next = attempt(42);
     let current = next.metadata.id;
-    s.observe_conversation(origin, snapshot(2, 0, vec![next], vec![])).unwrap();
+    s.observe_conversation(origin, snapshot(2, 0, vec![next], vec![]))
+        .unwrap();
     assert_eq!(s.live_game_progress().unwrap().id, current);
     while commands.try_recv().is_ok() {}
     s.request_intent(old_scope, RequestIntent::Cancel(old, source));
