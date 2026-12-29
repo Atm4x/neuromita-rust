@@ -14,6 +14,8 @@ mod desktop_common;
 mod documents_cli;
 mod documents_operator;
 #[cfg(feature = "sqlite-system")]
+mod python_history_cli;
+#[cfg(feature = "sqlite-system")]
 mod recovery_inventory_cli;
 #[cfg(feature = "sqlite-system")]
 mod recovery_snapshot_cli;
@@ -95,6 +97,16 @@ fn main() -> ExitCode {
 }
 
 async fn run_cli(arguments: Vec<String>) -> ExitCode {
+    #[cfg(feature = "sqlite-system")]
+    if arguments
+        .first()
+        .is_some_and(|s| s == "import-python-history")
+    {
+        return match Box::pin(python_history_cli::run(&arguments[1..])).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(error),
+        };
+    }
     if arguments.iter().any(|argument| argument == "--headless") {
         return match Box::pin(run_headless(&arguments)).await {
             Ok(()) => ExitCode::SUCCESS,

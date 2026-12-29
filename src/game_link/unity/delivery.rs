@@ -233,6 +233,75 @@ impl Hub {
         self.state.lock().expect("Unity delivery registry poisoned")
     }
 
+    pub(in crate::game_link) fn owns_failed_request(
+        &self,
+        session: Uuid,
+        request: RequestId,
+        turn: TimelineTurn,
+        hardcore: Option<(&str, u64)>,
+    ) -> bool {
+        let state = self.state();
+        let Some(peer) = state.games.last().filter(|p| p.session == session) else {
+            return false;
+        };
+        let Some(api) = peer.api.upgrade() else {
+            return false;
+        };
+        let Some(entry) = state.lookup(peer.connection, request.0, &api) else {
+            return false;
+        };
+        let Authority::Actor(access) = &entry.access else {
+            return false;
+        };
+        entry.uid == request.0
+            && entry.completed.is_some()
+            && access.turn.character == turn.character
+            && access.turn.owner == turn.owner
+            && access.turn.selection == turn.selection
+            && access.turn.context_epoch == turn.context_epoch
+            && access
+                .exact
+                .as_ref()
+                .map(|scope| (scope.actor_instance_id.as_str(), scope.epoch))
+                == hardcore
+    }
+
+    pub(in crate::game_link) fn cancel_request(
+        &self,
+        session: Uuid,
+        request: RequestId,
+    ) -> Result<crate::request::CancelResult, String> {
+        // Keep ownership stable through cancellation, including reconnects and retries.
+        let state = self.state();
+        let peer = state
+            .games
+            .last()
+            .filter(|p| p.session == session)
+            .ok_or("Unity session is no longer active")?;
+        let api = peer.api.upgrade().ok_or("GameLink stopped")?;
+        let entry = state
+            .lookup(peer.connection, request.0, &api)
+            .filter(|e| e.uid == request.0 && e.completed.is_none())
+            .ok_or("Unity turn expired")?;
+        let Authority::Actor(access) = &entry.access else {
+            return Err("Not a Unity actor turn".into());
+        };
+        let handle = api
+            .chat
+            .active_request(request)
+            .map_err(|e| e.to_string())?
+            .ok_or("Unity request is no longer active")?;
+        let snapshot = handle.snapshot();
+        if snapshot.metadata.source != RequestSource::Game(session)
+            || snapshot.metadata.character_id != access.turn.character
+            || snapshot.cancel_reason.is_some()
+            || !snapshot.can_cancel()
+        {
+            return Err("Unity request is no longer cancellable".into());
+        }
+        Ok(handle.cancel())
+    }
+
     pub(super) fn connect(
         &self,
         lease: &ConnectionLease,

@@ -192,6 +192,11 @@ fn timed_history(
         })
         .collect::<Vec<_>>();
     if let Some(window) = window {
+        entries.retain(|entry| {
+            !matches!(entry, ContextEntry::World(event)
+            if crate::knowledge::history_window::is_activity(event)
+            && !window.is_active(event.event_id) && Some(event.event_id) != target_id)
+        });
         // A Unity observation preceding an evicted reply must not outlive that
         // reply in the active dialogue. Use knowledge order, never wall time.
         let cutoff = entries.iter().rposition(|entry| {
@@ -282,21 +287,24 @@ fn timed_history(
                 )
             }
             ContextEntry::World(event) => {
-                let details = if event.kind == crate::timeline::domain::EventKind::UnityEvent
-                    && event.actor.is_none()
-                    && event.payload.len() == 1
-                    && let Some(text) = event.payload.get("text").and_then(Value::as_str)
-                {
-                    crate::game_context::unity_prompt::neutralize(text)
-                } else {
-                    serde_json::json!({
-                        "kind": event.kind,
-                        "actor": event.actor,
-                        "occurred_at_unix_ms": event.occurred_at_unix_ms,
-                        "data": event.payload,
-                    })
-                    .to_string()
-                };
+                let details =
+                    if let Some(text) = crate::knowledge::history_retrieval::activity_text(event) {
+                        text
+                    } else if event.kind == crate::timeline::domain::EventKind::UnityEvent
+                        && event.actor.is_none()
+                        && event.payload.len() == 1
+                        && let Some(text) = event.payload.get("text").and_then(Value::as_str)
+                    {
+                        crate::game_context::unity_prompt::neutralize(text)
+                    } else {
+                        serde_json::json!({
+                            "kind": event.kind,
+                            "actor": event.actor,
+                            "occurred_at_unix_ms": event.occurred_at_unix_ms,
+                            "data": event.payload,
+                        })
+                        .to_string()
+                    };
                 (
                     event.event_id,
                     LlmRole::User,

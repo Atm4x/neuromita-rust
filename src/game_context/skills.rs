@@ -170,14 +170,17 @@ impl SceneSkills<'_> {
         self.entries.is_empty()
     }
 
-    pub(crate) fn catalog(&self) -> String {
+    fn catalog(&self, loaded: &BTreeSet<&str>) -> String {
         let mut text = String::from(concat!(
             "[SKILLS]\n",
-            "Use load_skill to read one or two relevant skills by ID when the current scene needs them.\n",
+            "Use load_skill only for missing instructions. Send the tool call with text-only segments. Wait for the result before including actions or state changes.\n",
         ));
         let closing = "[/SKILLS]";
         let mut size = text.chars().count() + closing.len();
         for skill in self.entries.values() {
+            if loaded.contains(skill.id.as_str()) {
+                continue;
+            }
             let line = if skill.description.is_empty() {
                 format!("- {}: {}\n", skill.id, skill.title)
             } else {
@@ -202,10 +205,19 @@ impl SceneSkills<'_> {
             .collect()
     }
 
-    pub(crate) fn preloaded(&self) -> Option<String> {
+    pub(crate) fn on_demand(&self) -> Vec<String> {
         let priority = self.priority_skills();
-        (!priority.is_empty())
-            .then(|| Self::render_loaded(priority.iter().map(|id| self.entries[id])))
+        if priority.is_empty() {
+            return vec![self.catalog(&BTreeSet::new())];
+        }
+        let (instructions, loaded) =
+            Self::render_loaded(priority.iter().map(|id| self.entries[id]));
+        let mut sections = Vec::new();
+        if loaded.len() < self.entries.len() {
+            sections.push(self.catalog(&loaded));
+        }
+        sections.push(instructions);
+        sections
     }
 
     pub(crate) fn eager(&self) -> String {
@@ -216,13 +228,15 @@ impl SceneSkills<'_> {
             .values()
             .copied()
             .filter(|skill| !priority.contains(skill.id.as_str()));
-        Self::render_loaded(first.chain(rest))
+        Self::render_loaded(first.chain(rest)).0
     }
 
-    fn render_loaded<'a>(skills: impl Iterator<Item = &'a Skill>) -> String {
+    fn render_loaded<'a>(skills: impl Iterator<Item = &'a Skill>) -> (String, BTreeSet<&'a str>) {
+        let mut loaded = BTreeSet::new();
         let mut text = String::from(concat!(
             "[LOADED SKILLS]\n",
             "These instructions describe the current scene. Follow current observations and character rules.\n",
+            "Use complete instructions here directly without loading them again.\n",
         ));
         let closing = "[/LOADED SKILLS]";
         let mut remaining = MAX_EAGER_CHARS - text.chars().count() - closing.len();
@@ -234,13 +248,16 @@ impl SceneSkills<'_> {
                 break;
             }
             let body = clip(&skill.body, body_budget);
+            if body == skill.body {
+                loaded.insert(skill.id.as_str());
+            }
             remaining -= overhead + body.chars().count();
             text.push_str(&header);
             text.push_str(&body);
             text.push('\n');
         }
         text.push_str(closing);
-        text
+        (text, loaded)
     }
 
     pub(super) fn body(&self, id: &str) -> Option<&str> {
@@ -285,6 +302,32 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn only_fully_delivered_skills_leave_the_on_demand_catalog() {
+        let mechanics =
+            ["a", "b", "c"].map(|id| json!({"mechanic":id,"state":"available","preload":true}));
+        let runtime = super::super::GameRuntimeContext {
+            skills: serde_json::from_value(json!([
+                {"id":"a","title":"A","description":"load first","body":"already here"},
+                {"id":"b","title":"B","description":"long","body":"x".repeat(MAX_EAGER_CHARS)},
+                {"id":"c","title":"C","description":"omitted","body":"not here"}
+            ]))
+            .unwrap(),
+            world: serde_json::from_value(json!({
+                "prompt_contract_version":2,
+                "scene_mechanics":mechanics
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        let sections = runtime.scene_skills().on_demand();
+        assert!(!sections[0].contains("load first"));
+        assert!(sections[0].contains("- b:"));
+        assert!(sections[0].contains("- c:"));
+        assert!(sections[1].contains("already here"));
+        assert!(!sections[1].contains("not here"));
+    }
+
+    #[test]
     fn game_skill_bodies_remain_on_demand_and_preserve_twenty_thousand_characters() {
         let body = "я".repeat(20_001);
         let catalog: GameSkills = serde_json::from_value(json!([{
@@ -296,8 +339,9 @@ mod tests {
             ..Default::default()
         };
         let catalog = runtime.scene_skills();
-        assert!(catalog.catalog().contains("Wardrobe"));
-        assert!(!catalog.catalog().contains('я'));
+        let sections = catalog.on_demand();
+        assert!(sections[0].contains("Wardrobe"));
+        assert!(!sections[0].contains('я'));
         let result = catalog.load(&["wardrobe", "wardrobe"]).unwrap();
         let rendered_body = result.lines().nth(1).unwrap();
         assert_eq!(rendered_body.chars().count(), 20_000);

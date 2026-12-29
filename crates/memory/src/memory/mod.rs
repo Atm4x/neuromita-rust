@@ -560,6 +560,14 @@ impl CharacterMemories {
             .collect()
     }
 
+    /// Passive observations must neither replace edits nor reactivate forgotten facts.
+    pub fn contains_retained_content(&self, content: &str) -> bool {
+        let key = normalized_content(content);
+        self.records
+            .values()
+            .any(|record| normalized_content(&record.content) == key)
+    }
+
     /// Complete retained history for inspection, restore, and maintenance.
     pub fn all(&self) -> Vec<MemoryRecord> {
         self.records.values().cloned().collect()

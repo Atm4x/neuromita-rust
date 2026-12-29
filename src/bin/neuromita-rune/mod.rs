@@ -60,6 +60,23 @@ use rune::{App, AppSpec, Cx, El, el, row};
 use state::{Page, State};
 use theme::*;
 
+fn preview_journal(s: &mut State) {
+    assert!(s.preview && s.log_ui.model().path().is_none());
+    s.navigate(Page::Logs);
+    s.sandbox_ui.message_timezone = Some(chrono_tz::Europe::Moscow);
+    s.sync_log_language();
+    let rows = [
+        "2026-12-29T21:59:49Z INFO neuromita::diagnostics::desktop: elapsed_ms=12",
+        "2026-12-29T21:59:50Z WARN neuromita::diagnostics::generation: text generation failed stage=ProviderResponseMalformed http_status=200 finish_reason=MAX_TOKENS",
+        "2026-12-29T21:59:51Z WARN neuromita::diagnostics::generation: text generation failed stage=ProviderTimeout http_status=503",
+        "2026-12-29T21:59:52Z WARN neuromita::diagnostics::generation: text generation failed request_id=11111111-2222-4333-8444-555555555555 stage=ProviderHttp http_status=400 rejection_category=unsupported_parameter rejection_field=response_format rejection_code=invalid_request_error complete=true body=QA_HIDDEN",
+    ];
+    s.log_ui.observe(Ok(features::logs::LogDelta {
+        reset: true,
+        lines: rows.into_iter().map(str::to_owned).collect(),
+    }));
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     let home = pages::home::PlayMenu::tick(s, now, tx);
     let portraits = s.cloud_voice_ui.tick_portraits(now, tx);
@@ -162,6 +179,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Scenes are only enabled in explicit preview mode, never in the real profile.
     if options.preview {
         spec.scenes = &[
+            ("logs-synthetic", preview_journal),
             ("home", |s| s.navigate(Page::Home)),
             ("about", |s| s.navigate(Page::About)),
             ("settings", |s| s.navigate(Page::Settings)),

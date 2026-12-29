@@ -174,6 +174,9 @@ impl ApiUi {
         self.draft.normalize_local_paste()
     }
     pub fn provider(&self) -> Option<&ProviderOption> {
+        if self.draft.template == PresetsPresenter::MANUAL_ID {
+            return Some(&PresetsPresenter::MANUAL_PROVIDER);
+        }
         self.catalog
             .as_ref()?
             .providers
@@ -191,7 +194,7 @@ impl ApiUi {
             && self.selected.is_some()
             && self.provider().is_some_and(|p| p.supported)
             && self.endpoint().is_some_and(|endpoint| {
-                PresetsPresenter::template(&self.draft.template)
+                PresetsPresenter::connection_defaults(&self.draft.template)
                     .is_ok_and(|t| model_catalog_url(t.protocol, &endpoint).is_ok())
             })
     }
@@ -199,17 +202,13 @@ impl ApiUi {
         if !self.can_check() {
             return None;
         }
-        let t = PresetsPresenter::template(&self.draft.template).ok()?;
-        let key = if self.field_dirty(Field::Key)
-            || self
-                .draft
-                .record()
-                .is_none_or(|r| r.template_id != self.draft.template || !r.configured)
-        {
-            Some(self.draft.key.expose_secret(|value| SecretKey::new(value)))
-        } else {
-            None
-        };
+        let t = PresetsPresenter::connection_defaults(&self.draft.template).ok()?;
+        let key =
+            if self.field_dirty(Field::Key) || self.draft.record().is_none_or(|r| !r.configured) {
+                Some(self.draft.key.expose_secret(|value| SecretKey::new(value)))
+            } else {
+                None
+            };
         Some(PresetProbe {
             protocol: t.protocol,
             endpoint: self.endpoint()?,
@@ -1093,6 +1092,34 @@ mod tests {
     }
 
     #[test]
+    fn slot5319_manual_probe_never_copies_an_unchanged_saved_key() {
+        let mut c = fixture();
+        let r = c.records.iter_mut().find(|r| r.id == PresetId(3)).unwrap();
+        r.credential = "local:fixture".into();
+        r.api_key = Some(SecretKey::new("fixture-old"));
+        let mut ui = ApiUi::default();
+        ui.observe(c);
+        ui.select(PresetId(3));
+        ui.choose_template(PresetsPresenter::MANUAL_ID);
+        ui.set(Field::Endpoint, "https://other.invalid/v1/chat/completions");
+        assert!(ui.probe().unwrap().key.is_none());
+        ui.set(Field::Key, "fixture-new");
+        assert!(
+            ui.probe()
+                .unwrap()
+                .key
+                .is_some_and(|k| k.expose() == "fixture-new")
+        );
+        ui.set(Field::Key, "");
+        assert!(
+            ui.probe()
+                .unwrap()
+                .key
+                .is_some_and(|k| k.expose().is_empty())
+        );
+    }
+
+    #[test]
     fn unchanged_key_preserves_credential_reference() {
         let mut ui = editor();
         let mut c = fixture();
@@ -1158,6 +1185,83 @@ mod tests {
         ui.model_changed();
         assert_eq!(ui.draft.parameters.edit().unwrap().schema, schema);
     }
+    #[test]
+    fn manual_empty_rename_partial_probe_and_edit() {
+        let mut ui = editor();
+        let mut row = ui.record().unwrap().clone();
+        row.configured = false;
+        row.template_id = "";
+        row.model.clear();
+        row.endpoint.clear();
+        row.parameters = None;
+        row.transforms.clear();
+        row.max_retries = 2;
+        row.api_key = None;
+        ui.load(Some(row), ui.revision);
+        assert!(!ui.dirty() && !ui.can_check());
+        ui.set(Field::Name, "Only a name");
+        assert!(ui.edit().unwrap().connection.is_none());
+        ui.set(Field::Key, "fixture");
+        assert!(ui.edit().is_err());
+        ui.set(Field::Endpoint, "bad");
+        assert!(!ui.can_check());
+        let url = "https://example.invalid/v1/chat/completions";
+        ui.set(Field::Endpoint, url);
+        let probe = ui.probe().unwrap();
+        assert_eq!(
+            probe.protocol,
+            neuromita::generation::PresetRecord::MANUAL_PROTOCOL
+        );
+        assert_eq!(probe.endpoint, url);
+        assert!(probe.key.is_some());
+        assert!(ui.edit().is_err());
+        ui.set(Field::Model, "custom");
+        ui.set(Field::Retries, "5");
+        assert!(ui.edit().is_err());
+        ui.set(Field::Retries, "1");
+        ui.set(Field::Timeout, "0");
+        assert!(ui.edit().is_err());
+        ui.set(Field::Timeout, "42000");
+        let edit = ui.edit().unwrap().connection.unwrap();
+        assert!(edit.manual && edit.parameters.is_some());
+        assert_eq!(edit.endpoint, url);
+        assert_eq!(edit.timeout_ms, 42000);
+        assert_eq!(edit.max_retries, 1);
+    }
+
+    #[test]
+    fn manual_switch_keeps_custom_connection_and_explicit_compatible_identity() {
+        let mut ui = editor();
+        ui.select(PresetId(3));
+        assert_eq!(ui.draft.template, "compatible");
+        let url = "https://example.invalid/v1/chat/completions";
+        ui.set(Field::Endpoint, url);
+        ui.set(Field::Key, "fixture");
+        ui.set(Field::Model, "custom");
+        ui.choose_template(PresetsPresenter::MANUAL_ID);
+        let epoch = ui.draft.parameters.epoch();
+        let flag = crate::desktop::features::presets::parameters::SupportFlag::Streaming;
+        let observed = flag.value(ui.draft.parameters.base().unwrap());
+        ui.draft.parameters.toggle_support(epoch, flag, observed);
+        let before = ui.draft.parameters.edit().unwrap();
+        assert_ne!(flag.value(&before), observed);
+        ui.choose_template("gemini");
+        assert_ne!(ui.value(Field::Endpoint), url);
+        ui.choose_template(PresetsPresenter::MANUAL_ID);
+        let edit = ui.edit().unwrap();
+        assert!(edit.key.is_some());
+        let connection = edit.connection.unwrap();
+        assert!(connection.manual);
+        assert_eq!(connection.endpoint, url);
+        assert_eq!(connection.model, "custom");
+        assert_eq!(connection.parameters.unwrap(), before);
+        ui.choose_template("compatible");
+        let named = ui.edit().unwrap().connection.unwrap();
+        assert!(!named.manual);
+        assert_eq!(named.endpoint, url);
+        assert_eq!(named.parameters.unwrap(), before);
+    }
+
     #[test]
     fn schema_draft_loads_without_marking_preset_dirty() {
         let ui = editor();

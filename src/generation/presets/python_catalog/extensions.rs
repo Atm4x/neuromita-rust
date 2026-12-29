@@ -6,7 +6,6 @@ use serde_json::Value;
 pub(super) struct Policy {
     pub reserves: Vec<SecretKey>,
     pub distribute: bool,
-    pub tools_native: Option<bool>,
     pub targets: Vec<u32>,
 }
 
@@ -89,18 +88,6 @@ impl Extensions {
                 r.remove("test_url");
             }
             if let Some(settings) = r.get_mut("model_settings").and_then(Value::as_object_mut) {
-                if settings
-                    .get("enabled")
-                    .and_then(Value::as_array)
-                    .is_some_and(|v| v.iter().any(|k| k == "reasoning_effort"))
-                    && let Some(support) = settings
-                        .get_mut("support_overrides")
-                        .and_then(Value::as_object_mut)
-                    && let Some(flag) = support.get("tools_native").and_then(Value::as_bool)
-                {
-                    policy.tools_native = Some(flag);
-                    support.remove("tools_native");
-                }
                 if settings
                     .get("sparse_response")
                     .is_some_and(Value::is_boolean)

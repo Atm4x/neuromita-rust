@@ -10,6 +10,21 @@ use crate::{
     memory::{MAX_MEMORY_EDIT_CHANGES, MemoryChange},
 };
 
+pub(super) fn memory_draft(
+    character: CharacterId,
+    change: &MemoryChange,
+) -> Result<EventDraft, TimelineError> {
+    let mut event = EventDraft::new(EventKind::CharacterMemoryChanged);
+    event.actor = Some(character.to_string());
+    event.observers.insert(character);
+    event.payload.insert(
+        "change".into(),
+        serde_json::to_value(change)
+            .map_err(|_| TimelineError::Invalid("memory change serialization failed"))?,
+    );
+    Ok(event)
+}
+
 impl SessionTimeline {
     /// Return the pinned raw world and its storage revision. Character projections
     /// are constructed by their owners, never by the Timeline persistence layer.
@@ -59,15 +74,7 @@ impl SessionTimeline {
         }
         let mut drafts = Vec::with_capacity(changes.len());
         for change in changes {
-            let mut event = EventDraft::new(EventKind::CharacterMemoryChanged);
-            event.actor = Some(character.to_string());
-            event.observers.insert(character);
-            event.payload.insert(
-                "change".into(),
-                serde_json::to_value(change)
-                    .map_err(|_| TimelineError::Invalid("memory change serialization failed"))?,
-            );
-            drafts.push(event);
+            drafts.push(memory_draft(character, change)?);
         }
         let guard = AppendGuard {
             selection_generation: expected_selection.generation,

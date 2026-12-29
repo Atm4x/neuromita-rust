@@ -4,6 +4,7 @@ use crate::{
     identity::EventId,
     knowledge::history_selection::{HistoryQueryBudget, QueryExclusions},
     knowledge::history_window::HistoryWindow,
+    knowledge::memory_context::tokens,
     settings::{HistoryQueryRole, HistoryQueryTail},
     timeline::{
         domain::{EventKind, MessageRole},
@@ -39,15 +40,22 @@ impl LlmConversation {
         };
         let (recent, exclusions) = recent_messages(&context.view, window, focus, tail, question);
         let (full, mut budget) = base.render(&recent, QUERY_LIMIT);
+        let mut archive = None;
         if tail.is_none() {
             if budget.used > WITHOUT_TAIL_LIMIT {
-                let (compact, budget) = base.render(&[], WITHOUT_TAIL_LIMIT);
-                return (full, Some(compact), budget);
+                let (compact, compact_budget) = base.render(&[], WITHOUT_TAIL_LIMIT);
+                archive = Some(compact);
+                budget = compact_budget;
+            } else {
+                budget.limit = WITHOUT_TAIL_LIMIT;
             }
-            budget.limit = WITHOUT_TAIL_LIMIT;
         }
         budget.exclusions = exclusions;
-        (full, None, budget)
+        // None reuses the full memory query. An empty override skips only the archive.
+        if tokens(archive.as_deref().unwrap_or(&full)).is_empty() {
+            archive = Some(String::new());
+        }
+        (full, archive, budget)
     }
 }
 

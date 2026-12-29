@@ -1293,7 +1293,11 @@ impl PresenterProbe {
                             }
                             _ => None,
                         });
+                    let credential = existing_credential.or(template
+                        .matches_origin(&endpoint)
+                        .then_some(template.credential));
                     Some(PresetGenerationEdit {
+                        manual: false,
                         parameters: None,
                         routing: None,
                         transforms: None,
@@ -1305,7 +1309,7 @@ impl PresenterProbe {
                         max_retries,
                         endpoint,
                         model,
-                        credential: existing_credential.or(Some(template.credential)),
+                        credential,
                         temperature,
                         max_output_tokens,
                         timeout_ms,

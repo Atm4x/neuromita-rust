@@ -161,6 +161,42 @@ fn with_binary(bytes: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn session_with_more_than_256_small_images_preserves_all_references() {
+    let mut assets = Vec::new();
+    let mut references = Vec::new();
+    for n in 0..257u32 {
+        let doc: Value = serde_json::from_slice(&with_binary(&n.to_le_bytes())).unwrap();
+        assets.push(doc["assets"][0].clone());
+        references.push(doc["events"][1]["payload"]["embedded_image"].clone());
+    }
+    let bytes = alter(|doc| {
+        doc["assets"] = Value::Array(assets);
+        doc["events"][1]["payload"]["images"] = Value::Array(references);
+        doc["operations"][1]["intent"]["events"][0]["payload"] =
+            doc["events"][1]["payload"].clone();
+    });
+    let parsed = inspect_python_archive(&bytes).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&parsed.to_python_json().unwrap()).unwrap(),
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    );
+}
+
+#[test]
+fn oversized_asset_catalog_is_rejected_before_decoding() {
+    let bytes = alter(|doc| {
+        doc["assets"] = Value::Array(vec![
+            json!({"asset_id": "", "media_type": "", "base64": ""});
+            4097
+        ]);
+    });
+    assert!(matches!(
+        inspect_python_archive(&bytes),
+        Err(PythonArchiveError::Invalid("asset count"))
+    ));
+}
+
+#[test]
 fn python_asset_closure_hash_and_base64_roundtrip() {
     let original = with_binary(b"binary payload\x00\x01");
     let inspected = inspect_python_archive(&original).unwrap();

@@ -1,7 +1,9 @@
 //! Virtual turns use the active Sandbox selection, never an actor's TimelineTurn.
 use super::{GameLinkServices, cartridge_runtime as runtime};
 use crate::{
-    generation::GenerationPreset, identity::SessionId, timeline::selection::TimelineSelection,
+    generation::{ConversationId, GenerationPreset},
+    identity::SessionId,
+    timeline::selection::TimelineSelection,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,6 +71,7 @@ pub(super) struct Cartridges {
 
 pub(super) struct Generation {
     job: runtime::Job,
+    conversation: ConversationId,
     preset: GenerationPreset,
 }
 
@@ -104,9 +107,18 @@ impl Cartridges {
             self.active = Some((scope, runtime));
         }
         let (_, runtime) = self.active.as_mut().ok_or("Cartridge scope unavailable")?;
+        let conversation =
+            ConversationId::cartridge(scope.session, scope.selection.branch_id, &turn.character);
         let (stamp, job) = runtime.start(turn);
         receipt.bind(stamp);
-        Ok((scope, Generation { job, preset }))
+        Ok((
+            scope,
+            Generation {
+                job,
+                preset,
+                conversation,
+            },
+        ))
     }
 }
 
@@ -116,9 +128,14 @@ impl Generation {
         api: &GameLinkServices,
         current: impl Fn() -> bool + Sync,
     ) -> Result<runtime::Reply, runtime::Failure> {
-        let Self { job, preset } = self;
+        let Self {
+            job,
+            preset,
+            conversation,
+        } = self;
         job.run("", &current, |messages| {
-            api.generator.generate_virtual(preset, messages, &current)
+            api.generator
+                .generate_virtual(preset, conversation, messages, &current)
         })
         .await
     }

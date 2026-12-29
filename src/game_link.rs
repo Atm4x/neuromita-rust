@@ -113,6 +113,31 @@ impl GameLinkHandle {
             .count()
     }
 
+    pub(crate) fn owns_failed_unity_request(
+        &self,
+        session: Uuid,
+        request: crate::request::RequestId,
+        turn: crate::timeline::selection::TimelineTurn,
+        hardcore: Option<(&str, u64)>,
+    ) -> bool {
+        !self.lifetime.is_cancelled()
+            && self
+                .sessions
+                .2
+                .owns_failed_request(session, request, turn, hardcore)
+    }
+
+    pub fn cancel_unity_request(
+        &self,
+        session: Uuid,
+        request: crate::request::RequestId,
+    ) -> Result<crate::request::CancelResult, String> {
+        if self.lifetime.is_cancelled() {
+            return Err("GameLink stopped".into());
+        }
+        self.sessions.2.cancel_request(session, request)
+    }
+
     /// Local session and attempt eligible for a manual retry, if any.
     pub fn observe_unity_retry(&self) -> watch::Receiver<Option<UnityRetry>> {
         self.sessions.2.observe_retry()

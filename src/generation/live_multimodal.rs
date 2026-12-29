@@ -1823,6 +1823,7 @@ mod live_http_tests {
         options.stream = stream;
         options.max_retries = retries;
         PresetRecord {
+            manual: false,
             resilience: Default::default(),
             name: model.into(),
             definition: PresetDefinition::OpenAi(OpenAiPresetDefinition {
@@ -1903,6 +1904,7 @@ mod live_http_tests {
                 }],
             }),
             connection: Some(PresetGenerationEdit {
+                manual: false,
                 parameters: None,
                 routing: None,
                 transforms: None,
@@ -2789,6 +2791,78 @@ mod live_http_tests {
                 assert!(!visible.contains("private-sse-pixels"));
             }
             std::fs::remove_dir_all(directory).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_unity_skill_draft_is_replaced_once_without_leaking_actions_or_state() {
+        use crate::game_context::{GameExecutor, GameRuntimeContext};
+
+        for repeat in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let draft = json!({
+                    "segments":[{"text":"discarded opener","animations":["talking"],
+                        "intents":[{"type":"piano.performance","payload":"{\"action\":\"play\"}"}]}],
+                    "tool_call":{"name":"load_skill","args":{"id":"piano_performance"}},
+                    "working_state":{"focus":"discarded focus"}
+                });
+                for round in 0..2 {
+                    let (mut client, _, request) = read_failover_request(&listener).await;
+                    let body = request.to_string();
+                    assert!(!body.contains("discarded opener"));
+                    assert!(!body.contains("discarded focus"));
+                    assert!(!body.contains("Load before agreeing"));
+                    assert_eq!(body.contains("[skill:piano_performance]"), round == 1);
+                    let answer = if round == 0 || repeat {
+                        draft.clone()
+                    } else {
+                        json!({"segments":[{"text":"final"}]})
+                    };
+                    let response = json!({"candidates":[{"finishReason":"STOP",
+                        "content":{"role":"model","parts":[{"text":answer.to_string()}]}}]});
+                    failover_reply(
+                        &mut client,
+                        "200 OK",
+                        "application/json",
+                        &response.to_string(),
+                    )
+                    .await;
+                }
+            });
+            let mut ctx = failover_context();
+            ctx.runtime_context = Some(Arc::new(GameRuntimeContext {
+                executor: GameExecutor::Unity,
+                world: serde_json::from_value(json!({"prompt_contract_version":2,
+                    "scene_mechanics":[{"mechanic":"piano_performance","state":"available","preload":true}]
+                })).unwrap(),
+                skills: serde_json::from_value(json!([{"id":"piano_performance","title":"Piano",
+                    "description":"Load before agreeing","body":"Use piano.performance."}])).unwrap(),
+                ..Default::default()
+            }));
+            let (provider, preset) = provider_with_stream("gemini", &endpoint, false);
+            let generator = ResponseGenerator::new([provider]).unwrap();
+            let request =
+                GenerationRequest::new(ctx, preset, None).with_tools(super::super::ToolSettings {
+                    enabled: true,
+                    load_skill: true,
+                    max_depth: 2,
+                    ..Default::default()
+                });
+            let mut observer = StreamObserve::default();
+            let result = generator.generate_observed(request, &mut observer).await;
+            server.await.unwrap();
+            assert_eq!(observer.requests.len(), 2);
+            assert_eq!(observer.started_tools, ["load_skill"]);
+            if repeat {
+                assert!(matches!(result, Err(GenerationError::Response(_))));
+            } else {
+                let response = result.unwrap();
+                assert_eq!(response.text().as_ref(), "final");
+                assert!(response.effects().is_empty());
+                assert!(response.segments()[0].intents.is_empty());
+            }
         }
     }
 

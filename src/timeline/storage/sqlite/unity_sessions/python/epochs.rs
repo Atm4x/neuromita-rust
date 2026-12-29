@@ -10,17 +10,17 @@ use uuid::Uuid;
 
 #[derive(Deserialize)]
 pub(super) struct Death {
-    actor_id: String,
-    death_id: String,
-    previous_epoch: u64,
-    reset_event_id: String,
+    pub(super) actor_id: String,
+    pub(super) death_id: String,
+    pub(super) previous_epoch: u64,
+    pub(super) reset_event_id: String,
 }
 
-struct Generation {
-    actor: String,
-    template: CharacterId,
+pub(super) struct Generation {
+    pub(super) actor: String,
+    pub(super) template: CharacterId,
     primary: String,
-    epoch: u64,
+    pub(super) epoch: u64,
 }
 
 pub(super) struct Reset {
@@ -160,7 +160,7 @@ pub(super) fn project(
     Ok(resets)
 }
 
-fn generations(selection: &Selection) -> Result<BTreeMap<String, Generation>> {
+pub(super) fn generations(selection: &Selection) -> Result<BTreeMap<String, Generation>> {
     let mut owners = BTreeMap::new();
     let mut total = 0usize;
     for actor in &selection.actors {

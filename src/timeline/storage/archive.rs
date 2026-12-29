@@ -36,7 +36,6 @@ pub use cleanup::{
 const FORMAT: &str = "neuromita.timeline.session";
 const VERSION: u32 = 3;
 const MAX_ARCHIVE_BYTES: usize = 96 * 1024 * 1024;
-const MAX_ASSETS: usize = 256;
 const MAX_BRANCHES: usize = 256;
 const MAX_FACTS: usize = 100_000;
 const MAX_SINGLE_BINARY: u64 = 16 * 1024 * 1024;
@@ -260,7 +259,7 @@ fn references(
     branches: &[ArchivedBranch],
 ) -> Result<BTreeMap<String, TimelineAssetRef>, SessionArchiveError> {
     let refs = collect_references(branches)?;
-    if refs.len() > MAX_ASSETS {
+    if refs.len() > super::MAX_SESSION_ASSETS {
         return Err(SessionArchiveError::Invalid("asset count"));
     }
     Ok(refs)

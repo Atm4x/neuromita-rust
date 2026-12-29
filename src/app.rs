@@ -451,12 +451,11 @@ impl ProviderDispatchFence for TimelineRequestIngress {
         &self,
         turn: crate::timeline::selection::TimelineTurn,
         latest: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), TimelineError> {
         self.timeline
             .lock()
-            .map_err(|_| String::from("timeline mutex poisoned"))?
+            .map_err(|_| TimelineError::Storage("timeline mutex poisoned".into()))?
             .assert_knowledge_turn(turn, latest)
-            .map_err(|error| error.to_string())
     }
 
     fn before_provider(

@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 
-use super::assets::{AssetCatalog, contains_python_media, convert_message_content};
-use super::{BoundPythonArchive, PythonArchiveError, PythonEvent};
+use super::assets::{contains_python_media, convert_message_content};
+use super::{BoundPythonArchive, PythonArchiveError, PythonEvent, cartridges};
 use crate::identity::{CharacterId, EventId};
 use crate::timeline::domain::{
     ActorKey, Branch, BranchId, BranchInfo, CausalLink, CausalRelation, CharacterOwner, EventDraft,
@@ -120,7 +120,9 @@ impl BoundPythonArchive<'_> {
         destination: &mut TimelineStore,
         assets: &crate::timeline::storage::assets::TimelineAssetStore,
     ) -> Result<SessionId, PythonArchiveError> {
-        let (bound, replay) = self.source.check_memory(destination, &self.observers)?;
+        let (bound, replay) =
+            self.source
+                .check_memory(destination, &self.observers, self.canonical)?;
         if replay {
             return bound.verified_replay(assets);
         }
@@ -147,7 +149,9 @@ impl BoundPythonArchive<'_> {
         destination: &mut crate::timeline::storage::SqliteTimelineRepository,
         assets: &crate::timeline::storage::assets::TimelineAssetStore,
     ) -> Result<SessionId, PythonArchiveError> {
-        let (bound, replay) = self.source.check_sqlite(destination, &self.observers)?;
+        let (bound, replay) =
+            self.source
+                .check_sqlite_mode(destination, &self.observers, self.canonical)?;
         if replay {
             return bound.verified_replay(assets);
         }
@@ -163,7 +167,9 @@ impl BoundPythonArchive<'_> {
             Ok(()) => Ok(session),
             Err(TimelineError::Conflict) => {
                 // Another writer may have published the same archive after our snapshot.
-                let (winner, replay) = self.source.check_sqlite(destination, &self.observers)?;
+                let (winner, replay) =
+                    self.source
+                        .check_sqlite_mode(destination, &self.observers, self.canonical)?;
                 if replay {
                     winner.verified_replay(assets)
                 } else {
@@ -203,9 +209,10 @@ impl BoundPythonArchive<'_> {
         // Python keeps the first learned_at until reset, whereas a native
         // revelation replaces it. Never silently reorder previously known facts.
         if self.source.disclosure_sites().iter().any(|site| {
-            site.witnesses
-                .iter()
-                .any(|witness| witness.target_known_before)
+            site.witnesses.iter().any(|witness| {
+                witness.target_known_before
+                    && !(self.canonical && cartridges::valid_id(&witness.observer_id))
+            })
         }) {
             return Err(PythonArchiveError::Invalid(
                 "disclosure would change first acquisition",
@@ -213,21 +220,14 @@ impl BoundPythonArchive<'_> {
         }
         let mut drafts = HashMap::new();
         for event in &self.source.envelope.events {
-            let draft = native_draft(
-                event,
-                &id_map,
-                &self.observers,
-                &branch_map,
-                &self.source.envelope.branches,
-                &event_lookup,
-                &self.source.assets,
-            )?;
+            let draft = native_draft(event, &id_map, self, &branch_map, &event_lookup)?;
             drafts.insert(event.event_id.as_str(), draft);
         }
         let mut receipts: HashMap<&str, HashMap<String, Receipt>> = HashMap::new();
         for operation in &self.source.envelope.operations {
             let mut result = Vec::with_capacity(operation.event_ids.len());
             let mut receipt_drafts = Vec::with_capacity(operation.event_ids.len());
+            let mut audit = Vec::new();
             for source_id in &operation.event_ids {
                 let event = event_lookup
                     .get(source_id.as_str())
@@ -236,6 +236,12 @@ impl BoundPythonArchive<'_> {
                     .get(source_id.as_str())
                     .ok_or(PythonArchiveError::Invalid("receipt native event missing"))?
                     .clone();
+                if self.canonical && cartridges::needs_audit(event, &draft) {
+                    audit.push(json!({
+                        "event_id": event.event_id, "kind": event.kind, "actor_id": event.actor_id,
+                        "observers": event.observers, "links": event.links,
+                    }));
+                }
                 result.push(TimelineFact {
                     session_id: session,
                     branch_id: *branch_map
@@ -246,13 +252,19 @@ impl BoundPythonArchive<'_> {
                 });
                 receipt_drafts.push(draft);
             }
-            let command = operation
+            let mut command = operation
                 .intent
                 .get("command")
                 .cloned()
                 .ok_or(PythonArchiveError::Invalid("receipt command missing"))?;
             if !command.is_object() {
                 return Err(PythonArchiveError::Invalid("receipt command not an object"));
+            }
+            if !audit.is_empty() {
+                if command.get("python_cartridge_events").is_some() {
+                    return Err(PythonArchiveError::Invalid("reserved cartridge audit key"));
+                }
+                command["python_cartridge_events"] = Value::Array(audit);
             }
             receipts
                 .entry(operation.branch_id.as_str())
@@ -347,13 +359,26 @@ fn native_install_error(error: TimelineError) -> PythonArchiveError {
 fn native_draft(
     event: &PythonEvent,
     identities: &HashMap<&str, EventId>,
-    observers: &BTreeMap<String, CharacterId>,
+    bound: &BoundPythonArchive<'_>,
     branches: &HashMap<&str, BranchId>,
-    branch_info: &[super::PythonBranch],
     events: &HashMap<&str, &PythonEvent>,
-    assets: &AssetCatalog,
 ) -> Result<EventDraft, PythonArchiveError> {
-    let kind = match event.kind.as_str() {
+    let observers = &bound.observers;
+    let assets = &bound.source.assets;
+    let branch_info = &bound.source.envelope.branches;
+    let is_cartridge = |key: &str| bound.canonical && cartridges::valid_id(key);
+    let witnessed = event
+        .observers
+        .iter()
+        .filter(|id| !is_cartridge(id))
+        .map(|id| {
+            observers
+                .get(id)
+                .copied()
+                .ok_or(PythonArchiveError::Invalid("unbound Python witness"))
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let mut kind = match event.kind.as_str() {
         "PlayerMessage" => EventKind::PlayerMessage,
         "CharacterMessage" => EventKind::CharacterMessage,
         "CharacterObservation" => EventKind::CharacterObservation,
@@ -393,7 +418,7 @@ fn native_draft(
         if relation != "observes"
             || !payload.is_empty()
             || event.actor_id.is_some()
-            || event.observers.len() != 1
+            || witnessed.len() > 1
         {
             return Err(PythonArchiveError::Invalid(
                 "unsupported disclosure scope or metadata",
@@ -486,6 +511,7 @@ fn native_draft(
         .as_ref()
         .map(|actor| match actor.as_str() {
             "Player" | "player" => Ok("Player".to_owned()),
+            _ if is_cartridge(actor) => Ok(actor.clone()),
             "World" if kind == EventKind::SessionNote && !observers.contains_key(actor) => {
                 Ok(actor.clone())
             }
@@ -495,23 +521,14 @@ fn native_draft(
                 .ok_or(PythonArchiveError::Invalid("unbound Python actor")),
         })
         .transpose()?;
-    let witnessed = event
-        .observers
-        .iter()
-        .map(|id| {
-            observers
-                .get(id)
-                .copied()
-                .ok_or(PythonArchiveError::Invalid("unbound Python witness"))
-        })
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    let links = event
+    let mut links = event
         .links
         .iter()
-        .filter(|(relation, _)| relation != "observes")
+        .filter(|(relation, _)| relation != "observes" || witnessed.is_empty())
         .map(|(relation, target)| {
             Ok(CausalLink {
                 relation: match relation.as_str() {
+                    "observes" => CausalRelation::CausedBy,
                     "reply_to" => CausalRelation::ReplyTo,
                     "react_to" => CausalRelation::ReactTo,
                     "caused_by" => CausalRelation::CausedBy,
@@ -523,6 +540,10 @@ fn native_draft(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if bound.canonical {
+        kind = cartridges::native_kind(event, kind, witnessed.is_empty());
+        cartridges::causal_links(event, events, &mut links);
+    }
     if kind == EventKind::BranchCreated {
         let checkpoint = payload
             .get("checkpoint_id")

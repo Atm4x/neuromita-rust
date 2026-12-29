@@ -10,7 +10,6 @@ use uuid::Uuid;
 pub const MAX_ARCHIVE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_BRANCHES: usize = 256;
 const MAX_EVENTS: usize = 100_000;
-const MAX_ASSETS: usize = 256;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PythonArchiveError {
@@ -178,7 +177,15 @@ struct PythonAsset {
 
 mod assets;
 mod binding;
+#[cfg(test)]
+mod cartridge_tests;
+mod cartridges;
+pub(crate) use cartridges::valid_id as is_cartridge_owner;
 mod conversion;
+#[cfg(feature = "sqlite-system")]
+mod staging;
+#[cfg(feature = "sqlite-system")]
+pub use staging::require_fresh_timeline;
 #[cfg(feature = "sqlite-system")]
 mod partition;
 pub use conversion::PreparedPythonCanonical;
@@ -206,9 +213,11 @@ pub fn inspect_python_archive(bytes: &[u8]) -> Result<InspectedPythonArchive, Py
     if envelope.branches.is_empty()
         || envelope.branches.len() > MAX_BRANCHES
         || envelope.events.len() > MAX_EVENTS
-        || envelope.assets.len() > MAX_ASSETS
     {
         return Err(PythonArchiveError::Invalid("archive collection limit"));
+    }
+    if envelope.assets.len() > super::MAX_SESSION_ASSETS {
+        return Err(PythonArchiveError::Invalid("asset count"));
     }
     let branches = envelope
         .branches

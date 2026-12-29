@@ -24,7 +24,7 @@ impl Cursor {
         }
         // Watch updates can coalesce. Inspect every retained completion once.
         let mut finished = HashSet::new();
-        for row in &model.requests {
+        for (index, row) in model.requests.iter().enumerate() {
             let RequestSource::Game(session) = row.metadata.source else {
                 continue;
             };
@@ -34,6 +34,15 @@ impl Cursor {
             let request = row.metadata.id;
             finished.insert(request);
             if self.finished.contains(&request) {
+                continue;
+            }
+            // Rows follow admission order. A previous watch tick can already have
+            // published a newer completion for this same actor and session.
+            if model.requests[index + 1..].iter().any(|newer| {
+                newer.metadata.source == row.metadata.source
+                    && newer.metadata.character_id == row.metadata.character_id
+                    && self.finished.contains(&newer.metadata.id)
+            }) {
                 continue;
             }
             let issue = match outcome {
@@ -171,6 +180,8 @@ mod tests {
                 ),
             ],
         };
+        let older = row(game, RequestState::Pending);
+        model.requests.insert(0, older);
         let mut cursor = Cursor::default();
         let events = std::cell::RefCell::new(Vec::new());
         let publish = |update| {
@@ -179,6 +190,17 @@ mod tests {
             };
             events.borrow_mut().push(event);
         };
+        cursor.observe(&model, |_| None, &publish);
+        model.revision += 1;
+        let mut late = model.requests.remove(0);
+        model.requests.remove(0);
+        let mut state = (*late.snapshot).clone();
+        state.state = RequestState::Finished(RequestOutcome::TextGenerationFailed(
+            GenerationError::Http(429),
+        ));
+        state.revision += 1;
+        late.snapshot = state.into();
+        model.requests.insert(0, late);
         cursor.observe(&model, |_| None, &publish);
         model.revision += 1;
         model.requests.remove(0);

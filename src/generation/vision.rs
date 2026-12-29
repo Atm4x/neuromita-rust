@@ -158,6 +158,11 @@ impl VisionRoute {
             let answer = generator
                 .generate_isolated(
                     GenerationPreset::new(template.clone()),
+                    super::ConversationId::caption(
+                        context.turn.owner.session,
+                        context.turn.selection.branch_id,
+                        context.turn.owner.actor,
+                    ),
                     vec![PromptMessage {
                         role: PromptRole::User,
                         text: format!(

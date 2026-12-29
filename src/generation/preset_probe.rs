@@ -52,6 +52,12 @@ pub fn model_catalog_url(
             "endpoint requires HTTPS or loopback HTTP, without credentials/query/fragment",
         ));
     }
+    if matches!(protocol, PresetProtocol::OpenAi(_))
+        && let Some((gateway, _)) = super::opencode::Gateway::identify(endpoint)
+    {
+        url.set_path(gateway.models());
+        return Ok(url);
+    }
     let path = url.path().trim_end_matches('/');
     let path = match protocol {
         PresetProtocol::Gemini => format!("{path}/models"),
@@ -427,6 +433,36 @@ mod tests {
     use super::*;
     use crate::generation::openai::OpenAiProtocol;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn go_catalog_is_shared_by_current_and_legacy_presets() {
+        for prefix in ["inference/go/openai", "zen/go", "zen/go/openai"] {
+            for (action, protocol) in [
+                ("chat/completions", OpenAiProtocol::Compatible),
+                ("responses", OpenAiProtocol::Responses),
+            ] {
+                let endpoint = format!("https://opencode.ai/{prefix}/v1/{action}");
+                let url = model_catalog_url(PresetProtocol::OpenAi(protocol), &endpoint).unwrap();
+                assert_eq!(url.as_str(), "https://opencode.ai/inference/go/v1/models");
+            }
+        }
+        let p = PresetProtocol::OpenAi(OpenAiProtocol::Compatible);
+        for prefix in ["zen", "zen/openai", "inference/openai"] {
+            let url = model_catalog_url(
+                p,
+                &format!("https://opencode.ai/{prefix}/v1/chat/completions"),
+            )
+            .unwrap();
+            assert_eq!(url.as_str(), "https://opencode.ai/inference/v1/models");
+        }
+        for prefix in [
+            "https://opencode.ai:8443/zen/go/v1",
+            "https://example.com/inference/go/openai/v1",
+        ] {
+            let url = model_catalog_url(p, &format!("{prefix}/chat/completions")).unwrap();
+            assert_eq!(url.as_str(), format!("{prefix}/models"));
+        }
+    }
 
     #[test]
     fn catalog_urls_preserve_local_prefix_and_gemini_base() {

@@ -1172,6 +1172,10 @@ async fn observe_input(
                         chat.remove_archive_copy(copy).await.is_ok()
                     });
                 },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::FailedRequestDiagnostics(origin, ticket, target)) => {
+                    conversation.failed_request_diagnostics(origin, ticket, target, app.game_link(), publish);
+                },
                 Some(Command::DiagnosticView(origin, ticket, request)) => conversation.diagnostic_view(origin, ticket, request, publish),
                 #[cfg(test)]
                 Some(Command::Select(origin, new_character)) => conversation.select(origin, new_character, publish).await,
@@ -1196,7 +1200,7 @@ async fn observe_input(
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::CaptureAt(ticket, origin, action)) => media.capture_at(ticket, origin, action, conversation.scope().selection, publish).await,
-                Some(Command::Cancel(origin, id)) => conversation.cancel(origin, id, publish),
+                Some(Command::Cancel(origin, id, source)) => conversation.cancel(origin, id, source, app.game_link(), publish),
                 #[cfg(feature = "rune-ui")]
                 Some(Command::RetryGroup(origin, attempt)) => conversation.retry_group(origin, attempt, publish).await,
                 Some(Command::Retry(origin, id)) => conversation.retry(origin, id, publish).await,

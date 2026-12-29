@@ -1,6 +1,6 @@
 //! Timeline owns the session protocol. Only the original transition intent is
 //! retained verbatim for idempotent retries across restarts.
-use super::domain::TimelineError;
+use super::{activity::UnityActivity, domain::TimelineError};
 use crate::identity::{BranchId, CharacterId, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -11,7 +11,7 @@ pub(crate) struct SessionCommand(pub(super) Action);
 
 pub(super) enum Action {
     Catalog,
-    SandboxObservations(ObservationBatch),
+    UnityObservations(ObservationBatch),
     Readiness,
     Status(Uuid),
     Rename {
@@ -55,6 +55,7 @@ pub(super) struct Observation {
     pub(super) event_id: Uuid,
     pub(super) occurred_at_unix_ms: u64,
     pub(super) text: String,
+    pub(super) activity: Option<UnityActivity>,
 }
 
 impl ObservationBatch {
@@ -62,7 +63,7 @@ impl ObservationBatch {
     const MAX_TEXT_UTF16: usize = 400;
 
     fn decode(mut intent: Value) -> Result<Self, TimelineError> {
-        let invalid = || TimelineError::Invalid("invalid Sandbox observation batch");
+        let invalid = || TimelineError::Invalid("invalid Unity observation batch");
         let fields = intent.as_object_mut().ok_or_else(invalid)?;
         for field in ["req_id", "action", "command", "protocol_version"] {
             fields.remove(field);
@@ -78,6 +79,9 @@ impl ObservationBatch {
                 e.event_id.is_nil()
                     || !ids.insert(e.event_id)
                     || e.occurred_at_unix_ms > i64::MAX as u64
+                    || e.activity
+                        .as_ref()
+                        .is_some_and(|activity| !activity.valid(batch.observer_character_id))
                     || e.text.trim().is_empty()
                     || e.text.encode_utf16().nth(Self::MAX_TEXT_UTF16).is_some()
             })
@@ -115,8 +119,8 @@ impl SessionCommand {
         };
         Ok(Self(match command {
             "catalog" => Action::Catalog,
-            "sandbox_observations" => {
-                Action::SandboxObservations(ObservationBatch::decode(intent)?)
+            "unity_observations" | "sandbox_observations" => {
+                Action::UnityObservations(ObservationBatch::decode(intent)?)
             }
             "hardcore_readiness" => Action::Readiness,
             "status" => Action::Status(operation()?),
@@ -206,11 +210,26 @@ impl SessionCommand {
         matches!(
             self.0,
             Action::Prepare { .. }
-                | Action::SandboxObservations(_)
+                | Action::UnityObservations(_)
                 | Action::Advance(_, Step::Commit)
                 | Action::End { .. }
                 | Action::Actor { death: Some(_), .. }
         )
+    }
+
+    #[cfg(feature = "sqlite-system")]
+    pub(super) fn activity_owner(&self) -> Option<CharacterId> {
+        match &self.0 {
+            Action::UnityObservations(batch)
+                if batch
+                    .events
+                    .iter()
+                    .any(|e| e.activity.as_ref().is_some_and(|a| a.can_remember())) =>
+            {
+                Some(batch.observer_character_id)
+            }
+            _ => None,
+        }
     }
 
     #[cfg(feature = "sqlite-system")]

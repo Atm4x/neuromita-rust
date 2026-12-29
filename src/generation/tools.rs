@@ -105,8 +105,7 @@ impl<'a> ToolAvailability<'a> {
         if eager && !scene.is_empty() {
             sections.push(scene.eager());
         } else if on_demand {
-            sections.push(scene.catalog());
-            sections.extend(scene.preloaded());
+            sections.extend(scene.on_demand());
         }
         if let Some(mechanics) =
             crate::game_context::unity_prompt::scene_mechanics(&scene, on_demand, eager)

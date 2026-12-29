@@ -164,6 +164,45 @@ mod tests {
     use crate::preset_transfer::fixtures::{Root, fixture_input};
 
     #[test]
+    fn opencode_migration_stages_two_models_and_reopens_without_reimport() {
+        let root = Root::new();
+        let source = root.path().join("Settings");
+        let target = root.path().join("copy");
+        fs::create_dir(&source).unwrap();
+        let templates = json!({"templates":{"17":{"name":"OpenCode Go","protocol_id":"opencode_go_chat",
+            "url":"https://opencode.ai/inference/go/openai/v1/chat/completions","default_model":"glm-5.3-flash"}}});
+        let preset = |id: u32, model: &str| {
+            json!({"id":id,"name":model,"base":17,"url":"",
+            "default_model":model,"key":format!("synthetic-only-{id}"),"protocol_overrides":{},
+            "model_settings":{"values":{"temperature":"0.5","max_tokens":"2000"},"enabled":["temperature","max_tokens"],
+            "support_overrides":{"tools_native":false}}})
+        };
+        let presets = json!({"presets":{"41":preset(41,"deepseek-v4.1-flash"),"42":preset(42,"gpt-6-luna")},"order":[41,42]});
+        let bytes = serde_json::to_vec(&presets).unwrap();
+        fs::write(source.join("api_presets.json"), &bytes).unwrap();
+        fs::write(source.join("api_templates.json"), templates.to_string()).unwrap();
+        fs::write(
+            source.join("settings.json"),
+            br#"{"LAST_API_PRESET_ID":41}"#,
+        )
+        .unwrap();
+        let report = stage_compatible_profile(&source, &target).unwrap();
+        assert_eq!(report["skipped"], json!([]));
+        assert_eq!(report["active"], report["mapping"]["41"]);
+        assert_eq!(report["mapping"].as_object().unwrap().len(), 2);
+        assert_eq!(fs::read(source.join("api_presets.json")).unwrap(), bytes);
+        let raw = fs::read_to_string(target.join("presets.json")).unwrap();
+        assert!(!raw.contains("synthetic-only-"));
+        let reopened = open(&target).unwrap();
+        let replay = reopened.python_review(source).unwrap();
+        assert_eq!(replay.added(), 0);
+        for id in [41, 42] {
+            let target_id = replay.mapping()[&id];
+            assert!(reopened.get(target_id).unwrap().is_some());
+        }
+    }
+
+    #[test]
     fn compatible_copy_cleans_unpublished_catalog_on_disk_full_and_retries() {
         let root = Root::new();
         let source = root.path().join("Settings");

@@ -83,7 +83,13 @@ pub(super) struct LogsBinding {
 }
 
 pub(super) enum LogsIntent {
+    InspectHttp(super::log_state::HttpFailure),
     Toggle,
+    ToggleIssues,
+    Scope,
+    Order,
+    Search,
+    ResetQuery,
     Activity(super::state::activity::Activity),
     Refresh,
     Copy,
@@ -93,6 +99,7 @@ pub(super) enum LogsIntent {
 
 pub(super) struct LogsRead<'a> {
     pub binding: LogsBinding,
+    pub failure: Option<super::log_state::HttpFailure>,
     pub path: Option<&'a Path>,
     pub loading: bool,
     pub empty: bool,
@@ -100,6 +107,14 @@ pub(super) struct LogsRead<'a> {
     pub folder_error: Option<&'a str>,
     pub document_epoch: u64,
     pub technical: bool,
+    pub issues_only: bool,
+    pub search: &'a rune::TextEdit,
+    pub scope: super::log_state::Scope,
+    pub order: super::log_state::Order,
+    pub filtered: bool,
+    pub shown: usize,
+    pub total: usize,
+    pub issues: usize,
     pub revision: u64,
 }
 
@@ -175,23 +190,37 @@ impl State {
         let mount = self.mount_lease(super::shell_route::Mount::Page(Page::Logs))?;
         let log = self.log_ui.model();
         Some(LogsRead {
+            failure: self.log_ui.last_failure(),
             binding: LogsBinding {
                 mount,
                 source: log.source_epoch(),
             },
             path: log.path(),
             loading: log.loading(),
-            empty: log.is_empty(),
+            empty: self.log_ui.is_empty(),
             error: log.error(),
             folder_error: log.folder_error(),
             document_epoch: log.epoch(),
             technical: self.log_ui.technical(),
+            issues_only: self.log_ui.issues_only(),
+            search: &self.log_ui.search,
+            scope: self.log_ui.scope(),
+            order: self.log_ui.order(),
+            filtered: self.log_ui.filtered(),
+            shown: self.log_ui.document().line_count(),
+            total: log.lines().count(),
+            issues: log.issues(),
             revision: self.log_ui.revision(),
         })
     }
 
     pub(super) fn logs_document(&self) -> &rune_kit::AnsiLog {
         self.log_ui.document()
+    }
+
+    pub(super) fn log_search_at(&mut self, binding: LogsBinding) -> Option<&mut rune::TextEdit> {
+        (self.admits_mount(binding.mount) && self.log_ui.model().source_epoch() == binding.source)
+            .then_some(&mut self.log_ui.search)
     }
 
     pub(super) fn logs_intent(
@@ -212,6 +241,11 @@ impl State {
                 }
             }
             LogsIntent::Toggle => self.log_ui.toggle(),
+            LogsIntent::ToggleIssues => self.log_ui.toggle_issues(),
+            LogsIntent::Scope => self.log_ui.cycle_scope(),
+            LogsIntent::Order => self.log_ui.cycle_order(),
+            LogsIntent::Search => self.log_ui.set_query(),
+            LogsIntent::ResetQuery => self.log_ui.reset_query(),
             LogsIntent::Copy => {
                 if self.log_ui.model().error().is_none() && !self.log_ui.is_empty() {
                     tx.copy(self.log_ui.copy_text());
@@ -219,6 +253,25 @@ impl State {
                 tx.live_only();
             }
             LogsIntent::Diagnostics => self.open_sandbox_diagnostics(),
+            LogsIntent::InspectHttp(failure) => {
+                if self.log_ui.last_failure() != Some(failure) {
+                    tx.live_only();
+                    return;
+                }
+                self.navigate(Page::Sandbox);
+                if self.mount().page() == Some(Page::Sandbox) {
+                    self.sandbox_ui.dismiss_menus();
+                    if !self.open_failed_request_diagnostics(
+                        neuromita::request::RequestId(failure.request),
+                        failure.status,
+                    ) {
+                        let ticket = uuid::Uuid::new_v4();
+                        let ui = &mut self.sandbox_ui.diagnostics;
+                        ui.begin_at(ticket, super::sandbox_diagnostics::Section::Response, None);
+                        ui.observe(ticket, None);
+                    }
+                }
+            }
             LogsIntent::Activity(activity) => {
                 if !self.open_activity(activity) {
                     tx.live_only();

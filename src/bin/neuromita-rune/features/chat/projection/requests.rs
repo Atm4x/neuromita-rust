@@ -30,6 +30,8 @@ pub(in crate::desktop) enum RequestPhase {
 #[derive(PartialEq, Eq)]
 pub(in crate::desktop) struct RequestVisual {
     pub id: RequestId,
+    pub source: RequestSource,
+    pub cancellable: bool,
     pub character: CharacterId,
     pub phase: RequestPhase,
     pub busy: bool,
@@ -91,13 +93,15 @@ impl RequestProjection {
     }
 
     fn same_game_view(&self, other: &Self) -> bool {
-        fn visible(r: &RequestVisual) -> (RequestId, CharacterId, RequestPhase, Option<&str>) {
-            (r.id, r.character, r.phase, r.game_text())
-        }
-        self.game
-            .iter()
-            .map(visible)
-            .eq(other.game.iter().map(visible))
+        self.game.len() == other.game.len()
+            && self.game.iter().zip(&other.game).all(|(a, b)| {
+                a.id == b.id
+                    && a.source == b.source
+                    && a.character == b.character
+                    && a.phase == b.phase
+                    && a.cancellable == b.cancellable
+                    && a.game_text() == b.game_text()
+            })
     }
 
     pub fn text_only_change(&self, other: &Self) -> bool {
@@ -107,6 +111,8 @@ impl RequestProjection {
         self.same_game_view(other)
             && self.active == other.active
             && a.id == b.id
+            && a.source == b.source
+            && a.cancellable == b.cancellable
             && a.character == b.character
             && a.phase == b.phase
             && a.busy == b.busy
@@ -196,6 +202,11 @@ fn request_visible(snapshot: &ConversationSnapshot, r: &RequestView) -> bool {
 }
 
 impl RequestVisual {
+    pub fn game_stop(&self) -> Option<(RequestId, RequestSource)> {
+        (self.cancellable && matches!(self.source, RequestSource::Game(_)))
+            .then_some((self.id, self.source))
+    }
+
     pub fn game_text(&self) -> Option<&str> {
         if !matches!(
             self.phase,
@@ -275,6 +286,8 @@ impl RequestVisual {
             .map(|tool| (tool.name.clone(), tool.executing));
         Self {
             id,
+            source: request.metadata.source,
+            cancellable: r.can_cancel() && r.cancel_reason.is_none(),
             character: request.metadata.character_id,
             phase,
             busy,

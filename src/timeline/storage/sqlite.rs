@@ -30,6 +30,7 @@ mod unity_sessions;
 pub use backup::{VerifiedTimelineBackup, VerifiedTimelineRestore};
 pub use maintenance::{DerivedIndexDrift, DerivedIndexPreview};
 use native::Connection;
+pub use unity_sessions::{PythonHardcoreImport, PythonHardcoreOwner};
 
 enum ForkAnchor<'a> {
     Checkpoint(EventId),
@@ -2223,6 +2224,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    mod unity_observations;
+
     struct TestDb(PathBuf);
     impl TestDb {
         fn new() -> Self {
@@ -3612,6 +3615,7 @@ mod tests {
         });
         let catalog = repo.unity_session_command("catalog", json!({})).unwrap();
         assert_eq!(catalog["sandbox_observations_version"], 1);
+        assert_eq!(catalog["unity_observations_version"], 1);
         let ack = repo.unity_session_command(cmd, packet.clone()).unwrap();
         assert_eq!(
             ack["event_ids"],

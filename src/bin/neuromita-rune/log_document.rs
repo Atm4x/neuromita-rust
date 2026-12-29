@@ -26,7 +26,7 @@ impl LogDocument {
     pub fn apply(&mut self, change: Projection<'_>) {
         match change {
             Projection::Reset => self.reset(),
-            Projection::Append { line, retained } => {
+            Projection::Append { line, retained, .. } => {
                 self.log.set_max_lines(Some(MAX_LINES));
                 append(&mut self.log, line);
                 self.log.push("\n");
@@ -34,6 +34,10 @@ impl LogDocument {
                 debug_assert_eq!(self.log.line_count(), retained);
             }
         }
+    }
+
+    pub fn retain_last(&mut self, count: usize) {
+        self.log.set_max_lines(Some(count));
     }
 }
 

@@ -1458,6 +1458,68 @@ impl ConversationPresenter {
         Some(text)
     }
 
+    /// One completed failure retained in memory. An absent trace is never resolved via history or archive.
+    pub fn failed_request_diagnostic_view(
+        &self,
+        character: CharacterId,
+        fence: TimelineFence,
+        request: RequestId,
+        http_status: u16,
+        link: Option<&crate::game_link::GameLinkHandle>,
+    ) -> Option<crate::request::DiagnosticView> {
+        use crate::request::{RequestSource, TurnIntent};
+
+        let trace = self.chat.trace(request)?;
+        if !trace.matches_http_failure(request, http_status)
+            || trace.metadata.character_id != character
+        {
+            return None;
+        }
+        let current = self
+            .timeline
+            .lock()
+            .ok()?
+            .current_primary_turn(character)
+            .ok()?;
+        if current.selection != fence.selection
+            || current.context_head != fence.at.through
+            || current.selection.branch_id.0 != fence.at.branch_id
+            || !trace.belongs_to_turn(current)
+        {
+            return None;
+        }
+        let context = trace.context_summary.as_ref()?;
+        let allowed = match trace.metadata.source {
+            RequestSource::Presenter => {
+                context.hardcore.is_none() && !self.read_only_at(fence).ok()?
+            }
+            RequestSource::Game(session) if !session.is_nil() => {
+                let hardcore = match context.hardcore.as_ref() {
+                    Some(scope) if scope.actor_instance_id.truncated => return None,
+                    Some(scope) => Some((scope.actor_instance_id.text.as_str(), scope.epoch)),
+                    None => None,
+                };
+                link?.owns_failed_unity_request(session, request, current, hardcore)
+            }
+            _ => false,
+        };
+        if !allowed {
+            return None;
+        }
+        if let TurnIntent::Reply(event) = trace.metadata.intent
+            && !self
+                .launcher_history_at(fence.at)
+                .ok()?
+                .messages
+                .iter()
+                .any(|m| m.event_id == event)
+        {
+            return None;
+        }
+        self.require_history_fence(fence).ok()?;
+        trace.journal_failure_view(request, http_status, fence)
+    }
+
     pub fn current_diagnostic_view(
         &self,
         character: CharacterId,

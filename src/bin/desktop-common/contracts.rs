@@ -281,6 +281,14 @@ pub struct PersonalReceipt {
     pub history: Result<Box<ConversationSnapshot>, String>,
 }
 
+#[cfg(feature = "rune-ui")]
+#[derive(Clone, Copy)]
+pub struct FailedRequest {
+    pub fence: neuromita::request::TimelineFence,
+    pub request: RequestId,
+    pub http_status: u16,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DiagnosticReply {
     pub request: RequestId,
@@ -436,6 +444,8 @@ pub enum Command {
     ),
     #[cfg(feature = "rune-ui")]
     RemoveArchiveCopy(uuid::Uuid, neuromita::request::ArchiveCopy),
+    #[cfg(feature = "rune-ui")]
+    FailedRequestDiagnostics(ChatOrigin, uuid::Uuid, FailedRequest),
     DiagnosticView(ChatOrigin, uuid::Uuid, Option<DiagnosticReply>),
     MovePreset(PresetId, i32),
     #[cfg(test)]
@@ -517,7 +527,7 @@ pub enum Command {
         neuromita::timeline::EventId,
         tokio_util::sync::CancellationToken,
     ),
-    Cancel(ChatOrigin, RequestId),
+    Cancel(ChatOrigin, RequestId, neuromita::request::RequestSource),
     Retry(ChatOrigin, RequestId),
     Refresh,
     #[cfg(not(feature = "rune-ui"))]

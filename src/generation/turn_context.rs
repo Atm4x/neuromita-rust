@@ -166,6 +166,29 @@ pub(super) fn sections(
     {
         parts.push("Relationship rules: Ignore any Attitude scores, thresholds or attitude_change in legacy profiles, examples and schemas. Use known events and explicit decisions. Forced actions never imply affection or permission. Omit attitude_change.".to_owned());
     }
+    if context.game_executor() == GameExecutor::Unity
+        && hardcore.is_none()
+        && context.character_id != CharacterId::GameMaster
+        && let Some(runtime) = context.runtime_context.as_ref()
+    {
+        let time = |key: &str| runtime.world.get(key)?.as_u64();
+        let clock = time("game_day")
+            .and_then(|d| u32::try_from(d).ok())
+            .zip(time("game_minute").filter(|m| *m < 1440).map(|m| m as u16));
+        let social = &context.player_relationship.social;
+        let nearby = if context.player_relationship_enabled() && !social.controlled {
+            social.nearby.as_slice()
+        } else {
+            &[]
+        };
+        if clock.is_some() || !nearby.is_empty() {
+            parts.extend(crate::timeline::activity::briefing(
+                &context.view,
+                clock,
+                nearby,
+            ));
+        }
+    }
     if context.player_relationship_enabled() {
         if !context.player_relationship.social.controlled {
             parts.push(crate::relationships::PUBLIC_LABEL_RULE.to_owned());

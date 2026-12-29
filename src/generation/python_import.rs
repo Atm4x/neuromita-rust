@@ -72,6 +72,65 @@ fn resolve_protocol<'a>(
         .ok_or_else(|| invalid("protocol is not configured"))
 }
 
+fn opencode_template<'a>(
+    templates: &'a serde_json::Map<String, Value>,
+    base: &str,
+) -> Option<&'a Value> {
+    // Python collapsed its per-dialect OpenCode templates into one per gateway.
+    let (parent, protocol) = match base {
+        "15" | "16" => ("14", "opencode_zen_chat"),
+        "18" | "19" => ("17", "opencode_go_chat"),
+        _ => return None,
+    };
+    templates
+        .get(parent)
+        .filter(|t| t["protocol_id"] == protocol)
+}
+
+fn opencode_route<'a>(
+    protocol: &str,
+    model: &str,
+    endpoint: &'a str,
+) -> Result<(super::openai::OpenAiProtocol, &'a str), PresetCatalogError> {
+    use super::openai::OpenAiProtocol;
+    use super::opencode::Gateway;
+    if model.starts_with("gemini-") {
+        return Err(invalid("OpenCode Gemini requires its own gateway protocol"));
+    }
+    let responses = ["gpt-", "grok-", "muse-"]
+        .iter()
+        .any(|prefix| model.starts_with(prefix));
+    let selected = if responses {
+        OpenAiProtocol::Responses
+    } else {
+        OpenAiProtocol::Compatible
+    };
+    let Some((gateway, current)) = Gateway::identify(endpoint) else {
+        // A custom host must never be replaced with a public endpoint during import.
+        return Ok((
+            if protocol.ends_with("_responses") {
+                OpenAiProtocol::Responses
+            } else {
+                selected
+            },
+            endpoint,
+        ));
+    };
+    if (gateway == Gateway::Go) != protocol.starts_with("opencode_go_") {
+        return Err(invalid("OpenCode gateway does not match the template"));
+    }
+    if current == selected {
+        return Ok((selected, endpoint));
+    }
+    let url = match (gateway, responses) {
+        (Gateway::Go, true) => "https://opencode.ai/inference/go/openai/v1/responses",
+        (Gateway::Go, false) => "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        (Gateway::Zen, true) => "https://opencode.ai/inference/openai/v1/responses",
+        (Gateway::Zen, false) => "https://opencode.ai/inference/openai/v1/chat/completions",
+    };
+    Ok((selected, url))
+}
+
 fn has_entries(value: Option<&Value>) -> bool {
     value.is_some_and(|v| match v {
         Value::Null => false,
@@ -174,6 +233,7 @@ impl PythonPresetImport {
             .map(|id| {
                 templates
                     .get(id)
+                    .or_else(|| opencode_template(templates, id))
                     .ok_or_else(|| invalid("selected Python template does not exist"))
             })
             .transpose()?;
@@ -325,6 +385,7 @@ impl PythonPresetImport {
             max_retries: 2,
         };
         let record = PresetRecord {
+            manual: false,
             resilience: Default::default(),
             name: text(preset, "name")?.into(),
             definition: PresetDefinition::Gemini(GeminiPresetDefinition {
@@ -364,14 +425,48 @@ impl PythonPresetImport {
         protocol: &str,
     ) -> Result<(), PresetCatalogError> {
         use super::openai::{JsonOutput, OpenAiPresetDefinition, OpenAiProtocol};
-        let protocol = match protocol {
-            "openai_compatible_default" | "opencode_go_chat" => OpenAiProtocol::Compatible,
-            "mistral_default" => OpenAiProtocol::Mistral,
-            "openrouter_default" => OpenAiProtocol::OpenRouter,
-            "aiio_default" => OpenAiProtocol::Aiio,
-            "lmstudio_default" => OpenAiProtocol::LmStudio,
-            "openai_responses_default" => OpenAiProtocol::Responses,
-            _ => return Err(invalid(&format!("unsupported import protocol: {protocol}"))),
+        let endpoint = preset
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                template
+                    .and_then(|t| t.get("url"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| invalid("explicit provider endpoint required"))?;
+        let model = preset
+            .get("default_model")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .or_else(|| {
+                template
+                    .and_then(|t| t.get("default_model"))
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty())
+            })
+            .ok_or_else(|| invalid("missing model identifier"))?;
+        let open_code = matches!(
+            protocol,
+            "opencode_go_chat"
+                | "opencode_go_responses"
+                | "opencode_zen_chat"
+                | "opencode_zen_responses"
+        );
+        let (protocol, endpoint) = if open_code {
+            opencode_route(protocol, model, endpoint)?
+        } else {
+            let protocol = match protocol {
+                "openai_compatible_default" => OpenAiProtocol::Compatible,
+                "mistral_default" => OpenAiProtocol::Mistral,
+                "openrouter_default" => OpenAiProtocol::OpenRouter,
+                "aiio_default" => OpenAiProtocol::Aiio,
+                "lmstudio_default" => OpenAiProtocol::LmStudio,
+                "openai_responses_default" => OpenAiProtocol::Responses,
+                _ => return Err(invalid(&format!("unsupported import protocol: {protocol}"))),
+            };
+            (protocol, endpoint)
         };
         for field in [
             "reserve_keys",
@@ -430,7 +525,14 @@ impl PythonPresetImport {
             }
         };
         let mut options = protocol.options();
-        if enabled.contains(&"reasoning_effort") {
+        if open_code && protocol == OpenAiProtocol::Compatible {
+            options.output = JsonOutput::Object;
+        }
+        let supports = settings.get("support_overrides").filter(|v| !v.is_null());
+        if enabled.contains(&"reasoning_effort")
+            || supports
+                .is_some_and(|s| s.get("tools_native").is_some() || s.get("streaming").is_some())
+        {
             let mut document = super::parameter_schema::for_provider(protocol.template_id())
                 .ok_or_else(|| invalid("missing provider schema"))?;
             document.enabled = enabled.iter().map(|k| k.to_string()).collect();
@@ -440,7 +542,7 @@ impl PythonPresetImport {
                     .ok_or_else(|| invalid("missing enabled setting"))?;
                 document.values.insert(name.clone(), value.clone());
             }
-            if let Some(overrides) = settings.get("support_overrides").filter(|v| !v.is_null()) {
+            if let Some(overrides) = supports {
                 document.support_overrides = serde_json::from_value(overrides.clone())
                     .map_err(|_| invalid("invalid support overrides"))?;
             }
@@ -466,23 +568,12 @@ impl PythonPresetImport {
         {
             options.output = JsonOutput::Prompt;
         }
-        let endpoint = preset
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                template
-                    .and_then(|t| t.get("url"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-            })
-            .ok_or_else(|| invalid("explicit provider endpoint required"))?;
         let key = text(preset, "key")?;
         let credential_name = format!("python_preset_{id}");
         let config = OpenAiPresetDefinition {
             protocol,
             endpoint: endpoint.into(),
-            model: text(preset, "default_model")?.into(),
+            model: model.into(),
             credential: (!key.is_empty())
                 .then(|| CredentialReference::Local(credential_name.clone())),
             temperature: python_number(values, "temperature")?,
@@ -493,6 +584,7 @@ impl PythonPresetImport {
         };
         super::openai::OpenAiTemplate::new(config.clone(), (!key.is_empty()).then_some(key))?;
         let record = PresetRecord {
+            manual: false,
             resilience: Default::default(),
             name: text(preset, "name")?.into(),
             definition: PresetDefinition::OpenAi(config),
@@ -519,6 +611,79 @@ impl PythonPresetImport {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn opencode_python_template_resolves_each_model_and_rejects_unsupported_dialects() {
+        use super::super::openai::{JsonOutput, OpenAiProtocol};
+        let templates = json!({"templates":{"17":{"name":"Go","protocol_id":"opencode_go_chat",
+            "url":"https://opencode.ai/inference/go/openai/v1/chat/completions","default_model":"deepseek-v4.1-flash"}}});
+        let preset = |base: u32, model: &str| {
+            json!({"base":base,"name":"import","default_model":model,"key":"fixture-only","url":"",
+            "protocol_id":"openai_compatible_default","protocol_overrides":{},
+            "model_settings":{"values":{"temperature":"0.75","max_tokens":"2048"},"enabled":["max_tokens"],
+            "support_overrides":{"tools_native":false,"streaming":false}}})
+        };
+        let mut off = preset(17, "mimo-v2.5-flash");
+        off["model_settings"]["support_overrides"]["structured_output"] = json!(false);
+        let source = json!({"presets":{"41":preset(17,""),"42":preset(17,"gpt-6-luna"),
+            "43":off,"44":preset(17,"gemini-2.5-pro"),"45":preset(18,"grok-example"),"46":preset(88,"deepseek-test")}});
+        let plan = PythonPresetImport::parse(
+            &serde_json::to_vec(&source).unwrap(),
+            &serde_json::to_vec(&templates).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan.records.len(), 4);
+        assert_eq!(plan.blockers.len(), 2);
+        assert!(
+            !String::from_utf8(plan.catalog_bytes().unwrap())
+                .unwrap()
+                .contains("fixture-only")
+        );
+        for (id, model, protocol, output, path) in [
+            (
+                41,
+                "deepseek-v4.1-flash",
+                OpenAiProtocol::Compatible,
+                JsonOutput::Object,
+                "chat/completions",
+            ),
+            (
+                42,
+                "gpt-6-luna",
+                OpenAiProtocol::Responses,
+                JsonOutput::Schema,
+                "responses",
+            ),
+            (
+                43,
+                "mimo-v2.5-flash",
+                OpenAiProtocol::Compatible,
+                JsonOutput::Prompt,
+                "chat/completions",
+            ),
+            (
+                45,
+                "grok-example",
+                OpenAiProtocol::Responses,
+                JsonOutput::Schema,
+                "responses",
+            ),
+        ] {
+            let PresetDefinition::OpenAi(ref cfg) = plan.records[&PresetId(id)].definition else {
+                panic!()
+            };
+            assert_eq!(cfg.model, model);
+            assert_eq!(cfg.protocol, protocol);
+            assert_eq!(cfg.options.output, output);
+            assert_eq!(
+                cfg.endpoint,
+                format!("https://opencode.ai/inference/go/openai/v1/{path}")
+            );
+            let params = cfg.options.parameters.as_ref().unwrap();
+            assert!(!params.native_tools() && !params.streaming());
+            assert_eq!(params.structured(), output != JsonOutput::Prompt);
+        }
+    }
 
     #[test]
     fn template_protocol_wins_over_stale_preset_field_and_secret_is_separated() {

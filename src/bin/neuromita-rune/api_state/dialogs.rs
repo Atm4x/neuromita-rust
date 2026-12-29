@@ -70,7 +70,7 @@ impl State {
     pub(in crate::desktop) fn api_pipeline_read(&self) -> Option<PipelineRead<'_>> {
         let draft = &self.api_ui.draft;
         let dialog = draft.pipeline_dialog.as_ref()?;
-        let base = PresetsPresenter::template(&draft.template)
+        let base = PresetsPresenter::connection_defaults(&draft.template)
             .ok()
             .map(|t| t.protocol.base_transforms())
             .unwrap_or_default();

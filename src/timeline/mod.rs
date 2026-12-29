@@ -55,6 +55,7 @@ pub use regenerate_receipt::{
 };
 
 pub use memory_purge::global::{GlobalAction, GlobalReview};
+pub(crate) mod activity;
 pub(crate) mod camera_observation;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod memory_purge;
@@ -335,11 +336,12 @@ impl SessionTimeline {
         if let Some(repository) = &mut self.selection_repository {
             let refresh = command.refreshes_timeline();
             let reset_character = command.reset_character();
+            let observer = command.activity_owner();
             let response = repository.apply_session(command)?;
             if refresh {
                 self.refresh_persistent_timeline(None)?;
             }
-            if let Some(character) = reset_character {
+            if let Some(character) = reset_character.or(observer) {
                 self.notify_memory_changed(character);
             }
             return Ok(response);
@@ -824,7 +826,7 @@ impl SessionTimeline {
     }
 
     #[cfg(feature = "sqlite-system")]
-    fn open_workspace(
+    pub(crate) fn open_workspace(
         mut store: storage::SqliteTimelineRepository,
         session: SessionId,
         root: BranchId,

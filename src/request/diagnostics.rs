@@ -11,8 +11,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    EffectPhase, ProcessingStage, RequestId, RequestMetadata, RequestOutcome, RequestSource,
-    RequestState, RequestTransition, TurnIntent,
+    EffectPhase, ProcessingStage, ProviderRejection, RequestId, RequestMetadata, RequestOutcome,
+    RequestSource, RequestState, RequestTransition, TurnIntent,
 };
 use crate::{
     character::CharacterContext,
@@ -151,8 +151,61 @@ impl DiagnosticRedactor {
         self.redacted(value).into_owned()
     }
 
+    // Only re-escape matching string tokens. Parsing the whole body as Value
+    // would reorder keys, discard duplicates and miss JSON embedded in logs.
+    fn expose_json_matches<'a>(&self, value: &'a str) -> Cow<'a, str> {
+        if !value.contains(r"\u") && !value.contains(r"\/") {
+            return Cow::Borrowed(value);
+        }
+        let mut out = String::new();
+        let mut last = 0;
+        let mut start = None;
+        let mut escaped = false;
+        for (i, byte) in value.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if matches!(byte, b'\r' | b'\n') {
+                start = None;
+            } else if byte == b'"' {
+                let Some(begin) = start.take() else {
+                    start = Some(i);
+                    continue;
+                };
+                let token = &value[begin..=i];
+                if !token.contains(r"\u") && !token.contains(r"\/") {
+                    continue;
+                }
+                let Ok(decoded) = serde_json::from_str::<String>(token) else {
+                    continue;
+                };
+                let sensitive = self.secrets.iter().any(|s| decoded.contains(s.as_str()))
+                    || (value[i + 1..].trim_start().starts_with([':', '='])
+                        && PARAMETER_NAMES
+                            .iter()
+                            .any(|name| decoded.eq_ignore_ascii_case(name)))
+                    || (decoded.contains([':', '='])
+                        && (0..decoded.len()).any(|pos| {
+                            parameter_at(decoded.as_bytes(), pos, &PARAMETER_NAMES).is_some()
+                        }))
+                    || (decoded.contains(['?', '#', '@']) && find_scheme(&decoded).is_some());
+                if sensitive {
+                    out.push_str(&value[last..=begin]);
+                    out.push_str(&escaped_json_variant(&decoded));
+                    last = i;
+                }
+            }
+        }
+        if last == 0 {
+            return Cow::Borrowed(value);
+        }
+        out.push_str(&value[last..]);
+        Cow::Owned(out)
+    }
+
     fn redacted<'a>(&mut self, value: &'a str) -> Cow<'a, str> {
-        let mut text = Cow::Borrowed(value);
+        let mut text = self.expose_json_matches(value);
         for secret in &self.secrets {
             let count = text.matches(secret.as_str()).count();
             if count > 0 {
@@ -188,24 +241,26 @@ fn escaped_json_variant(value: &str) -> String {
         .to_owned()
 }
 
+const PARAMETER_NAMES: [&str; 10] = [
+    "x-api-key",
+    "authorization",
+    "access_token",
+    "refresh_token",
+    "api_key",
+    "api-key",
+    "password",
+    "secret",
+    "token",
+    "key",
+];
+
 fn redact_parameters<'a>(summary: &mut RedactionSummary, value: Cow<'a, str>) -> Cow<'a, str> {
-    const NAMES: [&str; 9] = [
-        "authorization",
-        "access_token",
-        "refresh_token",
-        "api_key",
-        "api-key",
-        "password",
-        "secret",
-        "token",
-        "key",
-    ];
     let bytes = value.as_bytes();
     let mut output = String::new();
     let mut last = 0;
     let mut cursor = 0;
     while cursor < bytes.len() {
-        if let Some((value_start, value_end)) = parameter_at(bytes, cursor, &NAMES) {
+        if let Some((value_start, value_end)) = parameter_at(bytes, cursor, &PARAMETER_NAMES) {
             output.push_str(&value[last..value_start]);
             output.push_str("[REDACTED]");
             summary.credential_occurrences += 1;
@@ -271,7 +326,7 @@ fn parameter_at(bytes: &[u8], cursor: usize, names: &[&str]) -> Option<(usize, u
                 }
             }
         }
-        None if *name == "authorization" => {
+        None if *name == "authorization" || (*name == "x-api-key" && bytes[separator] == b':') => {
             while value_end < bytes.len() && !matches!(bytes[value_end], b'\n' | b'\r' | b'"') {
                 value_end += 1;
             }
@@ -294,7 +349,7 @@ fn parameter_at(bytes: &[u8], cursor: usize, names: &[&str]) -> Option<(usize, u
 fn redact_urls<'a>(summary: &mut RedactionSummary, value: Cow<'a, str>) -> Cow<'a, str> {
     let mut output = String::new();
     let mut rest = value.as_ref();
-    while let Some(position) = find_scheme(rest) {
+    while let Some((position, scheme_len)) = find_scheme(rest) {
         output.push_str(&rest[..position]);
         let token_source = &rest[position..];
         let end = token_source
@@ -302,7 +357,7 @@ fn redact_urls<'a>(summary: &mut RedactionSummary, value: Cow<'a, str>) -> Cow<'
                 character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>' | ',')
             })
             .unwrap_or(token_source.len());
-        let (token, redacted) = sanitize_url(&token_source[..end]);
+        let (token, redacted) = sanitize_url(&token_source[..end], scheme_len);
         if redacted {
             summary.auth_url_occurrences += 1;
         }
@@ -316,25 +371,22 @@ fn redact_urls<'a>(summary: &mut RedactionSummary, value: Cow<'a, str>) -> Cow<'
     Cow::Owned(output)
 }
 
-fn find_scheme(value: &str) -> Option<usize> {
+fn find_scheme(value: &str) -> Option<(usize, usize)> {
     let bytes = value.as_bytes();
     value.match_indices(['h', 'H']).find_map(|(index, _)| {
         let rest = &bytes[index..];
-        ["http://", "https://"]
+        ["http://", "https://", r"http:\/\/", r"https:\/\/"]
             .iter()
-            .any(|scheme| {
+            .find(|scheme| {
                 rest.get(..scheme.len())
                     .is_some_and(|s| s.eq_ignore_ascii_case(scheme.as_bytes()))
             })
-            .then_some(index)
+            .map(|scheme| (index, scheme.len()))
     })
 }
 
-fn sanitize_url(token: &str) -> (String, bool) {
-    let Some(scheme_end) = token.find("://") else {
-        return (token.to_owned(), false);
-    };
-    let (scheme, rest) = token.split_at(scheme_end + 3);
+fn sanitize_url(token: &str, scheme_len: usize) -> (String, bool) {
+    let (scheme, rest) = token.split_at(scheme_len);
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(authority_end);
     let mut redacted = false;
@@ -609,6 +661,8 @@ pub struct ProviderRequestTrace {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderResponseTrace {
     pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<ProviderRejection>,
     pub raw_body: BoundedText,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_text: Option<BoundedText>,
@@ -664,6 +718,10 @@ impl fmt::Debug for ArchiveArtifacts {
 
 #[derive(Debug, Clone)]
 pub struct RequestTrace {
+    // Live authorization only. These fields are not part of the archived DiagnosticView.
+    pub(crate) admission: Option<crate::timeline::selection::TimelineAdmission>,
+    final_http_failure: Option<u16>,
+    http_failures: u8,
     pub metadata: RequestMetadata,
     pub guidance: Arc<str>,
     pub preset_description: String,
@@ -702,6 +760,9 @@ impl RequestTrace {
         let input = BoundedText::capture(&mut redactor, guidance, limits.max_text_bytes);
         let guidance = Arc::from(input.text.clone());
         Self {
+            admission: None,
+            final_http_failure: None,
+            http_failures: 0,
             metadata,
             guidance,
             preset_description: String::new(),
@@ -995,10 +1056,16 @@ impl RequestTrace {
     }
 
     pub(crate) fn provider_replied(&mut self, reply: ProviderReply) {
+        // A log row has no attempt ordinal. Never substitute a later HTTP error for it.
+        if matches!(reply.status, Some(400..=599)) {
+            self.http_failures = self.http_failures.saturating_add(1);
+        }
+        let rejection = ProviderRejection::from_response(reply.status, &reply.raw_body);
         self.mark("provider_response");
         let limit = self.limits.max_text_bytes;
         let response = ProviderResponseTrace {
             status: reply.status,
+            rejection,
             raw_body: BoundedText::capture(
                 &mut self.redactor,
                 &reply.raw_body,
@@ -1029,6 +1096,7 @@ impl RequestTrace {
         self.provider_response = Some(if let Some(archive) = &mut self.archive {
             let bounded = ProviderResponseTrace {
                 status: response.status,
+                rejection,
                 raw_body: response.raw_body.bounded(self.limits.max_body_bytes),
                 answer_text: response
                     .answer_text
@@ -1056,6 +1124,9 @@ impl RequestTrace {
                 status,
                 elapsed_ms = response.elapsed_ms,
                 complete = response.complete,
+                rejection_category = rejection.map(|r| tracing::field::display(r.category.as_str())),
+                rejection_field = rejection.and_then(|r| r.field).map(|field| tracing::field::display(field.as_str())),
+                rejection_code = rejection.and_then(|r| r.code).map(|code| tracing::field::display(code.as_str())),
                 "provider returned unsuccessful HTTP status"
             );
         }
@@ -1092,6 +1163,10 @@ impl RequestTrace {
     }
 
     pub(crate) fn outcome(&mut self, outcome: &RequestOutcome) {
+        self.final_http_failure = match outcome {
+            RequestOutcome::TextGenerationFailed(GenerationError::Http(code)) => Some(*code),
+            _ => None,
+        };
         let malformed = self.provider_response.is_some()
             && matches!(
                 outcome,
@@ -1106,6 +1181,10 @@ impl RequestTrace {
                 }
                 _ => None,
             };
+            let rejection = reply
+                .filter(|r| status.is_some() && r.status == status)
+                .and_then(|r| r.rejection)
+                .or_else(|| ProviderRejection::for_failure(status, error));
             let finish_reason =
                 reply
                     .and_then(|r| r.finish_reason.as_ref())
@@ -1118,7 +1197,24 @@ impl RequestTrace {
             tracing::warn!(target: "neuromita::diagnostics::generation",
                 request_id = %self.metadata.id.0, stage = ?FailureStage::from_generation(error, malformed),
                 http_status = status, finish_reason, complete = reply.map(|r| r.complete),
+                rejection_category = rejection.map(|r| tracing::field::display(r.category.as_str())),
+                rejection_field = rejection.and_then(|r| r.field).map(|field| tracing::field::display(field.as_str())),
+                rejection_code = rejection.and_then(|r| r.code).map(|code| tracing::field::display(code.as_str())),
                 "text generation failed");
+            if let Some(reason) = rejection
+                && let Some(response) = self.provider_response.as_mut()
+                && response.status == status
+                && response.rejection.is_none()
+            {
+                response.rejection = Some(reason);
+                if let Some(copy) = self
+                    .archive
+                    .as_mut()
+                    .and_then(|a| a.provider_response.as_mut())
+                {
+                    Arc::make_mut(copy).rejection = Some(reason);
+                }
+            }
         }
         self.outcome = Some(match outcome {
             RequestOutcome::Success(response) => DiagnosticOutcome::Success {
@@ -1209,6 +1305,36 @@ impl RequestTrace {
         }
     }
 
+    pub(crate) fn belongs_to_turn(&self, turn: crate::timeline::selection::TimelineTurn) -> bool {
+        self.metadata.character_id == turn.character
+            && self.admission.is_some_and(|admission| {
+                admission.selection == turn.selection
+                    && admission.context_epoch == turn.context_epoch
+            })
+            && self.context_summary.as_ref().is_some_and(|context| {
+                context.owner == Some(turn.owner)
+                    && context.branch_id == turn.selection.branch_id.0
+                    && (turn.context_epoch..=turn.context_head).contains(&context.through)
+            })
+    }
+
+    pub(crate) fn matches_http_failure(&self, id: RequestId, status: u16) -> bool {
+        !id.0.is_nil()
+            && self.metadata.id == id
+            && self.complete
+            && (400..=599).contains(&status)
+            && self.http_failures == 1
+            && self.final_http_failure == Some(status)
+            && matches!(
+                &self.outcome,
+                Some(DiagnosticOutcome::Failed {
+                    stage: FailureStage::ProviderHttp,
+                    ..
+                })
+            )
+            && self.provider_response.as_ref().and_then(|r| r.status) == Some(status)
+    }
+
     pub fn error_summary(&self) -> Option<DiagnosticErrorSummary> {
         let (stage, message, malformed, partial_text) = match self.outcome.as_ref()? {
             DiagnosticOutcome::Failed {
@@ -1257,8 +1383,44 @@ impl RequestTrace {
         }
     }
 
+    pub(crate) fn journal_failure_view(
+        &self,
+        id: RequestId,
+        status: u16,
+        fence: super::TimelineFence,
+    ) -> Option<DiagnosticView> {
+        if !self.matches_http_failure(id, status) {
+            return None;
+        }
+        let source = match self.metadata.source {
+            RequestSource::Presenter => RequestSource::Presenter,
+            RequestSource::Game(session) if !session.is_nil() => RequestSource::Game(Uuid::nil()),
+            _ => return None,
+        };
+        let intent = match self.metadata.intent {
+            TurnIntent::Reply(_) => TurnIntent::Reply(EventId(Uuid::nil())),
+            TurnIntent::React(_) => TurnIntent::React(EventId(Uuid::nil())),
+            TurnIntent::Initiate => TurnIntent::Initiate,
+        };
+        let response = self.provider_response.as_ref()?;
+        Some(
+            JournalFailure {
+                fence,
+                id,
+                character: self.metadata.character_id,
+                source,
+                intent,
+                status,
+                response_complete: response.complete,
+                rejection: response.rejection,
+            }
+            .project(),
+        )
+    }
+
     pub fn view(&self) -> DiagnosticView {
         DiagnosticView {
+            journal_failure: None,
             archive_copy: None,
             schema_version: self.schema_version,
             request: DiagnosisMetadata::from(&self.metadata),
@@ -1375,6 +1537,8 @@ impl RequestTrace {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticView {
     #[serde(skip)]
+    journal_failure: Option<Box<JournalFailure>>,
+    #[serde(skip)]
     pub archive_copy: Option<super::ArchiveCopy>,
     pub schema_version: u32,
     pub request: DiagnosisMetadata,
@@ -1392,6 +1556,122 @@ pub struct DiagnosticView {
     pub redaction: RedactionSummary,
     pub complete: bool,
     pub missing: Vec<String>,
+}
+
+// This in-process receipt cannot be restored from an archive or clipboard JSON.
+#[derive(Debug, Clone, Copy)]
+struct JournalFailure {
+    fence: super::TimelineFence,
+    id: RequestId,
+    character: CharacterId,
+    source: RequestSource,
+    intent: TurnIntent,
+    status: u16,
+    response_complete: bool,
+    rejection: Option<ProviderRejection>,
+}
+
+impl JournalFailure {
+    fn project(self) -> DiagnosticView {
+        let empty = BoundedText {
+            text: String::new(),
+            bytes: 0,
+            truncated: false,
+        };
+        let mut text = format!("HTTP {}", self.status);
+        if let Some(reason) = self.rejection {
+            text.push_str(" category=");
+            text.push_str(reason.category.as_str());
+            if let Some(field) = reason.field {
+                text.push_str(" field=");
+                text.push_str(field.as_str());
+            }
+            if let Some(code) = reason.code {
+                text.push_str(" code=");
+                text.push_str(code.as_str());
+            }
+        }
+        DiagnosticView {
+            journal_failure: Some(Box::new(self)),
+            archive_copy: None,
+            schema_version: DIAGNOSTIC_SCHEMA_VERSION,
+            request: DiagnosisMetadata {
+                id: self.id.0,
+                character: self.character,
+                source: self.source,
+                intent: self.intent,
+            },
+            input: empty.clone(),
+            preset_description: String::new(),
+            context: None,
+            prompt: None,
+            provider_request: None,
+            provider_response: Some(ProviderResponseTrace {
+                status: Some(self.status),
+                rejection: self.rejection,
+                raw_body: empty,
+                answer_text: None,
+                complete: self.response_complete,
+                finish_reason: None,
+                elapsed_ms: 0,
+            }),
+            provider_error: None,
+            usage: UsageTrace::default(),
+            outcome: Some(DiagnosticOutcome::Failed {
+                stage: FailureStage::ProviderHttp,
+                message: BoundedText {
+                    bytes: text.len(),
+                    text,
+                    truncated: false,
+                },
+                malformed: false,
+                partial_text: None,
+            }),
+            transitions: Vec::new(),
+            timing: TraceTiming::default(),
+            redaction: RedactionSummary::default(),
+            complete: true,
+            missing: Vec::new(),
+        }
+    }
+}
+
+impl DiagnosticView {
+    /// Rebuild from closed labels only, even if a public field changed while queued.
+    pub fn checked_journal_failure(
+        &self,
+        character: CharacterId,
+        id: RequestId,
+        status: u16,
+        fence: super::TimelineFence,
+    ) -> Option<Self> {
+        let allowed = *self.journal_failure.as_deref()?;
+        let response = self.provider_response.as_ref()?;
+        if allowed.fence != fence
+            || allowed.character != character
+            || allowed.id != id
+            || allowed.status != status
+            || self.request.id != id.0
+            || self.request.character != character
+            || self.request.source != allowed.source
+            || self.request.intent != allowed.intent
+            || response.status != Some(status)
+            || response.complete != allowed.response_complete
+            || response.rejection != allowed.rejection
+            || !self.complete
+            || self.archive_copy.is_some()
+            || !matches!(
+                &self.outcome,
+                Some(DiagnosticOutcome::Failed {
+                    stage: FailureStage::ProviderHttp,
+                    ..
+                })
+            )
+        {
+            return None;
+        }
+        Some(allowed.project())
+    }
 }
 
 fn prompt_role_name(role: PromptRole) -> &'static str {
@@ -1768,6 +2048,145 @@ mod tests {
     }
 
     #[test]
+    fn provider_rejection_preserves_private_redacted_details_and_safe_labels() {
+        let mut trace = RequestTrace::new(
+            metadata(CharacterId::Crazy),
+            "",
+            DiagnosticsLimits {
+                max_body_bytes: 8,
+                ..Default::default()
+            },
+        );
+        trace.configure_redaction(["sk-fixture".to_owned()]);
+        trace.enable_archive_capture();
+        trace.provider_replied(ProviderReply {
+            status: Some(400),
+            raw_body: r#"{"error":{"message":"Parameter out of range sk-fixture","param":"temperature","code":"unsupported_value","value":12345}}"#.into(),
+            answer_text: None,
+            finish_reason: None,
+            complete: true, usage: None, elapsed: Default::default(),
+        });
+        let live = trace.provider_response.as_ref().unwrap();
+        let detailed = trace
+            .archive
+            .as_ref()
+            .unwrap()
+            .provider_response
+            .as_deref()
+            .unwrap();
+        assert!(live.raw_body.truncated);
+        assert!(detailed.raw_body.text.contains("Parameter out of range"));
+        for response in [live, detailed] {
+            let rejection = response.rejection.unwrap();
+            assert_eq!(rejection.field.unwrap().as_str(), "temperature");
+            assert_eq!(rejection.code.unwrap().as_str(), "unsupported_value");
+            assert_eq!(rejection.category.as_str(), "invalid_parameter");
+            assert!(!response.raw_body.text.contains("sk-fixture"));
+            let labels = serde_json::to_string(&rejection).unwrap();
+            assert!(!labels.contains("12345") && !labels.contains("sk-fixture"));
+        }
+        let mut old = serde_json::to_value(live).unwrap();
+        old.as_object_mut().unwrap().remove("rejection");
+        assert!(
+            serde_json::from_value::<ProviderResponseTrace>(old)
+                .unwrap()
+                .rejection
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn json_diagnostics_hide_credentials_before_pretty_print_and_truncation() {
+        let mut redactor = DiagnosticRedactor::default();
+        redactor.configure(["FIXTUREONLY".to_owned()]);
+        for (body, expected, is_url) in [
+            (
+                r#"{"error":{"message":"FIXTUREONLY"}}"#,
+                r#"{"error":{"message":"[REDACTED]"}}"#,
+                false,
+            ),
+            (
+                r#"{"Authorization":"Bearer DUMMYMARK"}"#,
+                r#"{"Authorization":"[REDACTED]"}"#,
+                false,
+            ),
+            (
+                r#"{"error":{"message":"FIXTURE\u004fNLY"}}"#,
+                r#"{"error":{"message":"[REDACTED]"}}"#,
+                false,
+            ),
+            (
+                r#"{"X-API-Key":"DUMMYMARK"}"#,
+                r#"{"X-API-Key":"[REDACTED]"}"#,
+                false,
+            ),
+            (
+                r#"{"error":"https://example.invalid/?p=DUMMYMARK"}"#,
+                r#"{"error":"https://example.invalid/?[REDACTED]"}"#,
+                true,
+            ),
+            (
+                r#"{"error":"https:\/\/example.invalid/?p=DUMMYMARK"}"#,
+                r#"{"error":"https://example.invalid/?[REDACTED]"}"#,
+                true,
+            ),
+        ] {
+            let before = redactor.redactions.clone();
+            let captured = BoundedText::capture(&mut redactor, body, usize::MAX);
+            assert_eq!(captured.as_str(), expected);
+            assert_eq!(captured.bytes, expected.len());
+            assert!(!captured.truncated);
+            let parsed: serde_json::Value = serde_json::from_str(captured.as_str()).unwrap();
+            let pretty = serde_json::to_string_pretty(&parsed).unwrap();
+            assert!(!pretty.contains("FIXTUREONLY") && !pretty.contains("DUMMYMARK"));
+            assert_eq!(
+                redactor.redactions.auth_url_occurrences - before.auth_url_occurrences,
+                usize::from(is_url)
+            );
+            assert_eq!(
+                redactor.redactions.credential_occurrences - before.credential_occurrences,
+                usize::from(!is_url)
+            );
+        }
+        let bounded = BoundedText::capture(&mut redactor, r#""FIXTURE\u004fNLY""#, 5);
+        assert!(bounded.truncated);
+        assert_eq!(bounded.text, "\"[RED");
+        assert_eq!(bounded.bytes, r#""[REDACTED]""#.len());
+    }
+
+    #[test]
+    fn escaped_credentials_preserve_unrelated_log_tokens_and_duplicate_keys() {
+        let mut redactor = DiagnosticRedactor::default();
+        redactor.configure(["A🚀/B".to_owned()]);
+        let safe = r#"prefix { "msg": "\u0410\/b", "msg": "\\u0041", "keynote": "keep" }"#;
+        assert!(matches!(redactor.redacted(safe), Cow::Borrowed(_)));
+        let input = format!(
+            r#"{safe} {{"msg":"A\uD83D\uDE80\/B","msg":"keep","x-API-\u004bey" : "two words"}}"#
+        );
+        assert_eq!(
+            redactor.redact(&input),
+            format!(r#"{safe} {{"msg":"[REDACTED]","msg":"keep","x-API-Key" : "[REDACTED]"}}"#)
+        );
+        assert_eq!(redactor.redactions.credential_occurrences, 2);
+        assert_eq!(
+            redactor.redact("X-aPi-KeY: two words\r\nNext: ok"),
+            "X-aPi-KeY: [REDACTED]\r\nNext: ok"
+        );
+        assert_eq!(
+            redactor.redact("X-API-Key=DUMMYMARK&keep=ok"),
+            "X-API-Key=[REDACTED]&keep=ok"
+        );
+        assert_eq!(
+            redactor.redact(r#"{"url":"https:\u002f\/example.invalid/path\u003fp=DUMMYMARK"}"#),
+            r#"{"url":"https://example.invalid/path?[REDACTED]"}"#
+        );
+        assert_eq!(
+            redactor.redact(r"GET https:\/\/user:pass@example.invalid/path#DUMMYMARK"),
+            r"GET https:\/\/[REDACTED]@example.invalid/path#[REDACTED]"
+        );
+    }
+
+    #[test]
     fn credentials_encoded_in_urls_and_parameters_are_redacted() {
         let mut redactor = DiagnosticRedactor::default();
         redactor.configure(["s3cr+et&key".to_owned()]);
@@ -2047,6 +2466,273 @@ mod tests {
                 .any(|entry| entry.starts_with("provider_request"))
         );
         assert!(view.missing.iter().any(|entry| entry.contains("cancelled")));
+    }
+
+    #[test]
+    fn drill_requires_live_admission_and_same_instance_even_for_same_character() {
+        use crate::identity::{ActorId, BranchId, SessionId};
+        use crate::timeline::{
+            domain::ActorKey,
+            selection::{TimelineAdmission, TimelineSelection, TimelineTurn},
+        };
+        let mut trace = RequestTrace::new(
+            metadata(CharacterId::Crazy),
+            "",
+            DiagnosticsLimits::default(),
+        );
+        let mut turn = TimelineTurn {
+            character: CharacterId::Crazy,
+            owner: ActorKey::new(SessionId::new(), ActorId::new()),
+            selection: TimelineSelection {
+                branch_id: BranchId::new(),
+                generation: 1,
+            },
+            context_epoch: 2,
+            context_head: 5,
+            trigger: None,
+        };
+        trace.admission = Some(TimelineAdmission {
+            selection: turn.selection,
+            context_epoch: 2,
+        });
+        assert!(!trace.belongs_to_turn(turn));
+        trace.context_summary = Some(ContextSummary {
+            branch_id: turn.selection.branch_id.0,
+            through: 4,
+            history_events: 0,
+            memories: 0,
+            memory_islands: 0,
+            history_selection: None,
+            history_route: None,
+            memory_budget: None,
+            owner: Some(turn.owner),
+            hardcore: None,
+            accepted_replies: 0,
+        });
+        assert!(trace.belongs_to_turn(turn));
+        let original = turn;
+        turn.owner.actor = ActorId::new();
+        assert!(!trace.belongs_to_turn(turn));
+        turn = original;
+        turn.owner.session = SessionId::new();
+        assert!(!trace.belongs_to_turn(turn));
+        turn = original;
+        turn.selection.generation += 1;
+        assert!(!trace.belongs_to_turn(turn));
+        turn = original;
+        turn.selection.branch_id = BranchId::new();
+        assert!(!trace.belongs_to_turn(turn));
+        assert!(!trace.belongs_to_turn(TimelineTurn {
+            context_head: 3,
+            ..original
+        }));
+        assert!(!trace.belongs_to_turn(TimelineTurn {
+            context_epoch: 3,
+            ..original
+        }));
+        trace.admission = None;
+        assert!(!trace.belongs_to_turn(original));
+    }
+
+    #[test]
+    fn journal_failure_excludes_untrusted_fields_and_never_accepts_a_full_view() {
+        use crate::timeline::{
+            ContextAnchor, TimelineFence, domain::BranchId, selection::TimelineSelection,
+        };
+        let branch = BranchId::new();
+        let fence = TimelineFence {
+            selection: TimelineSelection {
+                branch_id: branch,
+                generation: 3,
+            },
+            at: ContextAnchor {
+                branch_id: branch.0,
+                through: 7,
+            },
+        };
+        let session = Uuid::new_v4();
+        let event = EventId(Uuid::new_v4());
+        let mut meta = metadata(CharacterId::Crazy);
+        meta.source = RequestSource::Game(session);
+        meta.intent = TurnIntent::Reply(event);
+        let id = meta.id;
+        let mut trace = RequestTrace::new(meta, "PRIVATE_INGRESS", DiagnosticsLimits::default());
+        let private = BoundedText {
+            text: "PRIVATE_TEXT".into(),
+            bytes: 12,
+            truncated: false,
+        };
+        trace.preset_description = "PRIVATE_PRESET".into();
+        trace.prompt = Some(PromptTrace {
+            system_instruction: Some(private.clone()),
+            ..Default::default()
+        });
+        trace.provider_request = Some(ProviderRequestTrace {
+            provider: "PRIVATE_PROVIDER".into(),
+            protocol: "PRIVATE_PROTOCOL".into(),
+            dialect: "PRIVATE_DIALECT".into(),
+            model: private.clone(),
+            endpoint: private.clone(),
+            temperature: None,
+            max_output_tokens: None,
+            body: private.clone(),
+        });
+        trace.context_summary = Some(ContextSummary {
+            branch_id: branch.0,
+            through: 7,
+            history_events: 8,
+            memories: 5,
+            memory_islands: 1,
+            history_selection: None,
+            history_route: None,
+            memory_budget: None,
+            owner: None,
+            hardcore: Some(HardcoreIdentity {
+                actor_instance_id: private.clone(),
+                epoch: 2,
+            }),
+            accepted_replies: 3,
+        });
+        trace.provider_error = Some(private.clone());
+        trace.generated_text = Some("PRIVATE_PARTIAL".into());
+        trace.enable_archive_capture();
+        trace.provider_replied(ProviderReply {
+            status: Some(400),
+            raw_body: r#"{"error":{"message":"PRIVATE_BODY","param":"temperature","code":"unsupported_value"}}"#.into(),
+            answer_text: Some("PRIVATE_ANSWER".into()), complete: false,
+            finish_reason: Some("PRIVATE_FINISH".into()), usage: None,
+            elapsed: std::time::Duration::from_secs(2),
+        });
+        trace.outcome(&RequestOutcome::TextGenerationFailed(
+            GenerationError::Http(400),
+        ));
+        assert!(trace.journal_failure_view(id, 400, fence).is_none());
+        trace.finished();
+        assert!(
+            trace
+                .journal_failure_view(RequestId::new(), 400, fence)
+                .is_none()
+        );
+        assert!(trace.journal_failure_view(id, 403, fence).is_none());
+        let check =
+            |v: &DiagnosticView| v.checked_journal_failure(CharacterId::Crazy, id, 400, fence);
+        assert!(check(&trace.view()).is_none());
+        let mut view = trace.journal_failure_view(id, 400, fence).unwrap();
+        let json = serde_json::to_string(&view).unwrap();
+        for forbidden in [
+            "PRIVATE_",
+            &session.to_string(),
+            &event.0.to_string(),
+            &branch.0.to_string(),
+        ] {
+            assert!(!json.contains(forbidden));
+        }
+        assert!(json.contains("temperature") && json.contains("unsupported_value"));
+        assert!(view.prompt.is_none() && view.context.is_none() && view.provider_request.is_none());
+        assert!(view.archive_copy.is_none() && view.provider_error.is_none());
+        let response = view.provider_response.as_ref().unwrap();
+        assert!(
+            response.raw_body.text.is_empty()
+                && response.answer_text.is_none()
+                && response.finish_reason.is_none()
+        );
+        assert_eq!(response.status, Some(400));
+        assert!(!response.complete);
+        assert!(check(&serde_json::from_str::<DiagnosticView>(&json).unwrap()).is_none());
+        assert!(
+            view.checked_journal_failure(CharacterId::Kind, id, 400, fence)
+                .is_none()
+        );
+        assert!(
+            view.checked_journal_failure(CharacterId::Crazy, RequestId::new(), 400, fence)
+                .is_none()
+        );
+        assert!(
+            view.checked_journal_failure(CharacterId::Crazy, id, 403, fence)
+                .is_none()
+        );
+        let mut other = fence;
+        other.selection.generation += 1;
+        assert!(
+            view.checked_journal_failure(CharacterId::Crazy, id, 400, other)
+                .is_none()
+        );
+        view.provider_response.as_mut().unwrap().raw_body = private;
+        view.prompt = trace.prompt.clone();
+        let checked = check(&view).unwrap();
+        assert_eq!(serde_json::to_string(&checked).unwrap(), json);
+        view.request.id = Uuid::new_v4();
+        assert!(check(&view).is_none());
+        view.request.id = id.0;
+        view.provider_response.as_mut().unwrap().status = Some(401);
+        assert!(check(&view).is_none());
+        view.provider_response.as_mut().unwrap().status = Some(400);
+        let mut relabeled = view.clone();
+        relabeled.provider_response.as_mut().unwrap().rejection = None;
+        assert!(check(&relabeled).is_none());
+        let mut other_source = view.clone();
+        other_source.request.source = RequestSource::Presenter;
+        assert!(check(&other_source).is_none());
+        view.outcome = Some(DiagnosticOutcome::Cancelled);
+        assert!(check(&view).is_none());
+    }
+
+    #[test]
+    fn drill_requires_exact_terminal_http_failure_and_matching_body() {
+        let mut trace = RequestTrace::new(
+            metadata(CharacterId::Crazy),
+            "",
+            DiagnosticsLimits::default(),
+        );
+        let id = trace.metadata.id;
+        trace.configure_redaction(["fixture-key".to_owned()]);
+        trace.enable_archive_capture();
+        trace.provider_replied(ProviderReply {
+            status: Some(400),
+            raw_body: "bad input fixture-key".into(),
+            answer_text: None,
+            complete: false,
+            finish_reason: None,
+            usage: None,
+            elapsed: std::time::Duration::ZERO,
+        });
+        let mut recovered = trace.clone();
+        let mut mismatched = trace.clone();
+        trace.outcome(&RequestOutcome::TextGenerationFailed(
+            GenerationError::Http(400),
+        ));
+        assert!(!trace.matches_http_failure(id, 400));
+        trace.finished();
+        assert!(trace.take_archive_view(false).is_none());
+        assert!(trace.view().archive_copy.is_none());
+        assert!(trace.matches_http_failure(id, 400));
+        assert!(!trace.matches_http_failure(RequestId::new(), 400));
+        assert!(!trace.matches_http_failure(id, 403));
+        let body = trace.view().provider_response.unwrap().raw_body;
+        assert!(body.text.contains("bad input"));
+        assert!(!body.text.contains("fixture-key"));
+        recovered.cancelled();
+        recovered.finished();
+        assert!(!recovered.matches_http_failure(id, 400));
+        mismatched.outcome(&RequestOutcome::TextGenerationFailed(
+            GenerationError::Http(503),
+        ));
+        mismatched.finished();
+        assert!(!mismatched.matches_http_failure(id, 400));
+        assert!(!mismatched.matches_http_failure(id, 503));
+        let mut repeated = trace.clone();
+        repeated.provider_replied(ProviderReply {
+            status: Some(400),
+            raw_body: "different attempt".into(),
+            answer_text: None,
+            complete: true,
+            finish_reason: None,
+            usage: None,
+            elapsed: std::time::Duration::ZERO,
+        });
+        assert!(!repeated.matches_http_failure(id, 400));
+        trace.provider_response = None;
+        assert!(!trace.matches_http_failure(id, 400));
     }
 
     #[test]

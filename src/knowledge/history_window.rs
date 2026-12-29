@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use crate::{
     identity::{CharacterId, EventId},
     timeline::{
-        domain::{BranchId, MessageRole},
+        domain::{BranchId, EventKind, MessageRole, ProjectedWorldEvent},
         view::MitaView,
     },
 };
@@ -20,11 +20,20 @@ pub struct HistoryWindow {
     archived: BTreeSet<EventId>,
 }
 
+pub(crate) fn is_activity(event: &ProjectedWorldEvent) -> bool {
+    event.kind == EventKind::UnityEvent
+        && event.actor.is_none()
+        && event
+            .payload
+            .get("unity_activity")
+            .is_some_and(|v| v.is_object())
+        && event.payload.get("text").is_some_and(|v| v.is_string())
+}
+
 impl HistoryWindow {
     /// Retain the most recently learned conversational messages, plus any
-    /// explicitly targeted older Reply/React message. System and World entries
-    /// never enter History retrieval. The projector ages Unity observations
-    /// out with the dialogue that followed them.
+    /// explicitly targeted older Reply/React message. Only typed Unity activities
+    /// join the archive, without consuming conversational slots.
     pub fn capture(view: &MitaView, focus: Option<EventId>, active_messages: usize) -> Self {
         let mut messages = view.messages();
         messages.sort_by(|left, right| {
@@ -50,11 +59,29 @@ impl HistoryWindow {
         {
             active.insert(focus);
         }
-        let archived = eligible
+        let cutoff = eligible
+            .iter()
+            .rev()
+            .find(|m| !active.contains(&m.event_id))
+            .map(|m| m.learned_at);
+        let mut archived: BTreeSet<_> = eligible
             .into_iter()
             .filter(|message| !active.contains(&message.event_id))
             .map(|message| message.event_id)
             .collect();
+        // Bound unsolicited observations even during long periods without dialogue.
+        let mut activities = view.world_events();
+        activities.retain(is_activity);
+        activities.sort_by_key(|e| (e.learned_at, e.event_id));
+        for (i, event) in activities.into_iter().rev().enumerate() {
+            if Some(event.event_id) == focus
+                || (i < active_messages && cutoff.is_none_or(|last| event.learned_at >= last))
+            {
+                active.insert(event.event_id);
+            } else {
+                archived.insert(event.event_id);
+            }
+        }
         for message in &messages {
             if message.role == MessageRole::System {
                 active.insert(message.event_id);

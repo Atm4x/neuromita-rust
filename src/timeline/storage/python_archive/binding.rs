@@ -15,6 +15,7 @@ use crate::timeline::storage::SqliteTimelineRepository;
 pub struct BoundPythonArchive<'a> {
     pub source: &'a InspectedPythonArchive,
     pub observers: BTreeMap<String, CharacterId>,
+    pub(super) canonical: bool,
 }
 
 impl<'a> BoundPythonArchive<'a> {
@@ -93,6 +94,17 @@ impl<'a> BoundPythonArchive<'a> {
 }
 
 impl InspectedPythonArchive {
+    /// Opt in to the canonical Python catalog, including virtual cartridge witnesses.
+    /// Only actual CharacterIds appear in the native provenance binding.
+    pub fn bind_canonical_memory<'a>(
+        &'a self,
+        destination: &TimelineStore,
+    ) -> Result<BoundPythonArchive<'a>, PythonArchiveError> {
+        let observers = super::cartridges::canonical_observers(self)?;
+        self.check_memory(destination, &observers, true)
+            .map(|(bound, _)| bound)
+    }
+
     /// Bind every Python observer explicitly to one Rust character. No guessed
     /// aliases, missing observers, or two source characters sharing one target.
     pub fn bind_memory<'a>(
@@ -100,7 +112,7 @@ impl InspectedPythonArchive {
         destination: &TimelineStore,
         observers: &BTreeMap<String, CharacterId>,
     ) -> Result<BoundPythonArchive<'a>, PythonArchiveError> {
-        self.check_memory(destination, observers)
+        self.check_memory(destination, observers, false)
             .map(|(bound, _)| bound)
     }
 
@@ -110,8 +122,9 @@ impl InspectedPythonArchive {
         &'a self,
         destination: &TimelineStore,
         observers: &BTreeMap<String, CharacterId>,
+        canonical: bool,
     ) -> Result<(BoundPythonArchive<'a>, bool), PythonArchiveError> {
-        let bound = bind(self, observers)?;
+        let bound = bind(self, observers, canonical)?;
         let existing = destination.persisted_branches();
         let session = bound.native_session();
         let replay = destination.session_provenance(session).is_some();
@@ -144,26 +157,50 @@ impl InspectedPythonArchive {
         destination: &SqliteTimelineRepository,
         observers: &BTreeMap<String, CharacterId>,
     ) -> Result<BoundPythonArchive<'a>, PythonArchiveError> {
-        self.check_sqlite(destination, observers)
+        self.check_sqlite_mode(destination, observers, false)
             .map(|(bound, _)| bound)
     }
 
-    #[cfg(feature = "sqlite-system")]
+    #[cfg(all(feature = "sqlite-system", test))]
     pub(super) fn check_sqlite<'a>(
         &'a self,
         destination: &SqliteTimelineRepository,
         observers: &BTreeMap<String, CharacterId>,
     ) -> Result<(BoundPythonArchive<'a>, bool), PythonArchiveError> {
+        // The staging reopen check receives only the persisted character bindings.
+        // A reduced set can match only an exact canonical import with cartridges.
+        let canonical = self
+            .identities
+            .observer_ids
+            .iter()
+            .any(|key| super::cartridges::valid_id(key) && !observers.contains_key(key));
+        let checked = self.check_sqlite_mode(destination, observers, canonical)?;
+        if canonical && !checked.1 {
+            return Err(PythonArchiveError::Invalid(
+                "missing canonical import on reopen",
+            ));
+        }
+        Ok(checked)
+    }
+
+    #[cfg(feature = "sqlite-system")]
+    pub(super) fn check_sqlite_mode<'a>(
+        &'a self,
+        destination: &SqliteTimelineRepository,
+        observers: &BTreeMap<String, CharacterId>,
+        canonical: bool,
+    ) -> Result<(BoundPythonArchive<'a>, bool), PythonArchiveError> {
         let snapshot = destination
             .archive_snapshot()
             .map_err(|_| PythonArchiveError::Invalid("destination SQLite snapshot unavailable"))?;
-        self.check_memory(&snapshot, observers)
+        self.check_memory(&snapshot, observers, canonical)
     }
 }
 
 fn bind<'a>(
     source: &'a InspectedPythonArchive,
     observers: &BTreeMap<String, CharacterId>,
+    canonical: bool,
 ) -> Result<BoundPythonArchive<'a>, PythonArchiveError> {
     // The public plan is inspectable and editable by callers. Authority stays
     // with the validated document, including the original sub-millisecond time.
@@ -179,7 +216,13 @@ fn bind<'a>(
         .iter()
         .cloned()
         .collect::<BTreeSet<_>>();
-    if observers.keys().cloned().collect::<BTreeSet<_>>() != declared {
+    if canonical {
+        if super::cartridges::canonical_observers(source)? != *observers {
+            return Err(PythonArchiveError::Invalid(
+                "canonical observer binding changed",
+            ));
+        }
+    } else if observers.keys().cloned().collect::<BTreeSet<_>>() != declared {
         return Err(PythonArchiveError::Invalid(
             "Python observers require an exact explicit binding",
         ));
@@ -193,11 +236,9 @@ fn bind<'a>(
         if matches!(
             event.kind.as_str(),
             "CharacterMessage" | "CharacterObservation" | "CharacterJoined" | "CharacterLeft"
-        ) && !event
-            .actor_id
-            .as_ref()
-            .is_some_and(|actor| observers.contains_key(actor))
-        {
+        ) && !event.actor_id.as_ref().is_some_and(|actor| {
+            observers.contains_key(actor) || (canonical && declared.contains(actor))
+        }) {
             return Err(PythonArchiveError::Invalid(
                 "character event actor requires an explicit binding",
             ));
@@ -213,5 +254,6 @@ fn bind<'a>(
     Ok(BoundPythonArchive {
         source,
         observers: observers.clone(),
+        canonical,
     })
 }

@@ -187,6 +187,58 @@ fn generator(sender: mpsc::UnboundedSender<GenerationCall>) -> ResponseGenerator
     ResponseGenerator::new([provider]).unwrap()
 }
 
+#[tokio::test]
+async fn stop_then_single_digit_reaches_generation_and_commits_once() {
+    let _guard = crate::core_runtime::TEST_LOCK.lock().await;
+    let (generated, mut calls) = mpsc::unbounded_channel();
+    let template = GeminiTemplate::google(
+        "fixture-model",
+        "fixture-only",
+        GenerationSettings::new(0.7, 128, Duration::from_secs(5)).unwrap(),
+    )
+    .unwrap();
+    let mut config = ApplicationConfig::minimal(
+        GenerationPreset::new(ProviderTemplate::Gemini(template)),
+        generator(generated),
+        limits(),
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    let mut settings = AppSettings::initial_profile();
+    settings.local_control.enabled = false;
+    config.settings.source = SettingsSource::initial(settings);
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    let chat = &app.presenter().chat;
+    let first = chat.reply(CharacterId::Crazy, "?".into()).unwrap();
+    let mut blocked = next(&mut calls).await;
+    assert_eq!(chat.cancel(first.id()).unwrap(), CancelResult::Requested);
+    let stopped = done(&first).await;
+    assert!(matches!(stopped.state, RequestState::Cancelled));
+    assert_eq!(stopped.cancel_reason, Some(CancelReason::User));
+    timeout(Duration::from_secs(5), blocked.reply.closed())
+        .await
+        .expect("cancel must release the first provider call");
+
+    let second = chat.reply(CharacterId::Crazy, "1".into()).unwrap();
+    assert_ne!(first.id(), second.id());
+    let call = next(&mut calls).await;
+    assert_eq!(call.context.view.messages().last().unwrap().content, "1");
+    assert_eq!(first.cancel(), CancelResult::AlreadyFinished);
+    call.reply.send(Ok(Arc::from("One."))).unwrap();
+    assert!(matches!(
+        &done(&second).await.state,
+        RequestState::Finished(RequestOutcome::Success(r)) if r.text.as_ref() == "One."
+    ));
+    let replies: Vec<_> = app
+        .timeline()
+        .iter()
+        .filter(|e| matches!(e.content, EventContent::CharacterReply { .. }))
+        .map(|e| e.request_id)
+        .collect();
+    assert_eq!(replies, [Some(second.id())]);
+    assert!(calls.try_recv().is_err());
+    app.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn complete_minimal_contracts() {
     let _core_guard = crate::core_runtime::TEST_LOCK.lock().await;

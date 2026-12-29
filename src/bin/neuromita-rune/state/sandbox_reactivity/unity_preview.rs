@@ -202,6 +202,9 @@ async fn check_unity_reply(cancel_voice: bool) {
             .find(|r| matches!(r.metadata.source, RequestSource::Game(_)))
             .unwrap();
         let id = row.metadata.id;
+        let RequestSource::Game(session) = row.metadata.source else {
+            unreachable!()
+        };
         assert!(row.snapshot.can_cancel());
         let RequestState::Processing(ProcessingStage::GeneratingVoice { text, event_id }) =
             &row.snapshot.state
@@ -245,7 +248,13 @@ async fn check_unity_reply(cancel_voice: bool) {
         assert_eq!(next_update("VOICING").await, json!({}));
 
         let expected_status = if cancel_voice {
-            api.conversation.cancel(id).unwrap();
+            let link = app.game_link().unwrap();
+            assert!(link.cancel_unity_request(uuid::Uuid::new_v4(), id).is_err());
+            assert!(
+                link.cancel_unity_request(session, RequestId(uuid::Uuid::new_v4()))
+                    .is_err()
+            );
+            link.cancel_unity_request(session, id).unwrap();
             "SUCCESS"
         } else {
             voice.release.notify_one();
@@ -309,6 +318,240 @@ async fn check_unity_reply(cancel_voice: bool) {
     observed.unwrap();
     app.shutdown().await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn selected_game_failure_keeps_a_fallback_until_its_own_notice_is_visible() {
+    use crate::desktop_common::contracts::{GameGeneration, GenerationIssue};
+    use neuromita::request::InternalFailure;
+
+    for (outcome, issue) in [
+        (
+            RequestOutcome::TextGenerationFailed(neuromita::generation::GenerationError::Http(503)),
+            GenerationIssue::Http(503),
+        ),
+        (
+            RequestOutcome::InternalError(InternalFailure::from(Arc::<str>::from(
+                "private details",
+            ))),
+            GenerationIssue::Internal,
+        ),
+    ] {
+        let (mut rt, origin, _) = stream_runtime((1120.0, 680.0), 1.0, 1);
+        let session = uuid::Uuid::new_v4();
+        let mut turn = request(
+            42,
+            CharacterId::Crazy,
+            TurnIntent::Reply(EventId(uuid::Uuid::from_u128(100))),
+            RequestState::Pending,
+        );
+        turn.metadata.source = RequestSource::Game(session);
+        for (revision, state, phase) in [
+            (2, RequestState::Pending, RequestPhase::Waiting),
+            (
+                3,
+                RequestState::Processing(ProcessingStage::GeneratingText),
+                RequestPhase::Thinking,
+            ),
+        ] {
+            let row = Arc::make_mut(&mut turn.snapshot);
+            row.metadata = turn.metadata.clone();
+            row.state = state;
+            row.revision = revision;
+            let next = request_tick(
+                rt.state.chat.conversation().snapshot().unwrap(),
+                revision,
+                vec![turn.clone()],
+            );
+            rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+            frame(&mut rt);
+            let chat = rt.state.chat.conversation();
+            let visual = chat.request_visual().unwrap();
+            assert!(visual.phase == phase && visual.cancellable && visual.partial.is_none());
+            assert_eq!(chat.active_request().unwrap().metadata.id, turn.metadata.id);
+            assert!(rt.presented("sandbox-request-status").is_some());
+        }
+        let event = GameGeneration {
+            character: CharacterId::Crazy,
+            session,
+            request: turn.metadata.id,
+            issue: Some(issue),
+        };
+        let row = Arc::make_mut(&mut turn.snapshot);
+        row.revision = 4;
+        row.state = RequestState::Finished(outcome);
+        let next = request_tick(
+            rt.state.chat.conversation().snapshot().unwrap(),
+            4,
+            vec![turn],
+        );
+        rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+        frame(&mut rt);
+        assert!(rt.state.chat.conversation().active_request().is_none());
+        assert!(rt.presented("sandbox-request-error").is_some());
+        for notice in [
+            event,
+            GameGeneration {
+                session: uuid::Uuid::new_v4(),
+                ..event
+            },
+            GameGeneration {
+                request: RequestId(uuid::Uuid::new_v4()),
+                ..event
+            },
+            GameGeneration {
+                character: CharacterId::Kind,
+                ..event
+            },
+            event,
+        ] {
+            rt.update_if(|s, tx| s.apply_rendered(Update::GameGeneration(notice), tx));
+            rt.settle_all();
+            frame(&mut rt);
+            assert!(rt.presented("game-generation-status").is_some());
+            assert_eq!(
+                rt.presented("sandbox-request-error").is_some(),
+                notice != event
+            );
+            assert!(rt.presented("sandbox-request-error-detail").is_none());
+            assert!(rt.presented("chat-retry").is_none());
+        }
+    }
+}
+
+#[test]
+fn ux277_stop_cannot_cross_attempt_replacement_in_the_same_game_session() {
+    let (mut s, mut commands) = State::fixture_with_command_channel();
+    s.connection = Connection::Connected("fixture".into());
+    s.settings = Some(crate::desktop::settings_state::fixture());
+    s.selection = Some(ChatSelection {
+        character: CharacterId::Crazy,
+        revision: 1,
+    });
+    s.navigate(Page::Sandbox);
+    let origin = s.origin().unwrap();
+    let source = RequestSource::Game(uuid::Uuid::new_v4());
+    let attempt = |id| {
+        let mut r = request(
+            id,
+            CharacterId::Kind,
+            TurnIntent::Initiate,
+            RequestState::Processing(ProcessingStage::GeneratingText),
+        );
+        r.metadata.source = source;
+        Arc::make_mut(&mut r.snapshot).metadata = r.metadata.clone();
+        r
+    };
+    let first = attempt(41);
+    let old = first.metadata.id;
+    s.observe_conversation(origin, snapshot(1, 0, vec![first], vec![])).unwrap();
+    assert_eq!(s.live_game_progress().unwrap().id, old);
+    let old_scope = s.chat_surface_stamp();
+    let next = attempt(42);
+    let current = next.metadata.id;
+    s.observe_conversation(origin, snapshot(2, 0, vec![next], vec![])).unwrap();
+    assert_eq!(s.live_game_progress().unwrap().id, current);
+    while commands.try_recv().is_ok() {}
+    s.request_intent(old_scope, RequestIntent::Cancel(old, source));
+    let scope = s.chat_surface_stamp();
+    s.request_intent(scope, RequestIntent::Cancel(old, source));
+    assert!(commands.try_recv().is_err());
+    s.request_intent(scope, RequestIntent::Cancel(current, source));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Cancel(o, id, src)) if (o, id, src) == (origin, current, source)
+    ));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn unity_live_progress_is_scoped_to_the_displayed_attempt() {
+    let (mut state, mut commands) = State::fixture_with_command_channel();
+    state.preview = false;
+    state.connection = Connection::Connected("fixture".into());
+    state.settings = Some(crate::desktop::settings_state::fixture());
+    state.selection = Some(ChatSelection {
+        character: CharacterId::Crazy,
+        revision: 1,
+    });
+    state.navigate(Page::Sandbox);
+    let origin = state.origin().unwrap();
+    let mut game = request(
+        42,
+        CharacterId::Kind,
+        TurnIntent::Initiate,
+        RequestState::Processing(ProcessingStage::GeneratingText),
+    );
+    let source = RequestSource::Game(uuid::Uuid::new_v4());
+    game.metadata.source = source;
+    Arc::make_mut(&mut game.snapshot).metadata = game.metadata.clone();
+    let id = game.metadata.id;
+    state
+        .observe_conversation(origin, snapshot(1, 0, vec![game.clone()], vec![]))
+        .unwrap();
+    assert!(state.sandbox_live());
+    assert!(state.chat().conversation().active_request().is_none());
+    assert_eq!(state.live_game_progress().unwrap().id, id);
+    let scope = state.chat_surface_stamp();
+    while commands.try_recv().is_ok() {}
+    state.request_intent(
+        scope,
+        RequestIntent::Cancel(id, RequestSource::Game(uuid::Uuid::new_v4())),
+    );
+    state.request_intent(
+        scope,
+        RequestIntent::Cancel(RequestId(uuid::Uuid::new_v4()), source),
+    );
+    assert!(commands.try_recv().is_err());
+    state.request_intent(scope, RequestIntent::Cancel(id, source));
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::Cancel(o, i, s)) if (o, i, s) == (origin, id, source))
+    );
+    let row = Arc::make_mut(&mut game.snapshot);
+    row.state = RequestState::Processing(ProcessingStage::Accepting {
+        text: ANSWER.into(),
+    });
+    row.revision += 1;
+    state
+        .observe_conversation(origin, snapshot(2, 0, vec![game], vec![]))
+        .unwrap();
+    assert!(!state.live_game_progress().unwrap().cancellable);
+    state.request_intent(scope, RequestIntent::Cancel(id, source));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn unity_live_progress_has_one_stop_and_does_not_expose_other_drafts() {
+    let (mut rt, origin, _) = stream_runtime((1120.0, 680.0), 1.0, 1);
+    for (revision, character) in [(2, CharacterId::Kind), (3, CharacterId::Crazy)] {
+        let mut game = voice_preview(revision.into(), character, ANSWER, EventId::new());
+        let r = Arc::make_mut(&mut game.snapshot);
+        r.metadata = game.metadata.clone();
+        r.revision = revision;
+        r.state = RequestState::Processing(ProcessingStage::GeneratingText);
+        r.streamed_text = Some("draft".into());
+        let next = request_tick(
+            rt.state.chat.conversation().snapshot().unwrap(),
+            revision,
+            vec![game.clone()],
+        );
+        rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+        frame(&mut rt);
+        let other = character == CharacterId::Kind;
+        assert_eq!(rt.state.live_game_progress().is_some(), other);
+        assert_eq!(
+            rt.state.chat.conversation().request_visual().is_some(),
+            !other
+        );
+        rt.settle_all();
+        rt.frame(0.016);
+        assert_eq!(rt.presented("game-request-phase").is_some(), other);
+        assert_eq!(rt.presented("game-request-stop").is_some(), other);
+        assert_eq!(rt.presented("sandbox-request-status").is_some(), !other);
+        if other {
+            assert!(rt.presented("sandbox-streamed-label").is_none());
+        }
+    }
 }
 
 #[test]

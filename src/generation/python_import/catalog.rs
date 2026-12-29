@@ -151,7 +151,8 @@ impl CatalogPlan {
         }
         for (source_id, source_record) in sources {
             let id = source_id.parse::<u32>().ok().filter(|id| *id > 0);
-            let unsupported = unrepresented_preset_fields(source_record);
+            let converted = id.and_then(|id| plan.records.get(&PresetId(id)));
+            let unsupported = unrepresented_preset_fields(source_record, converted);
             if let Some(id) = id
                 && !unsupported.is_empty()
             {
@@ -212,7 +213,10 @@ impl CatalogPlan {
     }
 }
 
-fn unrepresented_preset_fields(preset: &Value) -> Vec<&'static str> {
+fn unrepresented_preset_fields(
+    preset: &Value,
+    converted: Option<&super::PresetRecord>,
+) -> Vec<&'static str> {
     let mut fields = Vec::new();
     for (name, field) in [
         ("openrouter_routing", "openrouter_routing"),
@@ -266,8 +270,29 @@ fn unrepresented_preset_fields(preset: &Value) -> Vec<&'static str> {
         fields.push("model_settings.sparse_response");
     }
     if let Some(support) = settings.get("support_overrides") {
+        let represented = match converted.map(|record| &record.definition) {
+            Some(super::PresetDefinition::OpenAi(config)) => config
+                .options
+                .parameters
+                .as_ref()
+                .map(|p| &p.support_overrides),
+            _ => None,
+        };
         match support.as_object() {
-            Some(values) if values.keys().any(|key| key != "structured_output") => {
+            Some(values)
+                if values.iter().any(|(key, value)| match key.as_str() {
+                    "structured_output" => !value.is_boolean(),
+                    "tools_native" => {
+                        !value.is_boolean()
+                            || represented.and_then(|r| r.tools_native) != value.as_bool()
+                    }
+                    "streaming" => {
+                        !value.is_boolean()
+                            || represented.and_then(|r| r.streaming) != value.as_bool()
+                    }
+                    _ => true,
+                }) =>
+            {
                 fields.push("model_settings.support_overrides");
             }
             None if !support.is_null() => fields.push("model_settings.support_overrides"),

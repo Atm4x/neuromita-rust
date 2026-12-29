@@ -193,7 +193,13 @@ impl OpenAiProvider {
             })?;
             media.attach_tracked(&prompt, contents, dialect)?;
         }
+        let turn = &input.context.turn;
         let encoded = EncodedRequest {
+            conversation: super::ConversationId::dialogue(
+                turn.owner.session,
+                turn.selection.branch_id,
+                turn.owner.actor,
+            ),
             prompt,
             body,
             media_present: media.is_some(),
@@ -222,6 +228,7 @@ impl OpenAiProvider {
         observer: &mut dyn GenerationObserver,
     ) -> Result<StructuredResponse, GenerationError> {
         let EncodedRequest {
+            conversation,
             prompt,
             body,
             media_present,
@@ -257,6 +264,7 @@ impl OpenAiProvider {
             .timeout(Duration::from_millis(config.timeout_ms))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload);
+        request = with_session(request, &config.endpoint, conversation)?;
         if let Some(key) = &template.key {
             request = request.bearer_auth(key.as_ref());
         }
@@ -337,13 +345,32 @@ impl OpenAiProvider {
     }
 }
 
+fn with_session(
+    request: reqwest::RequestBuilder,
+    endpoint: &str,
+    conversation: super::ConversationId,
+) -> Result<reqwest::RequestBuilder, GenerationError> {
+    let Some(id) = conversation.header_for(endpoint) else {
+        return Ok(request);
+    };
+    let mut value = reqwest::header::HeaderValue::from_bytes(id.as_bytes())
+        .map_err(|_| GenerationError::Response("invalid conversation header".into()))?;
+    value.set_sensitive(true);
+    Ok(request.header(super::opencode::SESSION_HEADER, value))
+}
+
 struct EncodedRequest {
+    conversation: super::ConversationId,
     prompt: Vec<TrackedPrompt>,
     body: Value,
     media_present: bool,
 }
 
-fn encode_virtual(messages: &[PromptMessage], template: &mut OpenAiTemplate) -> EncodedRequest {
+fn encode_virtual(
+    messages: &[PromptMessage],
+    template: &mut OpenAiTemplate,
+    conversation: super::ConversationId,
+) -> EncodedRequest {
     Arc::make_mut(&mut template.definition).options.stream = false;
     let (prompt, body) = encode(
         messages.to_vec(),
@@ -353,6 +380,7 @@ fn encode_virtual(messages: &[PromptMessage], template: &mut OpenAiTemplate) -> 
         &[],
     );
     EncodedRequest {
+        conversation,
         prompt,
         body,
         media_present: false,
@@ -377,7 +405,7 @@ impl GenerationProvider for OpenAiProvider {
                 &config.model,
                 config.options.parameters.as_ref(),
             )?;
-            let mut encoded = encode_virtual(prompt.messages(), &mut template);
+            let mut encoded = encode_virtual(prompt.messages(), &mut template, prompt.conversation);
             if let Some(frame) = prompt.frame {
                 let responses = template.definition.protocol == OpenAiProtocol::Responses;
                 let key = if responses { "input" } else { "messages" };
@@ -452,7 +480,7 @@ fn encode<'a>(
     let output = if parameters.is_some_and(|p| !p.structured()) {
         JsonOutput::Prompt
     } else {
-        config.options.output
+        super::opencode::chat_output(&config.endpoint, config.protocol, config.options.output)
     };
     if output != JsonOutput::Schema {
         let index = prompt
@@ -800,7 +828,10 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
                     "unsupported chat stream action".into(),
                 ));
             }
-            if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
+            if let Some(calls) = choice["delta"]["tool_calls"]
+                .as_array()
+                .filter(|calls| !calls.is_empty())
+            {
                 if calls.len() != 1
                     || calls[0]["index"] != 0
                     || calls[0]["type"]
@@ -970,6 +1001,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opencode_chat_preserves_the_contract_for_manual_and_existing_presets() {
+        let protocol = OpenAiProtocol::Compatible;
+        let mut config = OpenAiPresetDefinition {
+            protocol,
+            endpoint: "https://opencode.ai/inference/go/openai/v1/chat/completions".into(),
+            model: "deepseek-v4.1-flash".into(),
+            credential: None,
+            temperature: 0.7,
+            max_output_tokens: 300,
+            timeout_ms: 1000,
+            options: protocol.options(),
+            transforms: Vec::new(),
+        };
+        let tools = super::super::ToolSettings::default();
+        let encode_chat = |cfg: &OpenAiPresetDefinition| {
+            encode(
+                vec![PromptMessage {
+                    role: PromptRole::User,
+                    text: "hello".into(),
+                }],
+                vec![None],
+                cfg,
+                super::super::tools::ToolAvailability::for_settings(&tools),
+                &[],
+            )
+            .1
+        };
+        let original = config.clone();
+        let body = encode_chat(&config);
+        assert_eq!(body["response_format"], json!({"type":"json_object"}));
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert!(
+            body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("response schema")
+        );
+        assert_eq!(body["messages"][1]["content"], "hello");
+        assert_eq!(config.options, original.options);
+        config.endpoint = "https://example.invalid/inference/go/openai/v1/chat/completions".into();
+        assert_eq!(
+            encode_chat(&config)["response_format"]["type"],
+            "json_schema"
+        );
+        config.endpoint = original.endpoint;
+        config.options.output = JsonOutput::Prompt;
+        assert!(encode_chat(&config).get("response_format").is_none());
+        config.options.output = JsonOutput::Schema;
+        let mut doc = crate::generation::parameter_schema::for_provider("compatible").unwrap();
+        doc.support_overrides.structured_output = Some(false);
+        config.options.parameters = Some(doc);
+        assert!(encode_chat(&config).get("response_format").is_none());
+    }
+
+    #[test]
+    fn go_session_survives_http_replay_without_changing_the_body() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let conversation = crate::generation::ConversationId::cartridge(
+            crate::identity::SessionId::new(),
+            crate::identity::BranchId::new(),
+            "fixture",
+        );
+        let name = "x-opencode-session";
+        for (endpoint, payload) in [
+            (
+                "https://opencode.ai/zen/go/v1/chat/completions",
+                r#"{"messages":[],"stream":true}"#,
+            ),
+            (
+                "https://opencode.ai/zen/go/openai/v1/responses",
+                r#"{"input":[],"tools":[]}"#,
+            ),
+            (
+                "https://opencode.ai/inference/go/openai/v1/responses",
+                r#"{"input":[]}"#,
+            ),
+        ] {
+            let builder =
+                with_session(client.post(endpoint).body(payload), endpoint, conversation).unwrap();
+            let cloned = builder.try_clone().unwrap().build().unwrap();
+            let original = builder.build().unwrap();
+            let value = &original.headers()[name];
+            assert!(value.is_sensitive());
+            assert_eq!(cloned.headers().get(name), Some(value));
+            assert_eq!(
+                cloned.body().unwrap().as_bytes().unwrap(),
+                payload.as_bytes()
+            );
+        }
+        let other = "https://example.invalid/v1/chat/completions";
+        let request = with_session(client.post(other), other, conversation)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(!request.headers().contains_key(name));
+    }
+
+    #[test]
     fn virtual_prompt_is_text_only_for_chat_and_responses() {
         for protocol in [OpenAiProtocol::Compatible, OpenAiProtocol::Responses] {
             for output in [JsonOutput::Schema, JsonOutput::Object, JsonOutput::Prompt] {
@@ -992,7 +1121,13 @@ mod tests {
                     role: PromptRole::User,
                     text: "hello".into(),
                 }];
-                let request = encode_virtual(&input, &mut template);
+                let conversation = crate::generation::ConversationId::cartridge(
+                    crate::identity::SessionId::new(),
+                    crate::identity::BranchId::new(),
+                    "fixture",
+                );
+                let request = encode_virtual(&input, &mut template, conversation);
+                assert!(request.conversation == conversation);
                 assert!(!request.media_present);
                 assert_eq!(request.body["stream"], false);
                 let body = request.body.to_string();
@@ -1119,6 +1254,7 @@ mod tests {
         };
         let id = catalog
             .create(PresetRecord {
+                manual: false,
                 resilience: Default::default(),
                 name: "local".into(),
                 definition: PresetDefinition::OpenAi(def.clone()),
@@ -1136,6 +1272,7 @@ mod tests {
             key: None,
             name: "local".into(),
             connection: Some(PresetGenerationEdit {
+                manual: false,
                 parameters: None,
                 routing: None,
                 protocol: PresetProtocol::OpenAi(def.protocol),
@@ -1308,5 +1445,40 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn opencode_compatible_empty_tool_lists_preserve_only_answer_deltas() {
+        let answer = r#"{"segments":[{"text":"fixture"}]}"#;
+        let mut text = String::new();
+        for delta in [
+            json!({"role":"assistant","reasoning_content":"hidden","content":null,"tool_calls":[]}),
+            json!({"content":answer,"tool_calls":[]}),
+        ] {
+            let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            let step = stream_event(&frame.to_string(), OpenAiProtocol::Compatible).unwrap();
+            assert!(step.native.is_none() && !step.terminal);
+            text.push_str(&step.delta);
+        }
+        assert_eq!(text, answer);
+        let end = json!({"choices":[{"index":0,"delta":{"tool_calls":[]},"finish_reason":"stop"}]});
+        let step = stream_event(&end.to_string(), OpenAiProtocol::Compatible).unwrap();
+        assert!(step.terminal && step.native.is_none());
+        assert_eq!(step.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn compatible_stream_still_validates_nonempty_tool_lists() {
+        let call = json!({"index":0,"id":"t","type":"function","function":{"name":"lookup","arguments":"{}"}});
+        let parse = |calls: Value| {
+            let frame = json!({"choices":[{"index":0,"delta":{"tool_calls":calls}}]});
+            stream_event(&frame.to_string(), OpenAiProtocol::Compatible)
+        };
+        assert!(matches!(
+            parse(json!([call])).unwrap().native,
+            Some(NativeEvent::Start { .. })
+        ));
+        assert!(parse(json!([call, call])).is_err());
+        assert!(parse(json!([{"index":0}])).is_err());
     }
 }

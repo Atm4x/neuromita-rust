@@ -92,6 +92,10 @@ pub(super) fn reject_queued(command: Command) -> Option<Update> {
                 error: stopped(),
             }
         }
+        #[cfg(feature = "rune-ui")]
+        Command::FailedRequestDiagnostics(origin, id, _) => {
+            Update::DiagnosticView(origin, id, None)
+        }
         Command::DiagnosticView(origin, id, _) => Update::DiagnosticView(origin, id, None),
         #[cfg(feature = "rune-ui")]
         Command::CharacterInspector(id, actor, _) => {

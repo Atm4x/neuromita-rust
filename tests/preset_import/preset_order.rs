@@ -32,6 +32,7 @@ fn open(dir: &TestDir) -> PresetCatalog {
 
 fn record(name: &str) -> PresetRecord {
     PresetRecord {
+        manual: false,
         resilience: Default::default(),
         name: name.to_owned(),
         definition: PresetDefinition::Unconfigured,

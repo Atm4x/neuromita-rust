@@ -38,6 +38,9 @@ fn piano_instructions_reach_first_request_even_after_a_large_skill() {
     };
     let first = piano_request("available", &settings);
     assert!(first.contains("[SKILLS]"));
+    assert!(first.contains("- easel:"));
+    assert!(!first.contains("- piano_performance:"));
+    assert!(first.contains("## Piano (piano_performance)"));
     assert!(!first.contains("paint!"));
     settings.load_skill = false;
     let fallback = piano_request("available", &settings);

@@ -1,5 +1,6 @@
 //! Offline only. A package never targets an existing database or live Core.
 mod epochs;
+mod history;
 use super::{
     BranchId, Snapshot, SqliteTimelineRepository, branch_info, checkpoint_records, id, invalid,
     select_branch_in_transaction,
@@ -12,6 +13,7 @@ use crate::timeline::{
     },
 };
 use crate::{identity::CharacterId, portable::sha256_hex};
+pub use history::{PythonHardcoreImport, PythonHardcoreOwner};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, error::Error, fs, io::Read, path::Path};

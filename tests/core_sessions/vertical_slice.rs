@@ -4106,6 +4106,7 @@ async fn preset_api_exposes_separate_catalog_crud_without_touching_settings() {
 
     let settings_before = SettingsApi::snapshot_all().unwrap();
     let make = |model: &str| PresetRecord {
+        manual: false,
         resilience: Default::default(),
         name: model.into(),
         definition: PresetDefinition::Gemini(GeminiPresetDefinition {
@@ -4217,6 +4218,7 @@ async fn persistent_bootstrap_and_preset_presenter_survive_restart() {
     let mut server = GeminiServer::start().await;
     let directory = std::env::temp_dir().join(format!("neuromita-catalog-{}", Uuid::new_v4()));
     let record = |model: &str| PresetRecord {
+        manual: false,
         resilience: Default::default(),
         name: model.to_owned(),
         definition: PresetDefinition::Gemini(GeminiPresetDefinition {
@@ -4378,6 +4380,7 @@ async fn unconfigured_core_administers_settings_and_reloads_without_fallback() {
         .presenter()
         .presets
         .create(PresetRecord {
+            manual: false,
             resilience: Default::default(),
             name: "Explicit".into(),
             definition: PresetDefinition::Gemini(GeminiPresetDefinition {

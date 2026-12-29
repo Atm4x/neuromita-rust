@@ -527,7 +527,7 @@ impl State {
         self.navigation_epoch
     }
     pub(super) fn navigation_changed(&mut self) {
-        self.sandbox_ui.diagnostics = Default::default();
+        self.sandbox_ui.reset_diagnostics();
         self.personal.leave_view();
         self.ptt.retire();
         self.settings_ui.tab_scroll.retire();
@@ -978,9 +978,9 @@ impl State {
             }
             Update::GameGeneration(event) => {
                 if event.issue.is_none()
-                    && self
-                        .generation_error
-                        .is_none_or(|old| old.session != event.session)
+                    && self.generation_error.is_none_or(|old| {
+                        old.session != event.session || old.character != event.character
+                    })
                 {
                     return false;
                 }
@@ -1415,7 +1415,7 @@ impl State {
                 if !self.accepts(o) || self.mount().page() != Some(Page::Sandbox) {
                     return false;
                 }
-                return self.sandbox_ui.diagnostics.observe(ticket, view);
+                return self.observe_diagnostic_view(o, ticket, view);
             }
             Update::GuidePersisted {
                 request_id: id,
@@ -13971,12 +13971,24 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         use super::super::sandbox_state::InspectorTab;
         let mut state = State::fixture();
         state.navigate(Page::Logs);
+        state.sandbox_ui.message_timezone = Some(chrono_tz::Europe::Moscow);
+        state.sync_log_language();
         state
             .log_ui
             .observe(Ok(super::super::log_reader::LogDelta::fixture(
                 false,
-                "INFO native logger fixture\nWARN retained line",
+                concat!(
+                    r#"2026-12-28T19:39:05Z INFO neuromita::diagnostics::attempt: attempt_v1 {"provider":"Gemini","model":"gemini-3.1-flash-lite","number":1,"result":"Success","retry_ms":null}"#,
+                    "\n",
+                    r#"2026-12-28T19:39:51Z WARN neuromita::diagnostics::attempt: attempt_v1 {"provider":"Gemini","model":"gemini-3.1-flash-lite","number":1,"result":"InvalidResponse","retry_ms":0}"#,
+                    "\n",
+                    "2026-12-28T19:39:52Z WARN neuromita::diagnostics::generation: text generation failed stage=ProviderResponseMalformed http_status=200\n",
+                    r#"2026-12-28T19:40:00Z WARN neuromita::diagnostics::attempt: attempt_v1 {"provider":"OpenAI","model":"test-model","number":1,"result":{"Http":503},"retry_ms":200}"#,
+                    "\n",
+                    r#"2026-12-28T19:40:03Z INFO neuromita::diagnostics::attempt: attempt_v1 {"provider":"OpenAI","model":"test-model","number":2,"result":"Success","retry_ms":null}"#,
+                ),
             )));
+        assert!(state.log_ui.copy_text().contains("22:39:51"));
         let mut rt = Runtime::new(
             state,
             super::super::view,
@@ -13993,6 +14005,31 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.find("logs-copy").is_some());
         let mut shots = Screenshots::new();
         shots.capture(&mut rt, "logs-live-tail");
+        tap(&mut rt, "logs-order");
+        assert!(
+            rt.state
+                .log_ui
+                .copy_text()
+                .lines()
+                .next()
+                .unwrap()
+                .contains("22:40:03")
+        );
+        tap(&mut rt, "logs-scope");
+        tap(&mut rt, "logs-scope");
+        assert!(rt.state.log_ui.is_empty());
+        tap(&mut rt, "logs-reset");
+        assert_eq!(rt.state.log_ui.copy_text().lines().count(), 5);
+        tap(&mut rt, "logs-issues");
+        assert!(rt.state.log_ui.issues_only());
+        assert_eq!(rt.state.log_ui.copy_text().lines().count(), 3);
+        assert!(!rt.state.log_ui.copy_text().contains("HTTP 200"));
+        shots.capture(&mut rt, "logs-issues");
+        tap(&mut rt, "logs-toggle");
+        assert!(rt.state.log_ui.technical());
+        assert!(rt.state.log_ui.copy_text().contains("http_status=200"));
+        tap(&mut rt, "logs-issues");
+        assert_eq!(rt.state.log_ui.copy_text().lines().count(), 5);
         tap(&mut rt, "logs-sandbox-debug");
         assert_eq!(rt.state.page, Page::Sandbox);
         assert_eq!(rt.state.sandbox_ui.inspector_tab(), InspectorTab::Debug);

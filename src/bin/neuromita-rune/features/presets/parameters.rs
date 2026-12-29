@@ -1,7 +1,7 @@
 //! Parameter document and transactional schema editor, independent of rendering and file I/O.
 use neuromita::{
     generation::parameter_schema::{self as ps, Dialect, Document, Kind, Localized, Schema},
-    presentation::PresetView,
+    presentation::{PresetView, PresetsPresenter},
 };
 use rune::TextEdit;
 use serde_json::json;
@@ -22,7 +22,11 @@ impl ParametersDraft {
         if let Some(d) = &record.parameters {
             return Some(d.clone());
         }
-        let mut d = ps::for_model(record.template_id, &record.model)?;
+        let source = PresetsPresenter::parameter_source(PresetsPresenter::draft_id(record));
+        let mut d = ps::for_model(source, &record.model)?;
+        if !record.configured {
+            return Some(d);
+        }
         if record.template_id == "gemini"
             && record.advanced_values.contains_key("thinking_level")
             && !d.values.contains_key("thinking_level")
@@ -79,6 +83,12 @@ impl ParametersDraft {
             .unwrap_or_default();
         self.base = document;
         self.automatic_model = None;
+        self.close_popups();
+    }
+    pub fn swap_content(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.base, &mut other.base);
+        std::mem::swap(&mut self.fields, &mut other.fields);
+        std::mem::swap(&mut self.automatic_model, &mut other.automatic_model);
         self.close_popups();
     }
     pub fn load_defaults(&mut self, provider: &str, model: &str) {

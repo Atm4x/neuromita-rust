@@ -157,6 +157,42 @@ impl<'a> ConversationTasks<'a> {
         publish(Update::MessageImage(origin, ticket, result));
     }
 
+    #[cfg(feature = "rune-ui")]
+    pub(super) fn failed_request_diagnostics(
+        &self,
+        origin: ChatOrigin,
+        ticket: Uuid,
+        target: FailedRequest,
+        link: Option<&neuromita::game_link::GameLinkHandle>,
+        publish: &impl Fn(Update),
+    ) {
+        let current = || {
+            self.accepts(origin)
+                && self.api.selection.snapshot() == origin.selection()
+                && self
+                    .api
+                    .conversation
+                    .current_fence()
+                    .is_ok_and(|f| f == target.fence)
+        };
+        let view = if current() {
+            self.api.conversation.failed_request_diagnostic_view(
+                origin.character,
+                target.fence,
+                target.request,
+                target.http_status,
+                link,
+            )
+        } else {
+            None
+        };
+        publish(Update::DiagnosticView(
+            origin,
+            ticket,
+            view.filter(|_| current()).map(Arc::new),
+        ));
+    }
+
     pub(super) fn diagnostic_view(
         &mut self,
         origin: ChatOrigin,
@@ -275,12 +311,24 @@ impl<'a> ConversationTasks<'a> {
         publish(Update::SpeechReviewResolved(origin, revision, result));
     }
 
-    pub(super) fn cancel(&mut self, origin: ChatOrigin, id: RequestId, publish: &impl Fn(Update)) {
-        if !self.accepts(origin) {
+    pub(super) fn cancel(
+        &mut self,
+        origin: ChatOrigin,
+        id: RequestId,
+        source: neuromita::request::RequestSource,
+        link: Option<&neuromita::game_link::GameLinkHandle>,
+        publish: &impl Fn(Update),
+    ) {
+        use neuromita::request::RequestSource;
+        if !self.accepts(origin) || self.api.selection.scope().selection != origin.selection() {
             return;
         }
         if !self.api.chat.snapshot().requests.iter().any(|request| {
-            request.metadata.id == id && request.metadata.character_id == origin.character
+            request.metadata.id == id
+                && request.metadata.source == source
+                && (request.metadata.character_id == origin.character
+                    || matches!(source, RequestSource::Game(_)))
+                && request.snapshot.can_cancel()
         }) {
             publish(Update::ChatError(
                 origin,
@@ -288,7 +336,13 @@ impl<'a> ConversationTasks<'a> {
             ));
             return;
         }
-        match self.api.conversation.cancel(id) {
+        let result = match source {
+            RequestSource::Game(session) => link
+                .ok_or_else(|| "GameLink stopped".to_owned())
+                .and_then(|link| link.cancel_unity_request(session, id)),
+            _ => self.api.conversation.cancel(id).map_err(|e| e.to_string()),
+        };
+        match result {
             Ok(CancelResult::Cancelled | CancelResult::Requested) => {}
             Ok(CancelResult::TooLate | CancelResult::AlreadyFinished) => {
                 publish(Update::ChatError(
@@ -296,7 +350,7 @@ impl<'a> ConversationTasks<'a> {
                     "The result has already been accepted; cancellation is too late".into(),
                 ))
             }
-            Err(error) => publish(Update::ChatError(origin, error.to_string())),
+            Err(error) => publish(Update::ChatError(origin, error)),
         }
     }
 

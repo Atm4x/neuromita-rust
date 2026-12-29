@@ -2360,6 +2360,146 @@
     "source": "Использовать озвучку",
     "translation": "Use voice synthesis"
   },
+  "rune.logs.invalid_request": {
+    "source": "Сервис отклонил запрос",
+    "translation": "The service rejected the request"
+  },
+  "rune.logs.unsupported_parameter": {
+    "source": "Модель не поддерживает параметр",
+    "translation": "The model does not support this parameter"
+  },
+  "rune.logs.invalid_parameter": {
+    "source": "Недопустимое значение параметра",
+    "translation": "Invalid parameter value"
+  },
+  "rune.logs.context_length": {
+    "source": "Превышен размер контекста модели",
+    "translation": "The request exceeds the model context limit"
+  },
+  "rune.logs.missing_session": {
+    "source": "Сервису нужен идентификатор диалога",
+    "translation": "The service requires a conversation ID"
+  },
+  "rune.logs.authentication": {
+    "source": "Сервис не принял ключ API",
+    "translation": "The service rejected the API key"
+  },
+  "rune.logs.permission": {
+    "source": "Нет доступа к ресурсу",
+    "translation": "Access denied"
+  },
+  "rune.logs.model_not_found": {
+    "source": "Модель не найдена или недоступна",
+    "translation": "Model not found or unavailable"
+  },
+  "rune.logs.rate_limit": {
+    "source": "Слишком много запросов",
+    "translation": "Request rate limit reached"
+  },
+  "rune.logs.quota": {
+    "source": "Исчерпана квота сервиса",
+    "translation": "Service quota exhausted"
+  },
+  "rune.logs.service_unavailable": {
+    "source": "Сервис временно недоступен",
+    "translation": "Service temporarily unavailable"
+  },
+  "rune.logs.content_policy": {
+    "source": "Ответ заблокирован фильтром сервиса",
+    "translation": "The service blocked the response"
+  },
+  "rune.logs.invalid_json": {
+    "source": "Сервис вернул некорректный JSON",
+    "translation": "The service returned invalid JSON"
+  },
+  "rune.logs.invalid_response": {
+    "source": "Не удалось разобрать ответ модели",
+    "translation": "Could not parse the model response"
+  },
+  "rune.logs.unknown": {
+    "source": "Сервис не сообщил распознаваемую причину",
+    "translation": "No recognized reason from the service"
+  },
+  "rune.logs.queue": {
+    "source": "Очередь запросов",
+    "translation": "Request queue"
+  },
+  "rune.logs.voice": {
+    "source": "Синтез речи",
+    "translation": "Speech synthesis"
+  },
+  "rune.logs.limit": {
+    "source": "Модель остановилась на лимите токенов",
+    "translation": "The model reached its token limit"
+  },
+  "rune.logs.incomplete": {
+    "source": "Ответ получен не полностью",
+    "translation": "Incomplete response"
+  },
+  "rune.logs.http_failure": {
+    "source": "Ошибка HTTP",
+    "translation": "HTTP error"
+  },
+  "rune.logs.inspect_http": {
+    "source": "Последний отказ в выборке",
+    "translation": "Latest HTTP error in results"
+  },
+  "rune.logs.scope_all": {
+    "source": "Все источники",
+    "translation": "All sources"
+  },
+  "rune.logs.scope_requests": {
+    "source": "Запросы к модели",
+    "translation": "Model requests"
+  },
+  "rune.logs.scope_services": {
+    "source": "Службы и запуск",
+    "translation": "Services and startup"
+  },
+  "rune.logs.sort_oldest": {
+    "source": "Сначала старые",
+    "translation": "Oldest first"
+  },
+  "rune.logs.sort_newest": {
+    "source": "Сначала новые",
+    "translation": "Newest first"
+  },
+  "rune.logs.sort_issues": {
+    "source": "Сначала ошибки",
+    "translation": "Errors first"
+  },
+  "rune.logs.filter": {
+    "source": "Поиск по журналу",
+    "translation": "Search logs"
+  },
+  "rune.logs.no_match": {
+    "source": "Нет записей по заданным условиям.",
+    "translation": "No matching entries."
+  },
+  "rune.logs.clear": {
+    "source": "Сбросить",
+    "translation": "Reset"
+  },
+  "rune.logs.shown": {
+    "source": "Показано",
+    "translation": "Shown"
+  },
+  "rune.logs.retry_now": {
+    "source": "Повтор сразу",
+    "translation": "Retrying now"
+  },
+  "rune.logs.no_issues": {
+    "source": "Ошибок и предупреждений нет.",
+    "translation": "No errors or warnings."
+  },
+  "rune.logs.show_all": {
+    "source": "Показать все записи",
+    "translation": "Show all entries"
+  },
+  "rune.logs.issues": {
+    "source": "Ошибки и предупреждения",
+    "translation": "Errors and warnings"
+  },
   "rune.logs.technical": {
     "source": "Технический журнал",
     "translation": "Technical log"

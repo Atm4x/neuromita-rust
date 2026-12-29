@@ -176,6 +176,7 @@ fn template(s: &State, layer: &mut Vec<El>) -> El {
     let provider = s.api_workspace_read().provider;
     let title = s.t(tr::api_template());
     let name = provider
+        .filter(|p| p.id != PresetsPresenter::MANUAL_ID)
         .map(|p| p.name.to_owned())
         .unwrap_or_else(|| s.t(tr::api_no_template()));
     let open = s.api_workspace_read().provider_open;
@@ -213,7 +214,10 @@ fn template(s: &State, layer: &mut Vec<El>) -> El {
             }
         }
     }
-    let current = if s.api_workspace_read().template.is_empty() {
+    let current = if matches!(
+        s.api_workspace_read().template,
+        "" | PresetsPresenter::MANUAL_ID
+    ) {
         "none"
     } else {
         s.api_workspace_read().template
@@ -592,7 +596,13 @@ fn header(s: &State, wide: bool) -> El {
             col().grow(1.0).min_w(0.0).gap(2.0).child(name).child(
                 label(
                     provider
-                        .map(|p| p.name.to_owned())
+                        .map(|p| {
+                            if p.id == PresetsPresenter::MANUAL_ID {
+                                s.t(tr::api_no_template())
+                            } else {
+                                p.name.to_owned()
+                            }
+                        })
                         .unwrap_or_else(|| s.t(tr::api_provider_missing())),
                     12.0,
                     400.0,

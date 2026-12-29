@@ -14,6 +14,10 @@ use crate::{
 };
 
 fn fixture() -> (CharacterContext, HistoryWindow, EventId, EventId) {
+    fixture_with_input("Дальше?")
+}
+
+fn fixture_with_input(input: &str) -> (CharacterContext, HistoryWindow, EventId, EventId) {
     let actor = CharacterId::Crazy;
     let other = CharacterId::Kind;
     let mut store = TimelineStore::new();
@@ -21,9 +25,14 @@ fn fixture() -> (CharacterContext, HistoryWindow, EventId, EventId) {
     let branch = BranchId::new();
     store.create_session(session, branch).unwrap();
     let mut add = |speaker, text: &str, listener| {
-        let message = ConversationMessage::new(text, speaker, serde_json::json!(text), [listener]);
-        let id = message.id;
         let head = store.branch(branch).unwrap().head_sequence;
+        let message = ConversationMessage::new(
+            format!("history-{head}"),
+            speaker,
+            serde_json::json!(text),
+            [listener],
+        );
+        let id = message.id;
         append_conversation_message(
             &mut store,
             branch,
@@ -47,7 +56,7 @@ fn fixture() -> (CharacterContext, HistoryWindow, EventId, EventId) {
     add(Player, "ещё 🧭", actor);
     add(Character(other), "Секрет", actor);
     add(Player, "hidden", other);
-    let current = add(Player, "Дальше?", actor);
+    let current = add(Player, input, actor);
     let view = TimelineMessageQueries::capture(&store, branch, actor, None).unwrap();
     let window = HistoryWindow::capture(&view, Some(current), 5);
     assert_eq!(window.archived_count(), 3);
@@ -70,7 +79,7 @@ fn fixture() -> (CharacterContext, HistoryWindow, EventId, EventId) {
             reaction: Some(ReactionCause {
                 event_id: current,
                 kind: EventKind::PlayerMessage,
-                description: Some("Дальше?".into()),
+                description: Some(input.into()),
             }),
         },
         anchor: ContextAnchor {
@@ -93,6 +102,76 @@ fn fixture() -> (CharacterContext, HistoryWindow, EventId, EventId) {
         player_relationship: Default::default(),
     };
     (context, window, current, origin)
+}
+
+#[test]
+fn slot5301_archive_uses_searchable_terms_instead_of_input_length() {
+    for (input, skip) in [
+        ("1", true),
+        ("я", true),
+        ("a", true),
+        ("я 1", true),
+        ("12", false),
+        ("да", false),
+        ("1 да", false),
+    ] {
+        let (mut context, window, current, _) = fixture_with_input(input);
+        context.current_input = input.into();
+        let (full, archive, _) =
+            LlmConversation::history_query(&context, &window, Some(current), None, None);
+        assert_eq!(full, input);
+        assert_eq!(archive.as_deref(), skip.then_some(""), "{input}");
+    }
+}
+
+#[test]
+fn termless_turn_skips_only_automatic_archive_search() {
+    use crate::knowledge::history_retrieval::HistorySearchError;
+
+    for input in ["1", "?!", "🧭"] {
+        let (mut context, window, current, _) = fixture_with_input(input);
+        context.current_input = input.into();
+        let (full, archive, _) =
+            LlmConversation::history_query(&context, &window, Some(current), None, None);
+        assert_eq!(full, input);
+        assert_eq!(archive.as_deref(), Some(""));
+        assert_eq!(context.current_input.to_string(), input);
+        assert!(matches!(
+            search_archived_history(
+                context.character_id,
+                &context.view,
+                &window,
+                input,
+                HistorySearchConfig::default(),
+            ),
+            Err(HistorySearchError::Configuration(
+                "query has no searchable terms"
+            ))
+        ));
+    }
+}
+
+#[test]
+fn archive_terms_are_checked_after_budget_and_tail_selection() {
+    let (mut context, window, current, _) = fixture_with_input("1");
+    context.current_input = "1".into();
+    let tail = HistoryQueryTail {
+        messages: 1,
+        role: HistoryQueryRole::Assistant,
+        max_chars_per_message: 1200,
+    };
+    let (full, archive, _) =
+        LlmConversation::history_query(&context, &window, Some(current), Some(tail), None);
+    assert_eq!(full, "1\nSaffron");
+    assert!(archive.is_none());
+
+    let input = format!("{} Кварцит", "!".repeat(WITHOUT_TAIL_LIMIT));
+    let (mut context, window, current, _) = fixture_with_input(&input);
+    context.current_input = input.clone().into();
+    let (full, archive, _) =
+        LlmConversation::history_query(&context, &window, Some(current), None, None);
+    assert_eq!(full, input);
+    assert_eq!(archive.as_deref(), Some(""));
 }
 
 #[test]

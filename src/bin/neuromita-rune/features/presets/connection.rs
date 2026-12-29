@@ -112,7 +112,14 @@ impl PipelineDialog {
     }
 }
 
+struct ManualFields {
+    endpoint: String,
+    parameters: ParametersDraft,
+    transforms: Vec<MessageTransform>,
+}
+
 pub(crate) struct ConnectionDraft {
+    manual_fields: Option<ManualFields>,
     fields: BTreeMap<Field, TextEdit>,
     baseline: Option<PresetView>,
     pub(crate) parameters: ParametersDraft,
@@ -134,6 +141,7 @@ impl Default for ConnectionDraft {
                 .filter(|f| *f != Field::Key)
                 .map(|f| (f, TextEdit::new("")))
                 .collect(),
+            manual_fields: None,
             baseline: None,
             parameters: Default::default(),
             transforms: Vec::new(),
@@ -184,7 +192,7 @@ impl ConnectionDraft {
         );
         self.template = record
             .as_ref()
-            .map(|r| r.template_id.to_string())
+            .map(|r| PresetsPresenter::draft_id(r).to_string())
             .unwrap_or_default();
         self.stream = record.as_ref().is_some_and(|r| r.stream);
         self.transforms = record
@@ -196,6 +204,7 @@ impl ConnectionDraft {
         self.resilience.load(record.as_ref());
         self.routing
             .load(record.as_ref().and_then(|r| r.routing.as_ref()));
+        self.manual_fields = None;
         self.baseline = record;
     }
     pub(crate) fn field_edit(&mut self, epoch: u64, f: Field) -> Option<&mut TextEdit> {
@@ -285,7 +294,7 @@ impl ConnectionDraft {
             Field::Key => unreachable!("secret values use SecretInput"),
             Field::Timeout if record.configured => record.timeout_ms.to_string(),
             Field::Retries => record.max_retries.to_string(),
-            _ => String::new(),
+            Field::Timeout => PresetsPresenter::manual_timeout_ms().to_string(),
         }
     }
     pub fn field_dirty(&self, f: Field) -> bool {
@@ -300,15 +309,20 @@ impl ConnectionDraft {
         })
     }
     pub fn dirty(&self) -> bool {
-        self.baseline.as_ref().is_some_and(|r| {
-            self.template != r.template_id
-                || self.stream != r.stream
-                || self.parameters.dirty(r)
-                || self.transforms != r.transforms
-                || self.resilience.dirty(r)
-                || (self.template == "openrouter" && self.routing.dirty(r.routing.as_ref()))
-                || FIELDS.into_iter().any(|f| self.field_dirty(f))
-        })
+        self.baseline
+            .as_ref()
+            .is_some_and(|r| self.field_dirty(Field::Name) || self.connection_dirty(r))
+    }
+    fn connection_dirty(&self, r: &PresetView) -> bool {
+        self.template != PresetsPresenter::draft_id(r)
+            || self.stream != r.stream
+            || self.parameters.dirty(r)
+            || self.transforms != r.transforms
+            || self.resilience.dirty(r)
+            || (self.template == "openrouter" && self.routing.dirty(r.routing.as_ref()))
+            || FIELDS
+                .into_iter()
+                .any(|f| f != Field::Name && self.field_dirty(f))
     }
     pub fn model_changed(&mut self) {
         let model = self.value(Field::Model).to_owned();
@@ -318,27 +332,52 @@ impl ConnectionDraft {
         if id == self.template {
             return;
         }
-        if !id.is_empty() && PresetsPresenter::template(id).is_err() {
-            return;
-        }
-        self.retire();
-        if id.is_empty() {
-            self.template.clear();
-            self.transforms.clear();
-            self.resilience.load(None);
-            self.routing.load(None);
-            self.parameters.load(None);
-            for f in FIELDS.into_iter().filter(|f| *f != Field::Name) {
-                self.set(f, "");
-            }
-            self.set(Field::Retries, "2");
-            self.stream = false;
-            self.key.set_revealed(false);
-            return;
-        }
-        let Ok(t) = PresetsPresenter::template(id) else {
+        let Ok(t) = PresetsPresenter::connection_defaults(id) else {
             return;
         };
+        self.retire();
+        let manual = PresetsPresenter::MANUAL_ID;
+        if id == manual {
+            if let Some(mut saved) = self.manual_fields.take() {
+                self.set(Field::Endpoint, saved.endpoint);
+                self.parameters.swap_content(&mut saved.parameters);
+                self.transforms = saved.transforms;
+            } else {
+                if let Some(endpoint) = self.endpoint() {
+                    self.set(Field::Endpoint, endpoint);
+                }
+                if !self.parameters.base().is_some_and(|document| {
+                    document.schema.dialect
+                        == neuromita::generation::parameter_schema::Dialect::from_protocol(
+                            t.protocol,
+                        )
+                }) {
+                    let model = self.value(Field::Model).to_owned();
+                    self.parameters
+                        .load_defaults(PresetsPresenter::parameter_source(id), &model);
+                    self.transforms = t.protocol.base_transforms();
+                }
+            }
+            self.set(Field::Scheme, "");
+            self.template = id.to_owned();
+            return;
+        }
+        if self.template == manual {
+            if id == PresetsPresenter::COMPATIBLE_ID {
+                if self.value(Field::Endpoint).trim().is_empty() {
+                    self.set(Field::Endpoint, t.endpoint);
+                }
+                self.template = id.to_owned();
+                return;
+            }
+            let mut parameters = ParametersDraft::default();
+            self.parameters.swap_content(&mut parameters);
+            self.manual_fields = Some(ManualFields {
+                endpoint: self.value(Field::Endpoint).to_owned(),
+                parameters,
+                transforms: std::mem::take(&mut self.transforms),
+            });
+        }
         if let Some((secure, address)) = PresetsPresenter::local_endpoint_parts(id, &t.endpoint) {
             self.set(Field::Endpoint, address);
             self.set(Field::Scheme, if secure { "s" } else { "" });
@@ -374,7 +413,11 @@ impl ConnectionDraft {
         if name.is_empty() {
             return Err("name");
         }
-        if self.template.is_empty() {
+        if self
+            .baseline
+            .as_ref()
+            .is_some_and(|r| !r.configured && !self.connection_dirty(r))
+        {
             return Ok(PresetConnectionEdit {
                 resilience: None,
                 name: name.into(),
@@ -382,7 +425,7 @@ impl ConnectionDraft {
                 connection: None,
             });
         }
-        let t = PresetsPresenter::template(&self.template).map_err(|_| "provider")?;
+        let t = PresetsPresenter::connection_defaults(&self.template).map_err(|_| "provider")?;
         let parameters = self.parameters.edit()?;
         let temperature = parameters
             .values
@@ -432,6 +475,7 @@ impl ConnectionDraft {
             name: name.into(),
             key,
             connection: Some(PresetGenerationEdit {
+                manual: self.template == PresetsPresenter::MANUAL_ID,
                 routing: if self.template == "openrouter" {
                     Some(self.routing.edit()?)
                 } else {
@@ -471,7 +515,7 @@ impl ConnectionDraft {
     }
     pub fn reset_pipeline(&mut self) {
         if let Some(dialog) = &mut self.pipeline_dialog
-            && let Ok(template) = PresetsPresenter::template(&self.template)
+            && let Ok(template) = PresetsPresenter::connection_defaults(&self.template)
         {
             dialog.items = template.protocol.base_transforms();
             dialog.reload(0);

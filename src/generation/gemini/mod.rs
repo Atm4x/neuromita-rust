@@ -2,6 +2,8 @@ mod options;
 mod template;
 use crate::generation::structured::ResponseMode;
 pub use options::{GeminiRequestOptions, GeminiThinking, SystemInstructionMode, ThinkingLevel};
+#[cfg(all(test, feature = "sqlite-system"))]
+mod tree_journal;
 mod wire;
 
 pub use template::{GeminiTemplate, GenerationSettings, PresetError};

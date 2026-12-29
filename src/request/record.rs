@@ -170,6 +170,7 @@ impl RequestRecord {
             message.guidance(),
             diagnostics_limits,
         );
+        trace.admission = Some(admission);
         if registry
             .upgrade()
             .is_some_and(|registry| registry.archives_diagnostics())

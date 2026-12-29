@@ -162,6 +162,8 @@ fn frame(rt: &mut Runtime<State>) {
 mod history_inspection;
 #[path = "sandbox_reactivity/personal.rs"]
 mod personal;
+#[path = "sandbox_reactivity/slot5301.rs"]
+mod slot5301;
 #[path = "sandbox_reactivity/unity_preview.rs"]
 mod unity_preview;
 

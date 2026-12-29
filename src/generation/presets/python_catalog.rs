@@ -265,18 +265,6 @@ impl PresetCatalog {
                 .unwrap_or(0);
             let (old, mut record) = pending.remove(at);
             let policy = extensions.policies.remove(&old.0).unwrap_or_default();
-            if let Some(flag) = policy.tools_native {
-                let PresetDefinition::OpenAi(config) = &mut record.definition else {
-                    return Err(invalid("Expected OpenAI options"));
-                };
-                config
-                    .options
-                    .parameters
-                    .as_mut()
-                    .ok_or_else(|| invalid("Missing model schema"))?
-                    .support_overrides
-                    .tools_native = Some(flag);
-            }
             record.resilience.distribute = policy.distribute;
             for target in policy.targets {
                 if let Some(&preset_id) = mapping.get(&target) {

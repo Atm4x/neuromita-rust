@@ -6,6 +6,7 @@ pub(super) mod instances;
 mod memory;
 mod observations;
 mod python;
+pub use python::{PythonHardcoreImport, PythonHardcoreOwner};
 
 use super::{
     BranchId, Connection, EventDraft, EventId, EventKind, IndexedWorld, Receipt, SessionId,
@@ -886,7 +887,7 @@ impl SqliteTimelineRepository {
     ) -> Result<Value, TimelineError> {
         match command.0 {
             Action::Catalog => self.read_snapshot(catalog),
-            Action::SandboxObservations(batch) => {
+            Action::UnityObservations(batch) => {
                 self.unity_write(|db| observations::publish(db, batch))
             }
             Action::Readiness => self.read_snapshot(readiness),
@@ -1017,6 +1018,8 @@ fn catalog(connection: &Connection) -> Result<Value, TimelineError> {
     }
     Ok(json!({
         "active_branch_id": id(active.branch_id.0), "branches": branches,
+        "unity_observations_version": 1,
+        "unity_activity_actors_version": 1,
         "sandbox_observations_version": 1,
         "hardcore_version": 1, "hardcore_run_reset_version": 1,
         "hardcore_actor_identity_version": 1, "hardcore_actor_reset_version": 1,

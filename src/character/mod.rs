@@ -3,7 +3,7 @@ mod handler;
 pub use crate::memory;
 pub(crate) mod memory_access;
 mod model;
-mod portable_access;
+pub(crate) mod portable_access;
 pub use crate::character_state as state;
 pub use crate::character_state::CharacterState;
 mod variables_access;

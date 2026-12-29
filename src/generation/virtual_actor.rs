@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 /// Borrowed dispatch permission. Only ResponseGenerator can construct it.
 #[derive(Clone, Copy)]
 pub struct VirtualPrompt<'a> {
+    pub(in crate::generation) conversation: crate::generation::ConversationId,
     messages: &'a [PromptMessage],
     pub(in crate::generation) frame: Option<&'a crate::generation::vision::Frame>,
     allowed: &'a (dyn Fn() -> bool + Sync),
@@ -98,16 +99,18 @@ impl ResponseGenerator {
     pub(crate) async fn generate_virtual(
         &self,
         preset: GenerationPreset,
+        conversation: crate::generation::ConversationId,
         messages: Vec<PromptMessage>,
         allowed: impl Fn() -> bool + Sync,
     ) -> Result<StructuredResponse, GenerationError> {
-        self.generate_isolated(preset, messages, None, allowed)
+        self.generate_isolated(preset, conversation, messages, None, allowed)
             .await
     }
 
     pub(in crate::generation) async fn generate_isolated(
         &self,
         preset: GenerationPreset,
+        conversation: crate::generation::ConversationId,
         messages: Vec<PromptMessage>,
         frame: Option<&crate::generation::vision::Frame>,
         allowed: impl Fn() -> bool + Sync,
@@ -116,6 +119,7 @@ impl ResponseGenerator {
             return Err(GenerationError::Response("empty virtual prompt".into()));
         }
         let prompt = VirtualPrompt {
+            conversation,
             messages: &messages,
             frame,
             allowed: &allowed,
@@ -205,6 +209,14 @@ mod tests {
         openai::{OpenAiPresetDefinition, OpenAiProtocol, OpenAiTemplate},
     };
     use std::sync::Arc;
+
+    fn conversation() -> crate::generation::ConversationId {
+        crate::generation::ConversationId::cartridge(
+            crate::identity::SessionId::new(),
+            crate::identity::BranchId::new(),
+            "fixture",
+        )
+    }
 
     #[test]
     fn virtual_parameters_cannot_enable_provider_side_plugins() {
@@ -296,13 +308,13 @@ mod tests {
         };
         assert!(
             generator
-                .generate_virtual(fallback(), prompt("hello"), || true)
+                .generate_virtual(fallback(), conversation(), prompt("hello"), || true)
                 .await
                 .is_ok()
         );
         assert!(matches!(
             generator
-                .generate_virtual(fallback(), prompt("partial"), || true)
+                .generate_virtual(fallback(), conversation(), prompt("partial"), || true)
                 .await,
             Err(GenerationError::Http(503))
         ));
@@ -319,7 +331,7 @@ mod tests {
             }]
         };
         let reply = generator
-            .generate_virtual(preset(), prompt("hello"), || true)
+            .generate_virtual(preset(), conversation(), prompt("hello"), || true)
             .await
             .unwrap();
         let mut expected = StructuredResponse::spoken("reply");
@@ -327,20 +339,20 @@ mod tests {
         assert_eq!(reply, expected);
         assert!(matches!(
             generator
-                .generate_virtual(preset(), prompt("tool"), || true)
+                .generate_virtual(preset(), conversation(), prompt("tool"), || true)
                 .await,
             Err(GenerationError::Response(_))
         ));
         assert!(matches!(
             generator
-                .generate_virtual(preset(), prompt("timeout"), || true)
+                .generate_virtual(preset(), conversation(), prompt("timeout"), || true)
                 .await,
             Err(GenerationError::DeadlineExceeded)
         ));
         let empty = ResponseGenerator::new([]).unwrap();
         assert!(matches!(
             empty
-                .generate_virtual(preset(), prompt("hello"), || true)
+                .generate_virtual(preset(), conversation(), prompt("hello"), || true)
                 .await,
             Err(GenerationError::Unavailable(_))
         ));
@@ -357,12 +369,12 @@ mod tests {
             }]
         };
         let denied = generator
-            .generate_virtual(preset(), prompt(), || false)
+            .generate_virtual(preset(), conversation(), prompt(), || false)
             .await;
         assert!(matches!(denied, Err(GenerationError::Response(_))));
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let revoked = generator
-            .generate_virtual(preset(), prompt(), || {
+            .generate_virtual(preset(), conversation(), prompt(), || {
                 calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2
             })
             .await;

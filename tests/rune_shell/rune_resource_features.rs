@@ -138,7 +138,7 @@ fn log_bounded_projection_matches_raw_tail_exactly() {
     let mut apply = |delta: Result<LogDelta, String>, l: &mut Logs| {
         let changed = l.observe(delta, |change| match change {
             Projection::Reset => projected.clear(),
-            Projection::Append { line, retained } => {
+            Projection::Append { line, retained, .. } => {
                 projected.push_back(line.to_owned());
                 while projected.len() > retained {
                     projected.pop_front();

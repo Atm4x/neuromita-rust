@@ -12,6 +12,8 @@ mod prompt_initialization;
 pub(crate) mod prompt_preparation;
 mod record;
 mod registry;
+mod rejection;
+pub use rejection::{ProviderRejection, RejectionCategory, RejectionCode, RejectionField};
 mod stream_preview;
 mod trace;
 pub(crate) mod unity_service;

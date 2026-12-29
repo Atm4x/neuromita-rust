@@ -221,8 +221,11 @@ impl State {
                         .is_some_and(|c| c.providers.iter().any(|p| p.id == id && p.supported)))
                     && self.api_ui.draft.provider_select.accept(popup)
                 {
-                    self.api_ui
-                        .choose_template(if id == "none" { "" } else { id });
+                    self.api_ui.choose_template(if id == "none" {
+                        PresetsPresenter::MANUAL_ID
+                    } else {
+                        id
+                    });
                 }
             }
         }

@@ -5,11 +5,11 @@ use super::{
 };
 use crate::desktop_common::{
     contracts::capture::View,
-    contracts::{ChatOrigin, Command},
+    contracts::{ChatOrigin, Command, FailedRequest},
 };
 use neuromita::{
     presentation::ConversationChange,
-    request::TimelineFence,
+    request::{DiagnosticView, TimelineFence},
     timeline::{EventId, domain::MessageRole},
 };
 use rune::{AppHandle, Image, ImageCache};
@@ -65,6 +65,23 @@ struct MediaReadiness {
     dialog: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PendingFailure {
+    ticket: Uuid,
+    origin: ChatOrigin,
+    target: FailedRequest,
+}
+
+impl PendingFailure {
+    fn in_scope(self, scope: Option<(ChatOrigin, TimelineFence)>) -> bool {
+        scope == Some((self.origin, self.target.fence))
+    }
+
+    fn accepts(self, origin: ChatOrigin, ticket: Uuid) -> bool {
+        self.ticket == ticket && self.origin == origin
+    }
+}
+
 pub(super) struct SandboxUi {
     inspector: Disclosure<InspectorView>,
     pub(in crate::desktop) history_filter_mode: Option<bool>,
@@ -76,6 +93,7 @@ pub(super) struct SandboxUi {
     pub message_timezone: Option<chrono_tz::Tz>,
     roster_menu: RosterMenu,
     pub diagnostics: super::sandbox_diagnostics::DiagnosticsUi,
+    pending_failure: Option<PendingFailure>,
     attach_menu: Disclosure<bool>,
     file_dialog: Option<Uuid>,
     capture_preview: Disclosure<bool>,
@@ -102,6 +120,7 @@ impl Default for SandboxUi {
                 .and_then(|zone| zone.parse().ok()),
             roster_menu: Default::default(),
             diagnostics: Default::default(),
+            pending_failure: None,
             attach_menu: Default::default(),
             file_dialog: None,
             capture_preview: Default::default(),
@@ -164,13 +183,18 @@ impl SandboxUi {
         self.refresh_file_preview();
     }
 
+    pub(super) fn reset_diagnostics(&mut self) {
+        self.diagnostics = Default::default();
+        self.pending_failure = None;
+    }
+
     pub fn leave_surface(&mut self) {
         self.dismiss_menus();
         self.messages.clear_dialogs();
         self.messages.thumbnails = Default::default();
         self.leave_media();
         self.thumbnail_retry.reset();
-        self.diagnostics = Default::default();
+        self.reset_diagnostics();
     }
 
     pub fn leave_media(&mut self) {
@@ -235,7 +259,7 @@ impl SandboxUi {
         self.dismiss_menus();
         self.messages.selection_changed();
         self.thumbnail_retry.reset();
-        self.diagnostics = Default::default();
+        self.reset_diagnostics();
         self.file = None;
         self.capture_preview.set(false);
         self.images.clear();
@@ -248,7 +272,7 @@ impl SandboxUi {
 
     pub(in crate::desktop) fn set_all_mitas_history(&mut self, enabled: bool) {
         if self.all_mitas_history.set(enabled) {
-            self.diagnostics = Default::default();
+            self.reset_diagnostics();
             self.messages.selection_changed();
             self.chat_at_bottom = true;
         }
@@ -583,11 +607,101 @@ impl State {
         })
     }
 
+    fn failed_request_scope(&self) -> Option<(ChatOrigin, TimelineFence)> {
+        if self.mount().page() != Some(Page::Sandbox)
+            || !self.sandbox_connected()
+            || self.all_mitas_history()
+            || self.hidden_chat_through().is_some()
+        {
+            return None;
+        }
+        let origin = self.origin()?;
+        let snapshot = self.chat().conversation().snapshot()?;
+        (snapshot.character == origin.character).then_some((
+            origin,
+            TimelineFence {
+                at: snapshot.at,
+                selection: snapshot.selection,
+            },
+        ))
+    }
+
+    /// True means queued. The response may still be unavailable or outside the active scope.
+    pub(super) fn open_failed_request_diagnostics(
+        &mut self,
+        request: neuromita::request::RequestId,
+        http_status: u16,
+    ) -> bool {
+        let Some((origin, fence)) = self.failed_request_scope() else {
+            return false;
+        };
+        if request.0.is_nil() || !(400..=599).contains(&http_status) {
+            return false;
+        }
+        let ticket = Uuid::new_v4();
+        let target = FailedRequest {
+            fence,
+            request,
+            http_status,
+        };
+        if !self.dispatch(Command::FailedRequestDiagnostics(origin, ticket, target)) {
+            return false;
+        }
+        self.sandbox_ui.set_inspector_tab(InspectorTab::Debug);
+        self.sandbox_ui.set_inspector_open(false);
+        self.sandbox_ui.pending_failure = Some(PendingFailure {
+            ticket,
+            origin,
+            target,
+        });
+        self.sandbox_ui.diagnostics.begin_at(
+            ticket,
+            super::sandbox_diagnostics::Section::Response,
+            None,
+        );
+        true
+    }
+
+    pub(super) fn observe_diagnostic_view(
+        &mut self,
+        origin: ChatOrigin,
+        ticket: Uuid,
+        view: Option<Arc<DiagnosticView>>,
+    ) -> bool {
+        let Some(expected) = self.sandbox_ui.pending_failure else {
+            return self.sandbox_ui.diagnostics.observe(ticket, view);
+        };
+        if !expected.accepts(origin, ticket) {
+            return false;
+        }
+        if !expected.in_scope(self.failed_request_scope()) {
+            self.sandbox_ui.reset_diagnostics();
+            return true;
+        }
+        let target = expected.target;
+        let checked = view
+            .and_then(|v| {
+                v.checked_journal_failure(
+                    origin.character,
+                    target.request,
+                    target.http_status,
+                    target.fence,
+                )
+            })
+            .map(Arc::new);
+        self.sandbox_ui.diagnostics.observe(ticket, checked)
+    }
+
     pub(super) fn reconcile_diagnostic_reply(&mut self) {
+        if let Some(expected) = self.sandbox_ui.pending_failure
+            && !expected.in_scope(self.failed_request_scope())
+        {
+            self.sandbox_ui.reset_diagnostics();
+        }
         if let Some(reply) = self.sandbox_ui.diagnostics.reply()
             && self.visible_diagnostic_reply(reply.request) != Some(reply)
         {
-            self.sandbox_ui.diagnostics = Default::default();
+            self.sandbox_ui.reset_diagnostics();
         }
     }
 
@@ -608,6 +722,7 @@ impl State {
                 || self.all_mitas_history()
                 || self.hidden_chat_through().is_some());
         if missing || self.dispatch(Command::DiagnosticView(origin, ticket, target)) {
+            self.sandbox_ui.pending_failure = None;
             self.sandbox_ui.set_inspector_tab(InspectorTab::Debug);
             self.sandbox_ui.set_inspector_open(false);
             self.sandbox_ui
@@ -704,6 +819,68 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_failure_rejects_foreign_ticket_selection_and_changed_timeline() {
+        use neuromita::{
+            character::CharacterId,
+            request::RequestId,
+            timeline::{ContextAnchor, domain::BranchId, selection::TimelineSelection},
+        };
+        let branch = BranchId::new();
+        let fence = TimelineFence {
+            selection: TimelineSelection {
+                branch_id: branch,
+                generation: 2,
+            },
+            at: ContextAnchor {
+                branch_id: branch.0,
+                through: 10,
+            },
+        };
+        let origin = ChatOrigin {
+            character: CharacterId::Crazy,
+            selection_revision: 3,
+        };
+        let ticket = Uuid::new_v4();
+        let pending = PendingFailure {
+            ticket,
+            origin,
+            target: FailedRequest {
+                request: RequestId::new(),
+                http_status: 400,
+                fence,
+            },
+        };
+        assert!(pending.accepts(origin, ticket));
+        assert!(pending.in_scope(Some((origin, fence))));
+        assert!(!pending.accepts(origin, Uuid::new_v4()));
+        let stale = ChatOrigin {
+            selection_revision: 4,
+            ..origin
+        };
+        assert!(!pending.accepts(stale, ticket));
+        assert!(!pending.in_scope(Some((stale, fence))));
+        assert!(!pending.in_scope(None));
+        let mut other = fence;
+        other.at.through += 1;
+        assert!(!pending.in_scope(Some((origin, other))));
+        other = fence;
+        other.selection.generation += 1;
+        assert!(!pending.in_scope(Some((origin, other))));
+        other = fence;
+        other.selection.branch_id = BranchId::new();
+        other.at.branch_id = other.selection.branch_id.0;
+        assert!(!pending.in_scope(Some((origin, other))));
+        let mut ui = SandboxUi {
+            pending_failure: Some(pending),
+            ..Default::default()
+        };
+        ui.diagnostics.begin(ticket);
+        ui.reset_diagnostics();
+        assert!(ui.pending_failure.is_none());
+        assert!(!ui.diagnostics.observe(ticket, None));
+    }
+
     #[test]
     fn staged_preview_is_bounded_dpi_aware_and_released_without_losing_path() {
         let path = std::env::temp_dir().join(format!("rune-staged-{}.png", Uuid::new_v4()));

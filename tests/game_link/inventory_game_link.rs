@@ -225,6 +225,113 @@ fn decision(token: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_pending_unity_turn_then_accept_single_digit_on_same_connection() {
+    use neuromita::{
+        character::CharacterId,
+        request::{CancelResult, ProcessingStage, RequestSource, RequestState},
+    };
+
+    let _guard = CORE.lock().await;
+    let mut fixture = Fixture::start().await;
+    let mut game = fixture.connect().await;
+    let task = |message: &str| {
+        json!({
+            "action":"create_task","req_id":Uuid::new_v4(),"type":"answer","sender":"Player",
+            "character":"Kind","participants":["Kind"],"data":{"message":message},"context":{}
+        })
+    };
+    let first = task("Do you see the portal?");
+    game.send(&first).await;
+    let pending = game.update("PENDING").await;
+    let Call(_, mut blocked) = timeout(WAIT, fixture.calls.recv()).await.unwrap().unwrap();
+    let conversation = &fixture.app.presenter().conversation;
+    let mut updates = conversation.observe_requests();
+    let turn = timeout(WAIT, async {
+        loop {
+            let model = updates.borrow_and_update().clone();
+            if let Some(row) = model.requests.iter().find(|r| {
+                json!(r.metadata.id.0) == pending["uid"]
+                    && matches!(
+                        r.snapshot.state,
+                        RequestState::Processing(ProcessingStage::GeneratingText)
+                    )
+            }) {
+                break row.clone();
+            }
+            updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("blocked game turn must be visible to the presenter");
+    let RequestSource::Game(session) = turn.metadata.source else {
+        panic!("expected a game turn");
+    };
+    let request = turn.metadata.id;
+    assert!(turn.snapshot.can_cancel());
+    let link = fixture.app.game_link().unwrap();
+    assert!(link.cancel_unity_request(Uuid::new_v4(), request).is_err());
+    assert!(!blocked.is_closed());
+    assert!(matches!(
+        link.cancel_unity_request(session, request).unwrap(),
+        CancelResult::Cancelled | CancelResult::Requested
+    ));
+    let stopped = game.update("CANCELLED").await;
+    assert_eq!(stopped["uid"], pending["uid"]);
+    assert_eq!(stopped["body"]["data"]["req_id"], first["req_id"]);
+    assert_eq!(stopped["body"]["result"], json!({}));
+    timeout(WAIT, blocked.closed())
+        .await
+        .expect("cancel must drop generation");
+    let next = task("1");
+    game.send(&next).await;
+    let progress = game.update("PENDING").await;
+    assert_ne!(progress["uid"], pending["uid"]);
+    let Call(_, reply) = timeout(WAIT, fixture.calls.recv()).await.unwrap().unwrap();
+    assert!(link.cancel_unity_request(session, request).is_err());
+    assert!(reply.send(StructuredResponse::spoken("One.")).is_ok());
+    let done = game.update("SUCCESS").await;
+    assert_eq!(done["uid"], progress["uid"]);
+    assert_eq!(done["body"]["data"]["req_id"], next["req_id"]);
+    assert_eq!(done["body"]["result"]["response"], "One.");
+    timeout(
+        WAIT,
+        updates.wait_for(|model| {
+            [(&pending, true), (&progress, false)]
+                .iter()
+                .all(|(frame, cancelled)| {
+                    model.requests.iter().any(|r| {
+                        json!(r.metadata.id.0) == frame["uid"]
+                            && r.snapshot.is_resolved()
+                            && matches!(r.snapshot.state, RequestState::Cancelled) == *cancelled
+                    })
+                })
+        }),
+    )
+    .await
+    .expect("both progress entries must resolve")
+    .unwrap();
+    let finished = conversation.snapshot(CharacterId::Kind).await.unwrap();
+    assert_eq!(
+        finished
+            .messages
+            .iter()
+            .filter(|m| m.content == "1")
+            .count(),
+        1
+    );
+    assert_eq!(
+        finished
+            .messages
+            .iter()
+            .filter(|m| m.content == "One.")
+            .count(),
+        1
+    );
+    drop(game);
+    fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sandbox_inventory_replay_requires_original_recipient_and_stores_one_receipt() {
     let _guard = CORE.lock().await;
     let mut fixture = Fixture::start().await;

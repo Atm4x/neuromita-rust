@@ -378,11 +378,13 @@ impl Connection {
                             .map_err(|_| TimelineError::Storage("timeline poisoned".into()))?
                             .player_access_command(&wire)
                     })
-                } else if command == "sandbox_observations"
-                    && directives::contains_reserved_order(&wire)
+                } else if matches!(
+                    command.as_str(),
+                    "unity_observations" | "sandbox_observations"
+                ) && directives::contains_reserved_order(&wire)
                 {
                     Err(TimelineError::Invalid(
-                        "reserved directive in Sandbox observation",
+                        "reserved directive in Unity observation",
                     ))
                 } else {
                     let mut wire = wire;
@@ -1101,6 +1103,8 @@ impl Task {
             }
             for key in [
                 "roomMita",
+                "game_day",
+                "game_minute",
                 "roomPlayer",
                 "distance",
                 "prompt_contract_version",

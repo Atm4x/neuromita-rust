@@ -562,6 +562,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_poll_does_not_consume_stop_or_release_the_provider() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut wire = Wire::new(rx);
+        let mut held = hold_b(&mut wire);
+        let poll = json!({"name":"progress","client":"game","packet":{
+            "action":"get_task_status","task_uid":"uid-b","req_id":"poll-id"
+        }});
+        let pending = json!({"type":"chat","uid":"uid-b","status":"PENDING",
+                             "data":{"req_id":"req-b"},"result":{}});
+        wire.tx
+            .send(("game".into(), Some(pending.clone())))
+            .unwrap();
+        let progress = collect(&mut wire, poll.clone(), false).await;
+        assert_eq!(progress["frames"], json!([pending]));
+        assert_eq!(held.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        let stopped = update("CANCELLED");
+        let snapshot = stopped["body"].clone();
+        for frame in [&stopped, &snapshot] {
+            wire.tx.send(("game".into(), Some(frame.clone()))).unwrap();
+        }
+        let result = collect(&mut wire, poll, false).await;
+        assert_eq!(result["frames"], json!([stopped, snapshot]));
+        assert_eq!(held.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert_eq!(
+            collect(&mut wire, complete(), false).await["frames"],
+            json!([])
+        );
+        wire.check().unwrap();
+    }
+
+    #[tokio::test]
     async fn early_cancellation_stays_on_death_and_only_satisfies_its_own_complete_once() {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut wire = Wire::new(rx);

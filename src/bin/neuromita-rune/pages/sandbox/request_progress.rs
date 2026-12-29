@@ -100,9 +100,8 @@ fn game_text(s: &State, request: &RequestVisual, name: String, text: &str) -> El
 }
 
 pub(super) fn game_status(s: &State) -> Option<El> {
-    let request = game_requests(s)
-        .rfind(|r| r.game_text().is_some())
-        .or_else(|| game_requests(s).next_back())?;
+    let request = s.live_game_progress()?;
+    let scope = s.chat_surface_stamp();
     let name = s.t(character_definition(request.character).name);
     Some(
         row()
@@ -114,7 +113,20 @@ pub(super) fn game_status(s: &State) -> Option<El> {
             .child(
                 label(phase_text(s, request.phase), 12.0, 550.0, MUTED).key("game-request-phase"),
             )
-            .child(dots()),
+            .child(dots())
+            .children(request.game_stop().map(|(id, source)| {
+                let intent = RequestIntent::Cancel(id, source);
+                icon_button(
+                    "game-request-stop",
+                    s.t(strings::chat_cancel()),
+                    '\u{f04d}',
+                    28.0,
+                    true,
+                    false,
+                )
+                .on_press(move |s: &mut State| s.request_intent(scope, intent))
+                .build()
+            })),
     )
 }
 
@@ -193,6 +205,22 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
         }
     };
     let id = request.id;
+    let game_failure = snapshot.group.is_none()
+        && matches!(request.source, neuromita::request::RequestSource::Game(_))
+        && matches!(
+            request.phase,
+            RequestPhase::TextFailed | RequestPhase::InternalError
+        );
+    if game_failure
+        && s.generation_error.is_some_and(|event| {
+            event.issue.is_some()
+                && event.request == id
+                && event.character == request.character
+                && request.source == neuromita::request::RequestSource::Game(event.session)
+        })
+    {
+        return None;
+    }
     let status = phase_text(s, request.phase);
     let (busy, retry, error, partial) = (
         request.busy,
@@ -305,7 +333,7 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
                 }),
         );
     }
-    if let Some(error) = error {
+    if let Some(error) = error.filter(|_| !game_failure) {
         body = body.child(
             label(error, 11.0, 400.0, MUTED)
                 .key("sandbox-request-error-detail")
@@ -378,7 +406,10 @@ pub(super) fn send_button(s: &State) -> El {
     }
     if let Some(request) = s.chat().conversation().active_request() {
         let id = request.metadata.id;
-        let can_cancel = s.sandbox_live() && request.snapshot.can_cancel();
+        let source = request.metadata.source;
+        let can_cancel = s.sandbox_live()
+            && request.snapshot.can_cancel()
+            && request.snapshot.cancel_reason.is_none();
         return icon_button(
             "chat-send",
             s.t(strings::chat_cancel()),
@@ -387,7 +418,7 @@ pub(super) fn send_button(s: &State) -> El {
             can_cancel,
             false,
         )
-        .on_press(move |s: &mut State| s.request_intent(scope, RequestIntent::Cancel(id)))
+        .on_press(move |s: &mut State| s.request_intent(scope, RequestIntent::Cancel(id, source)))
         .build()
         .radius(9.0)
         .fill(c(CONTROL))

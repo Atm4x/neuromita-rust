@@ -219,6 +219,17 @@ fn game_generation_lower_status_localizes_dismisses_and_recovers_by_session() {
         }),
     );
     assert_eq!(rt.state.generation_error, Some(failure));
+    publish(
+        &mut rt,
+        Update::GameGeneration(GameGeneration {
+            character: neuromita::character::CharacterId::Crazy,
+            request: RequestId(Uuid::new_v4()),
+            ..recovered
+        }),
+    );
+    settle(&mut rt);
+    assert_eq!(rt.state.generation_error, Some(failure));
+    assert!(rt.find("game-generation-retry").is_some());
     let (x, y) = rt.find("game-generation-dismiss").unwrap();
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -6153,6 +6164,91 @@ fn rune_voice_set_admission_uses_current_inventory_not_rendered_choices() {
 }
 
 #[test]
+fn ux277_manual_uses_real_field_bindings_and_dispatches_only_to_fixture() {
+    use crate::desktop::api_state::Field;
+    use crate::desktop_common::contracts::PresetEditorAction;
+    use neuromita::generation::PresetRecord;
+
+    let (mut s, mut commands) = State::fixture_with_command_channel();
+    s.connection = Connection::Connected("fixture".into());
+    let mut catalog = crate::desktop::api_state::fixture();
+    let row = &mut catalog.records[0];
+    let id = row.id;
+    row.configured = false;
+    row.template_id = "";
+    row.model.clear();
+    row.endpoint.clear();
+    row.parameters = None;
+    row.transforms.clear();
+    row.api_key = None;
+    s.api_ui.observe(catalog);
+    s.navigate(Page::Settings);
+    s.select_settings_tab(Tab::Section(SettingsArea::Api));
+    let nav = s.navigation_epoch();
+    let draft = s.api_ui.draft.epoch();
+    assert!(s.api_connection_edit_scope(nav, draft));
+    assert!(!s.api_ui.dirty());
+    let url = "https://example.invalid/v1/chat/completions";
+    for (field, value) in [(Field::Endpoint, url), (Field::Model, "synthetic-model")] {
+        s.api_field_edit(nav, draft, field).unwrap().replace_text(value);
+    }
+    assert!(s.api_workspace_read().can_check());
+    assert!(s.api_workspace_read().can_save());
+    while commands.try_recv().is_ok() {}
+    s.api_check();
+    let Ok(Command::CheckPreset(ticket, selected, probe)) = commands.try_recv() else {
+        panic!("expected a probe in the fixture channel");
+    };
+    assert_eq!(selected, id);
+    assert_eq!(probe.protocol, PresetRecord::MANUAL_PROTOCOL);
+    assert_eq!(probe.endpoint, url);
+    s.api_cancel_check_at(nav, ticket);
+    assert!(matches!(commands.try_recv(), Ok(Command::CancelPresetCheck(t)) if t == ticket));
+    assert!(s.api_workspace_read().can_save());
+    s.api_save();
+    let Ok(Command::PresetEditor(_, PresetEditorAction::Save(selected, 1, edit))) =
+        commands.try_recv()
+    else {
+        panic!("expected exactly the manual save");
+    };
+    assert_eq!(selected, id);
+    let connection = edit.connection.as_ref().unwrap();
+    assert!(connection.manual);
+    assert_eq!(connection.protocol, PresetRecord::MANUAL_PROTOCOL);
+    assert_eq!(connection.endpoint, url);
+    assert_eq!(connection.model, "synthetic-model");
+    assert!(connection.parameters.is_some());
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn ux277_http_inspection_rejects_replaced_row_and_fails_closed_without_chat() {
+    use crate::desktop::{log_reader::LogDelta, resource_state::LogsIntent};
+
+    let mut s = State::fixture();
+    s.navigate(Page::Logs);
+    let line = "2026-12-29T18:17:12Z WARN neuromita::diagnostics::generation: text generation failed request_id=224ac41f-1e1b-42da-bb7f-7d820c55e51a stage=ProviderHttp http_status=400 complete=true";
+    s.log_ui.observe(Ok(LogDelta::fixture(true, line)));
+    let view = s.logs_read().unwrap();
+    let binding = view.binding;
+    let old = view.failure.unwrap();
+    let next = line.replace("224ac41f", "525ac41f");
+    s.log_ui.observe(Ok(LogDelta::fixture(true, &next)));
+    let current = s.logs_read().unwrap().failure.unwrap();
+    assert_eq!(old.status, current.status);
+    assert_ne!(old.request, current.request);
+    let mut tx = rune::Tx::default();
+    s.logs_intent(binding, LogsIntent::InspectHttp(old), &mut tx);
+    assert_eq!(s.mount().page(), Some(Page::Logs));
+    assert!(!s.sandbox_ui.diagnostics.open);
+    let binding = s.logs_read().unwrap().binding;
+    s.logs_intent(binding, LogsIntent::InspectHttp(current), &mut rune::Tx::default());
+    assert_eq!(s.mount().page(), Some(Page::Sandbox));
+    let dialog = &s.sandbox_ui.diagnostics;
+    assert!(dialog.open && dialog.ready() && dialog.view().is_none());
+}
+
+#[test]
 fn rune_preset_connection_bindings_reject_selection_provider_tab_and_section_aba() {
     use crate::desktop::api_state::Field;
     use neuromita::generation::PresetId;
@@ -6831,11 +6927,17 @@ fn logs_actions_reject_old_source_and_mount() {
     let old = s.logs_read().unwrap().binding;
     s.log_ui.bind("b.log".into());
     s.log_ui.bind("a.log".into());
+    assert!(s.log_search_at(old).is_none());
+    s.logs_intent(old, LogsIntent::Order, &mut rune::Tx::default());
+    assert!(!s.logs_read().unwrap().filtered);
     s.logs_intent(old, LogsIntent::Diagnostics, &mut rune::Tx::default());
     assert_eq!(s.mount().page(), Some(Page::Logs));
     let old = s.logs_read().unwrap().binding;
     s.navigate(Page::Home);
     s.navigate(Page::Logs);
+    assert!(s.log_search_at(old).is_none());
+    s.logs_intent(old, LogsIntent::Scope, &mut rune::Tx::default());
+    assert!(!s.logs_read().unwrap().filtered);
     s.logs_intent(old, LogsIntent::Diagnostics, &mut rune::Tx::default());
     assert_eq!(s.mount().page(), Some(Page::Logs));
     let current = s.logs_read().unwrap().binding;

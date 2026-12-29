@@ -33,7 +33,24 @@ pub enum ReadPlan {
 
 pub enum Projection<'a> {
     Reset,
-    Append { line: &'a str, retained: usize },
+    Append {
+        line: &'a str,
+        retained: usize,
+        issues: usize,
+    },
+}
+
+pub fn is_issue(line: &str) -> bool {
+    let mut fields = line.split_whitespace();
+    let Some(first) = fields.next() else {
+        return false;
+    };
+    let level = if chrono::DateTime::parse_from_rfc3339(first).is_ok() {
+        fields.next().unwrap_or_default()
+    } else {
+        first
+    };
+    matches!(level, "WARN" | "ERROR")
 }
 
 #[derive(Default)]
@@ -45,6 +62,7 @@ pub struct Logs {
     deadline: Option<f64>,
     raw: VecDeque<String>,
     raw_bytes: usize,
+    issues: usize,
     error: Option<String>,
     folder_error: Option<String>,
     epoch: u64,
@@ -69,6 +87,9 @@ impl Logs {
     }
     pub fn is_empty(&self) -> bool {
         self.raw.is_empty()
+    }
+    pub fn issues(&self) -> usize {
+        self.issues
     }
     pub fn folder_error(&self) -> Option<&str> {
         self.folder_error.as_deref()
@@ -171,6 +192,7 @@ impl Logs {
             .expect("log document epoch exhausted");
         self.raw.clear();
         self.raw_bytes = 0;
+        self.issues = 0;
         self.error = None;
     }
 
@@ -202,11 +224,14 @@ impl Logs {
                     break;
                 };
                 self.raw_bytes -= old.len() + 1;
+                self.issues -= usize::from(is_issue(&old));
             }
             let retain = bytes <= MAX_BYTES;
+            self.issues += usize::from(retain && is_issue(&line));
             project(Projection::Append {
                 line: &line,
                 retained: self.raw.len() + usize::from(retain),
+                issues: self.issues,
             });
             if retain {
                 self.raw_bytes += bytes;

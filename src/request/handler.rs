@@ -40,7 +40,7 @@ pub(crate) trait ProviderDispatchFence: Send + Sync {
         &self,
         turn: crate::timeline::selection::TimelineTurn,
         latest: bool,
-    ) -> Result<(), String>;
+    ) -> Result<(), crate::timeline::domain::TimelineError>;
     fn before_provider(
         &self,
         request: RequestId,
@@ -309,19 +309,12 @@ impl MessageHandler {
         let mut topic = None;
         let generated = tokio::select! {
             biased;
-            _ = record.cancellation.cancelled() => GenerationRun::Cancelled,
-            _ = stop.cancelled() => {
-                record.cancel_with_reason(CancelReason::Shutdown);
-                GenerationRun::Cancelled
-            }
+            _ = record.cancellation.cancelled() => Err(GenerationStop::Cancelled(None)),
+            _ = stop.cancelled() => Err(GenerationStop::Cancelled(Some(CancelReason::Shutdown))),
             _ = selection_changed(self.selection_updates.clone(), acceptance.turn.selection) => {
-                record.cancel_with_reason(CancelReason::SelectionChanged);
-                GenerationRun::Cancelled
+                Err(GenerationStop::Cancelled(Some(CancelReason::SelectionChanged)))
             }
-            _ = context_invalidated() => {
-                record.cancel_with_reason(CancelReason::ContextChanged);
-                GenerationRun::Cancelled
-            }
+            _ = context_invalidated() => Err(GenerationStop::Cancelled(Some(CancelReason::ContextChanged))),
             response = async {
                 let focus = match context.focus.intent {
                     TurnIntent::Reply(id) | TurnIntent::React(id) => Some(id),
@@ -349,7 +342,7 @@ impl MessageHandler {
                                 || context.turn.selection.branch_id != scope.branch_id
                         })
                     {
-                        return Err(GenerationError::Retrieval("Private history scope changed".into()));
+                        return Err(GenerationError::Retrieval("Private history scope changed".into()).into());
                     }
                     if history_policy.mode != HistoryGenerationMode::Off {
                         let validate = || async {
@@ -429,7 +422,7 @@ impl MessageHandler {
                     let checks_knowledge = !knowledge.is_lexical() || history_policy.mode != HistoryGenerationMode::Off;
                     let latest = matches!(message.at(), crate::timeline::ContextPosition::Latest);
                     if checks_knowledge {
-                        self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationError::Retrieval)?;
+                        self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationStop::knowledge)?;
                     }
                     let joint_semantic = !knowledge.is_lexical()
                         && history_policy.mode.vector();
@@ -476,7 +469,14 @@ impl MessageHandler {
                         trace.timing = timing;
                         trace.query_budget = query_budget;
                         if trace.archived == 0 { trace.outcome = Selection::EmptyArchive; }
-                        if joint_semantic {
+                        if history_query.is_empty() {
+                            if trace.archived != 0 {
+                                trace.outcome = Selection::EmptyQuery;
+                            }
+                            if joint_search {
+                                selected = crate::knowledge::memory_context::render_memory_islands(retrieval.islands);
+                            }
+                        } else if joint_semantic {
                             let joint = knowledge.select_joint_semantic_generation(
                                 retrieval,
                                 topic.as_mut(),
@@ -500,7 +500,7 @@ impl MessageHandler {
                                 HistoryGenerationMode::Fts => {
                                     search_archived_history_fts(context.character_id, &context.view, window, history_query, config)
                                 }
-                                HistoryGenerationMode::VectorFts | HistoryGenerationMode::VectorKeywordFts => return Err(GenerationError::Retrieval("Combined vector search requires an embedding model".into())),
+                                HistoryGenerationMode::VectorFts | HistoryGenerationMode::VectorKeywordFts => return Err(GenerationError::Retrieval("Combined vector search requires an embedding model".into()).into()),
                                 HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => {
                                     knowledge.search_archived_history_semantic_at(
                                         context.character_id, &context.view, window, history_query,
@@ -578,7 +578,7 @@ impl MessageHandler {
                         }
                     }
                     if checks_knowledge {
-                        self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationError::Retrieval)?;
+                        self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationStop::knowledge)?;
                     }
                     (history_window, selected)
                 };
@@ -592,7 +592,7 @@ impl MessageHandler {
                         GenerationError::Retrieval(format!("history selection check failed: {error}"))
                     })?;
                     if latest.anchor() != context.anchor {
-                        return Err(GenerationError::Retrieval("history Timeline prefix changed during retrieval".into()));
+                        return Err(GenerationStop::Cancelled(Some(CancelReason::ContextChanged)));
                     }
                 }
                 if let Some(trace) = game_selection {
@@ -638,7 +638,7 @@ impl MessageHandler {
                     .with_tools(tools)
                     .with_assets(self.assets.clone());
                 if exact.is_some_and(|scope| !self.characters.exact_owner_current(owner, scope)) {
-                    return Err(GenerationError::Response("Hardcore actor lease expired".into()));
+                    return Err(GenerationError::Response("Hardcore actor lease expired".into()).into());
                 }
                 self.dispatch_fence
                     .before_provider(id, record.admission(), record.regenerate_protocol())
@@ -668,15 +668,15 @@ impl MessageHandler {
                     )))?;
                 }
                 Ok(response)
-            } => GenerationRun::Response(response),
+            } => response,
         };
         let capture = self.persist_observation(observer.as_ref());
         if capture.sample_id.is_some() || capture.warning.is_some() {
             record.dataset_capture(capture.sample_id, capture.warning.clone());
         }
         let proposed = match generated {
-            GenerationRun::Response(Ok(proposed)) => proposed,
-            GenerationRun::Response(Err(error)) => {
+            Ok(proposed) => proposed,
+            Err(GenerationStop::Failed(error)) => {
                 self.finish_dataset_outcome(
                     &record,
                     &capture,
@@ -686,7 +686,10 @@ impl MessageHandler {
                 record.finish(RequestOutcome::TextGenerationFailed(error));
                 return;
             }
-            GenerationRun::Cancelled => {
+            Err(GenerationStop::Cancelled(reason)) => {
+                if let Some(reason) = reason {
+                    record.cancel_with_reason(reason);
+                }
                 self.finish_dataset_outcome(
                     &record,
                     &capture,
@@ -897,9 +900,26 @@ impl MessageHandler {
     }
 }
 
-enum GenerationRun {
-    Response(Result<crate::generation::ProposedResponse, GenerationError>),
-    Cancelled,
+enum GenerationStop {
+    Failed(GenerationError),
+    Cancelled(Option<CancelReason>),
+}
+
+impl From<GenerationError> for GenerationStop {
+    fn from(error: GenerationError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl GenerationStop {
+    fn knowledge(error: crate::timeline::domain::TimelineError) -> Self {
+        match error {
+            crate::timeline::domain::TimelineError::ConcurrentWrite => {
+                Self::Cancelled(Some(CancelReason::ContextChanged))
+            }
+            other => Self::Failed(GenerationError::Retrieval(other.to_string())),
+        }
+    }
 }
 
 async fn context_epoch_changed(mut updates: watch::Receiver<u64>, captured: u64) {
@@ -1010,5 +1030,39 @@ impl Drop for WorkGuard {
                 self.0.failure("request worker stopped unexpectedly".into()),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod knowledge_fence_tests {
+    use super::*;
+    use crate::identity::{CharacterId, EventId};
+    use crate::timeline::{SessionTimeline, domain::TimelineError};
+
+    #[test]
+    fn latest_head_advance_cancels_before_dispatch_without_relaxing_the_fence() {
+        let mut timeline = SessionTimeline::new();
+        let turn = timeline
+            .capture_turn(CharacterId::Kind, None, timeline.anchor())
+            .unwrap();
+        timeline.assert_knowledge_turn(turn, true).unwrap();
+        timeline
+            .observe(CharacterId::Crazy, EventId::new(), "private".into())
+            .unwrap();
+        timeline.assert_knowledge_turn(turn, false).unwrap();
+        let error = timeline.assert_knowledge_turn(turn, true).unwrap_err();
+        assert!(matches!(
+            GenerationStop::knowledge(error),
+            GenerationStop::Cancelled(Some(CancelReason::ContextChanged))
+        ));
+    }
+
+    #[test]
+    fn storage_error_with_identical_text_is_still_a_retrieval_failure() {
+        let message = TimelineError::ConcurrentWrite.to_string();
+        assert!(matches!(
+            GenerationStop::knowledge(TimelineError::Storage(message)),
+            GenerationStop::Failed(GenerationError::Retrieval(_))
+        ));
     }
 }

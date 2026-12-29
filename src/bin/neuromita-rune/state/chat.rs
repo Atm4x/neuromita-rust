@@ -14,7 +14,7 @@ use crate::desktop_common::contracts::{ChatOrigin, ChatSubmission, Command, capt
 use neuromita::localization::i18n;
 use neuromita::{
     presentation::ConversationChange,
-    request::{RequestId, TimelineFence},
+    request::{RequestId, RequestSource, TimelineFence},
     timeline::{EventId, selection::TimelineSelection},
 };
 use uuid::Uuid;
@@ -66,7 +66,7 @@ pub(in crate::desktop) struct SubmitBinding {
 
 #[derive(Clone, Copy)]
 pub(in crate::desktop) enum RequestIntent {
-    Cancel(RequestId),
+    Cancel(RequestId, RequestSource),
     Retry(RequestId),
     CancelGroup(neuromita::presentation::GroupAttemptId),
     RetryGroup(neuromita::presentation::GroupAttemptId),
@@ -289,12 +289,36 @@ impl State {
     pub(in crate::desktop) fn submit_current(&mut self) {
         self.submit_at(self.submit_binding());
     }
+    pub(in crate::desktop) fn live_game_progress(
+        &self,
+    ) -> Option<&crate::desktop::features::chat::RequestVisual> {
+        let chat = self.chat.conversation();
+        if !self.sandbox_connected() {
+            return None;
+        }
+        if !self.sandbox_live() {
+            let visible = || chat.game_requests(self.all_mitas_history());
+            return visible()
+                .rfind(|r| r.game_text().is_some())
+                .or_else(|| visible().next_back());
+        }
+        if chat.snapshot()?.group.is_some() {
+            return None;
+        }
+        chat.game_requests(true).rfind(|r| {
+            matches!(r.source, RequestSource::Game(_))
+                && chat
+                    .active_request()
+                    .is_none_or(|active| active.metadata.id != r.id)
+        })
+    }
+
     pub(in crate::desktop) fn request_intent(
         &mut self,
         scope: ChatSurfaceStamp,
         intent: RequestIntent,
     ) {
-        if !self.chat_surface_current(scope) || !self.sandbox_live() {
+        if !self.chat_surface_current(scope) {
             return;
         }
         let Some(origin) = self.origin() else {
@@ -302,14 +326,22 @@ impl State {
         };
         let turn = self.chat.conversation().group_turn();
         let command = match intent {
-            RequestIntent::Cancel(id)
-                if self
-                    .chat
-                    .conversation()
-                    .active_request()
-                    .is_some_and(|r| r.metadata.id == id && r.snapshot.can_cancel()) =>
+            // Read-only history permits Stop only for the exact visible Unity attempt.
+            RequestIntent::Cancel(id, source)
+                if self.live_game_progress().and_then(|r| r.game_stop()) == Some((id, source)) =>
             {
-                Command::Cancel(origin, id)
+                Command::Cancel(origin, id, source)
+            }
+            _ if !self.sandbox_live() => return,
+            RequestIntent::Cancel(id, source)
+                if self.chat.conversation().active_request().is_some_and(|r| {
+                    r.metadata.id == id
+                        && r.metadata.source == source
+                        && r.snapshot.cancel_reason.is_none()
+                        && r.snapshot.can_cancel()
+                }) =>
+            {
+                Command::Cancel(origin, id, source)
             }
             RequestIntent::Retry(id)
                 if self
